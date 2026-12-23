@@ -31,6 +31,7 @@ LAYER_MAP = {
     "comb_models": (2, 0),
     "delay_calc": (2, 1),
     "cache_contract": (3, 0),
+    "parallel_fork": (3, 0),
     "cache_store": (3, 1),
     "incremental": (3, 2),
     "hierarchy": (4, 0),
@@ -162,7 +163,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_extract", "bool_opt", "cache_contract", "cache_store", "cli", "comb_models", "delay_calc", "hierarchy", "incremental", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
+        for modname in ("ast_extract", "bool_opt", "cache_contract", "cache_store", "cli", "comb_models", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -242,6 +243,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             "LDE_O1_MEMO": "0",
             "LDE_GC_FREEZE": "0",
             "LDE_WALKER_TRACE": "/tmp/trace.log",
+            "LDE_WORKERS": "4",
         }
         self.assertEqual(fp_base, knobs.semantic_fingerprint(env=runtime_env))
 
@@ -275,7 +277,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 20)
+        self.assertEqual(len(py_files), 21)
         for fn in py_files:
             with open(os.path.join(SRC, fn), "rb") as fh:
                 raw = fh.read()
@@ -289,7 +291,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 20)
+        self.assertEqual(len(rows), 21)
 
     def test_06_pyslang_api_probes(self):
         import pyslang

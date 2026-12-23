@@ -172,17 +172,20 @@ class EndpointPrefixTree:
             best_eps = cur.endpoints
         return best_len, sorted(best_eps)
 
+    _EXACT_MODES = frozenset({"exact", "gen_exact", "leaf_stem", "gen_leaf_stem"})
+
     def _check_unique(self, segs, root, kind_label, root_prefix, raw_segs=None):
         depth, cands = self._longest_rev_matches(root, segs)
         if depth == 0 or not cands:
             return None
         is_gen = kind_label.startswith("gen_")
+        is_exact = kind_label in self._EXACT_MODES
         if is_gen and raw_segs is not None:
             matched_raw = _matched_raw_suffix(raw_segs, depth)
             compat = []
             for c in cands:
                 cex, cwi = normalize_endpoint_segments(c, strip_pin_suffix=True)
-                target = cex if "exact" in kind_label else cwi
+                target = cex if is_exact else cwi
                 if _is_subseq(matched_raw, target):
                     compat.append(c)
             if not compat:
@@ -199,7 +202,7 @@ class EndpointPrefixTree:
             full_matched = []
             for c in cands:
                 cex, cwi = normalize_endpoint_segments(c, strip_pin_suffix=True)
-                target = cex if "exact" in kind_label else cwi
+                target = cex if is_exact else cwi
                 if is_gen:
                     target = _collapse_gen_labels(target)
                 if len(target) <= depth:
@@ -279,18 +282,31 @@ class EndpointPrefixTree:
 
         gex = _collapse_gen_labels(ex)
         gwi = _collapse_gen_labels(wi)
-        attempts = (
-            ("exact", ex, self._exact_rev),
-            ("gen_exact", gex, self._gen_exact_rev),
-            ("wildcard", wi, self._wild_rev),
-            ("gen_wildcard", gwi, self._gen_wild_rev),
-        )
+        attempts = [
+            ("exact", ex, self._exact_rev, ex),
+            ("gen_exact", gex, self._gen_exact_rev, ex),
+            ("wildcard", wi, self._wild_rev, wi),
+            ("gen_wildcard", gwi, self._gen_wild_rev, wi),
+        ]
+        # Match bit-blasted STA flops (e.g. q_out_reg[7]) to whole-vector LDE endpoints (q_out_dpin)
+        # strictly after exact/wildcard attempts, keeping fail-closed tie and prefix checks.
+        if ex and "[" in ex[-1]:
+            stem_ex = _BRACKET_RE.sub("", ex[-1])
+            if stem_ex and stem_ex != ex[-1]:
+                leaf_ex = ex[:-1] + (stem_ex,)
+                attempts.append(("leaf_stem", leaf_ex, self._exact_rev, leaf_ex))
+                attempts.append(("gen_leaf_stem", _collapse_gen_labels(leaf_ex), self._gen_exact_rev, leaf_ex))
+        if wi and "[" in wi[-1]:
+            stem_wi = _BRACKET_RE.sub("", wi[-1])
+            if stem_wi and stem_wi != wi[-1]:
+                leaf_wi = wi[:-1] + (stem_wi,)
+                attempts.append(("leaf_stem_wild", leaf_wi, self._wild_rev, leaf_wi))
+                attempts.append(("gen_leaf_stem_wild", _collapse_gen_labels(leaf_wi), self._gen_wild_rev, leaf_wi))
         prefix_hit = None
         oor_hit = None
-        for mode, segs, trie in attempts:
+        for mode, segs, trie, raw_segs in attempts:
             if not segs:
                 continue
-            raw_segs = ex if "exact" in mode else wi
             res = self._check_unique(segs, trie, mode, root_prefix, raw_segs=raw_segs)
             if res is None:
                 continue
@@ -470,6 +486,7 @@ def align_sta_to_lde(
             ep = res["lde_endpoint"]
             lr = lde_by_ep[ep]
             row = {
+                "sta_startpoint": sp.startpoint,
                 "sta_endpoint": sp.endpoint,
                 "lde_endpoint": ep,
                 "match_mode": res["match_mode"],

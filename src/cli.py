@@ -21,6 +21,7 @@ import fo4_state
 import hierarchy
 import incremental
 import knobs
+import parallel_fork
 import utils
 from const_eval import _eval_const_int
 
@@ -1096,6 +1097,11 @@ def _build_arg_parser():
                         help="Read cache if valid, never write or replace it.")
     parser.add_argument("--no-cache", action="store_true",
                         help="Disable reading and writing the cache even if --cache is given.")
+    parser.add_argument("--workers", type=int, default=_env_int_default("LDE_WORKERS", 1),
+                        metavar="N",
+                        help="Linux CoW fork worker count using Union-Find affinity clustering "
+                             "and LPT scheduling (default 1 = sequential; falls back to sequential "
+                             "when fork is unsafe).")
     return parser
 
 
@@ -1125,6 +1131,7 @@ def _cache_bypass_reason(args, cfg=None):
         ("--shard", args.shard),
         ("--shard-out", args.shard_out),
         ("--shard-merge", args.shard_merge),
+        ("--workers", getattr(args, "workers", 1) > 1),
         ("--lint", args.lint),
         ("--am-trace", args.am_trace),
         ("--check-leaf", args.check_leaf),
@@ -1290,7 +1297,7 @@ def _compute_cache_inputs(args, cfg, slang_args, logger):
         "incdirs": list(incdirs),
         "flags": extra_flags,
     }
-    comp_mode = json.dumps(mode_payload, sort_keys=True, separators=(",", ":"))
+    comp_mode = json.dumps(mode_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     q_payload = {
         "top": args.top or "",
         "hier": args.hier or "",
@@ -1300,10 +1307,10 @@ def _compute_cache_inputs(args, cfg, slang_args, logger):
         "from_key": args.from_key or "",
     }
     q_fp = hashlib.sha256(
-        json.dumps(q_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(q_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
     cfg_fp = hashlib.sha256(
-        json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(cfg, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
     expected_pk = cache_contract.build_provenance_key(
         ordered_inputs=ordered_inputs,
@@ -1425,7 +1432,7 @@ def _survey_state_dump(path, reachable_defs, logger):
         "_PSIG_MODULE_MAP": _keys(fo4_state._PSIG_MODULE_MAP),
         "_LAZY_SITES": _keys(fo4_state._LAZY_SITES),
         "reachable_defs": sorted(reachable_defs or ()),
-    }, indent=1, sort_keys=True)
+    }, indent=1, sort_keys=True, allow_nan=False)
     with open(path, "w") as _fh:
         _fh.write(blob + "\n")
     logger.info(f"[SURVEY-DUMP] wrote {len(blob)} byte(s) to {path}")
@@ -1931,6 +1938,38 @@ def _main_impl():
             "outside [0.0, 1.0] -- falling back to the default 0.0 (off)",
             args.max_skipped_frac)
         args.max_skipped_frac = 0.0
+    if args.workers < 1:
+        logger.error("[WORKERS] --workers must be >= 1, got %r.", args.workers)
+        sys.exit(1)
+    if args.workers > 1:
+        _w_bad = []
+        if args.shard:
+            _w_bad.append("--shard")
+        if args.shard_out:
+            _w_bad.append("--shard-out")
+        if args.shard_merge:
+            _w_bad.append("--shard-merge")
+        if args.terminal_budget_adapt > 0.0:
+            _w_bad.append("--terminal-budget-adapt")
+        if args.max_skipped > 0:
+            _w_bad.append("--max-skipped")
+        if args.max_skipped_frac > 0.0:
+            _w_bad.append("--max-skipped-frac")
+        if args.to:
+            _w_bad.append("--to")
+        if args.from_key:
+            _w_bad.append("--from")
+        if args.profile > 0:
+            _w_bad.append("--profile")
+        if args.hotspot > 0.0:
+            _w_bad.append("--hotspot")
+        if _w_bad:
+            logger.error(
+                "[WORKERS] refusing to run --workers %d with incompatible flag(s): %s.",
+                args.workers,
+                ", ".join(_w_bad),
+            )
+            sys.exit(1)
 
     # Activate hotspot wrappers if requested. Bare-name calls resolve from the
     # *calling function's own module* globals at call time, so each wrapper must
@@ -2116,6 +2155,16 @@ def _main_impl():
         if mock_file: slang_args.insert(1, mock_file)
 
         if "--single-unit" not in slang_args: slang_args.append("--single-unit")
+        if args.workers > 1:
+            _has_threads_opt = any(
+                a in ("-j", "--threads")
+                or a.startswith("-j=")
+                or a.startswith("--threads=")
+                or (a.startswith("-j") and len(a) > 2 and a[2:].isdigit())
+                for a in slang_args[1:]
+            )
+            if not _has_threads_opt:
+                slang_args.extend(["-j", "1"])
         if args.top: slang_args.extend(["--top", args.top])
 
         # pyslang packaging differs across hosts: some expose Driver at top level,
@@ -2876,7 +2925,7 @@ def _main_impl():
                     mod_json = json.loads(node.to_json())
                     if any(s in mod_name for s in cfg["debug_module_dump"]):
                         with open(f"debug_{mod_name}_ast.json", "w") as dbg_f:
-                            json.dump(mod_json, dbg_f, indent=2)
+                            json.dump(mod_json, dbg_f, indent=2, allow_nan=False)
                     fmap = dict(package_func_map)  # start with package funcs
                     fmap.update(extract_function_decls(mod_json))  # module overrides win
                     # W23-LOOPFORM: UNCONDITIONAL per-module stamp (unlike
@@ -3538,12 +3587,20 @@ def _main_impl():
                      "filters the endpoint set). Use one or the other.")
         sys.exit(1)
     if args.to:
-        _ab_pool = list(global_signal_map.keys())
-        _ab_to = _resolve_featab_key(args.to, _ab_pool, "--to", logger)
+        _ab_to_pool = list(global_signal_map.keys())
+        _ab_to = _resolve_featab_key(args.to, _ab_to_pool, "--to", logger)
         roots = [_ab_to]
         _ab_from = ""
         if args.from_key:
-            _ab_from = _resolve_featab_key(args.from_key, _ab_pool, "--from",
+            _ab_from_set = set(_ab_to_pool)
+            for _gk in _ab_to_pool:
+                if _gk.endswith("_dpin"):
+                    _ab_from_set.add(_gk[:-5])
+            for _p, _d in port_map.get(top_name, {}).items():
+                if _d in ("input", "inout"):
+                    _ab_from_set.add(f"{top_name}.{_p}")
+            _ab_from_pool = sorted(_ab_from_set)
+            _ab_from = _resolve_featab_key(args.from_key, _ab_from_pool, "--from",
                                            logger)
             if _ab_from == _ab_to:
                 logger.error("[featab] --from and --to resolve to the same "
@@ -3767,7 +3824,7 @@ def _main_impl():
 
     _t_calc_start = time.time()
     _global_timer = None
-    if args.timeout > 0:
+    if args.timeout > 0 and args.workers <= 1:
         # threading.Timer flips a flag from a background thread; calculate_tree_delay
         # polls it every fo4_state._ABORT_CHECK_PERIOD recursive entries. This works around
         # SIGALRM's inability to interrupt code executing inside C extensions.
@@ -3920,7 +3977,279 @@ def _main_impl():
         fo4_state._R3_ELABMAP[0] = elab_inst_map              # W23-C
         fo4_state._R3_INSTMAP.clear()
         fo4_state._R3_INSTMAP.update(inst_map)
-        for idx, signal_name in enumerate(_walk_roots):
+        _run_sequential = True
+        if args.workers > 1:
+            _fork_ok, _fork_why = parallel_fork.is_fork_safe()
+            if not _fork_ok:
+                logger.warning(
+                    "[WORKERS] fork unsafe (%s) -- falling back to sequential execution",
+                    _fork_why,
+                )
+            elif len(_walk_roots) <= 1:
+                logger.info(
+                    "[WORKERS] %d terminal(s) <= 1 -- running sequentially",
+                    len(_walk_roots),
+                )
+            else:
+                _run_sequential = False
+
+                def _on_steal_reset():
+                    memo.clear()
+                    memo["@hits"] = 0
+                    memo["@misses"] = 0
+                    _wm = getattr(_ctx, "wmemo", None)
+                    if isinstance(_wm, dict):
+                        _wm.clear()
+
+                def _walk_chunk(chunk_roots):
+                    _csnap0 = fo4_state._shard_snapshot()
+                    _rf0 = len(fo4_state._RUN_FAILURES)
+                    c_delays = {}
+                    c_to = []
+                    c_taint = {}
+                    for signal_name in chunk_roots:
+                        t_start = time.time()
+                        if _budget_eff != float('inf'):
+                            fo4_state._SIGNAL_DEADLINE[0] = t_start + _budget_eff
+                        else:
+                            fo4_state._SIGNAL_DEADLINE[0] = 0.0
+                        fo4_state._ABORT_COUNTER[0] = 0
+                        for _k22 in fo4_state._W22:
+                            fo4_state._W22[_k22] = 0
+                        _cw27 = None
+                        _cm23 = None
+                        _cp2b = None
+                        if delay_calc._W27_AGREE_ON:
+                            for _k27 in fo4_state._W27:
+                                fo4_state._W27[_k27] = 0
+                            del fo4_state._W27_DIFF_SAMPLES[:]
+                            del delay_calc._W27_EVAL[:]
+                            delay_calc._W27_LIVE[0] = 0
+                            delay_calc._W27_UNWOUND[0] = 0
+                            for _k27 in delay_calc._W27_COST:
+                                delay_calc._W27_COST[_k27] = 0
+                            delay_calc._W27_DIFF_KEYS.clear()
+                            fo4_state._W27_REROUTE[0] = 0
+                            _cw27 = signal_name
+                        if delay_calc._M23_ON:
+                            if delay_calc._M2_ON:
+                                delay_calc._m2_reset()
+                            if delay_calc._M3_ON:
+                                delay_calc._m3_reset()
+                            _cm23 = signal_name
+                        if delay_calc._PERF2B_CHECK:
+                            delay_calc._perf2b_reset()
+                            _cp2b = signal_name
+                        fo4_state._TERMINAL_T0[0] = t_start
+                        fo4_state._NEXT_HEARTBEAT[0] = t_start + fo4_state._HEARTBEAT_PERIOD[0]
+                        rhs_node = global_signal_map[signal_name]
+                        _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
+                        fo4_state._W30_GUARD[0] = False
+                        fo4_state._W30_HW[0] = 0
+                        delay_calc._W30_IN[0] = 0
+                        _aborted = False
+                        try:
+                            try:
+                                seed = {signal_name}
+                                if '[' in signal_name:
+                                    _pfx = signal_name[:signal_name.find('[') + 1]
+                                    seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
+                                    if (delay_calc._W31B_KEYS
+                                            and signal_name in delay_calc._W31B_KEYS):
+                                        seed.add(delay_calc._W31B_ANC + signal_name)
+                                _ctx.current_path = (
+                                    delay_calc.M3DepSet if delay_calc._M3_ON
+                                    else delay_calc.DepSet
+                                )(seed)
+                                fo4_state._R3_SCOPE[0] = ".".join(
+                                    signal_name.split("[", 1)[0].split(".")[:-1])
+                                fo4_state._W4_LHS[0] = signal_name
+                                fo4_state._CUR_ROOT[0] = signal_name
+                                fo4_state._W4_RHS_ROOT[0] = rhs_node
+                                if fo4_state._WIDTH_DUMP is not None:
+                                    fo4_state._WDUMP_ENDPOINT[0] = signal_name
+                                fo4_state._CAPPED_TAINT.clear()
+                                del fo4_state._TAINT_STACK[:]
+                                comb_delay, stages = calculate_tree_delay(rhs_node, _ctx)
+                            except fo4_state._SignalTimeout:
+                                _aborted = True
+                                comb_delay = 0.0
+                                stages = [_make_stage(
+                                    0.0, "TIMEOUT",
+                                    signal=f"{signal_name} (aborted: --signal-timeout "
+                                           f"{_budget_eff:.1f}s)")]
+                                c_to.append(signal_name)
+                                fo4_state._RUN_FAILURES.append("signal-timeout")
+                                logger.error(
+                                    f"[SKIPPED-BUDGET] {signal_name}: aborted at "
+                                    f"{time.time() - t_start:.1f}s (budget "
+                                    f"{_budget_eff:.1f}s; override with "
+                                    f"--signal-timeout or LDE_TERMINAL_BUDGET_S) "
+                                    f"{fo4_state._w22_counters_str()}")
+                                sys.stdout.flush()
+                            _st_txt = "aborted" if _aborted else "complete"
+                            if _cw27 is not None:
+                                _cw27 = None
+                                _w27_emit(signal_name, _st_txt)
+                            if _cm23 is not None:
+                                _cm23 = None
+                                _m23_emit(signal_name, _st_txt)
+                            if _cp2b is not None:
+                                _cp2b = None
+                                logger.info(delay_calc._perf2b_line(signal_name))
+                                sys.stdout.flush()
+                            _materialize_stages(stages)
+                            c_delays[signal_name] = [comb_delay, stages]
+                            _w30_tr = fo4_state._DEPTH_LIMIT_HITS[0] - _w30_t0
+                            if _TRUNC_ROOTS_ON:
+                                if _w30_tr:
+                                    fo4_state._TRUNC_ROOTS[signal_name] = _w30_tr
+                                if fo4_state._W30_GUARD[0]:
+                                    fo4_state._GUARD_ROOTS.add(signal_name)
+                            _w30_mk = True
+                            if delay_calc._W31_E_ON:
+                                _w30_mk = delay_calc._W30_MARK in fo4_state._CAPPED_TAINT
+                                fo4_state._CAPPED_TAINT.discard(delay_calc._W30_MARK)
+                            if delay_calc._W31_DM_ON and (_w30_tr or fo4_state._W30_GUARD[0]):
+                                _dmd = fo4_state._DIAG_DEPTHMEMO
+                                _dmd["eps"].add(signal_name)
+                                if _w30_tr:
+                                    _dmd["trunc"].add(signal_name)
+                                if fo4_state._W30_GUARD[0]:
+                                    _dmd["cross"].add(signal_name)
+                            if (fo4_state._W30_ACTIVE[0] and _w30_mk
+                                    and (_w30_tr or fo4_state._W30_GUARD[0])):
+                                _w30d = fo4_state._DIAG_W30
+                                _w30d["healed_eps"].add(signal_name)
+                                if len(_w30d["healed_first"]) < 5:
+                                    _w30d["healed_first"].append(signal_name)
+                            if (delay_calc._W31_DSM_ON
+                                    and delay_calc._W31_DSM_TAG in fo4_state._CAPPED_TAINT):
+                                fo4_state._CAPPED_TAINT.discard(delay_calc._W31_DSM_TAG)
+                                fo4_state._DIAG_DYNSELMEMO["eps"].add(signal_name)
+                            if delay_calc._W31_ANY:
+                                delay_calc._w31_close_terminal(signal_name, _w30_tr)
+                            if fo4_state._CAPPED_TAINT:
+                                c_taint[signal_name] = sorted(fo4_state._CAPPED_TAINT)
+                        finally:
+                            if _cw27 is not None:
+                                _w27_emit(_cw27, "aborted")
+                            if _cm23 is not None:
+                                _m23_emit(_cm23, "aborted")
+                            if _cp2b is not None:
+                                logger.info(delay_calc._perf2b_line(_cp2b))
+                                sys.stdout.flush()
+                    _c_fails = list(fo4_state._RUN_FAILURES[_rf0:])
+                    _cd, _cbad = fo4_state._shard_delta(_csnap0, fo4_state._shard_snapshot())
+                    return {
+                        "temp_delays": c_delays,
+                        "timed_out_roots": sorted(set(c_to)),
+                        "capped_taint": c_taint,
+                        "run_failures": _c_fails,
+                        "census_delta": fo4_state._shard_enc(_cd),
+                        "census_unmergeable": [list(x) for x in _cbad],
+                    }
+
+                logger.info(
+                    "[WORKERS] launching up to %d Linux CoW fork workers over %d terminal(s)",
+                    args.workers,
+                    len(_walk_roots),
+                )
+                sys.stdout.flush()
+                try:
+                    _fork_results = parallel_fork.run_fork_workers(
+                        _walk_roots,
+                        args.workers,
+                        _walk_chunk,
+                        signal_map=_walk_signal_map,
+                        timeout_s=args.timeout,
+                        on_steal_reset_fn=_on_steal_reset,
+                    )
+                except parallel_fork.ParallelTimeoutError as _pte:
+                    fo4_state._RUN_FAILURES.append("global-timeout")
+                    logger.warning("[WORKERS] %s", _pte)
+                    _fork_results = None
+                except parallel_fork.ParallelWorkerError as _pwe:
+                    logger.error("[WORKERS] %s", _pwe)
+                    sys.exit(1)
+                if _fork_results is not None:
+                    _f_union = {}
+                    _f_to = set()
+                    _f_taint = {}
+                    _f_bad = []
+                    for _cid, (_ch_roots, _pl) in enumerate(_fork_results):
+                        _td_chunk = _pl["temp_delays"]
+                        if set(_td_chunk.keys()) != set(_ch_roots):
+                            logger.error(
+                                "[WORKERS] chunk %d returned mismatched roots (%d vs %d)",
+                                _cid, len(_td_chunk), len(_ch_roots),
+                            )
+                            sys.exit(1)
+                        for _k, _v in _td_chunk.items():
+                            if _k in _f_union:
+                                logger.error(
+                                    "[WORKERS] endpoint %r returned by multiple chunks", _k
+                                )
+                                sys.exit(1)
+                            _f_union[_k] = (_v[0], _v[1])
+                        _f_to.update(_pl["timed_out_roots"])
+                        for _k, _tvals in _pl["capped_taint"].items():
+                            _f_taint[_k] = _tvals
+                        for _f in _pl["run_failures"]:
+                            _base, _sep, _num = _f.rpartition(":")
+                            if _sep and _num.isdigit():
+                                _hit = next(
+                                    (_j for _j, _e in enumerate(fo4_state._RUN_FAILURES)
+                                     if _e.rpartition(":")[0] == _base
+                                     and _e.rpartition(":")[2].isdigit()),
+                                    None,
+                                )
+                                if _hit is not None:
+                                    _old = int(fo4_state._RUN_FAILURES[_hit].rpartition(":")[2])
+                                    fo4_state._RUN_FAILURES[_hit] = "%s:%d" % (_base, _old + int(_num))
+                                    continue
+                            if _f not in fo4_state._RUN_FAILURES:
+                                fo4_state._RUN_FAILURES.append(_f)
+                        _f_bad.extend(
+                            ("chunk%d:%s" % (_cid, _n_), _w)
+                            for _n_, _w in fo4_state._shard_apply(
+                                fo4_state._shard_dec(_pl["census_delta"])
+                            )
+                        )
+                        _f_bad.extend(
+                            ("chunk%d:%s" % (_cid, _n_), _w)
+                            for _n_, _w in _pl["census_unmergeable"]
+                        )
+                    for _k in _walk_roots:
+                        if _k not in _f_union:
+                            logger.error("[WORKERS] missing endpoint %r after merge", _k)
+                            sys.exit(1)
+                        temp_delays[_k] = _f_union.pop(_k)
+                        if _k in _f_taint:
+                            _capped_taint_by_root[_k] = set(_f_taint[_k])
+                    if _f_union:
+                        logger.error(
+                            "[WORKERS] unexpected extra endpoint(s) after merge: %s",
+                            sorted(_f_union)[:10],
+                        )
+                        sys.exit(1)
+                    _timed_out_roots.update(_f_to)
+                    if _f_bad:
+                        logger.error(
+                            "[WORKERS] %d unmergeable census container(s): %s",
+                            len(_f_bad), _f_bad[:20],
+                        )
+                    logger.info(
+                        "[WORKERS] merged %d chunk(s): %d endpoint(s), %d skipped-budget",
+                        len(_fork_results), len(temp_delays), len(_timed_out_roots),
+                    )
+            if _run_sequential and args.timeout > 0 and _global_timer is None:
+                def _set_global_timeout_fb():
+                    fo4_state._GLOBAL_TIMED_OUT[0] = True
+                _global_timer = threading.Timer(args.timeout, _set_global_timeout_fb)
+                _global_timer.daemon = True
+                _global_timer.start()
+        for idx, signal_name in enumerate(_walk_roots if _run_sequential else ()):
             if fo4_state._GLOBAL_TIMED_OUT[0]:
                 fo4_state._RUN_FAILURES.append("global-timeout")
                 logger.warning(f"[TIMEOUT] Global deadline reached after {args.timeout}s; "
@@ -4606,7 +4935,7 @@ def _main_impl():
         # bytes in --format json, and sorting them here made the merged
         # report differ from the unsharded one on key order alone (caught
         # by the byte-identity gate on the first 4-shard run).
-        _txt = json.dumps(_payload)
+        _txt = json.dumps(_payload, allow_nan=False)
         if json.loads(_txt) != _payload:
             logger.error("[SHARD-OUT] payload does not survive a JSON round "
                          "trip -- a stage value is a type JSON cannot "
@@ -5101,7 +5430,7 @@ def _main_impl():
                                       r["op"], r["via"]))
         with open(fo4_state._WIDTH_DUMP, "w") as _wf:
             for _r in _recs:
-                _wf.write(json.dumps(_r, sort_keys=True) + "\n")
+                _wf.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
         logger.warning("[WIDTH-DUMP] wrote %d records -> %s",
                        len(_recs), fo4_state._WIDTH_DUMP)
         # R2e sidecar: elaborated per-module parameter tables (module
@@ -5114,13 +5443,13 @@ def _main_impl():
                     {"module": _m,
                      "params": {str(k): str(v) for k, v in
                                 sorted(fo4_state._WDUMP_PARAMS[_m].items())}},
-                    sort_keys=True) + "\n")
+                    sort_keys=True, allow_nan=False) + "\n")
             for (_d, _ps) in sorted(fo4_state._PSIG_MODULE_MAP,
                                     key=lambda t: (t[0], str(t[1]))):
                 _pf.write(json.dumps(
                     {"module": _d,
                      "psig": [[str(a), str(b)] for a, b in (_ps or ())]},
-                    sort_keys=True) + "\n")
+                    sort_keys=True, allow_nan=False) + "\n")
         logger.warning("[WIDTH-DUMP-PARAM] wrote %d module scope(s) -> %s",
                        len(fo4_state._WDUMP_PARAMS)
                        + len(fo4_state._PSIG_MODULE_MAP), _prm_path)
@@ -5147,7 +5476,7 @@ def _main_impl():
                                        r["endpoint_cut"], r["request"]))
         with open(fo4_state._AGG_DIAG, "w") as _af:
             for _r in _arecs:
-                _af.write(json.dumps(_r, sort_keys=True) + "\n")
+                _af.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
         logger.warning("[AGG-REACH] wrote %d provably-OUTSIDE record(s) -> %s",
                        len(_arecs), fo4_state._AGG_DIAG)
     if fo4_state._MISS_DUMP is not None:
@@ -5156,7 +5485,7 @@ def _main_impl():
                                        r["name"], r["ladder"], r["reason"]))
         with open(fo4_state._MISS_DUMP, "w") as _mf:
             for _r in _mrecs:
-                _mf.write(json.dumps(_r, sort_keys=True) + "\n")
+                _mf.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
         _nres = sum(1 for _r in _mrecs if _r["outcome"] == "rescued")
         logger.warning("[MISS-DUMP] wrote %d record(s) -> %s "
                        "(%d truncation + %d rescued, both deduped per site; "
@@ -5257,7 +5586,7 @@ def _main_impl():
         try:
             with open(fo4_state._FANOUT_DUMP, "w") as _ff:
                 for _r in _fanrecs:
-                    _ff.write(json.dumps(_r, sort_keys=True) + "\n")
+                    _ff.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
             logger.warning("[FANOUT-DUMP] wrote %d net record(s) -> %s",
                            len(_fanrecs), fo4_state._FANOUT_DUMP)
         except OSError as _fe:

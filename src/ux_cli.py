@@ -13,7 +13,9 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
+import tempfile
 
 import cache_contract
 import cache_store
@@ -770,8 +772,14 @@ def _cmd_diff(argv):
     return 0
 
 
+def _run_lde_subprocess(cmd, label):
+    env = knobs.env_copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+
 def _cmd_sta(argv):
-    ap = argparse.ArgumentParser(prog="lde sta", description="Offline STA report alignment and correlation")
+    ap = argparse.ArgumentParser(prog="lde sta", description="Offline or live STA report alignment and correlation")
     ap.add_argument("--sta-report", required=True, help="Generic report_timing file (plain or .gz)")
     ap.add_argument("--lde-json", default="", help="LDE JSON report path")
     ap.add_argument("--lde-csv", default="", help="LDE CSV report path")
@@ -785,6 +793,12 @@ def _cmd_sta(argv):
     ap.add_argument("--bus-dedup", action="store_true", help="Collapse buses to worst representative per stem")
     ap.add_argument("--max-per-group", type=int, default=0, help="Per-group cap applied strictly after alignment")
     ap.add_argument("--no-worst-view", action="store_true", help="Keep all STA paths instead of worst-view per endpoint")
+    ap.add_argument("--live", action="store_true", help="Run live constrained LDE subprocess re-walks (zero pyslang in parent)")
+    ap.add_argument("--top", default="", help="Top module name (required with --live)")
+    ap.add_argument("--rtl-files", nargs="+", default=[], help="RTL source files (required with --live)")
+    ap.add_argument("--lde-arg", action="append", default=[], help="Extra flag forwarded to lde.py subprocess under --live")
+    ap.add_argument("--live-max", type=int, default=20, help="Maximum matched STA paths to re-walk live")
+    ap.add_argument("--live-constrain-from", action="store_true", help="Forward resolved STA startpoint via --from under --live")
     ap.add_argument("--json", action="store_true", help="Emit strict versioned JSON")
     ap.add_argument("-o", "--output", default="", help="Optional output file path")
     args = ap.parse_args(argv)
@@ -795,7 +809,6 @@ def _cmd_sta(argv):
         strict_views=bool(args.strict_views),
     )
     sta_paths = list(sr.paths) if args.no_worst_view else list(sta_parser.aggregate_worst_view(sr.paths).values())
-    _lm, lde_paths = _load_lde_paths(json_path=args.lde_json, csv_path=args.lde_csv)
     after_paths = None
     if args.after_lde_json:
         _am, after_paths = _load_lde_paths(json_path=args.after_lde_json)
@@ -809,16 +822,112 @@ def _cmd_sta(argv):
             args.netlist_json,
             top_module=args.netlist_top or None,
         )
-    aligned = sta_align.align_sta_to_lde(
-        sta_paths,
-        lde_paths,
-        root_prefix=args.root_prefix,
-        synth_map=synth_map,
-        after_lde_paths=after_paths,
-        netlist_levels=nl_levels,
-        bus_dedup=bool(args.bus_dedup),
-        max_per_group=int(args.max_per_group or 0),
-    )
+
+    lde_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lde.py")
+    live_walked = 0
+    if args.live:
+        if not args.top:
+            raise ValueError("--live requires --top")
+        if not args.rtl_files:
+            raise ValueError("--live requires --rtl-files")
+        if int(args.live_max) < 1:
+            raise ValueError(f"--live-max must be >= 1, got {args.live_max!r}")
+
+    def _short_err(proc):
+        txt = (proc.stderr.strip() or proc.stdout.strip())
+        if not txt:
+            return "(no output)"
+        key_lines = [ln for ln in txt.splitlines() if "[ERROR]" in ln or "[featab]" in ln or "ERROR" in ln]
+        if key_lines:
+            return " | ".join(key_lines[-3:])[-400:]
+        return txt[-300:]
+
+    with tempfile.TemporaryDirectory(prefix="lde_sta_live_") as td:
+        if args.lde_json or args.lde_csv:
+            _lm, lde_paths = _load_lde_paths(json_path=args.lde_json, csv_path=args.lde_csv)
+        elif args.live:
+            base_json = os.path.join(td, "base.json")
+            base_cmd = (
+                [sys.executable, "-B", lde_py]
+                + list(args.lde_arg)
+                + ["--top", args.top, "--terminal-only",
+                   "--no-report", "--format", "json", "-o", base_json]
+                + list(args.rtl_files)
+            )
+            bp = _run_lde_subprocess(base_cmd, "base")
+            if bp.returncode != 0 or not os.path.isfile(base_json):
+                raise ValueError(
+                    f"live baseline LDE failed (rc={bp.returncode}): {_short_err(bp)}"
+                )
+            _lm, lde_paths = _load_lde_paths(json_path=base_json)
+        else:
+            raise ValueError("Provide --lde-json or --lde-csv (or --live with --top and --rtl-files)")
+
+        aligned = sta_align.align_sta_to_lde(
+            sta_paths,
+            lde_paths,
+            root_prefix=args.root_prefix,
+            synth_map=synth_map,
+            after_lde_paths=after_paths,
+            netlist_levels=nl_levels,
+            bus_dedup=bool(args.bus_dedup),
+            max_per_group=int(args.max_per_group or 0),
+        )
+
+        if args.live:
+            sp_trie = sta_align.EndpointPrefixTree([str(r.get("endpoint", "")) for r in lde_paths])
+            for idx, row in enumerate(aligned["matched"][: int(args.live_max)]):
+                ep_json = os.path.join(td, f"live_{idx}.json")
+                cmd = [sys.executable, "-B", lde_py]
+                cmd.extend(args.lde_arg)
+                cmd.extend([
+                    "--top", args.top,
+                    "--to", row["lde_endpoint"],
+                    "--no-report",
+                    "--format", "json",
+                    "-o", ep_json,
+                ])
+                from_used = ""
+                if args.live_constrain_from:
+                    raw_sp = (row.get("sta_startpoint") or "").strip()
+                    if raw_sp:
+                        sp_match = sp_trie.align_endpoint(raw_sp, root_prefix=args.root_prefix, synth_map=synth_map)
+                        if sp_match["status"] == "matched":
+                            from_used = sp_match["lde_endpoint"]
+                            if from_used.endswith("_dpin"):
+                                from_used = from_used[:-5]
+                        elif sp_match["reason"] == "absent":
+                            norm_segs, _ = sta_align.normalize_endpoint_segments(raw_sp, strip_pin_suffix=True)
+                            norm_name = sta_align.bus_stem(".".join(norm_segs))
+                            if "/" in raw_sp or "." in raw_sp:
+                                from_used = norm_name
+                            else:
+                                from_used = f"{args.top}.{norm_name}" if norm_name else ""
+                        else:
+                            row["live_error"] = (
+                                f"startpoint alignment failed ({sp_match['reason']}): {raw_sp}"
+                            )
+                            continue
+                        if from_used:
+                            cmd.extend(["--from", from_used])
+                cmd.extend(args.rtl_files)
+                lp = _run_lde_subprocess(cmd, row["lde_endpoint"])
+                if lp.returncode == 0 and os.path.isfile(ep_json):
+                    _em, epaths = _load_lde_paths(json_path=ep_json)
+                    if epaths:
+                        ep0 = epaths[0]
+                        row["live_total_fo4"] = float(ep0.get("total_fo4", 0.0))
+                        row["live_comb_fo4"] = float(ep0.get("comb_fo4", 0.0))
+                        row["live_ff_overhead"] = float(ep0.get("ff_overhead", 0.0) or 0.0)
+                        row["live_stages"] = ep0.get("stages") or []
+                        if from_used:
+                            row["live_from_used"] = from_used
+                        live_walked += 1
+                    else:
+                        row["live_error"] = "live LDE returned zero paths"
+                else:
+                    row["live_error"] = _short_err(lp)
+
     payload = {
         "schema_version": UX_SCHEMA_VERSION,
         "command": "sta",
@@ -827,6 +936,9 @@ def _cmd_sta(argv):
         "skipped_checks": sr.skipped_checks,
         "alignment": aligned,
     }
+    if args.live:
+        payload["live_mode"] = True
+        payload["live_walked"] = live_walked
     if nl_levels is not None:
         payload["netlist_summary"] = {
             "top_module": nl_levels["top_module"],
@@ -840,6 +952,8 @@ def _cmd_sta(argv):
         f"LDE sta: matched={aligned['matched_count']}/{aligned['total_sta_paths']} "
         f"(rate={aligned['match_rate']:.3f}) spearman={st['spearman']} mae={st['mae']}",
     ]
+    if args.live:
+        lines.append(f"  live_walked={live_walked}")
     if aligned["unmatched_reasons"]:
         lines.append(f"  unmatched_reasons: {aligned['unmatched_reasons']}")
     _emit_output(payload, "\n".join(lines), args.json, args.output)

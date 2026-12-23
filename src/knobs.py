@@ -78,6 +78,7 @@ _RAW_SPECS = (
     KnobSpec("LDE_M3_SHADOW", KnobKind.RUNTIME, "", "Enable M3 shadow memo diagnostic."),
     KnobSpec("LDE_M3_DIFF_SAMPLES", KnobKind.RUNTIME, "20", "Sample limit for M3 diff logs."),
     KnobSpec("LDE_GC_FREEZE", KnobKind.RUNTIME, "1", "Freeze pre-walk frontend objects via gc.freeze() before delay walk."),
+    KnobSpec("LDE_WORKERS", KnobKind.RUNTIME, "1", "Linux CoW fork worker count (1 = sequential)."),
 )
 
 KNOB_REGISTRY = MappingProxyType({spec.name: spec for spec in _RAW_SPECS})
@@ -96,6 +97,11 @@ def env_present(name):
 def env_raw(name, default=None):
     _require_registered(name)
     return os.environ.get(name, default)
+
+
+def env_copy():
+    """Return a shallow copy of the process environment for subprocess dispatch."""
+    return os.environ.copy()
 
 
 def env_flag01(name, tag="PERF2A", fallback="checking off"):
