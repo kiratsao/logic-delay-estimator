@@ -11,7 +11,7 @@ import fo4_state
 
 _EMPTY_BRACKETS_RE = re.compile(r'\[\]')
 
-__all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages']
+__all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages', 'ChunkedDepSet']
 
 
 @functools.lru_cache(maxsize=None)
@@ -862,3 +862,118 @@ def _strip_bracket_prefixes(name):
             out.append(c)
             i += 1
     return ''.join(out)
+
+
+class ChunkedDepSet:
+    """Pairwise-disjoint chunked set container for large dependency sets.
+
+    Keeps a single active set chunk while small (fast path) and spills newly
+    inserted items into additional chunks once the tail chunk reaches
+    chunk_size, avoiding repeated large-table reallocations. Membership,
+    disjointness, and subset checks use C-level set operations per chunk.
+    """
+    __slots__ = ("_chunks", "_len", "_chunk_size")
+
+    def __init__(self, iterable=None, chunk_size=64):
+        if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
+        self._chunk_size = chunk_size
+        self._chunks = []
+        self._len = 0
+        if iterable is not None:
+            self.update(iterable)
+
+    def __contains__(self, item):
+        for ch in self._chunks:
+            if item in ch:
+                return True
+        return False
+
+    def __len__(self):
+        return self._len
+
+    def __bool__(self):
+        return self._len > 0
+
+    def __iter__(self):
+        for ch in self._chunks:
+            yield from ch
+
+    def add(self, item):
+        chunks = self._chunks
+        for ch in chunks:
+            if item in ch:
+                return
+        if not chunks or len(chunks[-1]) >= self._chunk_size:
+            chunks.append({item})
+        else:
+            chunks[-1].add(item)
+        self._len += 1
+
+    def update(self, iterable):
+        if isinstance(iterable, ChunkedDepSet):
+            for ch in iterable._chunks:
+                for item in ch:
+                    self.add(item)
+            return
+        for item in iterable:
+            self.add(item)
+
+    def discard(self, item):
+        chunks = self._chunks
+        for idx, ch in enumerate(chunks):
+            if item in ch:
+                ch.remove(item)
+                self._len -= 1
+                if not ch:
+                    del chunks[idx]
+                return
+
+    def isdisjoint(self, other):
+        if isinstance(other, ChunkedDepSet):
+            if not self._chunks or not other._chunks:
+                return True
+            for c1 in self._chunks:
+                for c2 in other._chunks:
+                    if not c1.isdisjoint(c2):
+                        return False
+            return True
+        other_s = other if isinstance(other, (set, frozenset)) else set(other)
+        if not self._chunks or not other_s:
+            return True
+        for ch in self._chunks:
+            if not ch.isdisjoint(other_s):
+                return False
+        return True
+
+    def issubset(self, other):
+        if isinstance(other, ChunkedDepSet):
+            if not self._chunks:
+                return True
+            if len(self) > len(other):
+                return False
+            if len(other._chunks) == 1:
+                tgt = other._chunks[0]
+                return all(ch <= tgt for ch in self._chunks)
+            tgt = other.to_frozenset()
+            return all(ch <= tgt for ch in self._chunks)
+        other_s = other if isinstance(other, (set, frozenset)) else set(other)
+        if not self._chunks:
+            return True
+        return all(ch <= other_s for ch in self._chunks)
+
+    def copy(self):
+        dup = ChunkedDepSet(chunk_size=self._chunk_size)
+        dup._chunks = [set(ch) for ch in self._chunks]
+        dup._len = self._len
+        return dup
+
+    def to_frozenset(self):
+        if not self._chunks:
+            return frozenset()
+        if len(self._chunks) == 1:
+            return frozenset(self._chunks[0])
+        merged = set()
+        for ch in self._chunks:
+            merged.update(ch)
+        return frozenset(merged)

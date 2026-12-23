@@ -1078,6 +1078,10 @@ _OVERRIDABLE_PARAM_NAMES = set()
 _NONPARAM_LEAF_NAMES = set()
 # Version-keyed cache for delay_calc._safe_param_map().
 _SAFE_PARAM_MAP_CACHE = {}
+# Bounded small-frozenset interning pool for dependency memo entries.
+_FS_INTERN_CACHE = {}
+# Optional walk-time memo-aware dynamic dependency tracker (set by cli.py).
+_DYN_TRACKER = [None]
 # [ARMRES]: can a priority-mux site's arm conditions be resolved at
 # ELABORATION? Classifies every loop-origin priority mux by what its selects
 # are made of, so the real designs answer "how many sites could (a) actually
@@ -1527,6 +1531,8 @@ def reset_global_state():
     _OVERRIDABLE_PARAM_NAMES.clear()
     _NONPARAM_LEAF_NAMES.clear()
     _SAFE_PARAM_MAP_CACHE.clear()
+    _FS_INTERN_CACHE.clear()
+    _DYN_TRACKER[0] = None
     _DIAG_ARMRES["evaluable"] = 0
     _DIAG_ARMRES["const_unevaluable"] = 0
     _DIAG_ARMRES["runtime"] = 0
@@ -1976,7 +1982,7 @@ _SHARD_SCAFFOLD = frozenset((
     "_MAP_LEAF_INDEX",
     # W30's per-frame / per-terminal guard bookkeeping (ledger 50.36).
     "_W30_HW", "_W30_GUARD", "_W30_ACTIVE",
-    "_W27_LIVE", "_W27_UNWOUND", "_W27_COST",
+    "_W27_LIVE", "_W27_UNWOUND", "_W27_COST", "_DYN_TRACKER",
     "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY",
 ))
 
@@ -2356,11 +2362,13 @@ STATE_REGISTRY = MappingProxyType({
     '_DIAG_XORTREE': StateSpec('_DIAG_XORTREE', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DPIN_ARRAY_BASES': StateSpec('_DPIN_ARRAY_BASES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_DYNSEL_PROBE_EXC': StateSpec('_DYNSEL_PROBE_EXC', 'clear_per_run', 'shard_merged', 'delay_walk'),
+    '_DYN_TRACKER': StateSpec('_DYN_TRACKER', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_ENPIN_EVENT': StateSpec('_ENPIN_EVENT', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_ENUM_MEMBER_W': StateSpec('_ENUM_MEMBER_W', 'clear_per_run', 'shard_merged', 'frontend'),
     '_FANOUT_READS': StateSpec('_FANOUT_READS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_FEATAB_FROM': StateSpec('_FEATAB_FROM', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_FOR_LOOP_DEPTH': StateSpec('_FOR_LOOP_DEPTH', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_FS_INTERN_CACHE': StateSpec('_FS_INTERN_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GENERIC_EXPR_KINDS_SEEN': StateSpec('_GENERIC_EXPR_KINDS_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_GEN_ANON_SEQ': StateSpec('_GEN_ANON_SEQ', 'clear_per_run', 'worker_private', 'frontend'),
     '_GEN_NOBLOCK_SEEN': StateSpec('_GEN_NOBLOCK_SEEN', 'clear_per_run', 'shard_merged', 'frontend'),

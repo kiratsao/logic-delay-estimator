@@ -1051,6 +1051,9 @@ def _memo_lookup_armed(memo_dict, key, entries, current_path, _depth):
             if _M3_ON:
                 _m3_hit(memo_dict, key, entries, _i, _res, current_path,
                         _depth, bool(_stack))
+            _dt = fo4_state._DYN_TRACKER[0]
+            if _dt is not None:
+                _dt.record_memo_hit(memo_dict, key)
             return (delay, stages)
     fo4_state._W22["o1_invalid_hits"] += 1
     if _W27_AGREE_ON:
@@ -1473,6 +1476,9 @@ def _memo_lookup(memo_dict, key, current_path, _depth):
                 else:
                     _frame[1] |= e_set
                     _frame[1] |= n_set
+            _dt = fo4_state._DYN_TRACKER[0]
+            if _dt is not None:
+                _dt.record_memo_hit(memo_dict, key)
             return (delay, stages)
     fo4_state._W22["o1_invalid_hits"] += 1
     if _W27_AGREE_ON:
@@ -1591,8 +1597,20 @@ def _perf2b_fold(key, entry):
         entry[5], repr(entry[0]), len(entry[1]))).encode())
 
 
+def _intern_frozenset(fs, _cap=65536):
+    """Intern small exact frozensets in fo4_state._FS_INTERN_CACHE."""
+    if len(fs) <= 32:
+        pool = fo4_state._FS_INTERN_CACHE
+        cached = pool.get(fs)
+        if cached is not None:
+            return cached
+        if len(pool) < _cap:
+            pool[fs] = fs
+    return fs
+
+
 def _memo_store(memo_dict, key, value, current_path, _depth, frame=None,
-                _w27_timed=False, m3_fr=None):
+                _w27_timed=False, m3_fr=None, dyn_frame=None):
     """Store `value` = (delay, stages) under `key`, tagged with the
     dependency the frame recorded while `value` was computed: E = TESTED
     intersect current_path (C-level frozenset algebra, never through
@@ -1635,7 +1653,7 @@ def _memo_store(memo_dict, key, value, current_path, _depth, frame=None,
     if _W27_AGREE_ON and not _w27_timed:
         _t0 = time.perf_counter_ns()
         _memo_store(memo_dict, key, value, current_path, _depth, frame, True,
-                    m3_fr)
+                    m3_fr, dyn_frame)
         _dt = time.perf_counter_ns() - _t0
         _c = _W27_COST
         _c["stores"] += 1
@@ -1695,12 +1713,12 @@ def _memo_store(memo_dict, key, value, current_path, _depth, frame=None,
     # No consumer iterates E or N to pick a first element, print a member
     # or build an ordered result, and neither reaches any report file.
     _ft = frozenset(_tested)
-    _e_set = _ft.intersection(current_path)
-    _n_set = _ft.difference(_e_set)
+    _e_set = _intern_frozenset(_ft.intersection(current_path))
+    _n_set = _intern_frozenset(_ft.difference(_e_set))
     if _PERF2A_CHECK:
         _perf2a_check(key, _tested, current_path, _e_set, _n_set)
     _span = _max_depth_seen - _depth
-    entry = (value[0], value[1], _e_set, _n_set, frozenset(_taint), _span)
+    entry = (value[0], value[1], _e_set, _n_set, _intern_frozenset(frozenset(_taint)), _span)
     _lst = memo_dict.get(key)
     if _lst is None:
         memo_dict[key] = [entry]
@@ -1715,6 +1733,9 @@ def _memo_store(memo_dict, key, value, current_path, _depth, frame=None,
             # field. Count it so a future run can say whether the per-key
             # cap is also binding, instead of the axis staying invisible.
             fo4_state._W22["o1_key_evictions"] += 1
+    _dt = fo4_state._DYN_TRACKER[0]
+    if _dt is not None:
+        _dt.record_memo_store(memo_dict, key, dyn_frame)
     if _PERF2B_CHECK:
         _perf2b_fold(key, entry)
     if _M23_ON:
@@ -1744,7 +1765,7 @@ def _w30x_hit(key, _depth):
 
 
 def _memo_store_x(memo_dict, key, value, current_path, _depth, frame=None,
-                  m3_fr=None):
+                  m3_fr=None, dyn_frame=None):
     """_memo_store, after recording an extent bound for the value under its
     key: the terminal's high-water mark (raised to the storing frame's
     max_depth_seen) minus `_depth` -- everything this evaluation reached,
@@ -1769,7 +1790,7 @@ def _memo_store_x(memo_dict, key, value, current_path, _depth, frame=None,
             if hw - _depth > _W30_XSPAN.get(key, -1):
                 _W30_XSPAN[key] = hw - _depth
     _memo_store(memo_dict, key, value, current_path, _depth, frame,
-                m3_fr=m3_fr)
+                m3_fr=m3_fr, dyn_frame=dyn_frame)
 
 
 # ---------------------------------------------------------------------------
@@ -4960,6 +4981,9 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
     if _M23_ON:
         _m23f = _m23_open_w4()
     fo4_state._TAINT_STACK.append([set(), set(), False, 0])
+    _dt = fo4_state._DYN_TRACKER[0]
+    if _dt is not None:
+        _dt.push_frame()
     # W31(c): a key of an eligible 2-D base is an ANCESTOR while its own
     # RHS is walked (the covering-write rung refuses it: a real cycle).
     if _W31B_KEYS and name in _W31B_KEYS:
@@ -4973,6 +4997,7 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
     finally:
         if _W31B_KEYS and name in _W31B_KEYS:
             _w31b_exit(ctx)
+        _dyn_frame = _dt.pop_frame() if _dt is not None else None
         _frame = fo4_state._TAINT_STACK.pop()
         if fo4_state._TAINT_STACK:
             fo4_state._TAINT_STACK[-1][0] |= _frame[0]
@@ -4988,13 +5013,13 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
         _m3fr = _m3_pop_merge(result) if _M3_ON else None
         if name:
             _memo_store_x(ctx.wmemo, name, result, ctx.current_path, depth,
-                          frame=_frame, m3_fr=_m3fr)
+                          frame=_frame, m3_fr=_m3fr, dyn_frame=_dyn_frame)
         if _m23f is not None:
             _m2_close(_m23f, False)
         return result
     if name:
         _memo_store_x(ctx.wmemo, name, result, ctx.current_path, depth,
-                      frame=_frame)
+                      frame=_frame, dyn_frame=_dyn_frame)
     return result
 
 
@@ -5857,6 +5882,9 @@ def calculate_tree_delay(node, ctx, _depth=0):
     if _M23_ON:
         _m23f = _m23_open(node)
     fo4_state._TAINT_STACK.append([set(), set(), False, 0])
+    _dt = fo4_state._DYN_TRACKER[0]
+    if _dt is not None:
+        _dt.push_frame()
     try:
         if _W27_AGREE_ON:
             delay, stages = _w27_eval_frame(_calculate_tree_delay_impl,
@@ -5868,6 +5896,8 @@ def calculate_tree_delay(node, ctx, _depth=0):
             _m23_abort(_m23f)
         raise
     finally:
+        if _dt is not None:
+            _dt.pop_frame()
         _frame = fo4_state._TAINT_STACK.pop()
         if fo4_state._TAINT_STACK:
             fo4_state._TAINT_STACK[-1][0] |= _frame[0]

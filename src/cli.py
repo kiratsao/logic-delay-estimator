@@ -1,5 +1,7 @@
 import sys
 import os
+import gc
+import hashlib
 import json
 import time
 import logging
@@ -13,9 +15,12 @@ import argparse
 import statistics
 import pyslang
 import ast_extract
+import cache_contract
+import cache_store
 import delay_calc
 import fo4_state
 import hierarchy
+import incremental
 import knobs
 import utils
 from const_eval import _eval_const_int
@@ -69,7 +74,7 @@ def _flist_resolve(p, base):
 _FLIST_ARG_OPTS = frozenset({"-timescale"})
 
 
-def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None):
+def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None, ylib_dirs=None):
     """Parse a Verilog command-file (.f): +incdir+ (one or many '+'-joined
     dirs), +define+, -y <dir>, -v <file>, nested -f/-F <file>, '//' and '#'
     comments, quoted paths (shlex), blank lines, and one-or-many tokens per
@@ -107,10 +112,15 @@ def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None):
                     defines.append(dfn)
         elif t in ("-f", "-F") and i + 1 < n:
             _flist_collect(_flist_resolve(toks[i + 1], base),
-                           incdirs, defines, sources, seen, logger)
+                           incdirs, defines, sources, seen, logger,
+                           ylib_dirs=ylib_dirs)
             i += 1
         elif t == "-y" and i + 1 < n:
-            incdirs.append(_flist_resolve(toks[i + 1], base)); i += 1
+            yd = _flist_resolve(toks[i + 1], base)
+            incdirs.append(yd)
+            if ylib_dirs is not None:
+                ylib_dirs.append(yd)
+            i += 1
         elif t == "-v" and i + 1 < n:
             sources.append(_flist_resolve(toks[i + 1], base)); i += 1
         elif t in _FLIST_ARG_OPTS and i + 1 < n:
@@ -1056,7 +1066,230 @@ def _build_arg_parser():
                         help="Print every Genvar symbol found by the visitor "
                              "(with hierarchical path) and the total count. Use "
                              "to verify which genvars the walker is reaching.")
+    parser.add_argument("--cache", type=str, default="", metavar="PATH",
+                        help="Path to seekable incremental cache file "
+                             "(Tier-1 warm hit and Tier-3 incremental recompute).")
+    parser.add_argument("--cache-readonly", action="store_true",
+                        help="Read cache if valid, never write or replace it.")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Disable reading and writing the cache even if --cache is given.")
     return parser
+
+
+_CACHE_BYPASS_KNOBS = (
+    "LDE_WIDTH_DUMP",
+    "LDE_MISS_DUMP",
+    "LDE_FANOUT_DUMP",
+    "LDE_AGG_DIAG",
+    "LDE_WALKER_TRACE",
+    "LDE_SURVEY_DUMP",
+    "LDE_PSIG_BODIES_DUMP",
+    "LDE_PARAMLEAF_DUMP",
+    "LDE_DEEPFIND_TRACE",
+    "LDE_MUX_TRACE",
+    "LDE_W27_AGREE",
+    "LDE_M2_REGION",
+    "LDE_M3_SHADOW",
+    "LDE_PERF2A_CHECK",
+    "LDE_PERF2B_CHECK",
+    "LDE_TRUNC_ROOTS",
+)
+
+
+def _cache_bypass_reason(args, cfg=None):
+    """Return a short reason string if caching must be bypassed, else empty string."""
+    for flag, val in (
+        ("--shard", args.shard),
+        ("--shard-out", args.shard_out),
+        ("--shard-merge", args.shard_merge),
+        ("--lint", args.lint),
+        ("--am-trace", args.am_trace),
+        ("--check-leaf", args.check_leaf),
+        ("--dump-genvars", args.dump_genvars),
+        ("--profile", args.profile > 0),
+        ("--hotspot", args.hotspot > 0.0),
+    ):
+        if val:
+            return flag
+    if cfg and cfg.get("debug_signals"):
+        return "debug_signals"
+    for kname in _CACHE_BYPASS_KNOBS:
+        raw = env_raw(kname, "")
+        if raw and raw != "0":
+            return kname
+    return ""
+
+
+def _compute_cache_inputs(args, cfg, slang_args, logger):
+    """Pure-Python (zero pyslang) extraction of canonical cache provenance inputs."""
+    filelists = []
+    cli_incdirs, cli_defines, cli_sources = [], [], []
+    extra_flags = []
+    has_ylib = False
+    k = 0
+    n = len(slang_args)
+    while k < n:
+        a = slang_args[k]
+        if a in ("-f", "-F") and k + 1 < n:
+            filelists.append(slang_args[k + 1])
+            k += 2
+            continue
+        if a == "-v" and k + 1 < n:
+            vp = os.path.abspath(slang_args[k + 1])
+            cli_sources.append(vp)
+            extra_flags.append(f"-v={vp}")
+            k += 2
+            continue
+        if a == "-y" and k + 1 < n:
+            yd = os.path.abspath(slang_args[k + 1])
+            cli_incdirs.append(yd)
+            extra_flags.append(f"-y={yd}")
+            has_ylib = True
+            k += 2
+            continue
+        if a.startswith("-y") and len(a) > 2:
+            yd = os.path.abspath(a[2:])
+            cli_incdirs.append(yd)
+            extra_flags.append(f"-y={yd}")
+            has_ylib = True
+            k += 1
+            continue
+        if a in ("--libdir", "--lib-dir") and k + 1 < n:
+            yd = os.path.abspath(slang_args[k + 1])
+            cli_incdirs.append(yd)
+            extra_flags.append(f"{a}={yd}")
+            has_ylib = True
+            k += 2
+            continue
+        if a.startswith(("--libdir=", "--lib-dir=")):
+            yd = os.path.abspath(a.split("=", 1)[1])
+            cli_incdirs.append(yd)
+            extra_flags.append(a)
+            has_ylib = True
+            k += 1
+            continue
+        if a.startswith("+libext+"):
+            extra_flags.append(a)
+            has_ylib = True
+            k += 1
+            continue
+        if a in ("-Y", "--libext", "--libmap") and k + 1 < n:
+            extra_flags.append(f"{a}={slang_args[k + 1]}")
+            has_ylib = True
+            k += 2
+            continue
+        if a.startswith("-Y") and len(a) > 2:
+            extra_flags.append(f"-Y={a[2:]}")
+            has_ylib = True
+            k += 1
+            continue
+        if a.startswith(("--libext=", "--libmap=")):
+            extra_flags.append(a)
+            has_ylib = True
+            k += 1
+            continue
+        if a.startswith("+incdir+"):
+            for d in a[len("+incdir+"):].split("+"):
+                if d:
+                    cli_incdirs.append(os.path.abspath(d))
+        elif a in ("-I", "--include-directory", "-isystem", "--isystem") and k + 1 < n:
+            d = os.path.abspath(slang_args[k + 1])
+            cli_incdirs.append(d)
+            extra_flags.append(f"{a}={d}")
+            k += 2
+            continue
+        elif a.startswith("-I") and len(a) > 2:
+            d = os.path.abspath(a[2:])
+            cli_incdirs.append(d)
+            extra_flags.append(f"-I={d}")
+        elif a.startswith("--include-directory="):
+            d = os.path.abspath(a.split("=", 1)[1])
+            cli_incdirs.append(d)
+            extra_flags.append(f"--include-directory={d}")
+        elif a.startswith(("-isystem=", "--isystem=")):
+            d = os.path.abspath(a.split("=", 1)[1])
+            cli_incdirs.append(d)
+            extra_flags.append(f"{a.split('=', 1)[0]}={d}")
+        elif a.startswith("+define+"):
+            for df in a[len("+define+"):].split("+"):
+                if df:
+                    cli_defines.append(df)
+        elif a in ("-D", "--define-macro") and k + 1 < n:
+            cli_defines.append(slang_args[k + 1])
+            extra_flags.append(f"{a}={slang_args[k + 1]}")
+            k += 2
+            continue
+        elif a.startswith("-D") and len(a) > 2:
+            cli_defines.append(a[2:])
+            extra_flags.append(f"-D={a[2:]}")
+        elif a.startswith("--define-macro="):
+            cli_defines.append(a.split("=", 1)[1])
+            extra_flags.append(a)
+        elif a in ("-G", "-U") and k + 1 < n:
+            extra_flags.append(f"{a}={slang_args[k + 1]}")
+            k += 2
+            continue
+        elif (a.startswith("-G") or a.startswith("-U")) and len(a) > 2:
+            extra_flags.append(f"{a[:2]}={a[2:]}")
+        elif not a.startswith("-") and not a.startswith("+"):
+            cli_sources.append(os.path.abspath(a))
+        else:
+            extra_flags.append(a)
+        k += 1
+
+    filelist_paths = ()
+    if filelists:
+        fl_inc = list(cli_incdirs)
+        fl_def = list(cli_defines)
+        fl_src = list(cli_sources)
+        fl_ylib = []
+        fl_seen = set()
+        for fl in filelists:
+            _flist_collect(fl, fl_inc, fl_def, fl_src, fl_seen, logger, ylib_dirs=fl_ylib)
+        if fl_ylib:
+            has_ylib = True
+        ordered_inputs = tuple(os.path.abspath(p) for p in fl_src)
+        incdirs_all = fl_inc
+        defines_all = fl_def
+        filelist_paths = tuple(os.path.abspath(p) for p in sorted(fl_seen))
+        base_mode = "single-unit-flist"
+    else:
+        ordered_inputs = tuple(cli_sources)
+        incdirs_all = cli_incdirs
+        defines_all = cli_defines
+        base_mode = "single-unit"
+
+    seen_d = set()
+    incdirs = tuple(d for d in incdirs_all if not (d in seen_d or seen_d.add(d)))
+    mode_payload = {
+        "mode": base_mode,
+        "defines": list(defines_all),
+        "incdirs": list(incdirs),
+        "flags": extra_flags,
+    }
+    comp_mode = json.dumps(mode_payload, sort_keys=True, separators=(",", ":"))
+    q_payload = {
+        "top": args.top or "",
+        "hier": args.hier or "",
+        "terminal_only": bool(args.terminal_only),
+        "endpoint": list(args.endpoint or ()),
+        "to": args.to or "",
+        "from_key": args.from_key or "",
+    }
+    q_fp = hashlib.sha256(
+        json.dumps(q_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    cfg_fp = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    expected_pk = cache_contract.build_provenance_key(
+        ordered_inputs=ordered_inputs,
+        compilation_mode=comp_mode,
+        pyslang_version=pyslang.__version__,
+        query_fingerprint=q_fp,
+        config_sha256=cfg_fp,
+    )
+    return expected_pk, ordered_inputs, incdirs, filelist_paths, has_ylib
 
 
 def _near_miss_candidates(pool, patterns, cap=15):
@@ -1289,6 +1522,259 @@ def _walk_trace_dump():
 _MOCK_FILE = [None]
 
 
+def _build_filtered_report(
+    temp_delays, args, top_name, port_map, logger,
+    global_signal_map=None, _timed_out_roots=None,
+    _ep_note=None, _ab_note=None, _capped_taint_by_root=None,
+    emit_xcheck=True,
+):
+    """Build final_delays, filter/rank paths, update diagnostics, and compute cap notes."""
+    _to_roots = _timed_out_roots if _timed_out_roots is not None else set()
+    _ct_by_root = _capped_taint_by_root if _capped_taint_by_root is not None else {}
+    final_delays = {}
+    for signal_name, (comb_delay, stages) in temp_delays.items():
+        is_dpin = signal_name.endswith("_dpin")
+        is_terminal = _is_terminal_signal(signal_name, top_name, port_map)
+        _start_sig = stages[0].get("signal", "") if stages else ""
+        _stop_meta = (stages[0].get("_stop") or {}) if stages else {}
+        _scls = _stop_meta.get("cls")
+        if _scls is None:
+            _op0 = stages[0].get("operator", "") if stages else ""
+            _scls = {"Const/Param": "CONST", "Empty": "CONST",
+                     "LoopBreak": "LOOPBRK"}.get(_op0, "TRUNCATION")
+        _launch = is_terminal and _scls == "QPIN"
+        if is_terminal and emit_xcheck and global_signal_map is not None:
+            if signal_name in _to_roots:
+                fo4_state._DIAG_XCHECK["budget_artefact"] += 1
+                fo4_state._DIAG_XCHECK["budget_samples"].append(
+                    (signal_name, _start_sig, _scls))
+                _old_probe = None
+            else:
+                _old_probe = delay_calc._p1_is_ff_q(_start_sig, global_signal_map)
+            if _old_probe is not None and _old_probe != _launch:
+                fo4_state._DIAG_XCHECK["count"] += 1
+                fo4_state._DIAG_XCHECK["samples"].append(
+                    (signal_name, _start_sig, _scls, _old_probe))
+                if _old_probe and not _launch:
+                    fo4_state._DIAG_XCHECK["under"] += 1
+                    fo4_state._DIAG_XCHECK["under_samples"].append(
+                        (signal_name, _start_sig, _scls, _old_probe))
+                    logger.warning(
+                        "[P1-XCHECK][UNDER] launch DROPPED at %s: the walk"
+                        " stopped with stop_class=%s (no launch billed) but"
+                        " the legacy flop-Q probe resolves startpoint %r as"
+                        " a register Q -- if the probe is right this path"
+                        " is UNDER-billed by %.1f FO4 (walk verdict billed)",
+                        signal_name, _scls, _start_sig, fo4_state.FF_LAUNCH)
+                else:
+                    fo4_state._DIAG_XCHECK["benign"] += 1
+        _capture = is_dpin
+        ff_split = ((fo4_state.FF_LAUNCH if _launch else 0.0)
+                    + (fo4_state.FF_SETUP if _capture else 0.0))
+        total_delay = comb_delay + ff_split
+        final_delays[signal_name] = {
+            "comb_delay": comb_delay,
+            "total_delay": total_delay,
+            "stages": stages,
+            "is_terminal": is_terminal,
+            "ff_split": ff_split,
+            "ff_launch": _launch,
+            "ff_capture": _capture,
+        }
+
+    paths = _build_path_records(final_delays)
+    filtered = []
+    zero_comb_filtered = 0
+    _p3_excluded = []
+    for p in paths:
+        if p["comb_fo4"] <= 0 and p["endpoint"] not in _to_roots:
+            if args.endpoint or args.to:
+                p["zero_comb"] = True
+            else:
+                zero_comb_filtered += 1
+                continue
+        if args.terminal_only and not p["is_terminal"]:
+            continue
+        if args.find and args.find not in _path_text(p):
+            if args.endpoint:
+                _p3_excluded.append((p["endpoint"], f"--find {args.find!r} mismatch"))
+            continue
+        filtered.append(p)
+        if not args.find and len(filtered) >= args.max_paths:
+            if args.endpoint:
+                for _rest in paths[paths.index(p) + 1:]:
+                    _p3_excluded.append((_rest["endpoint"], "below --max-paths cap"))
+            break
+    if _to_roots:
+        _in_report = {p["endpoint"] for p in filtered}
+        for p in paths:
+            if (p["endpoint"] in _to_roots
+                    and p["endpoint"] not in _in_report
+                    and not (args.terminal_only and not p["is_terminal"])):
+                filtered.append(p)
+
+    if args.endpoint and _ep_note is not None and _ep_note[1] > 0 and not filtered:
+        if not _p3_excluded:
+            _p3_excluded = [(r, "not in the computed path set") for r in
+                            sorted({p["endpoint"] for p in paths})[:15]] or \
+                           [("(unknown)", "no path records built")]
+        logger.warning(f"[endpoint] {_ep_note[1]} endpoint(s) matched the "
+                       f"filter but 0 survived to the report:")
+        for _ep, _why in _p3_excluded[:15]:
+            logger.warning(f"[endpoint]   {_ep}: {_why}")
+        logger.error("[endpoint] selected endpoints were all filtered out -- "
+                     "refusing to produce an empty report (exit non-zero)")
+        sys.exit(1)
+
+    fo4_state._DIAG_P1_SPLIT[0] = sum(
+        1 for p in filtered if p["endpoint"] not in _to_roots
+        and final_delays.get(p["endpoint"], {}).get("ff_launch"))
+    fo4_state._DIAG_P1_SPLIT[1] = sum(
+        1 for p in filtered if p["endpoint"] not in _to_roots
+        and final_delays.get(p["endpoint"], {}).get("ff_capture"))
+    fo4_state._DIAG_P1_SPLIT[2] = sum(
+        1 for p in filtered if p["endpoint"] not in _to_roots)
+
+    for p in filtered:
+        _st0 = (p["stages"][0] if p.get("stages") else {}) or {}
+        _sm = _st0.get("_stop") or {}
+        _cls = _sm.get("cls")
+        if _cls is None:
+            _cls = {"Const/Param": "CONST", "Empty": "CONST",
+                    "LoopBreak": "LOOPBRK"}.get(_st0.get("operator", ""),
+                                                "TRUNCATION")
+        if p["endpoint"] in _to_roots:
+            _cls = "budget-aborted"
+        _key = "QPIN-reanchored" if (_cls == "QPIN" and _sm.get("reanchored")) \
+            else _cls
+        fo4_state._DIAG_STOPCLASS["counts"][_key] = \
+            fo4_state._DIAG_STOPCLASS["counts"].get(_key, 0) + 1
+        _samp = fo4_state._DIAG_STOPCLASS["samples"].setdefault(_key, [])
+        if len(_samp) < 5:
+            _entry = (p["endpoint"], _st0.get("signal", ""))
+            if _cls == "TRUNCATION" and _sm.get("ladder_cls") not in (None, "OTHER"):
+                _entry = _entry + ("ladder_cls=" + str(_sm.get("ladder_cls")),)
+            _samp.append(_entry)
+        if _cls == "LOOPBRK":
+            p["_loopbrk"] = True
+            fo4_state._DIAG_LOOPBRK["count"] += 1
+            if len(fo4_state._DIAG_LOOPBRK["samples"]) < 5:
+                fo4_state._DIAG_LOOPBRK["samples"].append(
+                    (p["endpoint"], _sm.get("raw", "?"),
+                     _st0.get("signal", ""), _sm.get("line", "?")))
+        if _cls == "CONST" and p.get("is_terminal"):
+            fo4_state._DIAG_CONST_START["count"] += 1
+            if len(fo4_state._DIAG_CONST_START["samples"]) < 5:
+                fo4_state._DIAG_CONST_START["samples"].append(
+                    (p["endpoint"], _st0.get("signal", "")))
+            logger.warning(
+                "[CONST-START] terminal path (endpoint %s) starts at constant "
+                "%r with no non-const operand to re-anchor to -- billed "
+                "conservatively at setup-only (1.5); check the cone.",
+                p["endpoint"], _st0.get("signal", ""))
+    logger.info("[DIAG] %d endpoints with comb<=0 filtered", zero_comb_filtered)
+
+    for new_rank, p in enumerate(filtered, start=1):
+        p["rank"] = new_rank
+
+    _capped_report_note = None
+    _capped_report_sites = set()
+    _capped_hit_paths = []
+    for p in filtered:
+        _ep = p.get("endpoint", "")
+        _stamp_site = None
+        for st in p.get("stages", []):
+            _cs = st.get("_capped")
+            if _cs:
+                _stamp_site = _cs
+                break
+        if _stamp_site is not None:
+            _capped_report_sites.add(_stamp_site)
+            _capped_hit_paths.append((_ep, _stamp_site, "stamp"))
+        _taint = _ct_by_root.get(_ep)
+        if _taint:
+            for _site in sorted(_taint):
+                if _site == _stamp_site:
+                    continue
+                _capped_report_sites.add(_site)
+                _capped_hit_paths.append((_ep, _site, "taint"))
+    if _capped_report_sites:
+        _k_capped = len(_capped_hit_paths)
+        fo4_state._RUN_FAILURES.append("unroll-cap-in-report")
+        _mech_detail = ", ".join(
+            f"{ep}:{site}({mech})" for ep, site, mech in _capped_hit_paths)
+        logger.error(
+            "[UNROLL-CAP-IN-REPORT] %d reported path(s) carry a capped-loop "
+            "stage: %s -- %s", _k_capped,
+            ", ".join(sorted(_capped_report_sites)), _mech_detail)
+        _capped_report_note = (
+            f"{_k_capped} reported path(s) carry an [UNROLL-CAP] stage "
+            f"from {', '.join(sorted(_capped_report_sites))}")
+    return final_delays, filtered, _capped_report_sites, _capped_report_note
+
+
+def _write_filtered_report(
+    filtered, args, top_name, logger,
+    _timed_out_roots=None, _ep_note=None, _ab_note=None,
+    _capped_report_note=None, _not_attempted_roots=None,
+):
+    """Emit report via CSV/JSON export or identical stdout + optional timestamped .rpt file."""
+    if args.format in ('csv', 'json'):
+        export_report(filtered, args.format, args.output, top_name, logger, detail=args.detail)
+        return
+
+    def _emit_report():
+        bar = "=" * 80
+        _units_line = ("Units: LDE = pre-synthesis logic-delay estimate "
+                       "(FO4-calibrated). NOT comparable to post-synthesis "
+                       "timing or logic-level reports.")
+        print(f"\n{bar}\nLDE (Logic Delay Estimator) -- Report for: {top_name}\n{bar}")
+        print(_units_line)
+        print(f"FF Launch: {fo4_state.FF_LAUNCH} LDE | FF Setup: {fo4_state.FF_SETUP} LDE | Total Overhead: {fo4_state.FF_TOTAL_OVERHEAD} LDE")
+        print(f"Paths reported: {len(filtered)} (use --max-paths N to change, --terminal-only for FF/output endpoints only)")
+        _n_loopbrk = sum(1 for _p in filtered if _p.get("_loopbrk"))
+        if _n_loopbrk:
+            print(f"!!! WARNING: {_n_loopbrk} path(s) start at broken "
+                  f"combinational loops -- storage/loop semantics suspect. "
+                  f"Their startpoints are 0-cost loop cuts, NOT real launch "
+                  f"points; see [DIAG] [LOOPBRK] for the cut sites.")
+        if _ep_note is not None:
+            print(f"Endpoint filter: {_ep_note[0]} -- {_ep_note[1]}/{_ep_note[2]} endpoint(s) analyzed")
+        if _ab_note is not None:
+            print(f"CONSTRAINED A->B  FROM={_ab_note[0] or '(any launch)'}"
+                  f"  TO={_ab_note[1]}")
+            print("  (worst path INSIDE this sub-cone -- NOT the module "
+                  "worst path; absolute values still governed by the "
+                  "accuracy ledger in README.md)")
+        print(bar + "\n")
+        for p in filtered:
+            _print_path_block(p)
+        if filtered:
+            worst = filtered[0]
+            print(bar)
+            print(f"Summary: {len(filtered)} paths reported | Worst: {worst['total_fo4']} LDE ({worst['endpoint']})")
+            print(_units_line)
+            print(bar)
+        else:
+            print("(no paths matched filters)")
+
+    _emit_report()
+    if not args.no_report:
+        try:
+            import io as _io
+            import contextlib as _ctxlib
+            _rpt_buf = _io.StringIO()
+            with _ctxlib.redirect_stdout(_rpt_buf):
+                _emit_report()
+            _write_report_file(_rpt_buf.getvalue(), args, top_name, logger,
+                               skipped_roots=_timed_out_roots or set(),
+                               capped_note=_capped_report_note,
+                               not_attempted=_not_attempted_roots or [])
+        except Exception as _rpt_e:
+            logger.error(f"[report] could not write report file: {_rpt_e} "
+                         f"(stdout report is authoritative)")
+
+
 def main():
     """CLI entry point: delegates to _main_impl inside try/finally so the
     --config macro-defines temp file is removed on EVERY exit path (M6).
@@ -1461,6 +1947,86 @@ def _main_impl():
             sys.exit(1)
 
     logger.info("Initializing Hybrid LDE (Logic Delay Estimator)...")
+
+    _cache_path = "" if args.no_cache else (args.cache or "")
+    _cache_write_enabled = False
+    _cache_pk = None
+    _cache_ordered_inputs = ()
+    _cache_incdirs = ()
+    _cache_filelist_paths = ()
+    _cache_has_ylib = False
+    if _cache_path:
+        _bypass_why = _cache_bypass_reason(args, cfg)
+        if _bypass_why:
+            logger.info("[CACHE] bypassed due to diagnostic/shard mode (%s)", _bypass_why)
+            _cache_path = ""
+        else:
+            try:
+                _cache_pk, _cache_ordered_inputs, _cache_incdirs, _cache_filelist_paths, _cache_has_ylib = (
+                    _compute_cache_inputs(args, cfg, slang_args, logger)
+                )
+                _cache_write_enabled = not bool(args.cache_readonly)
+            except Exception as _ce:
+                logger.warning("[CACHE] provenance setup failed (%s) -- bypassing cache", _ce)
+                _cache_path = ""
+            if _cache_path and _cache_has_ylib and os.path.isfile(_cache_path):
+                logger.info(
+                    "[CACHE] Tier-1 bypassed due to -y/libdir library search dirs "
+                    "(verifying via parse/elaborate)"
+                )
+            elif _cache_path and os.path.isfile(_cache_path):
+                _t1_res = incremental.try_tier1_warm_hit(
+                    _cache_path, _cache_pk, _cache_incdirs, logger
+                )
+                if _t1_res is not None:
+                    _t1_top = _t1_res["top_name"]
+                    _t1_pm = _t1_res.get("port_map") or {}
+                    _t1_ab = _t1_res.get("autobind")
+                    if isinstance(_t1_ab, dict):
+                        fo4_state._AUTOBIND.clear()
+                        fo4_state._AUTOBIND.update(_t1_ab)
+                    _t1_hr = _t1_res.get("hier")
+                    if isinstance(_t1_hr, dict):
+                        fo4_state._HIER.clear()
+                        fo4_state._HIER.update(_t1_hr)
+                    _t1_td = {
+                        _k: (_v[0], _v[1])
+                        for _k, _v in _t1_res["temp_delays"].items()
+                    }
+                    _t1_ep_raw = _t1_res.get("ep_note")
+                    _t1_ep_note = (
+                        (list(_t1_ep_raw[0]), _t1_ep_raw[1], _t1_ep_raw[2])
+                        if isinstance(_t1_ep_raw, list) and len(_t1_ep_raw) == 3
+                        else None
+                    )
+                    _t1_ab_raw = _t1_res.get("ab_note")
+                    _t1_ab_note = (
+                        (_t1_ab_raw[0], _t1_ab_raw[1])
+                        if isinstance(_t1_ab_raw, list) and len(_t1_ab_raw) == 2
+                        else None
+                    )
+                    logger.info(
+                        "[CACHE] Tier-1 warm hit: skipping parse/elaborate/walk (%d roots)",
+                        len(_t1_td),
+                    )
+                    _t1_fd, _t1_filt, _t1_csites, _t1_cnote = _build_filtered_report(
+                        _t1_td, args, _t1_top, _t1_pm, logger,
+                        global_signal_map=None,
+                        _timed_out_roots=set(),
+                        _ep_note=_t1_ep_note,
+                        _ab_note=_t1_ab_note,
+                        _capped_taint_by_root=None,
+                        emit_xcheck=False,
+                    )
+                    _write_filtered_report(
+                        _t1_filt, args, _t1_top, logger,
+                        _timed_out_roots=set(),
+                        _ep_note=_t1_ep_note,
+                        _ab_note=_t1_ab_note,
+                        _capped_report_note=_t1_cnote,
+                        _not_attempted_roots=[],
+                    )
+                    return 0
 
     mock_file = None
     if cfg["macro_defines"]:
@@ -3118,7 +3684,60 @@ def _main_impl():
                     "with a W30 chain or a W31 candidate, and on every run "
                     "the DEPTHMEMO census reads", bool(_w31_book),
                     ", ".join(_w31_book) or "no W30 chain, no W31 candidate")
-    _ctx = delay_calc.RunCtx(global_signal_map, memo, None, rhs_dependencies, elab_inst_map)
+    _all_roots_canon = list(roots)
+    _walk_roots = _all_roots_canon
+    _gctx_info = None
+    _new_sig_digests = None
+    _new_csr = None
+    _inc_plan = None
+    _walk_signal_map = global_signal_map
+    _new_root_dyn_edges = {}
+    if _cache_path:
+        _gctx_info = incremental.compute_global_ctx_digest(
+            top_name, port_map, inst_map, elab_inst_map, comp,
+            _w31_book, delay_calc._W31_R2_WD, delay_calc._W31B_KEYS,
+        )
+        _new_sig_digests = incremental.compute_signal_digests(global_signal_map)
+        _new_csr = incremental.build_reverse_csr(
+            global_signal_map, elab_inst_map=elab_inst_map
+        )
+        if _cache_write_enabled:
+            _walk_signal_map = incremental._TrackingSignalMap(global_signal_map)
+        if os.path.isfile(_cache_path):
+            _inc_plan = incremental.plan_tier3_incremental(
+                _cache_path,
+                _cache_pk,
+                _gctx_info["global_ctx_sha256"],
+                _new_sig_digests,
+                _gctx_info["array_bases"],
+                _gctx_info["struct_children"],
+                _gctx_info["dpin_array_bases"],
+                _new_csr,
+                _all_roots_canon,
+                bool(fo4_state._CAPPED_LOOPS),
+                bool(_w31_book),
+                logger,
+            )
+            if _inc_plan is not None:
+                _walk_roots = [r for r in _all_roots_canon if r in _inc_plan.dirty_roots]
+                logger.info(
+                    "[CACHE] Tier-3 incremental: recomputing %d/%d roots (reusing %d clean roots)",
+                    len(_walk_roots),
+                    len(_all_roots_canon),
+                    len(_all_roots_canon) - len(_walk_roots),
+                )
+                if _inc_plan.allow_lazy_memo and not fo4_state._FEATAB_FROM[0]:
+                    memo = incremental.LazyMemoOverlay(
+                        _inc_plan.reader,
+                        _inc_plan.impacted_nodes,
+                        old_memo_dyn_edges=_inc_plan.old_memo_dyn_edges,
+                        dyn_tracker=_walk_signal_map if _cache_write_enabled else None,
+                    )
+                    memo["@hits"] = 0
+                    memo["@misses"] = 0
+    _ctx = delay_calc.RunCtx(_walk_signal_map, memo, None, rhs_dependencies, elab_inst_map)
+
+    _gc_froze = False
 
     _t_calc_start = time.time()
     _global_timer = None
@@ -3132,7 +3751,7 @@ def _main_impl():
         _global_timer.daemon = True
         _global_timer.start()
 
-    n_roots = len(roots)
+    n_roots = len(_walk_roots)
     progress_every = max(1, args.progress_every) if args.progress_every > 0 else 0
     _timed_out_roots = set()   # M7: endpoints aborted by --signal-timeout
 
@@ -3263,12 +3882,19 @@ def _main_impl():
                            _k, _fresh, _rej, _verdict, _fn, _rn)
         sys.stdout.flush()
 
+    _lazy_corrupt_fallback = False
     try:
+        if env_raw("LDE_GC_FREEZE", "1") != "0":
+            gc.collect()
+            gc.freeze()
+            _gc_froze = True
+        if _cache_write_enabled:
+            fo4_state._DYN_TRACKER[0] = _walk_signal_map
         fo4_state._R3_TOP[0] = top_name                      # W8 R3
         fo4_state._R3_ELABMAP[0] = elab_inst_map              # W23-C
         fo4_state._R3_INSTMAP.clear()
         fo4_state._R3_INSTMAP.update(inst_map)
-        for idx, signal_name in enumerate(roots):
+        for idx, signal_name in enumerate(_walk_roots):
             if fo4_state._GLOBAL_TIMED_OUT[0]:
                 fo4_state._RUN_FAILURES.append("global-timeout")
                 logger.warning(f"[TIMEOUT] Global deadline reached after {args.timeout}s; "
@@ -3410,7 +4036,19 @@ def _main_impl():
                 # round-5 spec so a stray frame from a prior terminal can
                 # never leak into this one.
                 del fo4_state._TAINT_STACK[:]
+                if _cache_write_enabled:
+                    _walk_signal_map.begin_root()
                 comb_delay, stages = calculate_tree_delay(rhs_node, _ctx)
+                if _cache_write_enabled:
+                    _dh, _dm = _walk_signal_map.end_root()
+                    _new_root_dyn_edges[signal_name] = [sorted(_dh), sorted(_dm)]
+            except cache_store.CacheCorruptError as _lce:
+                logger.warning(
+                    "[CACHE] corrupt lazy memo frame (%s) -- falling back to clean cold recompute",
+                    _lce,
+                )
+                _lazy_corrupt_fallback = True
+                break
             except fo4_state._SignalTimeout:
                 # M7: keep the endpoint IN the report with an explicit TIMEOUT
                 # stage (exempt from the comb<=0 filter below) -- the endpoint
@@ -3624,7 +4262,7 @@ def _main_impl():
             # written, so the terminal that tripped the threshold is not
             # erased from the report.
             if _skip_stop_pending:
-                _not_attempted_roots = list(roots[idx + 1:])
+                _not_attempted_roots = list(_walk_roots[idx + 1:])
                 fo4_state._RUN_FAILURES.append("skip-threshold")   # DISTINCT from 'global-timeout'
                 _thresh_bits = []
                 if args.max_skipped > 0:
@@ -3642,6 +4280,13 @@ def _main_impl():
                 sys.stdout.flush()
                 break
     finally:
+        fo4_state._DYN_TRACKER[0] = None
+        if _gc_froze:
+            gc.unfreeze()
+            _gc_froze = False
+        if _inc_plan is not None and sys.exc_info()[0] is not None:
+            _inc_plan.reader.close()
+            _inc_plan = None
         if _global_timer is not None:
             _global_timer.cancel()
         fo4_state._SIGNAL_DEADLINE[0] = 0.0
@@ -3762,6 +4407,150 @@ def _main_impl():
             logger.warning("[LOOPFORM-CENSUS] declined=%d: %s%s",
                            len(_lf_decl), _lf_names or "-", _lf_tail)
             sys.stdout.flush()
+    _carried_memo_entries = {}
+    _carried_memo_dyn_edges = {}
+    if _lazy_corrupt_fallback:
+        if _inc_plan is not None:
+            _inc_plan.reader.close()
+            _inc_plan = None
+        memo = {"@hits": 0, "@misses": 0}
+        _ctx.memo = memo
+        _ctx.wmemo.clear()
+        temp_delays.clear()
+        _capped_taint_by_root.clear()
+        _timed_out_roots.clear()
+        _new_root_dyn_edges.clear()
+        _not_attempted_roots.clear()
+        _carried_memo_dyn_edges.clear()
+        if _cache_write_enabled:
+            _walk_signal_map.reset_tracking()
+        fo4_state._RUN_FAILURES[:] = [
+            _rf for _rf in fo4_state._RUN_FAILURES if _rf != "signal-timeout"
+        ]
+        fo4_state._DIAG_DEPTHMEMO["eps"].clear()
+        fo4_state._DIAG_DEPTHMEMO["trunc"].clear()
+        fo4_state._DIAG_DEPTHMEMO["cross"].clear()
+        fo4_state._DIAG_DYNSELMEMO["eps"].clear()
+        fo4_state._DIAG_W30["healed_eps"].clear()
+        del fo4_state._DIAG_W30["healed_first"][:]
+        _walk_roots = _all_roots_canon
+        n_roots = len(_walk_roots)
+        _fb_timer = None
+        if args.timeout > 0 and not fo4_state._GLOBAL_TIMED_OUT[0]:
+            _rem = max(0.0, args.timeout - (time.time() - _t_calc_start))
+            def _set_fb_timeout():
+                fo4_state._GLOBAL_TIMED_OUT[0] = True
+            _fb_timer = threading.Timer(_rem, _set_fb_timeout)
+            _fb_timer.daemon = True
+            _fb_timer.start()
+        try:
+            if _cache_write_enabled:
+                fo4_state._DYN_TRACKER[0] = _walk_signal_map
+            for idx, signal_name in enumerate(_walk_roots):
+                if fo4_state._GLOBAL_TIMED_OUT[0]:
+                    fo4_state._RUN_FAILURES.append("global-timeout")
+                    break
+                t_start = time.time()
+                fo4_state._SIGNAL_DEADLINE[0] = (t_start + _budget_eff) if _budget_eff != float('inf') else 0.0
+                fo4_state._ABORT_COUNTER[0] = 0
+                rhs_node = global_signal_map[signal_name]
+                _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
+                fo4_state._W30_GUARD[0] = False
+                fo4_state._W30_HW[0] = 0
+                delay_calc._W30_IN[0] = 0
+                try:
+                    seed = {signal_name}
+                    if '[' in signal_name:
+                        _pfx = signal_name[:signal_name.find('[') + 1]
+                        seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
+                        if delay_calc._W31B_KEYS and signal_name in delay_calc._W31B_KEYS:
+                            seed.add(delay_calc._W31B_ANC + signal_name)
+                    _ctx.current_path = delay_calc.DepSet(seed)
+                    fo4_state._R3_SCOPE[0] = ".".join(signal_name.split("[", 1)[0].split(".")[:-1])
+                    fo4_state._W4_LHS[0] = signal_name
+                    fo4_state._CUR_ROOT[0] = signal_name
+                    fo4_state._W4_RHS_ROOT[0] = rhs_node
+                    fo4_state._CAPPED_TAINT.clear()
+                    del fo4_state._TAINT_STACK[:]
+                    if _cache_write_enabled:
+                        _walk_signal_map.begin_root()
+                    comb_delay, stages = calculate_tree_delay(rhs_node, _ctx)
+                    if _cache_write_enabled:
+                        _dh, _dm = _walk_signal_map.end_root()
+                        _new_root_dyn_edges[signal_name] = [sorted(_dh), sorted(_dm)]
+                except fo4_state._SignalTimeout:
+                    comb_delay = 0.0
+                    stages = [_make_stage(0.0, "TIMEOUT",
+                                           signal=f"{signal_name} (aborted: --signal-timeout "
+                                                  f"{_budget_eff:.1f}s)")]
+                    _timed_out_roots.add(signal_name)
+                    fo4_state._RUN_FAILURES.append("signal-timeout")
+                except fo4_state._GlobalTimeout:
+                    fo4_state._RUN_FAILURES.append("global-timeout")
+                    break
+                _materialize_stages(stages)
+                temp_delays[signal_name] = (comb_delay, stages)
+                _w30_tr = fo4_state._DEPTH_LIMIT_HITS[0] - _w30_t0
+                if delay_calc._W31_E_ON:
+                    _w30_mk = delay_calc._W30_MARK in fo4_state._CAPPED_TAINT
+                    fo4_state._CAPPED_TAINT.discard(delay_calc._W30_MARK)
+                else:
+                    _w30_mk = True
+                if delay_calc._W31_DM_ON and (_w30_tr or fo4_state._W30_GUARD[0]):
+                    _dmd = fo4_state._DIAG_DEPTHMEMO
+                    _dmd["eps"].add(signal_name)
+                    if _w30_tr:
+                        _dmd["trunc"].add(signal_name)
+                    if fo4_state._W30_GUARD[0]:
+                        _dmd["cross"].add(signal_name)
+                if fo4_state._W30_ACTIVE[0] and _w30_mk and (_w30_tr or fo4_state._W30_GUARD[0]):
+                    fo4_state._DIAG_W30["healed_eps"].add(signal_name)
+                if delay_calc._W31_DSM_ON and delay_calc._W31_DSM_TAG in fo4_state._CAPPED_TAINT:
+                    fo4_state._CAPPED_TAINT.discard(delay_calc._W31_DSM_TAG)
+                    fo4_state._DIAG_DYNSELMEMO["eps"].add(signal_name)
+                if delay_calc._W31_ANY:
+                    delay_calc._w31_close_terminal(signal_name, _w30_tr)
+                if fo4_state._CAPPED_TAINT:
+                    _capped_taint_by_root[signal_name] = set(fo4_state._CAPPED_TAINT)
+        finally:
+            fo4_state._DYN_TRACKER[0] = None
+            if _fb_timer is not None:
+                _fb_timer.cancel()
+            fo4_state._SIGNAL_DEADLINE[0] = 0.0
+    elif _inc_plan is not None:
+        try:
+            _merged_td = {}
+            for _r in _all_roots_canon:
+                if _r in temp_delays:
+                    _merged_td[_r] = temp_delays[_r]
+                elif _r not in _inc_plan.dirty_roots and _r in _inc_plan.old_td:
+                    _ov = _inc_plan.old_td[_r]
+                    _merged_td[_r] = (_ov[0], _ov[1])
+            temp_delays = _merged_td
+            for _r in _all_roots_canon:
+                if _r not in _inc_plan.dirty_roots and _r in _inc_plan.old_root_dyn_edges:
+                    _new_root_dyn_edges.setdefault(_r, _inc_plan.old_root_dyn_edges[_r])
+            if _cache_write_enabled and not fo4_state._RUN_FAILURES and not _timed_out_roots:
+                try:
+                    _old_mi = _inc_plan.reader.load_memo_index()
+                    for _mk in sorted(_old_mi.keys()):
+                        if len(_carried_memo_entries) >= 20000:
+                            break
+                        if _mk in memo or incremental.is_dirty_memo_key(_mk, _inc_plan.impacted_nodes):
+                            continue
+                        _old_dep = _inc_plan.old_memo_dyn_edges.get(_mk)
+                        if _old_dep is None or incremental._dyn_pair_is_dirty(_old_dep, _inc_plan.impacted_nodes):
+                            continue
+                        _mv = _inc_plan.reader.read_memo_key(_mk)
+                        if incremental.memo_entries_are_clean(_mv, _inc_plan.impacted_nodes):
+                            _carried_memo_entries[_mk] = _mv
+                            _carried_memo_dyn_edges[_mk] = _old_dep
+                except cache_store.CacheCorruptError:
+                    _carried_memo_entries.clear()
+                    _carried_memo_dyn_edges.clear()
+        finally:
+            _inc_plan.reader.close()
+            _inc_plan = None
     # ------------------------------------------------------------------
     # W26-A: SHARD WRITE. Everything downstream of this point is report
     # assembly, and a shard must not do any of it -- one report is
@@ -4055,287 +4844,16 @@ def _main_impl():
         if any(s in dbg_sig for s in cfg["debug_signals"]):
             print(f"DEBUG NODE: {dbg_sig} = {dbg_val[0]} LD | stages={len(dbg_val[1])}")
 
-    for signal_name, (comb_delay, stages) in temp_delays.items():
-        is_dpin = signal_name.endswith("_dpin")
-        is_terminal = _is_terminal_signal(signal_name, top_name, port_map)
-
-        # W2-C1 P1 (ruled): FF billing split -- launch 2.0 belongs to a path
-        # that STARTS at a flop Q, setup 1.5 to a path CAPTURED at a dpin.
-        # reg2reg = 2.0 + comb + 1.5 = comb + 3.5 (hard gate: unchanged vs
-        # the old flat overhead); in2reg drops the launch (-2.0), reg2out
-        # gains it (+2.0), in2out untouched. Launch bills TERMINAL paths
-        # only -- internal-signal rows stay comb-only views, exactly as
-        # before (a launch there would double-bill the fragment against the
-        # full path that contains it). Zero-comb paths now carry their FF
-        # split too (P2 reports them only under an explicit --endpoint).
-        _start_sig = stages[0].get("signal", "") if stages else ""
-        # W6a-C1 (ruled): launch keys off the WALK's stop_class recorded at
-        # stage creation (alias-retag immune) -- never off a display-name
-        # reprobe. Missing _stop (older stage constructors) derives CONST /
-        # LOOPBRK from the operator string and defaults to TRUNCATION.
-        _stop_meta = (stages[0].get("_stop") or {}) if stages else {}
-        _scls = _stop_meta.get("cls")
-        if _scls is None:
-            _op0 = stages[0].get("operator", "") if stages else ""
-            _scls = {"Const/Param": "CONST", "Empty": "CONST",
-                     "LoopBreak": "LOOPBRK"}.get(_op0, "TRUNCATION")
-        _launch = is_terminal and _scls == "QPIN"
-        if is_terminal:
-            # [P1-XCHECK]: the old detector demoted to a zero-numeric
-            # cross-check. ITEM-2 (ruled 2026-08-11): SPLIT BY DIRECTION.
-            # Per-site WARNINGs on the benign direction were decoration at
-            # 155 lines -- the walk verdict is authoritative BY DESIGN
-            # (W6a) and the legacy reprobe is the known-buggy side, so
-            # warning on every disagreement only trains readers to ignore
-            # warnings. It is the OPPOSITE direction that can be wrong:
-            # walk=no vs legacy=QPIN DROPS a 2.0 FF launch (UNDER-bill).
-            # That one stays LOUD, per site.
-            if signal_name in _timed_out_roots:
-                # W24-C (hygiene C.ii): a budget-aborted terminal has NO
-                # walk verdict to cross-check against -- its synthetic
-                # TIMEOUT stage's startpoint string carries a literal '.'
-                # (the "(aborted: --signal-timeout N.Ns)" suffix) that can
-                # spoof _qpin_probe_candidates' struct-field strip into a
-                # false QPIN match for a BRACKETED root (base[i] is already
-                # its OWN registered _dpin key). Never probed, never
-                # compared -- counted in its own bucket instead.
-                fo4_state._DIAG_XCHECK["budget_artefact"] += 1
-                fo4_state._DIAG_XCHECK["budget_samples"].append(
-                    (signal_name, _start_sig, _scls))
-                _old_probe = None
-            else:
-                _old_probe = delay_calc._p1_is_ff_q(_start_sig, global_signal_map)
-            if _old_probe is not None and _old_probe != _launch:
-                fo4_state._DIAG_XCHECK["count"] += 1
-                fo4_state._DIAG_XCHECK["samples"].append(
-                    (signal_name, _start_sig, _scls, _old_probe))
-                if _old_probe and not _launch:
-                    fo4_state._DIAG_XCHECK["under"] += 1
-                    fo4_state._DIAG_XCHECK["under_samples"].append(
-                        (signal_name, _start_sig, _scls, _old_probe))
-                    logger.warning(
-                        "[P1-XCHECK][UNDER] launch DROPPED at %s: the walk"
-                        " stopped with stop_class=%s (no launch billed) but"
-                        " the legacy flop-Q probe resolves startpoint %r as"
-                        " a register Q -- if the probe is right this path"
-                        " is UNDER-billed by %.1f FO4 (walk verdict billed)",
-                        signal_name, _scls, _start_sig, fo4_state.FF_LAUNCH)
-                else:
-                    fo4_state._DIAG_XCHECK["benign"] += 1
-        _capture = is_dpin
-        ff_split = ((fo4_state.FF_LAUNCH if _launch else 0.0)
-                    + (fo4_state.FF_SETUP if _capture else 0.0))
-        total_delay = comb_delay + ff_split
-
-        final_delays[signal_name] = {
-            "comb_delay": comb_delay,
-            "total_delay": total_delay,
-            "stages": stages,
-            "is_terminal": is_terminal,
-            "ff_split": ff_split,
-            "ff_launch": _launch,
-            "ff_capture": _capture,
-        }
-
     _t_post = time.time()
-    paths = _build_path_records(final_delays)
-
-    # Apply filters: --terminal-only, --find, --max-paths (_path_text is a module fn)
-    filtered = []
-    zero_comb_filtered = 0
-    _p3_excluded = []      # (endpoint, reason) -- only tracked under --endpoint
-    for p in paths:
-        if p["comb_fo4"] <= 0 and p["endpoint"] not in _timed_out_roots:
-            # M7: timed-out endpoints are EXEMPT -- they carry an explicit
-            # TIMEOUT stage and must stay visible in the report.
-            if args.endpoint or args.to:
-                # W2-C1 P2 (ruled): an endpoint the user EXPLICITLY selected
-                # is reported even at comb<=0, tagged [ZERO-COMB]. Global
-                # behavior (no --endpoint) is unchanged. FEAT-AB's --to is
-                # the same kind of explicit selection.
-                p["zero_comb"] = True
-            else:
-                zero_comb_filtered += 1
-                continue
-        if args.terminal_only and not p["is_terminal"]: continue
-        if args.find and args.find not in _path_text(p):
-            if args.endpoint:
-                _p3_excluded.append((p["endpoint"], f"--find {args.find!r} mismatch"))
-            continue
-        filtered.append(p)
-        if not args.find and len(filtered) >= args.max_paths:
-            if args.endpoint:
-                for _rest in paths[paths.index(p) + 1:]:
-                    _p3_excluded.append((_rest["endpoint"], "below --max-paths cap"))
-            break
-    # M7: a timed-out endpoint must stay VISIBLE -- its zeroed delay sorts it
-    # to the bottom, where the --max-paths cap would silently hide exactly the
-    # endpoint that was too expensive to finish. Force-append any missing ones
-    # (timeout runs only; never active in the gate).
-    if _timed_out_roots:
-        _in_report = {p["endpoint"] for p in filtered}
-        for p in paths:
-            if (p["endpoint"] in _timed_out_roots
-                    and p["endpoint"] not in _in_report
-                    and not (args.terminal_only and not p["is_terminal"])):
-                filtered.append(p)
-
-    # W2-C1 P3 (ruled): the user explicitly selected endpoints, the filter
-    # KEPT some, yet nothing survived to the report -- refusing to exit 0 on
-    # an empty report; list each endpoint with the reason it vanished.
-    if args.endpoint and _ep_note is not None and _ep_note[1] > 0 and not filtered:
-        if not _p3_excluded:
-            _p3_excluded = [(r, "not in the computed path set") for r in
-                            sorted({p["endpoint"] for p in paths})[:15]] or \
-                           [("(unknown)", "no path records built")]
-        logger.warning(f"[endpoint] {_ep_note[1]} endpoint(s) matched the "
-                       f"filter but 0 survived to the report:")
-        for _ep, _why in _p3_excluded[:15]:
-            logger.warning(f"[endpoint]   {_ep}: {_why}")
-        logger.error("[endpoint] selected endpoints were all filtered out -- "
-                     "refusing to produce an empty report (exit non-zero)")
-        sys.exit(1)
-
-    # W2-C1 P1 DIAG: per-run ff-split attribution counters (billed flags).
-    # W24-C (hygiene C.ii): budget-aborted terminals carry no real ff_launch/
-    # ff_capture verdict (their walk never finished) -- excluded from all
-    # three counters, including the "of N reported paths" denominator, so
-    # they cannot masquerade as a real zero-launch/zero-capture path here.
-    fo4_state._DIAG_P1_SPLIT[0] = sum(
-        1 for p in filtered if p["endpoint"] not in _timed_out_roots
-        and final_delays.get(p["endpoint"], {}).get("ff_launch"))
-    fo4_state._DIAG_P1_SPLIT[1] = sum(
-        1 for p in filtered if p["endpoint"] not in _timed_out_roots
-        and final_delays.get(p["endpoint"], {}).get("ff_capture"))
-    fo4_state._DIAG_P1_SPLIT[2] = sum(
-        1 for p in filtered if p["endpoint"] not in _timed_out_roots)
-
-    # W6a-C1 [STOPCLASS] + [CONST-START] and W6a-C2 [LOOPBRK] accounting over
-    # the REPORTED paths (post-filter view, matching the ranked report).
-    for p in filtered:
-        _st0 = (p["stages"][0] if p.get("stages") else {}) or {}
-        _sm = _st0.get("_stop") or {}
-        _cls = _sm.get("cls")
-        if _cls is None:
-            _cls = {"Const/Param": "CONST", "Empty": "CONST",
-                    "LoopBreak": "LOOPBRK"}.get(_st0.get("operator", ""),
-                                                "TRUNCATION")
-        # W24-C (hygiene C.ii): a budget-aborted terminal's synthetic
-        # TIMEOUT stage has no real stop_class -- the operator-string
-        # fallback above lands it on TRUNCATION by accident (operator
-        # "TIMEOUT" is not in that dict), but no walk verdict was ever
-        # reached, so it is not a genuine cone truncation. Reclassed to
-        # its own bucket before the QPIN-reanchored check below.
-        if p["endpoint"] in _timed_out_roots:
-            _cls = "budget-aborted"
-        _key = "QPIN-reanchored" if (_cls == "QPIN" and _sm.get("reanchored")) \
-            else _cls
-        fo4_state._DIAG_STOPCLASS["counts"][_key] = \
-            fo4_state._DIAG_STOPCLASS["counts"].get(_key, 0) + 1
-        _samp = fo4_state._DIAG_STOPCLASS["samples"].setdefault(_key, [])
-        if len(_samp) < 5:
-            _entry = (p["endpoint"], _st0.get("signal", ""))
-            if _cls == "TRUNCATION" and _sm.get("ladder_cls") not in (None, "OTHER"):
-                _entry = _entry + ("ladder_cls=" + str(_sm.get("ladder_cls")),)
-            _samp.append(_entry)
-        if _cls == "LOOPBRK":
-            p["_loopbrk"] = True
-            fo4_state._DIAG_LOOPBRK["count"] += 1
-            if len(fo4_state._DIAG_LOOPBRK["samples"]) < 5:
-                # dual-name record (ruled): creation-time raw signal + the
-                # possibly alias-retagged display name + the creating cut.
-                fo4_state._DIAG_LOOPBRK["samples"].append(
-                    (p["endpoint"], _sm.get("raw", "?"),
-                     _st0.get("signal", ""), _sm.get("line", "?")))
-        if _cls == "CONST" and p.get("is_terminal"):
-            fo4_state._DIAG_CONST_START["count"] += 1
-            if len(fo4_state._DIAG_CONST_START["samples"]) < 5:
-                fo4_state._DIAG_CONST_START["samples"].append(
-                    (p["endpoint"], _st0.get("signal", "")))
-            logger.warning(
-                "[CONST-START] terminal path (endpoint %s) starts at constant "
-                "%r with no non-const operand to re-anchor to -- billed "
-                "conservatively at setup-only (1.5); check the cone.",
-                p["endpoint"], _st0.get("signal", ""))
-    # ETA C3 (adjudicated 2026-07-05, log-only): zero-comb endpoints are
-    # dropped unconditionally above, so they are report-invisible; this line
-    # sizes the hidden set (compounds the P1.2 floor question -- a floor fix
-    # also changes report row-count).
-    logger.info("[DIAG] %d endpoints with comb<=0 filtered", zero_comb_filtered)
-
-    # Renumber ranks 1..N AFTER filtering so --terminal-only / --find don't
-    # leave gaps (1, 2, 7, 8, ...). Stdout / CSV / JSON all read p['rank'].
-    for new_rank, p in enumerate(filtered, start=1):
-        p["rank"] = new_rank
-
-    # W23-LOOPFORM section B: a capped loop is only a RUN FAILURE when it
-    # lands on a REPORTED path (post-filter, post-rank -- exactly the set
-    # the W6a-C1/C2 STOPCLASS/LOOPBRK census loop above already walks).
-    # Two mechanisms, tried in order per path:
-    #   stamp -- `_capped` is the delay_calc "module:var" site id stamped
-    #            directly on a priority/decoded/case/popcount stage
-    #            (utils._make_stage), including the identical-branch-
-    #            collapse chain (V2a) and the ArtificialPopcount "Popcount
-    #            Tree" row (round-3 fix).
-    #   taint -- round-3 REPLACEMENT for the refuted substring name-based
-    #            fallback (V2b): it false-positived (a capped `y` matched
-    #            an unrelated reported endpoint `qy_dpin`) and missed
-    #            function-local lhs / direct-to-flop popcounts whose stage
-    #            is endpoint-renamed. Structural instead of textual:
-    #            calculate_tree_delay's entry (delay_calc.py) adds a
-    #            node's `__capped` tag to the per-terminal fo4_state.
-    #            _CAPPED_TAINT set as it walks -- every synthetic cap-hit
-    #            node (ArtificialMux, ArtificialPopcount, and the
-    #            fn-inline unroller's returned expr tree) is tagged at the
-    #            SOURCE, so anything that later reads through that node
-    #            (regardless of shape/renaming) taints the terminal it is
-    #            computed under. Snapshotted per-root into
-    #            _capped_taint_by_root right after calculate_tree_delay
-    #            returns (see the terminal loop above); looked up here by
-    #            p["endpoint"], the SAME key (utils._build_path_records:
-    #            `"endpoint": sig`).
-    # Confirmed that no fixture in run_tests/refactor_gate/report_tests/
-    # bench caps (see the report), so this never fires there.
-    _capped_report_note = None
-    _capped_report_sites = set()
-    _capped_hit_paths = []   # (endpoint, site_id, mechanism)
-    for p in filtered:
-        _ep = p.get("endpoint", "")
-        _stamp_site = None
-        for st in p.get("stages", []):
-            _cs = st.get("_capped")
-            if _cs:
-                _stamp_site = _cs
-                break
-        if _stamp_site is not None:
-            _capped_report_sites.add(_stamp_site)
-            _capped_hit_paths.append((_ep, _stamp_site, "stamp"))
-        # W23-LOOPFORM round-4 fix 4 (minor): a path can carry BOTH a
-        # stamped stage (one capped subtree) AND taint from a DIFFERENT
-        # capped subtree touched while computing the same terminal --
-        # the old `continue` here after a stamp hit silently dropped the
-        # taint sites for that path. Always also check taint and merge
-        # (deduped against the stamp site) so the in-report line names
-        # every site, not just the first one found.
-        _taint = _capped_taint_by_root.get(_ep)
-        if _taint:
-            for _site in sorted(_taint):
-                if _site == _stamp_site:
-                    continue
-                _capped_report_sites.add(_site)
-                _capped_hit_paths.append((_ep, _site, "taint"))
-    if _capped_report_sites:
-        _k_capped = len(_capped_hit_paths)
-        fo4_state._RUN_FAILURES.append("unroll-cap-in-report")
-        _mech_detail = ", ".join(
-            f"{ep}:{site}({mech})" for ep, site, mech in _capped_hit_paths)
-        logger.error(
-            "[UNROLL-CAP-IN-REPORT] %d reported path(s) carry a capped-loop "
-            "stage: %s -- %s", _k_capped,
-            ", ".join(sorted(_capped_report_sites)), _mech_detail)
-        _capped_report_note = (
-            f"{_k_capped} reported path(s) carry an [UNROLL-CAP] stage "
-            f"from {', '.join(sorted(_capped_report_sites))}")
+    final_delays, filtered, _capped_report_sites, _capped_report_note = _build_filtered_report(
+        temp_delays, args, top_name, port_map, logger,
+        global_signal_map=global_signal_map,
+        _timed_out_roots=_timed_out_roots,
+        _ep_note=_ep_note,
+        _ab_note=_ab_note,
+        _capped_taint_by_root=_capped_taint_by_root,
+        emit_xcheck=True,
+    )
 
     _psig_warn_summary(logger)   # W15-C5: capped-family totals (log only)
 
@@ -4719,71 +5237,14 @@ def _main_impl():
         except OSError as _fe:
             logger.error("[FANOUT-DUMP] WRITE FAILED (%s) -- run "
                          "continues, dump lost", _fe)
-    if args.format in ('csv', 'json'):
-        export_report(filtered, args.format, args.output, top_name, logger, detail=args.detail)
-    else:
-        def _emit_report():
-            # ONE emitter, called twice (stdout, then redirected into the
-            # W3-C1 report-file capture) -- identical output by construction,
-            # zero wording-drift risk.
-            bar = "=" * 80
-            _units_line = ("Units: LDE = pre-synthesis logic-delay estimate "
-                           "(FO4-calibrated). NOT comparable to post-synthesis "
-                           "timing or logic-level reports.")
-            print(f"\n{bar}\nLDE (Logic Delay Estimator) -- Report for: {top_name}\n{bar}")
-            print(_units_line)
-            print(f"FF Launch: {fo4_state.FF_LAUNCH} LDE | FF Setup: {fo4_state.FF_SETUP} LDE | Total Overhead: {fo4_state.FF_TOTAL_OVERHEAD} LDE")
-            print(f"Paths reported: {len(filtered)} (use --max-paths N to change, --terminal-only for FF/output endpoints only)")
-            # W6a-C2 (ruled fail-loud): a broken combinational loop must never
-            # be silently cut into a free startpoint.
-            _n_loopbrk = sum(1 for _p in filtered if _p.get("_loopbrk"))
-            if _n_loopbrk:
-                print(f"!!! WARNING: {_n_loopbrk} path(s) start at broken "
-                      f"combinational loops -- storage/loop semantics suspect. "
-                      f"Their startpoints are 0-cost loop cuts, NOT real launch "
-                      f"points; see [DIAG] [LOOPBRK] for the cut sites.")
-            if _ep_note is not None:
-                print(f"Endpoint filter: {_ep_note[0]} -- {_ep_note[1]}/{_ep_note[2]} endpoint(s) analyzed")
-            # FEAT-AB: a constrained report must never be mistakable for a
-            # module-worst report. Conditional, exactly like the endpoint
-            # line above, so ordinary runs stay byte-identical.
-            if _ab_note is not None:
-                print(f"CONSTRAINED A->B  FROM={_ab_note[0] or '(any launch)'}"
-                      f"  TO={_ab_note[1]}")
-                print("  (worst path INSIDE this sub-cone -- NOT the module "
-                      "worst path; absolute values still governed by the "
-                      "accuracy ledger in README.md)")
-            print(bar + "\n")
-            for p in filtered:
-                _print_path_block(p)
-            if filtered:
-                worst = filtered[0]
-                print(bar)
-                print(f"Summary: {len(filtered)} paths reported | Worst: {worst['total_fo4']} LDE ({worst['endpoint']})")
-                print(_units_line)
-                print(bar)
-            else:
-                print("(no paths matched filters)")
-
-        _emit_report()          # stdout: byte-identical to the pre-C1 report
-        # W3-C1 (ruled): timestamped report file (default on; --no-report
-        # opts out). The file body is the SAME emitter captured verbatim, so
-        # it cannot drift from stdout. Capture/write failure is NON-fatal --
-        # logger ERROR, run continues, exit status untouched.
-        if not args.no_report:
-            try:
-                import io as _io
-                import contextlib as _ctxlib
-                _rpt_buf = _io.StringIO()
-                with _ctxlib.redirect_stdout(_rpt_buf):
-                    _emit_report()
-                _write_report_file(_rpt_buf.getvalue(), args, top_name, logger,
-                                   skipped_roots=_timed_out_roots,
-                                   capped_note=_capped_report_note,
-                                   not_attempted=_not_attempted_roots)
-            except Exception as _rpt_e:
-                logger.error(f"[report] could not write report file: {_rpt_e} "
-                             f"(stdout report is authoritative)")
+    _write_filtered_report(
+        filtered, args, top_name, logger,
+        _timed_out_roots=_timed_out_roots,
+        _ep_note=_ep_note,
+        _ab_note=_ab_note,
+        _capped_report_note=_capped_report_note,
+        _not_attempted_roots=_not_attempted_roots,
+    )
 
     _t_done = time.time()
     logger.info(f"[PROFILE] Report generation: {_t_done - _t_post:.2f}s | "
@@ -5613,6 +6074,99 @@ def _main_impl():
     #      LDE_M3_SHADOW=1 without LDE_W27_AGREE=1 (top of _main_impl, before
     #      the RTL is read; stderr "[M2-REGION] FATAL: ..." / "[M3-SHADOW]
     #      FATAL: ..."). Nothing produced.
+    if (
+        _cache_write_enabled
+        and not fo4_state._RUN_FAILURES
+        and not _timed_out_roots
+        and not _not_attempted_roots
+        and not _capped_report_sites
+        and not fo4_state._CAPPED_LOOPS
+        and len(temp_delays) == len(_all_roots_canon)
+        and _gctx_info is not None
+        and _new_sig_digests is not None
+    ):
+        try:
+            _f_snaps, _i_snaps, _inc_res, _rev_inc = incremental.collect_loaded_files(
+                comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
+                args.config, mock_file,
+            )
+            _cross_tainted = sorted(
+                set(fo4_state._DIAG_DEPTHMEMO["eps"])
+                | set(fo4_state._DIAG_DYNSELMEMO["eps"])
+                | set(fo4_state._DIAG_W30["healed_eps"])
+            )
+            _results_payload = {
+                "top_name": top_name,
+                "port_map": {top_name: dict(port_map.get(top_name, {}))} if top_name in port_map else {},
+                "autobind": dict(fo4_state._AUTOBIND),
+                "hier": dict(fo4_state._HIER),
+                "ep_note": [list(_ep_note[0]), _ep_note[1], _ep_note[2]] if _ep_note is not None else None,
+                "ab_note": list(_ab_note) if _ab_note is not None else None,
+                "temp_delays": {_k: [_v[0], _v[1]] for _k, _v in temp_delays.items()},
+                "cross_root_tainted": _cross_tainted,
+            }
+            _res_txt = json.dumps(_results_payload, allow_nan=False, separators=(",", ":"))
+            if json.loads(_res_txt) != _results_payload:
+                raise cache_store.CacheCorruptError("results payload failed JSON round-trip")
+            _prov_payload = {
+                "complete": True,
+                "cache_written_ns": time.time_ns(),
+                "provenance_key": cache_contract.provenance_to_dict(_cache_pk),
+                "file_snapshots": _f_snaps,
+                "include_snapshots": _i_snaps,
+                "include_resolutions": _inc_res,
+                "reverse_includes": _rev_inc,
+            }
+            _fresh_memo = incremental.serialize_clean_memo(memo, _materialize_stages, max_keys=20000)
+            _fresh_memo_dyn = _walk_signal_map.export_memo_dyn_edges(memo, _fresh_memo.keys())
+            _memo_out = {}
+            _memo_dyn_out = {}
+            for _mk in sorted(_fresh_memo.keys()):
+                if _mk in _fresh_memo_dyn:
+                    _memo_out[_mk] = _fresh_memo[_mk]
+                    _memo_dyn_out[_mk] = _fresh_memo_dyn[_mk]
+                    if len(_memo_out) >= 20000:
+                        break
+            if len(_memo_out) < 20000:
+                for _mk in sorted(_carried_memo_entries.keys()):
+                    if _mk not in _memo_out and _mk in _carried_memo_dyn_edges:
+                        _memo_out[_mk] = _carried_memo_entries[_mk]
+                        _memo_dyn_out[_mk] = _carried_memo_dyn_edges[_mk]
+                        if len(_memo_out) >= 20000:
+                            break
+            _gctx_payload = {
+                "global_ctx_sha256": _gctx_info["global_ctx_sha256"],
+                "signal_digests": _new_sig_digests,
+                "array_bases": _gctx_info["array_bases"],
+                "struct_children": _gctx_info["struct_children"],
+                "dpin_array_bases": _gctx_info["dpin_array_bases"],
+                "root_dyn_edges": _new_root_dyn_edges,
+                "memo_dyn_edges": _memo_dyn_out,
+            }
+            _write_csr = incremental.build_reverse_csr(
+                global_signal_map,
+                root_dyn_edges=_new_root_dyn_edges,
+                elab_inst_map=elab_inst_map,
+                memo_dyn_edges=_memo_dyn_out,
+            )
+            cache_store.write_cache_file(
+                _cache_path,
+                _prov_payload,
+                _results_payload,
+                _gctx_payload,
+                _write_csr,
+                memo_entries=_memo_out,
+            )
+            logger.info(
+                "[CACHE] wrote cache %s (%d roots, %d memo keys)",
+                _cache_path, len(temp_delays), len(_memo_out),
+            )
+        except Exception as _cw_exc:
+            logger.error(
+                "[CACHE] failed to write cache %s (%s) -- stdout/report is authoritative",
+                _cache_path, _cw_exc,
+            )
+
     if fo4_state._RUN_FAILURES:
         _uniq = sorted(set(fo4_state._RUN_FAILURES))
         logger.error("[RUN-FAIL] %d failure condition(s) during this run: %s "

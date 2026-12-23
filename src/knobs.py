@@ -77,6 +77,7 @@ _RAW_SPECS = (
     KnobSpec("LDE_M2_REGION", KnobKind.RUNTIME, "", "Enable M2 region measurement."),
     KnobSpec("LDE_M3_SHADOW", KnobKind.RUNTIME, "", "Enable M3 shadow memo diagnostic."),
     KnobSpec("LDE_M3_DIFF_SAMPLES", KnobKind.RUNTIME, "20", "Sample limit for M3 diff logs."),
+    KnobSpec("LDE_GC_FREEZE", KnobKind.RUNTIME, "1", "Freeze pre-walk frontend objects via gc.freeze() before delay walk."),
 )
 
 KNOB_REGISTRY = MappingProxyType({spec.name: spec for spec in _RAW_SPECS})
