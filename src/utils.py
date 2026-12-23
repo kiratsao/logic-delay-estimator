@@ -683,7 +683,7 @@ def export_report(paths, output_format, output_file, top_name, logger, detail=Fa
             "paths": paths,
         }
         with open(output_file, 'w') as f:
-            json.dump(report, f, indent=2)
+            json.dump(report, f, indent=2, allow_nan=False)
     elif output_format == 'csv':
         with open(output_file, 'w', newline='') as f:
             writer = csv.writer(f)

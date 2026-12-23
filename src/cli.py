@@ -13,7 +13,6 @@ import cProfile
 import pstats
 import argparse
 import statistics
-import pyslang
 import ast_extract
 import cache_contract
 import cache_store
@@ -24,6 +23,19 @@ import incremental
 import knobs
 import utils
 from const_eval import _eval_const_int
+
+
+def _load_pyslang():
+    import pyslang
+    return pyslang
+
+
+def _pyslang_version_str():
+    import importlib.metadata
+    try:
+        return importlib.metadata.version("pyslang")
+    except Exception:
+        return _load_pyslang().__version__
 from knobs import (env_flag01 as _ef01, env_float_default as _env_float_default,
                    env_int_default as _env_int_default, env_raw)
 from reporting import (_report_sources_summary, _w31_cover_rows,
@@ -153,6 +165,7 @@ def _build_single_unit_tree(filelists, cli_incdirs, cli_defines,
     read failure, a null tree, or any ERROR-severity parse diagnostic
     (structured codes, B1). `filelists` may be one path or a list (B2: EVERY
     -f/-F on the command line is loaded, in order)."""
+    pyslang = _load_pyslang()
     from pyslang.syntax import SyntaxTree
     incdirs = list(cli_incdirs)
     defines = list(cli_defines)
@@ -230,6 +243,7 @@ def _compile_single_unit_tree(tree, top, logger):
     """Compile stage of the programmatic single-unit build: root the
     compilation at `top` (which under autobind is the EFFECTIVE top, i.e. the
     auto-selected parent) and fail loud on an unresolved top."""
+    pyslang = _load_pyslang()
     copts = pyslang.ast.CompilationOptions()
     if top:
         copts.topModules = {top}                          # match command-line --top
@@ -278,6 +292,7 @@ def _fail_on_error_diags(comp, sm, phase, closure_files=None, cone_top=None,
     errs = [dg for dg in dl if dg.isError()]
     if not errs:
         return
+    pyslang = _load_pyslang()
     de = pyslang.DiagnosticEngine(sm) if sm is not None else None
 
     def _render(dg):
@@ -882,7 +897,15 @@ def _hier_resolve(top_instances, args, logger):
 def _build_arg_parser():
     """Construct the CLI argument parser. Extracted verbatim from main() so the
     CLI surface lives in one place and main() reads as orchestration."""
-    parser = argparse.ArgumentParser(description="Hybrid Elaboration-AST LDE (Logic Delay Estimator)")
+    parser = argparse.ArgumentParser(
+        description="Hybrid Elaboration-AST LDE (Logic Delay Estimator)",
+        epilog=(
+            "Offline zero-pyslang subcommands (pass as first argument): "
+            "doctor, summary, explain, diff, sta. "
+            "Run 'lde <subcommand> --help' for details."
+        ),
+    )
+    parser.add_argument("--version", action="version", version="LDE 0.5.0")
     parser.add_argument("--format", choices=['stdout', 'csv', 'json'], default='stdout')
     parser.add_argument("-o", "--output", default="timing_report.csv")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -1285,7 +1308,7 @@ def _compute_cache_inputs(args, cfg, slang_args, logger):
     expected_pk = cache_contract.build_provenance_key(
         ordered_inputs=ordered_inputs,
         compilation_mode=comp_mode,
-        pyslang_version=pyslang.__version__,
+        pyslang_version=_pyslang_version_str(),
         query_fingerprint=q_fp,
         config_sha256=cfg_fp,
     )
@@ -1455,6 +1478,7 @@ def _walk_tag_seed():
     """Seed the type table from the pyslang classes so the hot designs never
     run the string cascade. getattr-guarded: a build missing one of these
     classes just takes the one-per-type fall-through in _walk_tag."""
+    pyslang = _load_pyslang()
     _ast = getattr(pyslang, 'ast', None)
     for _cls, _tag in (('UninstantiatedDefSymbol', 'uninst'),
                        ('InstanceArraySymbol', 'instarray'),
@@ -2028,6 +2052,7 @@ def _main_impl():
                     )
                     return 0
 
+    pyslang = _load_pyslang()
     mock_file = None
     if cfg["macro_defines"]:
         # M6: unique tempfile (no fixed-name collision between concurrent runs
@@ -2148,6 +2173,7 @@ def _main_impl():
     del _WALK_TRACE[:]
     _WALK_TRACE.written = 0
     _walk_tag_seed()
+    hierarchy._deepfind_seed()
     _WALK_TRACE_ON[0] = bool(env_raw("LDE_WALKER_TRACE"))
     if _WALK_TRACE_ON[0]:
         _WALK_TRACE_PATH[0] = env_raw("LDE_WALKER_TRACE", "")

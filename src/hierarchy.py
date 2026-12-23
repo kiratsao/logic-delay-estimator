@@ -691,6 +691,11 @@ _DEEPFIND_NODISPATCH = bool(env_raw("LDE_DEEPFIND_NODISPATCH"))
 def _deepfind_classify(m):
     """Memo miss: run the frozen cascade on this member's LIVE kind string and
     return its census cell (branch first). Called once per type per run."""
+    if not _DEEPFIND_BRANCH and not _DEEPFIND_NODISPATCH:
+        _deepfind_seed()
+        _cell = _DEEPFIND_BRANCH.get(type(m))
+        if _cell is not None:
+            return _cell
     t = type(m)
     branch = _deepfind_branch_from_kind(str(getattr(m, 'kind', '')))
     cell = _DEEPFIND_CENSUS.get(t)
@@ -711,7 +716,7 @@ def _deepfind_seed():
     Instance-branch classes. getattr-guarded: a missing class simply takes the
     one-per-type miss. Nothing is ASSUMED by seeding: the branch-taken trace
     compares every member against the live cascade (NODISPATCH=1)."""
-    if _DEEPFIND_NODISPATCH:
+    if _DEEPFIND_NODISPATCH or _DEEPFIND_BRANCH:
         return
     try:
         import pyslang.ast as _pa
@@ -731,9 +736,6 @@ def _deepfind_seed():
         _cell = [_branch, 0, 0]
         _DEEPFIND_CENSUS[_cls] = _cell
         _DEEPFIND_BRANCH[_cls] = _cell
-
-
-_deepfind_seed()
 
 
 def deepfind_census_reset():

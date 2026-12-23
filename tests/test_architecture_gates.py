@@ -20,6 +20,8 @@ if SRC not in sys.path:
 LAYER_MAP = {
     "knobs": (0, 0),
     "compare_outputs": (0, 0),
+    "sta_parser": (0, 0),
+    "sta_align": (0, 1),
     "fo4_state": (0, 1),
     "utils": (0, 2),
     "const_eval": (1, 0),
@@ -33,6 +35,7 @@ LAYER_MAP = {
     "incremental": (3, 2),
     "hierarchy": (4, 0),
     "reporting": (4, 0),
+    "ux_cli": (4, 0),
     "cli": (4, 1),
     "lde": (4, 2),
 }
@@ -159,7 +162,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_extract", "bool_opt", "cache_contract", "cache_store", "cli", "comb_models", "delay_calc", "hierarchy", "incremental", "utils", "compare_outputs"):
+        for modname in ("ast_extract", "bool_opt", "cache_contract", "cache_store", "cli", "comb_models", "delay_calc", "hierarchy", "incremental", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -272,7 +275,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 17)
+        self.assertEqual(len(py_files), 20)
         for fn in py_files:
             with open(os.path.join(SRC, fn), "rb") as fh:
                 raw = fh.read()
@@ -286,7 +289,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 20)
 
     def test_06_pyslang_api_probes(self):
         import pyslang
