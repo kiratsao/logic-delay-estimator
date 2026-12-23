@@ -1,0 +1,125 @@
+{
+  "metadata": {
+    "top_module": "t04_generate_hier",
+    "total_paths": 2,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t04_generate_hier.u_wide.y_dpin",
+      "is_terminal": true,
+      "total_fo4": 14.8,
+      "comb_fo4": 13.3,
+      "ff_overhead": 1.5,
+      "startpoint": "t04_generate_hier.wa",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 10.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t04_generate_hier.wa",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "t04_generate_hier.u_wide.a[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "(u_wide.a[0] ^ u_wide.b[0])",
+          "bit_width": 1,
+          "cumulative": 1.6
+        },
+        {
+          "delay": 0.0,
+          "operator": "Merge 2-write",
+          "signal": "t04_generate_hier.u_wide.stage[0]",
+          "cumulative": 1.6
+        },
+        {
+          "delay": 10.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t04_generate_hier.u_wide.stage[1]",
+          "bit_width": 32,
+          "cumulative": 11.6
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t04_generate_hier.u_wide.y_dpin",
+          "cumulative": 13.3
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t04_generate_hier.u_wide.y_dpin",
+          "cumulative": 14.8
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t04_generate_hier.u_narrow.y_dpin",
+      "is_terminal": true,
+      "total_fo4": 10.8,
+      "comb_fo4": 9.3,
+      "ff_overhead": 1.5,
+      "startpoint": "t04_generate_hier.na",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 6.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t04_generate_hier.na",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "t04_generate_hier.u_narrow.a[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "(u_narrow.a[0] ^ u_narrow.b[0])",
+          "bit_width": 1,
+          "cumulative": 1.6
+        },
+        {
+          "delay": 0.0,
+          "operator": "Merge 2-write",
+          "signal": "t04_generate_hier.u_narrow.stage[0]",
+          "cumulative": 1.6
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t04_generate_hier.u_narrow.stage[1]",
+          "bit_width": 8,
+          "cumulative": 7.6
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t04_generate_hier.u_narrow.y_dpin",
+          "cumulative": 9.3
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t04_generate_hier.u_narrow.y_dpin",
+          "cumulative": 10.8
+        }
+      ]
+    }
+  ]
+}

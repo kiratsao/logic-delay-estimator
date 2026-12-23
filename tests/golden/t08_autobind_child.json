@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "top_module": "t08_autobind_child",
+    "total_paths": 1,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t08_autobind_child.out_msg_dpin",
+      "is_terminal": true,
+      "total_fo4": 4.2,
+      "comb_fo4": 2.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t08_autobind_child.rst_n",
+      "worst_operator": "Mux 2:1 (priority)",
+      "worst_op_delay": 1.7,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t08_autobind_child.rst_n",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Unary LogNot",
+          "signal": "(!rst_n)",
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t08_autobind_child.out_msg_dpin",
+          "cumulative": 2.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t08_autobind_child.out_msg_dpin",
+          "cumulative": 4.2
+        }
+      ]
+    }
+  ]
+}

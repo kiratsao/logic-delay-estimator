@@ -1,0 +1,327 @@
+{
+  "metadata": {
+    "top_module": "t09_reconv_loop",
+    "total_paths": 4,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t09_reconv_loop.out_2_dpin",
+      "is_terminal": true,
+      "total_fo4": 25.3,
+      "comb_fo4": 23.8,
+      "ff_overhead": 1.5,
+      "startpoint": "t09_reconv_loop.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 6.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t09_reconv_loop.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(a & b)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s0",
+          "bit_width": 8,
+          "cumulative": 2.6
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(s0 + a)",
+          "bit_width": 8,
+          "cumulative": 8.6
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s1",
+          "bit_width": 8,
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "(s1 | b)",
+          "bit_width": 8,
+          "cumulative": 11.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "t09_reconv_loop.s2",
+          "cumulative": 12.9
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(s2 + s0)",
+          "bit_width": 8,
+          "cumulative": 18.9
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s3",
+          "bit_width": 8,
+          "cumulative": 20.5
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "(s3 ^ s0)",
+          "bit_width": 8,
+          "cumulative": 22.1
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t09_reconv_loop.out_2_dpin",
+          "cumulative": 23.8
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t09_reconv_loop.out_2_dpin",
+          "cumulative": 25.3
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t09_reconv_loop.out_1_dpin",
+      "is_terminal": true,
+      "total_fo4": 23.7,
+      "comb_fo4": 22.2,
+      "ff_overhead": 1.5,
+      "startpoint": "t09_reconv_loop.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 6.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t09_reconv_loop.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(a & b)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s0",
+          "bit_width": 8,
+          "cumulative": 2.6
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(s0 + a)",
+          "bit_width": 8,
+          "cumulative": 8.6
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s1",
+          "bit_width": 8,
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "(s1 | b)",
+          "bit_width": 8,
+          "cumulative": 11.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "t09_reconv_loop.s2",
+          "cumulative": 12.9
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(s2 + s0)",
+          "bit_width": 8,
+          "cumulative": 18.9
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s3",
+          "bit_width": 8,
+          "cumulative": 20.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t09_reconv_loop.out_1_dpin",
+          "cumulative": 22.2
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t09_reconv_loop.out_1_dpin",
+          "cumulative": 23.7
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t09_reconv_loop.out_0_dpin",
+      "is_terminal": true,
+      "total_fo4": 16.1,
+      "comb_fo4": 14.6,
+      "ff_overhead": 1.5,
+      "startpoint": "t09_reconv_loop.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 6.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t09_reconv_loop.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(a & b)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s0",
+          "bit_width": 8,
+          "cumulative": 2.6
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(s0 + a)",
+          "bit_width": 8,
+          "cumulative": 8.6
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s1",
+          "bit_width": 8,
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "(s1 | b)",
+          "bit_width": 8,
+          "cumulative": 11.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "t09_reconv_loop.s2",
+          "cumulative": 12.9
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t09_reconv_loop.out_0_dpin",
+          "cumulative": 14.6
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t09_reconv_loop.out_0_dpin",
+          "cumulative": 16.1
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "t09_reconv_loop.out_loop_dpin",
+      "is_terminal": true,
+      "total_fo4": 15.1,
+      "comb_fo4": 13.6,
+      "ff_overhead": 1.5,
+      "startpoint": "t09_reconv_loop.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 6.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t09_reconv_loop.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(a & b)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s0",
+          "bit_width": 8,
+          "cumulative": 2.6
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(s0 + a)",
+          "bit_width": 8,
+          "cumulative": 8.6
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t09_reconv_loop.s1",
+          "bit_width": 8,
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "t09_reconv_loop.lp_b",
+          "cumulative": 11.9
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t09_reconv_loop.out_loop_dpin",
+          "cumulative": 13.6
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t09_reconv_loop.out_loop_dpin",
+          "cumulative": 15.1
+        }
+      ]
+    }
+  ]
+}

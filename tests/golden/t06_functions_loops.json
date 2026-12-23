@@ -1,0 +1,274 @@
+{
+  "metadata": {
+    "top_module": "t06_functions_loops",
+    "total_paths": 6,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t06_functions_loops.out_sum_dpin",
+      "is_terminal": true,
+      "total_fo4": 19.2,
+      "comb_fo4": 17.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t06_functions_loops.vals[0]",
+      "worst_operator": "Popcount Tree 4-op",
+      "worst_op_delay": 16.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t06_functions_loops.vals[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{2'b0,vals[0]}",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 16.0,
+          "operator": "Popcount Tree 4-op",
+          "signal": "t06_functions_loops.sum_acc",
+          "bit_width": 10,
+          "cumulative": 16.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t06_functions_loops.out_sum_dpin",
+          "cumulative": 17.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t06_functions_loops.out_sum_dpin",
+          "cumulative": 19.2
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t06_functions_loops.out_or_dpin",
+      "is_terminal": true,
+      "total_fo4": 9.2,
+      "comb_fo4": 7.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t06_functions_loops.vec[0]",
+      "worst_operator": "AOI Mux 8:1 (OR-tree)",
+      "worst_op_delay": 4.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t06_functions_loops.vec[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(vec[0] & mask[0])",
+          "bit_width": 1,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "(or_acc | (vec[0] & mask[0]))",
+          "bit_width": 1,
+          "cumulative": 2.0
+        },
+        {
+          "delay": 4.0,
+          "operator": "AOI Mux 8:1 (OR-tree)",
+          "signal": "t06_functions_loops.or_acc",
+          "bit_width": 1,
+          "cumulative": 6.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t06_functions_loops.out_or_dpin",
+          "cumulative": 7.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t06_functions_loops.out_or_dpin",
+          "cumulative": 9.2
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t06_functions_loops.out_res_dpin",
+      "is_terminal": true,
+      "total_fo4": 8.7,
+      "comb_fo4": 7.2,
+      "ff_overhead": 1.5,
+      "startpoint": "t06_functions_loops.vec",
+      "worst_operator": "Reduction Or",
+      "worst_op_delay": 4.5,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t06_functions_loops.vec",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(vec & mask)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 4.5,
+          "operator": "Reduction Or",
+          "signal": "(|(vec & mask))",
+          "bit_width": 8,
+          "cumulative": 5.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t06_functions_loops.out_res_dpin",
+          "cumulative": 7.2
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t06_functions_loops.out_res_dpin",
+          "cumulative": 8.7
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "t06_functions_loops.out_res.hit_dpin",
+      "is_terminal": true,
+      "total_fo4": 7.0,
+      "comb_fo4": 5.5,
+      "ff_overhead": 1.5,
+      "startpoint": "t06_functions_loops.vec",
+      "worst_operator": "Reduction Or",
+      "worst_op_delay": 4.5,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t06_functions_loops.vec",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(vec & mask)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 4.5,
+          "operator": "Reduction Or",
+          "signal": "t06_functions_loops.out_res.hit_dpin",
+          "bit_width": 8,
+          "cumulative": 5.5
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t06_functions_loops.out_res.hit_dpin",
+          "cumulative": 7.0
+        }
+      ]
+    },
+    {
+      "rank": 5,
+      "endpoint": "t06_functions_loops.out_imp_dpin",
+      "is_terminal": true,
+      "total_fo4": 5.7,
+      "comb_fo4": 4.2,
+      "ff_overhead": 1.5,
+      "startpoint": "t06_functions_loops.mask",
+      "worst_operator": "Mux 2:1 (priority)",
+      "worst_op_delay": 1.7,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t06_functions_loops.mask",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~mask)",
+          "cumulative": 0.5
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(mask & {vec[3:0],vec[7:4]})",
+          "bit_width": 8,
+          "cumulative": 1.5
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "((vec & mask) | (mask & {vec[3:0],vec[7:4]}))",
+          "bit_width": 8,
+          "cumulative": 2.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t06_functions_loops.out_imp_dpin",
+          "cumulative": 4.2
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t06_functions_loops.out_imp_dpin",
+          "cumulative": 5.7
+        }
+      ]
+    },
+    {
+      "rank": 6,
+      "endpoint": "t06_functions_loops.out_res.payload_dpin",
+      "is_terminal": true,
+      "total_fo4": 3.1,
+      "comb_fo4": 1.6,
+      "ff_overhead": 1.5,
+      "startpoint": "t06_functions_loops.vec",
+      "worst_operator": "Xor",
+      "worst_op_delay": 1.6,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t06_functions_loops.vec",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t06_functions_loops.out_res.payload_dpin",
+          "bit_width": 8,
+          "cumulative": 1.6
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t06_functions_loops.out_res.payload_dpin",
+          "cumulative": 3.1
+        }
+      ]
+    }
+  ]
+}

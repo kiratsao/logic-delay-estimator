@@ -1,0 +1,236 @@
+{
+  "metadata": {
+    "top_module": "t01_basic_comb",
+    "total_paths": 5,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t01_basic_comb.out_reg_dpin",
+      "is_terminal": true,
+      "total_fo4": 15.1,
+      "comb_fo4": 11.6,
+      "ff_overhead": 3.5,
+      "startpoint": "t01_basic_comb.q_b",
+      "worst_operator": "Shl",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t01_basic_comb.q_b",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~q_b)",
+          "cumulative": 0.5
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t01_basic_comb.r_xor",
+          "bit_width": 8,
+          "cumulative": 2.1
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "(sel ? r_and : r_xor)",
+          "cumulative": 3.8
+        },
+        {
+          "delay": 5.1,
+          "operator": "Shl",
+          "signal": "t01_basic_comb.r_shl",
+          "bit_width": 8,
+          "cumulative": 8.9
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "t01_basic_comb.d_reg",
+          "bit_width": 8,
+          "cumulative": 9.9
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t01_basic_comb.out_reg_dpin",
+          "cumulative": 11.6
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> t01_basic_comb.out_reg_dpin",
+          "cumulative": 15.1
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t01_basic_comb.q_a_dpin",
+      "is_terminal": true,
+      "total_fo4": 9.9,
+      "comb_fo4": 8.4,
+      "ff_overhead": 1.5,
+      "startpoint": "t01_basic_comb.in_a",
+      "worst_operator": "Shr",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t01_basic_comb.in_a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 5.1,
+          "operator": "Shr",
+          "signal": "(in_a >> shamt)",
+          "bit_width": 8,
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "t01_basic_comb.d_in2reg",
+          "bit_width": 8,
+          "cumulative": 6.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t01_basic_comb.q_a_dpin",
+          "cumulative": 8.4
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t01_basic_comb.q_a_dpin",
+          "cumulative": 9.9
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t01_basic_comb.out_red",
+      "is_terminal": true,
+      "total_fo4": 9.1,
+      "comb_fo4": 7.1,
+      "ff_overhead": 2.0,
+      "startpoint": "t01_basic_comb.q_a",
+      "worst_operator": "Reduction Or",
+      "worst_op_delay": 4.5,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t01_basic_comb.q_a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "(q_a ^ q_b)",
+          "bit_width": 8,
+          "cumulative": 1.6
+        },
+        {
+          "delay": 4.5,
+          "operator": "Reduction Or",
+          "signal": "t01_basic_comb.red_or",
+          "bit_width": 8,
+          "cumulative": 6.1
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "t01_basic_comb.out_red -> [TOP OUTPUT]",
+          "bit_width": 1,
+          "cumulative": 7.1
+        },
+        {
+          "delay": 2.0,
+          "operator": "FF Overhead",
+          "signal": "-> t01_basic_comb.out_red",
+          "cumulative": 9.1
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "t01_basic_comb.q_b_dpin",
+      "is_terminal": true,
+      "total_fo4": 4.2,
+      "comb_fo4": 2.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t01_basic_comb.rst_n",
+      "worst_operator": "Mux 2:1 (priority)",
+      "worst_op_delay": 1.7,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t01_basic_comb.rst_n",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Unary LogNot",
+          "signal": "(!rst_n)",
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t01_basic_comb.q_b_dpin",
+          "cumulative": 2.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t01_basic_comb.q_b_dpin",
+          "cumulative": 4.2
+        }
+      ]
+    },
+    {
+      "rank": 5,
+      "endpoint": "t01_basic_comb.out_comb",
+      "is_terminal": true,
+      "total_fo4": 2.6,
+      "comb_fo4": 2.6,
+      "ff_overhead": 0.0,
+      "startpoint": "8",
+      "worst_operator": "Xor",
+      "worst_op_delay": 1.6,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Const/Param",
+          "signal": "8",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.6,
+          "operator": "Xor",
+          "signal": "(sel ^ in_b)",
+          "bit_width": 8,
+          "cumulative": 1.6
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "t01_basic_comb.out_comb -> [TOP OUTPUT]",
+          "bit_width": 8,
+          "cumulative": 2.6
+        }
+      ]
+    }
+  ]
+}

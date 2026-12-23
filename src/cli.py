@@ -12,12 +12,22 @@ import pstats
 import argparse
 import statistics
 import pyslang
+import ast_extract
+import delay_calc
 import fo4_state
+import hierarchy
+import knobs
+import utils
+from const_eval import _eval_const_int
+from knobs import (env_flag01 as _ef01, env_float_default as _env_float_default,
+                   env_int_default as _env_int_default, env_raw)
+from reporting import (_report_sources_summary, _w31_cover_rows,
+                       _w31_gen_bound_consumed, _write_report_file)
 from utils import (_build_path_records, _make_stage, _materialize_stages,
                    _print_path_block, _psig_warn_summary,
                    _psig_warn_once, export_report, get_safe, setup_logger,
                    AstDepthError)
-from delay_calc import (_eval_const_int, _hotspot_wrap, _operand_snippet,
+from delay_calc import (_hotspot_wrap, _operand_snippet,
                         _r3_chain, _w19_decl_leaf_blocklist,
                         calculate_tree_delay)
 from hierarchy import (_build_global_param_leaves, build_hybrid_hierarchy,
@@ -33,7 +43,6 @@ __all__ = ['_build_arg_parser', 'main']
 # truncation count as one [TRUNC-ROOTS] line -- the W30 gate's F4 scope
 # (ledger 50.36) -- and the terminals whose walk had a guard-crossing memo
 # hit as one [GUARD-ROOTS] line. Never in json / csv / rpt.
-from delay_calc import _env_flag01 as _ef01
 _TRUNC_ROOTS_ON = _ef01("LDE_TRUNC_ROOTS", "TRUNC-ROOTS", "off")
 
 
@@ -734,250 +743,6 @@ def _ab_verify_and_report(target_inst, logger):
                        f"binding: bare default {d} -> bound {b}")
 
 
-def _report_sources_summary():
-    """W3-C1 Sources block, W6b'-C3 correctness fix: the header must describe
-    the ACTUALLY-RUNNING sources, never a lock file that may be stale. So we
-    ALWAYS hash the running src/*.py (that is the ground truth of what
-    produced this report), and use docs/HASHES.txt only to LABEL the result:
-      - file present AND every computed sha matches it -> "" (locked manifest
-        confirmed);
-      - file absent -> " (computed)";
-      - file present but DISAGREES with the running code -> " (computed;
-        docs/HASHES.txt STALE)" -- the escrow header stays truthful and the
-        drift is surfaced instead of silently printing the old shas.
-    Returns (marker, [(sha, name), ...]) -- one file per header line.
-
-    Root cause this fixes (W6b'): the previous logic returned the lock file's
-    rows verbatim whenever it was readable, so a deploy that synced src but
-    never regenerated docs/HASHES.txt printed six-wave-old shas with no
-    marker (stale deploys previously reported outdated hashes)."""
-    import hashlib
-    _here = os.path.dirname(os.path.abspath(__file__))
-    _computed = []
-    for _f in sorted(os.listdir(_here)):
-        if _f.endswith(".py"):
-            try:
-                with open(os.path.join(_here, _f), "rb") as _fh:
-                    _computed.append((hashlib.sha256(_fh.read()).hexdigest(), _f))
-            except Exception:
-                _computed.append(("<unreadable>", _f))
-    _locked = None
-    for _cand in (os.path.join(_here, "..", "docs", "HASHES.txt"),
-                  os.path.join(_here, "docs", "HASHES.txt")):
-        try:
-            with open(_cand) as _fh:
-                _map = {}
-                for _ln in _fh:
-                    _ln = _ln.strip()
-                    if not _ln:
-                        continue
-                    _sha, _, _pth = _ln.partition(" ")
-                    _pth = _pth.strip()
-                    if _sha and _pth:
-                        _map[os.path.basename(_pth)] = _sha
-            if _map:
-                _locked = _map
-                break
-        except Exception:
-            continue
-    if _locked is None:
-        return " (computed)", _computed
-    _matches = all(_locked.get(_nm) == _sh for _sh, _nm in _computed)
-    if _matches:
-        return "", _computed
-    return " (computed; docs/HASHES.txt STALE)", _computed
-
-
-def _w31_cover_rows():
-    """W31 R1 = (i) (ledger 50.43): [(endpoint, 'P-4' | 'port-slice' |
-    'P-4+port-slice'), ...] -- every endpoint whose value carries a W31 fall
-    tag, sorted."""
-    _d = fo4_state._DIAG_W31
-    return [(_e, "+".join(_a for _a, _s in (("P-4", _d["cover_p4"]),
-                                            ("P-4-via-(c)", _d["cover_p4c"]),
-                                            ("port-slice", _d["cover_ps"]))
-                          if _e in _s))
-            for _e in sorted(_d["cover_p4"] | _d["cover_p4c"] | _d["cover_ps"])]
-
-
-def _w31_gen_bound_consumed():
-    """W31-UNDER item (b) (ledger 50.40): the generate-for bounds that still
-    do not resolve, on CONSUMED walks only -- a per-psig walk, or a per-def
-    walk of a def no psig map replaces (not psig-active, or a [PSIG-RESOLVE]
-    fallback def); a shadow per-def walk of a psig-active def bills nothing
-    -> [(module, genvar, bound text, walks, file:line), ...]."""
-    _fb = {_d for _d, _r in fo4_state._PSIG_RESOLVE_STATS.items()
-           if _r.get("fb_nobody") or _r.get("fb_nopsig") or _r.get("fb_nomap")}
-    out = []
-    for (_m, _g, _bt), _r in sorted(fo4_state._DIAG_GEN_BOUND.items()):
-        if ("per-psig" in _r["modes"] or _m not in fo4_state._PSIG_ACTIVE_DEFS
-                or _m in _fb):
-            for _loc in _r["locs"] or ["<location unknown>"]:
-                out.append((_m, _g, _bt, "/".join(sorted(_r["modes"])), _loc))
-    return out
-
-
-def _write_report_file(report_text, args, top_name, logger, skipped_roots=None,
-                       capped_note=None, not_attempted=None):
-    """W3-C1 (ruled): timestamped report file -- the EXACT stdout report
-    (banner / Units / every path+stage table / Summary; zero logger, WARN or
-    DIAG lines) behind a provenance header (# -prefixed: banner, ISO
-    timestamp, full argv, CWD, 8-source sha summary read from
-    docs/HASHES.txt, [bind] tri-state conclusion). Same-second collisions
-    get a -NN suffix. Write failure is NON-fatal: logger ERROR, run
-    continues, exit status untouched."""
-    try:
-        import datetime
-        _now = datetime.datetime.now()
-        _dir = os.path.abspath(args.report_dir or os.getcwd())
-        _base = f"lde_{top_name or 'top'}_{_now.strftime('%Y%m%d-%H%M%S')}"
-        _path = os.path.join(_dir, _base + ".rpt")
-        _seq = 0
-        while os.path.exists(_path):
-            _seq += 1
-            _path = os.path.join(_dir, f"{_base}-{_seq:02d}.rpt")
-        _src_marker, _src_rows = _report_sources_summary()
-        _ab = fo4_state._AUTOBIND
-        if fo4_state._HIER.get("active"):
-            _h = fo4_state._HIER
-            _bind = (f"hier-selected '{_h.get('hierarchicalPath') or _h.get('path')}' "
-                     f"(definition '{_h.get('definition','')}'); key params: "
-                     f"{_h.get('params') or '(none)'}")
-        elif _ab.get("active"):
-            _parent = _ab["chain"][-1][0]
-            _t = _ab.get("sentinels_total", 0)
-            _u = _ab.get("sentinels_unbound") or []
-            if _u:
-                _bind = (f"auto-rooted under '{_parent}'; {len(_u)} of {_t} "
-                         f"sentinel type param(s) at production default: {_u}")
-            else:
-                _bind = (f"auto-rooted under '{_parent}'; all {_t} sentinel "
-                         f"type param(s) bound")
-        else:
-            _bind = "bare top (autobind not triggered)"
-        # Header lines are '# '-prefixed so the header/body split is
-        # collision-free (the banner text also appears in the body); tests
-        # strip '# ' lines to recover the byte-identical stdout report.
-        _header = (
-            f"# LDE (Logic Delay Estimator) -- Report for: {top_name}\n"
-            f"# Generated: {_now.isoformat(timespec='seconds')}\n"
-            f"# Command: {' '.join(sys.argv)}\n"
-            f"# CWD: {os.getcwd()}\n"
-            f"# Sources:{_src_marker}\n"
-            + "".join(f"#   {_sh}  {_nm}\n" for _sh, _nm in _src_rows)
-            + f"# Bind: {_bind}\n")
-        # W22 A3(ii): HEADER-only PARTIAL marker (never in the body,
-        # so byte-identical report comparisons on a run with N==0 skipped
-        # terminals are untouched -- report_tests.py strips '# '-prefixed
-        # lines before comparing body to stdout).
-        if skipped_roots:
-            _header += (f"# PARTIAL: {len(skipped_roots)} terminal(s) "
-                        f"skipped on budget: {', '.join(sorted(skipped_roots))}\n")
-        # W23-LOOPFORM section B: second, independent HEADER-only PARTIAL
-        # line (same never-in-the-body treatment as the budget one above)
-        # when a capped-loop stage reached the reported set.
-        if capped_note:
-            _header += f"# PARTIAL: {capped_note}\n"
-        # W25-D (item 2, EARLY NAMED STOP): a THIRD, independent HEADER-only
-        # PARTIAL line -- without it a stopped run's .rpt looks like a
-        # complete N-endpoint design with no note that M endpoints were
-        # never even tried (skipped_roots above only names endpoints that
-        # were STARTED and aborted; this names the ones after them that
-        # never got a turn). Bounded to the first 20 names, like every
-        # other header census line.
-        # Ledger 50.36 conditions 1 and 3: HEADER-only flag lines (never in
-        # the body) for the W30 guard census, the 32-element caps and a
-        # dropped generate-for body.
-        _w30d = fo4_state._DIAG_W30
-        if _w30d["healed_eps"]:
-            _header += (f"# FLAG: [W30-HEALED] endpoints="
-                        f"{len(_w30d['healed_eps'])} -- walked after W30 "
-                        f"rewrote chains, their walk touched the "
-                        f"{fo4_state._DELAY_MAX_DEPTH} depth guard; F4 is not "
-                        f"asserted where either side truncates (ledger "
-                        f"50.36); a superset; compare LDE_W30_OFF=1\n")
-        _dmd = fo4_state._DIAG_DEPTHMEMO
-        if _dmd["eps"]:
-            _header += (f"# FLAG: [DEPTHMEMO] endpoints={len(_dmd['eps'])} "
-                        f"-- single-root and multi-root runs may differ on "
-                        f"these endpoints (their walk touched the "
-                        f"{fo4_state._DELAY_MAX_DEPTH} depth guard; "
-                        f"D-DEPTHMEMO, ledger 50.36 / 50.45; W32 chartered); "
-                        f"a superset\n")
-        elif sys.modules["delay_calc"]._W31_DM_ON:
-            _header += ("# DEPTHMEMO: endpoints=0 -- no endpoint depends on "
-                        "run composition on this evidence (D-DEPTHMEMO, "
-                        "W32)\n")
-        _dsmd = fo4_state._DIAG_DYNSELMEMO["eps"]
-        if _dsmd:
-            _header += (f"# FLAG: [DYNSEL-MEMO] endpoints={len(_dsmd)} -- "
-                        f"single-root and multi-root runs may differ on these "
-                        f"endpoints: a runtime-indexed read reused a result "
-                        f"another read stored under the same base in the "
-                        f"per-base dynamic-select memo (the memo is "
-                        f"pre-existing, W30 and earlier; a read W31 item (a) "
-                        f"newly walks can expose it; W32, ledger 50.57); a "
-                        f"superset\n")
-        _w31pk = sys.modules["delay_calc"]._W31_PARKED
-        if any(_w31pk.values()):
-            _header += (f"# FLAG: [W31-PARKED] U1={len(_w31pk['U1'])} "
-                        f"U2={len(_w31pk['U2'])} U3={len(_w31pk['U3'])} "
-                        f"site(s) -- pre-existing under-counts, PARKED "
-                        f"(ledger 50.47)\n")
-        _w31wd = sys.modules["delay_calc"]._W31_R2_WD
-        if _w31wd:
-            _header += (f"# FLAG: [W31-SEED] r2_withdrawn={len(_w31wd)} -- R2 "
-                        f"(the narrowed root sibling seed) is withdrawn to W32 "
-                        f"(ledger 50.57): these arrays keep the old seed, a "
-                        f"possible UNDER-count as before W31; the "
-                        f"[W31-SEED-WD] list is W32's field target list\n")
-        _w31ds = fo4_state._DIAG_W31["dskip_sites"]
-        if _w31ds:
-            _header += (f"# FLAG: [W31-COVER-SKIP] d_not_applied={len(_w31ds)} "
-                        f"-- today's non-covering read is kept for these "
-                        f"reads: the P-4 over-count stays, as before W31 "
-                        f"(static depth guard, ledger 50.49)\n")
-        if fo4_state._DIAG_PORTCAP32:
-            _header += (f"# FLAG: [PORT-CAP32] sites="
-                        f"{len(fo4_state._DIAG_PORTCAP32)} -- elements past "
-                        f"the cap (32; agg64: 64) are not walked (under-count; "
-                        f"ledger 50.36 P-1)\n")
-        if fo4_state._DIAG_GEN_NOBLOCK:
-            _header += (f"# FLAG: [GEN-NOBLOCK] sites="
-                        f"{len(fo4_state._DIAG_GEN_NOBLOCK)} -- generate-for "
-                        f"body without begin/end is NOT extracted (bills 0; "
-                        f"ledger 50.36 P-2)\n")
-        _w31cv = _w31_cover_rows()
-        if _w31cv:
-            _w31cl = [_r[1].split("+") for _r in _w31cv]
-            _header += (f"# FLAG: [W31-COVER] endpoints={len(_w31cv)} (P-4="
-                        f"{sum(1 for _l in _w31cl if 'P-4' in _l)} "
-                        f"P-4-via-(c)="
-                        f"{sum(1 for _l in _w31cl if 'P-4-via-(c)' in _l)} "
-                        f"port-slice="
-                        f"{sum(1 for _l in _w31cl if 'port-slice' in _l)})"
-                        f" -- W31 billed these below today's route (ledger "
-                        f"50.43 R1 = (i)); compare LDE_W31_OFF=1\n")
-        _w31gb = _w31_gen_bound_consumed()
-        if _w31gb:
-            _header += (f"# FLAG: [GEN-BOUND-UNRESOLVED] sites={len(_w31gb)} "
-                        f"-- generate-for walked ONCE symbolically: its bound "
-                        f"did not resolve (under-count; ledger 50.40 (b))\n")
-        if not_attempted:
-            _na_list = list(not_attempted)
-            _na_shown = ", ".join(_na_list[:20])
-            _na_more = f" ... (+{len(_na_list) - 20} more)" if len(_na_list) > 20 else ""
-            _header += (f"# PARTIAL: {len(_na_list)} terminal(s) NEVER "
-                        f"ATTEMPTED (early stop): {_na_shown}{_na_more}\n")
-        with open(_path, "w") as _out:
-            _out.write(_header)
-            _out.write(report_text)
-        logger.info(f"[report] saved to {_path}")
-    except Exception as _e:
-        logger.error(f"[report] could not write report file: {_e} "
-                     f"(stdout report is authoritative)")
-
-
 def _hier_scope_of(sym):
     """Lookup scope of a resolved symbol: InstanceSymbol -> .body; a
     GenerateBlock is already a scope -> itself."""
@@ -1103,32 +868,6 @@ def _hier_resolve(top_instances, args, logger):
 # otherwise raise ValueError and crash the whole run before the logger (or
 # even argparse itself) exists, for a mistyped env value. A bad value here
 # must fall back LOUD, never crash and never silently mean 0.
-def _env_float_default(name, default):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        logging.getLogger(__name__).warning(
-            "[ENV] %s=%r is not a valid float -- falling back to the "
-            "default %s", name, raw, default)
-        return default
-
-
-def _env_int_default(name, default):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        logging.getLogger(__name__).warning(
-            "[ENV] %s=%r is not a valid integer -- falling back to the "
-            "default %s", name, raw, default)
-        return default
-
-
 def _build_arg_parser():
     """Construct the CLI argument parser. Extracted verbatim from main() so the
     CLI surface lives in one place and main() reads as orchestration."""
@@ -1192,7 +931,7 @@ def _build_arg_parser():
                         help="Abort the delay-calculation phase after N seconds and report "
                              "whatever endpoints completed so far (0 = no timeout, default).")
     parser.add_argument("--signal-timeout", type=float,
-                        default=float(os.environ.get("LDE_TERMINAL_BUDGET_S", "600")),
+                        default=float(env_raw("LDE_TERMINAL_BUDGET_S", "600")),
                         help="Per-terminal time budget in seconds. DEFAULT-ON "
                              "(W22): env LDE_TERMINAL_BUDGET_S if set, "
                              "else 600s; 0 = unlimited. Any single endpoint "
@@ -1201,7 +940,7 @@ def _build_arg_parser():
                              "and a TIMEOUT stage; the next endpoint is "
                              "processed and the run exits non-zero (PARTIAL).")
     parser.add_argument("--heartbeat-interval", type=float,
-                        default=float(os.environ.get("LDE_HEARTBEAT_S", "30")),
+                        default=float(env_raw("LDE_HEARTBEAT_S", "30")),
                         help="Emit a [HEARTBEAT] log line at most once every N "
                              "seconds while a terminal's delay walk is in "
                              "progress, naming the terminal and the W22 route "
@@ -1629,7 +1368,7 @@ def _main_impl():
     # run so scripts/w24_o1_tests.py can arm/disarm it without a CLI flag
     # (matching LDE_FANOUT_DUMP's own env-only precedent). "0" disables;
     # anything else (including unset) leaves it on.
-    fo4_state._O1_MEMO_ON[0] = os.environ.get("LDE_O1_MEMO", "1") != "0"
+    fo4_state._O1_MEMO_ON[0] = env_raw("LDE_O1_MEMO", "1") != "0"
     parser = _build_arg_parser()
 
     args, slang_args = parser.parse_known_args()
@@ -1690,7 +1429,6 @@ def _main_impl():
     # compare, so leaving the wrap installed is cheap.
     if args.hotspot > 0.0:
         fo4_state._HOTSPOT_THRESHOLD[0] = args.hotspot
-        import utils, delay_calc, hierarchy, ast_extract
         # owned + called within delay_calc
         delay_calc._node_width = _hotspot_wrap("_node_width", delay_calc._node_width)
         delay_calc._node_is_const_subtree = _hotspot_wrap(
@@ -1843,9 +1581,9 @@ def _main_impl():
     del _WALK_TRACE[:]
     _WALK_TRACE.written = 0
     _walk_tag_seed()
-    _WALK_TRACE_ON[0] = bool(os.environ.get("LDE_WALKER_TRACE"))
+    _WALK_TRACE_ON[0] = bool(env_raw("LDE_WALKER_TRACE"))
     if _WALK_TRACE_ON[0]:
-        _WALK_TRACE_PATH[0] = os.environ["LDE_WALKER_TRACE"]
+        _WALK_TRACE_PATH[0] = env_raw("LDE_WALKER_TRACE", "")
         _WALK_TRACE_FH[0] = open(_WALK_TRACE_PATH[0], "w")
 
     # Register user packages so _is_parameter_name can resolve package-imported
@@ -2344,7 +2082,7 @@ def _main_impl():
     # (tools/run_wave.sh, scripts/subtree_reach_tests.py) and stays byte-stable.
     logger.info(f"[PROFILE] Scope-walker member types: {len(_WALK_TAG)} types "
                 f"({_WALK_TAG_MISS[0]} classified by kind string)")
-    _dump_path = os.environ.get("LDE_SURVEY_DUMP")
+    _dump_path = env_raw("LDE_SURVEY_DUMP")
     if _dump_path:
         _survey_state_dump(_dump_path, reachable_defs, logger)
     if _WALK_TRACE_ON[0]:
@@ -2437,11 +2175,10 @@ def _main_impl():
 
     # P-2 (ledger 50.36): the module walks locate a dropped generate-for
     # body on these trees (the AST JSON has no source locations).
-    import ast_extract as _ax
-    _ax._GEN_NOBLOCK_TREES[0] = tuple(comp.getSyntaxTrees())
+    ast_extract._GEN_NOBLOCK_TREES[0] = tuple(comp.getSyntaxTrees())
     # Printed by the process that writes the report (unsharded, or the
     # merge), never by a --shard-out worker.
-    _ax._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
+    ast_extract._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
     for tree in comp.getSyntaxTrees():
         def extract_nodes(node):
             if node is None: return
@@ -2789,7 +2526,6 @@ def _main_impl():
     # one interpreter must not inherit records whose ids a freed memo
     # reused).
     if fo4_state._M2_ON or fo4_state._M3_ON:
-        import delay_calc
         delay_calc._m23_memo_reset()
     # Profile counters live in the memo dict under reserved keys so we don't
     # have to change calculate_tree_delay's signature. The function reads /
@@ -3008,7 +2744,6 @@ def _main_impl():
     # _is_parameter_name / get_bit_width_from_elaborator is captured and its
     # [HOTSPOT] labels still fire. Then bundle the invariant delay-phase state; the
     # per-root current_path (seed) is set on the ctx just before each call.
-    import delay_calc, hierarchy
     delay_calc.set_elab_services(hierarchy._is_parameter_name,
                                  hierarchy.get_bit_width_from_elaborator,
                                  hierarchy._lazy_splice_for,
@@ -4366,7 +4101,7 @@ def _main_impl():
         # DEBUG) -- i.e. 0 means "no rows beyond named mechanisms, all
         # else at DEBUG", exactly the semantics already implemented, just
         # never reachable safely before this guard.
-        _pu_top_raw = os.environ.get("LDE_PARAM_CENSUS_TOP", "20")
+        _pu_top_raw = env_raw("LDE_PARAM_CENSUS_TOP", "20")
         try:
             _pu_top = int(_pu_top_raw)
             if _pu_top < 0:

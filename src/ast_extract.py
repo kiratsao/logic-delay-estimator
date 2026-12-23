@@ -10,7 +10,8 @@ _SIMPLE_INDEX_RE3 = re.compile(r'^[A-Za-z0-9_.]+\s*:\s*[A-Za-z0-9_.]+$')
 _DOL_IDENT_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
 from utils import (_psig_warn_once, _syntax_text, extract_signals, mux_trace_idents,
                    extract_single_name, get_base_name, get_text_safe)
-from delay_calc import _eval_const_int, _W31_B_ON, _w31_ceval
+from const_eval import _eval_const_int, _r3_eval, _r3_expr_text, _w31_ceval
+from knobs import W31_B_ON as _W31_B_ON
 
 __all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
 
@@ -2779,130 +2780,6 @@ def _resolve_module_signals(ast_mod_type, module_map, elaborator_body):
 # delay_calc's width fallback at the two instrumented consumer sites only.
 # A SEPARATE evaluator on purpose: extending _eval_const_int would feed the
 # decoded/priority mux classifier and move goldens outside R3's scope.
-
-def _r3_expr_text(node):
-    """Reconstruct source text from an expression JSON subtree (token
-    'text' fields in order, trivia skipped)."""
-    out = []
-    def walk(n):
-        if isinstance(n, dict):
-            for k, v in n.items():
-                if k == "trivia":
-                    continue
-                if k == "text" and isinstance(v, str):
-                    out.append(v)
-                elif isinstance(v, (dict, list)):
-                    walk(v)
-        elif isinstance(n, list):
-            for it in n:
-                walk(it)
-    walk(node)
-    return "".join(out)
-
-
-def _r3_eval(text, pmap):
-    """Compact const evaluator: ints, sized literals, param names, $clog2,
-    + - * / parens, ternary, comparisons. Returns int or None (never
-    guesses)."""
-    import re as _re
-    toks = _re.findall(
-        r"\$clog2|\d+'[sS]?[dDhHbB][0-9a-fA-F_xzXZ]+|\d+|\w+"
-        r"|==|!=|<=|>=|[()+\-*/?:<>]", text or "")
-    pos = [0]
-
-    def peek():
-        return toks[pos[0]] if pos[0] < len(toks) else None
-
-    def take():
-        t = peek()
-        pos[0] += 1
-        return t
-
-    def factor():
-        t = take()
-        if t is None:
-            return None
-        if t == "(":
-            v = cond()
-            if take() != ")":
-                return None
-            return v
-        if t == "-":
-            v = factor()
-            return None if v is None else -v
-        if t == "$clog2":
-            if take() != "(":
-                return None
-            v = cond()
-            if take() != ")":
-                return None
-            if v is None or v < 0:
-                return None
-            return 0 if v <= 1 else (v - 1).bit_length()
-        m = _re.fullmatch(r"(\d+)'[sS]?([dDhHbB])([0-9a-fA-F_xzXZ]+)", t)
-        if m:
-            digits = m.group(3).replace("_", "")
-            if any(c in "xzXZ" for c in digits):
-                return None
-            base = {"d": 10, "h": 16, "b": 2}[m.group(2).lower()]
-            return int(digits, base)
-        if t.isdigit():
-            return int(t)
-        if _re.fullmatch(r"\w+", t):
-            v = pmap.get(t)
-            try:
-                return int(v)
-            except (TypeError, ValueError):
-                return None
-        return None
-
-    def term():
-        v = factor()
-        while v is not None and peek() in ("*", "/"):
-            o = take()
-            r = factor()
-            if r is None or (o == "/" and r == 0):
-                return None
-            v = v * r if o == "*" else v // r
-        return v
-
-    def addsub():
-        v = term()
-        while v is not None and peek() in ("+", "-"):
-            o = take()
-            r = term()
-            if r is None:
-                return None
-            v = v + r if o == "+" else v - r
-        return v
-
-    def cmp_():
-        v = addsub()
-        if v is not None and peek() in ("==", "!=", "<", ">", "<=", ">="):
-            o = take()
-            r = addsub()
-            if r is None:
-                return None
-            v = int({"==": v == r, "!=": v != r, "<": v < r, ">": v > r,
-                     "<=": v <= r, ">=": v >= r}[o])
-        return v
-
-    def cond():
-        v = cmp_()
-        if v is not None and peek() == "?":
-            take()
-            a = cond()
-            if take() != ":":
-                return None
-            b = cond()
-            if a is None or b is None:
-                return None
-            v = a if v else b
-        return v
-
-    v = cond()
-    return v if (v is not None and pos[0] == len(toks)) else None
-
 
 _R3_LITERAL_BOUND = None    # set below (compiled once)
 

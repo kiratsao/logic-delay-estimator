@@ -1,0 +1,210 @@
+{
+  "metadata": {
+    "top_module": "t02_mux_priority",
+    "total_paths": 4,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t02_mux_priority.casez_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 21.1,
+      "comb_fo4": 19.6,
+      "ff_overhead": 1.5,
+      "startpoint": "t02_mux_priority.d3",
+      "worst_operator": "Mux 5:1 (priority)",
+      "worst_op_delay": 6.8,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t02_mux_priority.d3",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 6.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(d3 + d4)",
+          "bit_width": 8,
+          "cumulative": 6.0
+        },
+        {
+          "delay": 6.8,
+          "operator": "Mux 5:1 (priority)",
+          "signal": "t02_mux_priority.if_d",
+          "cumulative": 12.8
+        },
+        {
+          "delay": 5.1,
+          "operator": "Case Mux 5-way",
+          "signal": "t02_mux_priority.casez_d",
+          "cumulative": 17.9
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t02_mux_priority.casez_q_dpin",
+          "cumulative": 19.6
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t02_mux_priority.casez_q_dpin",
+          "cumulative": 21.1
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t02_mux_priority.prio_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 13.4,
+      "comb_fo4": 11.9,
+      "ff_overhead": 1.5,
+      "startpoint": "t02_mux_priority.req[5]",
+      "worst_operator": "Mux2:1",
+      "worst_op_delay": 1.7,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t02_mux_priority.req[5]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "(req[5] ? d5 : 8'h00)",
+          "cumulative": 1.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "(req[4] ? d4 : (req[5] ? d5 : 8'h00))",
+          "cumulative": 3.4
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "(req[3] ? d3 : (req[4] ? d4 : (req[5] ? d5 : 8'h00)))",
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "(req[2] ? d2 : (req[3] ? d3 : (req[4] ? d4 : (... ? ... : ...))))",
+          "cumulative": 6.8
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "(req[1] ? d1 : (req[2] ? d2 : (req[3] ? d3 : (... ? ... : ...))))",
+          "cumulative": 8.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "t02_mux_priority.prio_d",
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t02_mux_priority.prio_q_dpin",
+          "cumulative": 11.9
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t02_mux_priority.prio_q_dpin",
+          "cumulative": 13.4
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t02_mux_priority.case_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 8.3,
+      "comb_fo4": 6.8,
+      "ff_overhead": 1.5,
+      "startpoint": "t02_mux_priority.d0",
+      "worst_operator": "Case Mux 6-way",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t02_mux_priority.d0",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 5.1,
+          "operator": "Case Mux 6-way",
+          "signal": "t02_mux_priority.case_d",
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t02_mux_priority.case_q_dpin",
+          "cumulative": 6.8
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t02_mux_priority.case_q_dpin",
+          "cumulative": 8.3
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "t02_mux_priority.oh_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 7.2,
+      "comb_fo4": 5.7,
+      "ff_overhead": 1.5,
+      "startpoint": "8",
+      "worst_operator": "Tree Or 6-op",
+      "worst_op_delay": 3.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Const/Param",
+          "signal": "8",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(req[0] & d0)",
+          "bit_width": 8,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 3.0,
+          "operator": "Tree Or 6-op",
+          "signal": "t02_mux_priority.oh_d",
+          "bit_width": 8,
+          "cumulative": 4.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t02_mux_priority.oh_q_dpin",
+          "cumulative": 5.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t02_mux_priority.oh_q_dpin",
+          "cumulative": 7.2
+        }
+      ]
+    }
+  ]
+}

@@ -45,17 +45,36 @@ python3 src/lde.py --top <module> --terminal-only <file1.sv> <file2.sv>
 ```text
 .
 |-- .agents/environment.json  # Idempotent environment setup command
-|-- docs/HASHES.txt           # SHA-256 checksums for all 8 files in src/
+|-- docs/
+|   |-- BLUEPRINT.md          # Evolution blueprint and roadmap
+|   `-- HASHES.txt            # SHA-256 checksums for all 12 files in src/
 |-- requirements.txt          # Strictly pinned pyslang==11.0.0
-`-- src/
-    |-- lde.py                # Entry point
-    |-- cli.py                # CLI parsing, elaboration, report generation
-    |-- ast_extract.py        # AST extraction and signal/declaration analysis
-    |-- delay_calc.py         # Logic-delay calculation and path ranking
-    |-- fo4_state.py          # Shared analysis state and diagnostics
-    |-- hierarchy.py          # Hierarchy traversal and width resolution
-    |-- utils.py              # AST/name helpers and stage formatting
-    `-- compare_outputs.py    # Report-block comparator
+|-- src/                      # 5-layer acyclic import DAG
+|   |-- knobs.py              # L0: Central env-knob registry (SEMANTIC vs RUNTIME)
+|   |-- compare_outputs.py    # L0: Report-block comparator
+|   |-- fo4_state.py          # L0: Shared state & explicit STATE_REGISTRY
+|   |-- utils.py              # L0: AST/name helpers and stage formatting
+|   |-- const_eval.py         # L1: Shared constant-expression evaluators
+|   |-- ast_extract.py        # L1: AST extraction and signal/declaration analysis
+|   |-- delay_calc.py         # L2: Logic-delay calculation and path ranking
+|   |-- cache_contract.py     # L3: Cache provenance key contract
+|   |-- hierarchy.py          # L4: Hierarchy traversal and width resolution
+|   |-- reporting.py          # L4: .rpt provenance header and report writers
+|   |-- cli.py                # L4: CLI parsing and pipeline orchestration
+|   `-- lde.py                # L4: Entry point
+`-- tests/
+    |-- rtl/                  # Synthetic SV-2017 fixtures (t01..t09)
+    |-- corpus/               # Pinned open-source RTL (PULP common_cells)
+    |-- golden/               # Frozen pre-refactor JSON & .rpt body hashes
+    `-- run_phase1_gates.py   # Unified Phase 1 verification runner
+```
+
+## Verification Gates
+
+Run the Phase 1 verification suite (5-layer DAG, random-order imports, state/knob registries, `pyslang==11.0.0` probes, 14 byte-identical goldens, and determinism/rename-invariance checks):
+
+```bash
+python3 -B tests/run_phase1_gates.py
 ```
 
 ## Source Integrity
@@ -76,7 +95,7 @@ lines = []
 for name in sorted(f for f in os.listdir(src) if f.endswith(".py")):
     with open(os.path.join(src, name), "rb") as fh:
         lines.append(f"{hashlib.sha256(fh.read()).hexdigest()}  {name}\n")
-with open("docs/HASHES.txt", "w", encoding="utf-8") as fh:
+with open("docs/HASHES.txt", "w", encoding="utf-8", newline="\n") as fh:
     fh.writelines(lines)
 PY
 ```
