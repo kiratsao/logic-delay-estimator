@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 1 zero-drift golden equivalence gate (14 passing + 1 documented Phase-2 xfail)."""
+"""Wave 2A golden equivalence gate (15 passing + 0 Phase-2 xfails)."""
 
 import json
 import os
@@ -14,16 +14,16 @@ from manifest import GOLDEN_CASES, KNOWN_PHASE2_XFAILS  # noqa: E402
 
 
 class GoldenEquivalenceTest(unittest.TestCase):
-    def test_all_14_golden_cases_byte_identical(self):
-        expected_rpt_shas = json.load(
-            open(os.path.join(GOLDEN_DIR, "rpt_body_sha256.json"), "r", encoding="utf-8")
-        )
-        self.assertEqual(len(GOLDEN_CASES), 14)
+    def test_all_15_golden_cases_byte_identical(self):
+        with open(os.path.join(GOLDEN_DIR, "rpt_body_sha256.json"), "r", encoding="utf-8") as fh:
+            expected_rpt_shas = json.load(fh)
+        self.assertEqual(len(GOLDEN_CASES), 15)
         for case in GOLDEN_CASES:
             cid = case["case_id"]
             gold_json_path = os.path.join(GOLDEN_DIR, f"{cid}.json")
             self.assertTrue(os.path.isfile(gold_json_path), f"Missing golden: {gold_json_path}")
-            gold_bytes = open(gold_json_path, "rb").read()
+            with open(gold_json_path, "rb") as fh:
+                gold_bytes = fh.read()
             with tempfile.TemporaryDirectory(prefix=f"lde_eq_{cid}_") as tmpdir:
                 out_json = os.path.join(tmpdir, f"{cid}.json")
                 proc = run_case(case, out_json, report_dir=None)
@@ -32,7 +32,8 @@ class GoldenEquivalenceTest(unittest.TestCase):
                     0,
                     f"{cid} json failed (rc={proc.returncode}):\n{proc.stderr[-1500:]}",
                 )
-                actual_bytes = open(out_json, "rb").read()
+                with open(out_json, "rb") as fh:
+                    actual_bytes = fh.read()
                 self.assertEqual(
                     actual_bytes,
                     gold_bytes,
@@ -51,6 +52,8 @@ class GoldenEquivalenceTest(unittest.TestCase):
                 )
 
     def test_known_phase2_xfails_still_fail_loud_as_expected(self):
+        if not KNOWN_PHASE2_XFAILS:
+            return
         for case in KNOWN_PHASE2_XFAILS:
             cid = case["case_id"]
             with tempfile.TemporaryDirectory(prefix=f"lde_xfail_{cid}_") as tmpdir:

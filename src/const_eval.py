@@ -25,6 +25,102 @@ _W31_CEVAL_BIN = {
     "||": (-1, lambda a, b: int(bool(a or b)))}
 
 
+def _trunc_div(a, b):
+    """IEEE 1800 integer division truncating toward zero."""
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b >= 0) else -q
+
+
+def _trunc_mod(a, b):
+    """IEEE 1800 integer remainder matching truncation toward zero."""
+    return a - b * _trunc_div(a, b)
+
+
+def _unwrap_prop_seq_expr(node):
+    """Unwrap argument/property/sequence/parenthesis AST wrappers (Blueprint 2.8 #4)."""
+    for _ in range(12):
+        if not isinstance(node, dict):
+            return node
+        k = node.get("kind", "")
+        if k in ("OrderedArgument", "SimplePropertyExpr", "SimpleSequenceExpr"):
+            inner = node.get("expr")
+            if isinstance(inner, dict):
+                node = inner
+                continue
+            break
+        if k == "ParenthesizedExpression":
+            inner = node.get("expression") or node.get("expr")
+            if isinstance(inner, dict):
+                node = inner
+                continue
+            break
+        break
+    return node
+
+
+def is_unsized_fill_one(node):
+    """Return True iff node is an unsized fill literal `'1` (context-dependent width)."""
+    n = _unwrap_prop_seq_expr(node)
+    if not isinstance(n, dict) or n.get("kind") != "UnbasedUnsizedLiteralExpression":
+        return False
+    lit = n.get("literal", {})
+    text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
+    return text == "'1"
+
+
+def _extract_sys_name(node):
+    """Return system function text (e.g. '$clog2') if node is a SystemName."""
+    if not isinstance(node, dict):
+        return ""
+    k = node.get("kind", "")
+    if k == "SystemName":
+        tok = node.get("systemIdentifier", {})
+        return (tok.get("text", "") if isinstance(tok, dict) else "").strip()
+    if k == "IdentifierName":
+        tok = node.get("identifier", {})
+        txt = (tok.get("text", "") if isinstance(tok, dict) else "").strip()
+        return txt if txt.startswith("$") else ""
+    return ""
+
+
+def _extract_invocation_args(node):
+    """Return list of unwrapped ordered argument expr dicts from InvocationExpression."""
+    args_node = node.get("arguments")
+    if not isinstance(args_node, dict):
+        return []
+    params = args_node.get("parameters") or []
+    out = []
+    for p in params:
+        if not isinstance(p, dict):
+            continue
+        pk = p.get("kind", "")
+        if pk in ("Comma", "CommaToken", "OpenParenthesisToken", "CloseParenthesisToken"):
+            continue
+        if pk == "OrderedArgument":
+            out.append(_unwrap_prop_seq_expr(p.get("expr")))
+        elif pk != "EmptyArgument":
+            out.append(_unwrap_prop_seq_expr(p))
+    return out
+
+
+def _extract_bits_target_name(arg):
+    """Extract identifier or scoped name text for `$bits(name)` lookups."""
+    n = _unwrap_prop_seq_expr(arg)
+    if not isinstance(n, dict):
+        return ""
+    k = n.get("kind", "")
+    if k == "IdentifierName":
+        ident = n.get("identifier", {})
+        return (ident.get("text", "") if isinstance(ident, dict) else "").strip()
+    if k == "ScopedName":
+        left = _extract_bits_target_name(n.get("left"))
+        right = _extract_bits_target_name(n.get("right"))
+        if left and right:
+            return f"{left}::{right}"
+        return right or left
+    return ""
+
+
 def _w31_ceval(text, cm):
     """The integer value of a constant expression's text, identifiers from
     `cm` (a dotted name by its last component), or None -- never a guess."""
@@ -103,9 +199,7 @@ def _w31_ceval(text, cm):
             elif op in ("/", "%"):
                 if b == 0:
                     return None
-                q = abs(a) // abs(b)
-                q = q if (a >= 0) == (b >= 0) else -q
-                a = q if op == "/" else a - b * q
+                a = _trunc_div(a, b) if op == "/" else _trunc_mod(a, b)
             elif op in ("<<", "<<<"):
                 if b < 0:
                     return None
@@ -161,8 +255,8 @@ def _r3_expr_text(node):
 
 def _r3_eval(text, pmap):
     """Compact const evaluator: ints, sized literals, param names, $clog2,
-    + - * / parens, ternary, comparisons. Returns int or None (never
-    guesses)."""
+    + - * / (truncating toward zero) parens, ternary, comparisons.
+    Returns int or None (never guesses)."""
     import re as _re
     toks = _re.findall(
         r"\$clog2|\d+'[sS]?[dDhHbB][0-9a-fA-F_xzXZ]+|\d+|\w+"
@@ -222,7 +316,7 @@ def _r3_eval(text, pmap):
             r = factor()
             if r is None or (o == "/" and r == 0):
                 return None
-            v = v * r if o == "*" else v // r
+            v = v * r if o == "*" else _trunc_div(v, r)
         return v
 
     def addsub():
@@ -263,86 +357,281 @@ def _r3_eval(text, pmap):
     return v if (v is not None and pos[0] == len(toks)) else None
 
 
+def _eval_const_sysfunc(node, const_map=None):
+    """Evaluate supported constant SV system-function invocations, else None."""
+    fn = _extract_sys_name(node.get("left"))
+    if not fn:
+        return None
+    args = _extract_invocation_args(node)
+    if len(args) != 1:
+        return None
+    arg = args[0]
+    if fn == "$bits":
+        nm = _extract_bits_target_name(arg)
+        if not nm or not const_map:
+            return None
+        v = const_map.get(f"__bits__{nm}")
+        if v is None and "::" in nm:
+            v = const_map.get(f"__bits__{nm.rsplit('::', 1)[-1]}")
+        if v is None and "." in nm:
+            v = const_map.get(f"__bits__{nm.rsplit('.', 1)[-1]}")
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    v = _eval_const_int(arg, const_map)
+    if v is None or v < 0:
+        return None
+    if fn == "$clog2":
+        return 0 if v <= 1 else (v - 1).bit_length()
+    if fn == "$countones":
+        return v.bit_count()
+    if fn == "$onehot":
+        return 1 if (v > 0 and (v & (v - 1)) == 0) else 0
+    if fn == "$onehot0":
+        return 1 if (v == 0 or (v & (v - 1)) == 0) else 0
+    return None
+
+
+def _is_explicitly_unsigned_const_node(node):
+    """True if AST node is provably unsigned under IEEE 1800-2017."""
+    n = _unwrap_prop_seq_expr(node)
+    if not isinstance(n, dict):
+        return False
+    k = n.get("kind", "")
+    if k == "IntegerVectorExpression":
+        base_node = n.get("base", {})
+        base_text = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
+        return "s" not in base_text
+    if k == "IntegerLiteralExpression":
+        lit = n.get("literal", {})
+        text = (lit.get("text", "") if isinstance(lit, dict) else str(lit)).strip().replace("_", "")
+        if "'" in text:
+            _, val = text.split("'", 1)
+            return bool(val) and val[0] not in ("s", "S")
+        return False
+    if k == "UnbasedUnsizedLiteralExpression":
+        return True
+    if k == "SignedCastExpression":
+        signing = n.get("signing", {})
+        stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
+        return stxt == "unsigned"
+    if k in ("ConcatenationExpression", "MultipleConcatenation"):
+        return True
+    if k == "InvocationExpression":
+        fn = _extract_sys_name(n.get("left"))
+        return fn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0", "$unsigned")
+    return False
+
+
+def _sized_literal_width(node):
+    """Return bit width (1..1024) for a sized based literal node, else None."""
+    n = _unwrap_prop_seq_expr(node)
+    if not isinstance(n, dict):
+        return None
+    k = n.get("kind", "")
+    size_text = ""
+    if k == "IntegerVectorExpression":
+        size_node = n.get("size", {})
+        size_text = (size_node.get("text", "") if isinstance(size_node, dict) else "").strip().replace("_", "")
+    elif k == "IntegerLiteralExpression":
+        lit = n.get("literal", {})
+        text = (lit.get("text", "") if isinstance(lit, dict) else str(lit)).strip().replace("_", "")
+        if "'" in text:
+            size_text, _ = text.split("'", 1)
+    if not size_text:
+        return None
+    try:
+        sw = int(size_text)
+    except ValueError:
+        return None
+    if 1 <= sw <= 1024:
+        return sw
+    return None
+
+
 def _eval_const_int(node, const_map=None):
     """Best-effort constant-int evaluator for loop bounds and substituted indices.
     `const_map` lets IdentifierName references resolve via known module parameters."""
-    if not isinstance(node, dict): return None
+    if not isinstance(node, dict):
+        return None
+    node = _unwrap_prop_seq_expr(node)
+    if not isinstance(node, dict):
+        return None
     k = node.get("kind", "")
     if k == "IdentifierName":
         if const_map:
             ident = node.get("identifier", {})
             nm = ident.get("text", "") if isinstance(ident, dict) else ""
-            if nm in const_map: return const_map[nm]
-            # prefix_identifiers prepends the module name into the identifier
-            # text itself ("bug2_partsel.NEnt"), so a raw lookup misses; fall
-            # back to the leaf so part-select bound evaluation still resolves
-            # the underlying parameter.
+            if nm in const_map:
+                return const_map[nm]
             if '.' in nm:
                 leaf = nm.rsplit('.', 1)[-1]
-                if leaf in const_map: return const_map[leaf]
+                if leaf in const_map:
+                    return const_map[leaf]
         return None
-    if k == "ParenthesizedExpression":
-        inner = node.get("expression") or node.get("expr") or {}
-        return _eval_const_int(inner, const_map)
     if k == "CastExpression":
-        # W'(1'b1), $bits(...), etc. -- if the inner is a known constant the
-        # whole cast is a constant. Match the same field layout that
-        # calculate_tree_delay uses for unwrap.
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
         return _eval_const_int(inner, const_map)
+    if k == "SignedCastExpression":
+        inner = node.get("inner") or node.get("expression") or node.get("expr") or {}
+        val = _eval_const_int(inner, const_map)
+        if val is None:
+            return None
+        signing = node.get("signing", {})
+        stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
+        if stxt not in ("signed", "unsigned"):
+            return None
+        if stxt == "unsigned":
+            return None if val < 0 else val
+        if val < 0:
+            return val
+        if _is_explicitly_unsigned_const_node(inner):
+            sw = _sized_literal_width(inner)
+            if sw is not None:
+                v = val & ((1 << sw) - 1)
+                return v - (1 << sw) if v >= (1 << (sw - 1)) else v
+            return None
+        return val
+    if k == "InvocationExpression":
+        return _eval_const_sysfunc(node, const_map)
+    if k == "ConditionalExpression":
+        pred = node.get("predicate")
+        cv = _eval_const_int(pred, const_map)
+        if cv is None:
+            return None
+        branch = node.get("left") if cv else node.get("right")
+        return _eval_const_int(branch, const_map)
+    if k == "ConditionalPredicate":
+        conds = node.get("conditions") or []
+        if len(conds) == 1 and isinstance(conds[0], dict):
+            return _eval_const_int(conds[0].get("expr"), const_map)
+        return None
     if k == "UnbasedUnsizedLiteralExpression":
         lit = node.get("literal", {})
         text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
-        if text == "'0": return 0
-        if text == "'1": return 1
+        if text == "'0":
+            return 0
+        if text == "'1":
+            return 1
         return None
     if k == "IntegerVectorExpression":
         val_node = node.get("value", {})
         base_node = node.get("base", {})
-        base_text = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip()
-        digits = (val_node.get("text", "") if isinstance(val_node, dict) else "").strip()
-        base = base_text[-1].lower() if base_text else 'd'
+        size_node = node.get("size", {})
+        base_text = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
+        digits = (val_node.get("text", "") if isinstance(val_node, dict) else "").strip().replace("_", "")
+        size_text = (size_node.get("text", "") if isinstance(size_node, dict) else "").strip().replace("_", "")
+        base = base_text[-1] if base_text else 'd'
+        is_signed_lit = "s" in base_text
         try:
-            if base == 'd': return int(digits)
-            if base == 'h': return int(digits, 16)
-            if base == 'b': return int(digits, 2)
-            if base == 'o': return int(digits, 8)
+            if base == 'd': v = int(digits)
+            elif base == 'h': v = int(digits, 16)
+            elif base == 'b': v = int(digits, 2)
+            elif base == 'o': v = int(digits, 8)
+            else: return None
         except Exception:
             return None
-        return None
+        if is_signed_lit:
+            if not size_text:
+                return None
+            try:
+                sw = int(size_text)
+            except ValueError:
+                return None
+            if sw <= 0 or sw > 1024:
+                return None
+            v &= (1 << sw) - 1
+            if v >= (1 << (sw - 1)):
+                v -= (1 << sw)
+        return v
     if k == "IntegerLiteralExpression":
         lit = node.get("literal", {})
         text = lit.get("text", "") if isinstance(lit, dict) else str(lit)
-        text = text.strip()
+        text = text.strip().replace("_", "")
         if "'" in text:
             try:
-                _, val = text.split("'", 1)
+                size_text, val = text.split("'", 1)
+                is_signed_lit = bool(val) and val[0] in ("s", "S")
+                val = val.lstrip("sS")
                 base = val[0].lower() if val else 'd'
                 digits = val[1:]
-                if base == 'd': return int(digits)
-                if base == 'h': return int(digits, 16)
-                if base == 'b': return int(digits, 2)
-                if base == 'o': return int(digits, 8)
+                if base == 'd': v = int(digits)
+                elif base == 'h': v = int(digits, 16)
+                elif base == 'b': v = int(digits, 2)
+                elif base == 'o': v = int(digits, 8)
+                else: return None
+                if is_signed_lit:
+                    if not size_text:
+                        return None
+                    sw = int(size_text)
+                    if sw <= 0 or sw > 1024:
+                        return None
+                    v &= (1 << sw) - 1
+                    if v >= (1 << (sw - 1)):
+                        v -= (1 << sw)
+                return v
             except Exception:
                 return None
-        try: return int(text)
-        except Exception: return None
-    # Simple integer binary ops over constant operands -- needed for part-select
-    # bounds like `NEnt-G_RDY` or `WIDTH*2`. Anything else stays unevaluable.
-    left = node.get("left"); right = node.get("right")
+        try:
+            return int(text)
+        except Exception:
+            return None
+    # Constant unary ops (prefix).
+    operand = node.get("operand")
+    if isinstance(operand, dict) and node.get("left") is None and node.get("right") is None:
+        op_tok = node.get("operatorToken", {})
+        op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
+        if op_text in ("-", "+", "!", "~", "|", "&", "^"):
+            ov = _eval_const_int(operand, const_map)
+            if ov is None:
+                return None
+            if op_text == "-": return -ov
+            if op_text == "+": return ov
+            if op_text == "!": return int(not ov)
+            if op_text == "~": return None  # width unknown; cannot invert safely
+            if op_text == "|": return int(ov != 0)
+            if op_text == "&": return 0 if ov == 0 else None  # width unknown
+            if op_text == "^": return (ov.bit_count() & 1) if ov >= 0 else None
+    # Constant binary ops (including PowerExpression, comparisons, bitwise, logical).
+    left = node.get("left")
+    right = node.get("right")
     if isinstance(left, dict) and isinstance(right, dict):
         op_tok = node.get("operatorToken", {})
         op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
+        if k == "PowerExpression" and not op_text:
+            op_text = "**"
         lv = _eval_const_int(left, const_map)
         rv = _eval_const_int(right, const_map)
-        if lv is None or rv is None: return None
+        if lv is None or rv is None:
+            return None
         if op_text == "+": return lv + rv
         if op_text == "-": return lv - rv
         if op_text == "*": return lv * rv
-        if op_text == "/" and rv != 0: return lv // rv
-        if op_text == "%" and rv != 0: return lv % rv
-        if op_text == "<<": return lv << rv
-        if op_text == ">>": return lv >> rv
+        if op_text == "/" and rv != 0: return _trunc_div(lv, rv)
+        if op_text == "%" and rv != 0: return _trunc_mod(lv, rv)
+        if op_text == "**":
+            if 0 <= rv <= 64 and abs(lv) <= (1 << 64):
+                try:
+                    return lv ** rv
+                except OverflowError:
+                    return None
+            return None
+        if op_text in ("<<", "<<<") and 0 <= rv <= 128: return lv << rv
+        if op_text == ">>>" and 0 <= rv <= 128: return lv >> rv
+        if op_text == ">>" and 0 <= rv <= 128: return (lv >> rv) if lv >= 0 else None
+        if op_text in ("==", "!=", "<", "<=", ">", ">="):
+            if ((lv < 0 and _is_explicitly_unsigned_const_node(right))
+                    or (rv < 0 and _is_explicitly_unsigned_const_node(left))):
+                return None
+            if op_text == "==": return int(lv == rv)
+            if op_text == "!=": return int(lv != rv)
+            if op_text == "<": return int(lv < rv)
+            if op_text == "<=": return int(lv <= rv)
+            if op_text == ">": return int(lv > rv)
+            if op_text == ">=": return int(lv >= rv)
+        if op_text == "&": return lv & rv
+        if op_text == "|": return lv | rv
+        if op_text == "^": return lv ^ rv
+        if op_text == "&&": return int(bool(lv and rv))
+        if op_text == "||": return int(bool(lv or rv))
         return None
     return None
 
@@ -350,6 +639,13 @@ def _eval_const_int(node, const_map=None):
 __all__ = [
     "_W31_CEVAL_TOK",
     "_W31_CEVAL_BIN",
+    "_trunc_div",
+    "_trunc_mod",
+    "_unwrap_prop_seq_expr",
+    "is_unsized_fill_one",
+    "_extract_sys_name",
+    "_extract_invocation_args",
+    "_extract_bits_target_name",
     "_w31_ceval",
     "_r3_expr_text",
     "_r3_eval",

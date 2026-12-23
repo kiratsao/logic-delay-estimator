@@ -16,6 +16,318 @@ from knobs import W31_B_ON as _W31_B_ON
 __all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
 
 
+_CONST_FOR_INC_DEC_KINDS = (
+    "PostincrementExpression",
+    "PostdecrementExpression",
+    "UnaryPreincrementExpression",
+    "UnaryPredecrementExpression",
+)
+
+
+def _block_has_const_for_features(node):
+    """True iff node contains a ForLoopStatement alongside ++/--, **, or SignedCast."""
+    has_for = False
+    has_feat = False
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            k = cur.get("kind", "")
+            if k == "ForLoopStatement":
+                has_for = True
+            elif k in _CONST_FOR_INC_DEC_KINDS or k in ("PowerExpression", "SignedCastExpression"):
+                has_feat = True
+            if has_for and has_feat:
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def _fold_const_selects(node, const_map):
+    """Fold constant BitSelect expressions inside IdentifierSelectName/ElementSelectExpression."""
+    if isinstance(node, list):
+        return [_fold_const_selects(x, const_map) for x in node]
+    if not isinstance(node, dict):
+        return node
+    k = node.get("kind", "")
+    if k == "BitSelect":
+        expr = node.get("expr")
+        if isinstance(expr, dict):
+            val = _eval_const_int(expr, const_map)
+            if val is not None:
+                out = dict(node)
+                out["expr"] = _int_literal_node(val)
+                return out
+    out = {}
+    for kk, vv in node.items():
+        if isinstance(vv, (dict, list)):
+            out[kk] = _fold_const_selects(vv, const_map)
+        else:
+            out[kk] = vv
+    return out
+
+
+def _is_int_scalar_decl_type(type_node):
+    """True iff type_node is an un-dimensioned integer scalar (int/integer/shortint/longint/byte)."""
+    if not isinstance(type_node, dict):
+        return False
+    if type_node.get("kind") != "IntType":
+        return False
+    dims = type_node.get("dimensions")
+    return not dims
+
+
+def _collect_scalar_decls(node, out, scalar_env=None, const_map=None):
+    """Collect declared local integer scalar names from DataDeclaration nodes."""
+    if not isinstance(node, dict):
+        return
+    if node.get("kind") == "DataDeclaration":
+        if not _is_int_scalar_decl_type(node.get("type")):
+            return
+        for d in node.get("declarators") or []:
+            if isinstance(d, dict) and d.get("kind") in ("Declarator", "VariableDeclarator"):
+                if d.get("dimensions"):
+                    continue
+                nm = get_text_safe(d.get("name"))
+                if nm:
+                    out.add(nm)
+                    if scalar_env is not None:
+                        init = d.get("initializer")
+                        if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
+                            init = init.get("expr")
+                        if isinstance(init, dict):
+                            eff_cm = dict(const_map or {})
+                            for sn, sv in scalar_env.items():
+                                if isinstance(sv, int):
+                                    eff_cm[sn] = sv
+                            val = _eval_const_int(init, eff_cm)
+                            scalar_env[nm] = val if isinstance(val, int) else None
+        return
+    for kk, vv in node.items():
+        if kk in ("kind", "attributes", "type"):
+            continue
+        if isinstance(vv, dict):
+            _collect_scalar_decls(vv, out, scalar_env, const_map)
+        elif isinstance(vv, list):
+            for it in vv:
+                if isinstance(it, dict):
+                    _collect_scalar_decls(it, out, scalar_env, const_map)
+
+
+def _scalar_base_name(nm):
+    """Strip bit/field selects to match a tracked scalar base identifier."""
+    if not nm:
+        return ""
+    return nm.split("[", 1)[0].split(".", 1)[0]
+
+
+def _poison_embedded_inc_dec(node, scalar_env):
+    """Poison any tracked scalar modified by an embedded ++/-- inside node."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("kind", "") in _CONST_FOR_INC_DEC_KINDS:
+                base_nm = _scalar_base_name(extract_single_name(cur.get("operand")))
+                if base_nm in scalar_env:
+                    scalar_env[base_nm] = None
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+
+
+def _poison_modified_scalars(node, scalar_env):
+    """Mark any tracked scalar modified inside an unresolvable branch as None (fail-closed)."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            k = cur.get("kind", "")
+            if k in _CONST_FOR_INC_DEC_KINDS:
+                base_nm = _scalar_base_name(extract_single_name(cur.get("operand")))
+                if base_nm in scalar_env:
+                    scalar_env[base_nm] = None
+            elif (k in ("AssignmentExpression", "NonblockingAssignmentExpression")
+                  or k in fo4_state._COMPOUND_ASSIGN_OPS):
+                base_nm = _scalar_base_name(extract_single_name(cur.get("left")))
+                if base_nm in scalar_env:
+                    scalar_env[base_nm] = None
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+
+
+def _eval_const_cond_stmt(stmt, const_map):
+    """Evaluate a ConditionalStatement predicate to 0, 1, or None (runtime)."""
+    pred = stmt.get("predicate")
+    if not isinstance(pred, dict):
+        return None
+    conds = pred.get("conditions") or []
+    if not conds:
+        return None
+    result = 1
+    for c in conds:
+        if not isinstance(c, dict):
+            return None
+        expr = c.get("expr")
+        v = _eval_const_int(expr, const_map)
+        if v is None:
+            return None
+        if v == 0:
+            result = 0
+    return result
+
+
+def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls):
+    """Walk statements in a block using constant-cond pruning and local scalar tracking."""
+    if isinstance(item, list):
+        for sub in item:
+            _walk_const_for_item(sub, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
+        return
+    if not isinstance(item, dict):
+        return
+    k = item.get("kind", "")
+    if k == "DataDeclaration":
+        _collect_scalar_decls(item, scalar_decls, scalar_env, const_map)
+        return
+    if k == "SequentialBlockStatement":
+        for sub in item.get("items") or []:
+            _walk_const_for_item(sub, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
+        return
+    if k == "ExpressionStatement":
+        expr = item.get("expr")
+        if isinstance(expr, dict):
+            _walk_const_for_item(expr, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
+        return
+    if k in _CONST_FOR_INC_DEC_KINDS:
+        nm = extract_single_name(item.get("operand"))
+        base_nm = _scalar_base_name(nm)
+        if nm in scalar_decls:
+            cur = scalar_env.get(nm)
+            if isinstance(cur, int):
+                delta = 1 if "increment" in k else -1
+                scalar_env[nm] = cur + delta
+            else:
+                scalar_env[nm] = None
+        elif base_nm in scalar_decls:
+            scalar_env[base_nm] = None
+        return
+    if k == "AssignmentExpression":
+        lhs_name = extract_single_name(item.get("left"))
+        lhs_base = _scalar_base_name(lhs_name)
+        if lhs_name and lhs_name in scalar_decls:
+            eff_cm = dict(const_map)
+            for sn, sv in scalar_env.items():
+                if isinstance(sv, int):
+                    eff_cm[sn] = sv
+            val = _eval_const_int(item.get("right"), eff_cm)
+            scalar_env[lhs_name] = val if isinstance(val, int) else None
+            return
+        if lhs_base and lhs_base in scalar_decls:
+            scalar_env[lhs_base] = None
+            return
+    if k in fo4_state._COMPOUND_ASSIGN_OPS:
+        lhs_name = extract_single_name(item.get("left"))
+        lhs_base = _scalar_base_name(lhs_name)
+        if lhs_base and lhs_base in scalar_decls:
+            scalar_env[lhs_base] = None
+            return
+    if k == "ConditionalStatement":
+        eff_cm = dict(const_map)
+        for sn, sv in scalar_env.items():
+            if isinstance(sv, int):
+                eff_cm[sn] = sv
+        cv = _eval_const_cond_stmt(item, eff_cm)
+        if cv == 1:
+            _walk_const_for_item(item.get("statement"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
+            return
+        if cv == 0:
+            if "elseClause" in item:
+                _walk_const_for_item(item.get("elseClause"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
+            return
+        # Runtime condition: poison modified scalars and fall back to normal walk.
+        _poison_modified_scalars(item.get("statement"), scalar_env)
+        _poison_modified_scalars(item.get("elseClause"), scalar_env)
+        walk_json_for_assignments(item, local_map, active_conds, func_map, const_map)
+        return
+    if k == "ElseClause":
+        _walk_const_for_item(item.get("clause"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
+        return
+    if k == "ForLoopStatement":
+        eff_cm = dict(const_map)
+        for sn, sv in scalar_env.items():
+            if isinstance(sv, int):
+                eff_cm[sn] = sv
+        loop_var, init_val, bound, cmp_op, step, _lf_reason = _extract_for_bounds(item, eff_cm)
+        if (loop_var is not None and init_val is not None and bound is not None
+                and cmp_op is not None and step is not None):
+            body = item.get("statement", {})
+            i = init_val
+            n = 0
+            max_iter = fo4_state._UNROLL_CAP
+            fo4_state._FOR_LOOP_DEPTH[0] += 1
+            try:
+                while n < max_iter and _loop_continues(i, bound, cmp_op):
+                    iter_cm = dict(const_map)
+                    for sn, sv in scalar_env.items():
+                        if isinstance(sv, int):
+                            iter_cm[sn] = sv
+                    iter_cm[loop_var] = i
+                    # Substitute ONLY loop_var across the body so mutable tracked
+                    # scalars (e.g. `idx++`) remain writable identifiers.
+                    subst_body = _substitute_idents(body, {loop_var: _int_literal_node(i)})
+                    _walk_const_for_item(subst_body, local_map, active_conds, func_map, iter_cm, scalar_env, scalar_decls)
+                    i += step
+                    n += 1
+                if n >= max_iter and _loop_continues(i, bound, cmp_op):
+                    _lhs_names = _loop_body_lhs_names(body)
+                    _stop_r = item.get("stopExpr", {}).get("right") if isinstance(item.get("stopExpr"), dict) else None
+                    _site = _report_unroll_cap("for-loop", loop_var, init_val,
+                                               _stop_r, bound, cmp_op, step, n, _lhs_names)
+                    _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
+                    for _mk, _mv in local_map.items():
+                        if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            _mv["__capped"] = _site
+            finally:
+                fo4_state._FOR_LOOP_DEPTH[0] -= 1
+            return
+        _poison_modified_scalars(item, scalar_env)
+        walk_json_for_assignments(item, local_map, active_conds, func_map, eff_cm)
+        return
+    if k in ("AssignmentExpression", "NonblockingAssignmentExpression") or k in fo4_state._COMPOUND_ASSIGN_OPS:
+        _poison_embedded_inc_dec(item, scalar_env)
+        eff_cm = dict(const_map)
+        subst_map = {}
+        for sn, sv in scalar_env.items():
+            if isinstance(sv, int):
+                eff_cm[sn] = sv
+                subst_map[sn] = _int_literal_node(sv)
+        rewritten = dict(item)
+        if "left" in item:
+            rewritten["left"] = _fold_const_selects(item["left"], eff_cm)
+        if "right" in item:
+            rhs_sub = _substitute_idents(item["right"], subst_map) if subst_map else item["right"]
+            rewritten["right"] = _fold_const_selects(rhs_sub, eff_cm)
+        walk_json_for_assignments(rewritten, local_map, active_conds, func_map, eff_cm)
+        return
+    _poison_modified_scalars(item, scalar_env)
+    walk_json_for_assignments(item, local_map, active_conds, func_map, const_map)
+
+
 def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=None, const_map=None):
     """Main AST-JSON dispatcher: walk a module body and register every
     assignment into `local_map` (signal -> RHS expression tree). Handles
@@ -35,6 +347,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     if not isinstance(json_node, dict):
         if isinstance(json_node, list):
             for item in json_node: walk_json_for_assignments(item, local_map, active_conds, func_map, const_map)
+        return
+
+    if (json_node.get("kind") == "SequentialBlockStatement"
+            and fo4_state._FOR_LOOP_DEPTH[0] == 0
+            and _block_has_const_for_features(json_node)):
+        _scalar_env = {}
+        _scalar_decls = set()
+        _walk_const_for_item(json_node, local_map, active_conds, func_map, const_map, _scalar_env, _scalar_decls)
         return
 
     kind = json_node.get("kind", "")
@@ -289,6 +609,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     if kind == "IfGenerate" and fo4_state._PSIG_CTX[0] is not None:
         if _walk_ifgen_psig(json_node, local_map, active_conds, func_map, const_map):
             return
+    if kind == "IfGenerate" and fo4_state._PSIG_IN_LOOP[0] > 0:
+        _ig_cv = _eval_const_int(json_node.get("condition"), const_map)
+        if _ig_cv is not None:
+            if _ig_cv != 0:
+                walk_json_for_assignments(json_node.get("block"), local_map, active_conds, func_map, const_map)
+            elif "elseClause" in json_node:
+                walk_json_for_assignments(json_node.get("elseClause"), local_map, active_conds, func_map, const_map)
+            return
 
     # W31(b): a non-loop generate scope (an if-generate arm, a plain named
     # block) evaluates its own localparams and substitutes them into its
@@ -356,15 +684,17 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             try:
                 while n < max_iter and _loop_continues(i, bound, cmp_op):
                     subst = {gv: _int_literal_node(i)}
+                    iter_cm = dict(const_map or {})
+                    iter_cm[gv] = i
                     _w31v = None
                     if _w31l:
-                        _w31cm = dict(_w31_scope_cm(_w31l, const_map) or {})
+                        _w31cm = dict(_w31_scope_cm(_w31l, iter_cm) or {})
                         _w31cm[gv] = i
                         _w31v, _w31u = _w31_eval_lps(_w31l, _w31cm)
                     if _w31v:
                         _w31any = True
                         _w31um |= _w31_lp_walk(members, _w31v, subst, local_map,
-                                               active_conds, func_map, const_map,
+                                               active_conds, func_map, iter_cm,
                                                skip_inst=True)
                     else:
                         for m in (members if isinstance(members, list) else []):
@@ -372,8 +702,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             # Instances stay symbolic for the existing elaborator path;
                             # don't unroll them (avoids double-registering instance signals).
                             if m.get("kind") == "HierarchyInstantiation": continue
-                            walk_json_for_assignments(_substitute_idents(m, subst),
-                                                      local_map, active_conds, func_map, const_map)
+                            _sub_m = _fold_const_selects(_substitute_idents(m, subst), iter_cm)
+                            walk_json_for_assignments(_sub_m,
+                                                      local_map, active_conds, func_map, iter_cm)
                     i += step
                     n += 1
                 if _w31any:
@@ -582,11 +913,12 @@ def _param_unresolved_reason(init):
     return "unresolvable-expression"
 
 
-def extract_param_values(mod_json):
+def extract_param_values(mod_json, overrides=None):
     """Walk a ModuleDeclaration and capture {param_name: int_value} for parameters
     whose default is a statically evaluable integer. Useful for unrolling loops
     whose bounds reference parameters."""
-    params = {}
+    params = dict(overrides) if overrides else {}
+    override_keys = set(params.keys())
     def walk(n):
         if isinstance(n, dict):
             kind = n.get("kind", "")
@@ -594,6 +926,8 @@ def extract_param_values(mod_json):
                 for d in n.get("declarators", []) or []:
                     if isinstance(d, dict):
                         nm = get_text_safe(d.get("name"))
+                        if nm in override_keys:
+                            continue
                         init = d.get("initializer")
                         if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                             init = init.get("expr", {})
@@ -2564,11 +2898,20 @@ def _int_params_of_body(body):
         v = getattr(p, "value", None)
         if v is None:
             continue
+        nm = str(getattr(p, "name", ""))
+        sv = getattr(v, "value", None)
+        if hasattr(sv, "hasUnknown"):
+            if sv.hasUnknown:
+                _psig_warn_once(("psig-param-nonint", nm),
+                                f"unknown-bit parameter value {v!r} skipped in psig const_map")
+                continue
+            out[nm] = int(sv)
+            continue
         try:
-            out[str(getattr(p, "name", ""))] = int(str(v), 0)
+            out[nm] = int(str(v), 0)
         except (ValueError, TypeError):
             # m2 (one-shot): non-int parameter skipped from the psig const_map.
-            _psig_warn_once(("psig-param-nonint", str(getattr(p, "name", ""))),
+            _psig_warn_once(("psig-param-nonint", nm),
                             f"non-int parameter value {v!r} skipped in psig const_map")
             continue
     return out

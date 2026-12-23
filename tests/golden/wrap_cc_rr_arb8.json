@@ -11,111 +11,98 @@
       "rank": 1,
       "endpoint": "wrap_cc_rr_arb8.u_dut.rr_q_dpin",
       "is_terminal": true,
-      "total_fo4": 28.5,
-      "comb_fo4": 27.0,
+      "total_fo4": 20.7,
+      "comb_fo4": 19.2,
       "ff_overhead": 1.5,
-      "startpoint": "0",
-      "worst_operator": "Mux 4:1 (priority)",
-      "worst_op_delay": 5.1,
+      "startpoint": "1",
+      "worst_operator": "Le",
+      "worst_op_delay": 4.0,
       "stages": [
         {
           "delay": 0.0,
           "operator": "Const/Param",
-          "signal": "0",
+          "signal": "1",
           "cumulative": 0.0
         },
         {
           "delay": 4.0,
           "operator": "Le",
-          "signal": "(0 <= u_dut.rr_q)",
+          "signal": "(1 <= u_dut.rr_q)",
           "bit_width": 3,
           "cumulative": 4.0
         },
         {
           "delay": 1.7,
           "operator": "Mux2:1",
-          "signal": "((0 <= u_dut.rr_q) ? u_dut.req_d[0] : 1'b0)",
-          "cumulative": 5.7
-        },
-        {
-          "delay": 0.0,
-          "operator": "Merge 2-write",
           "signal": "wrap_cc_rr_arb8.u_dut.lower_mask",
           "cumulative": 5.7
         },
         {
           "delay": 0.0,
           "operator": "Wire",
-          "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.in_tmp[k*2]",
+          "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.in_tmp[0]",
           "cumulative": 5.7
-        },
-        {
-          "delay": 1.0,
-          "operator": "Or",
-          "signal": "(i_lzc_lower.in_tmp[k*2] | i_lzc_lower.in_tmp[k*2+1])",
-          "bit_width": 1,
-          "cumulative": 6.7
-        },
-        {
-          "delay": 5.1,
-          "operator": "Mux 4:1 (priority)",
-          "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.sel_nodes[2**?-1+l*2]",
-          "cumulative": 11.8
         },
         {
           "delay": 1.6,
           "operator": "Eq",
-          "signal": "(i_lzc_lower.sel_nodes[2**?-1+l*2] == 1'b1)",
+          "signal": "(i_lzc_lower.in_tmp[0] == 1'b1)",
           "bit_width": 1,
-          "cumulative": 13.4
+          "cumulative": 7.3
         },
         {
           "delay": 1.7,
           "operator": "Mux2:1",
-          "signal": "((i_lzc_lower.sel_nodes[2**?-1+) ? index_nodes[2**?-1+l*2] : index_nodes[2**?-1+l*2+1]]",
-          "cumulative": 15.1
+          "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.index_nodes[3]",
+          "cumulative": 9.0
         },
         {
-          "delay": 5.1,
-          "operator": "Mux 4:1 (priority)",
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.index_nodes[1]",
+          "cumulative": 10.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
           "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.index_nodes[0]",
-          "cumulative": 20.2
+          "cumulative": 12.4
         },
         {
           "delay": 1.7,
           "operator": "Mux2:1",
           "signal": "wrap_cc_rr_arb8.u_dut.i_lzc_lower.cnt_o",
-          "cumulative": 21.9
+          "cumulative": 14.1
         },
         {
           "delay": 0.0,
           "operator": "Wire",
           "signal": "wrap_cc_rr_arb8.u_dut.lower_idx",
-          "cumulative": 21.9
+          "cumulative": 14.1
         },
         {
           "delay": 1.7,
           "operator": "Mux2:1",
           "signal": "wrap_cc_rr_arb8.u_dut.next_idx",
-          "cumulative": 23.6
+          "cumulative": 15.8
         },
         {
           "delay": 0.0,
           "operator": "Mux2:1 (en-pin)",
           "signal": "wrap_cc_rr_arb8.u_dut.rr_d",
-          "cumulative": 23.6
+          "cumulative": 15.8
         },
         {
           "delay": 3.4,
           "operator": "Mux 3:1 (priority)",
           "signal": "wrap_cc_rr_arb8.u_dut.rr_q_dpin",
-          "cumulative": 27.0
+          "cumulative": 19.2
         },
         {
           "delay": 1.5,
           "operator": "FF Overhead",
           "signal": "-> wrap_cc_rr_arb8.u_dut.rr_q_dpin",
-          "cumulative": 28.5
+          "cumulative": 20.7
         }
       ]
     },

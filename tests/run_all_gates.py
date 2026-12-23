@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Run all Phase 1 + Wave 2A gates with strict ResourceWarning checking."""
+
+import os
+import sys
+import time
+import unittest
+import warnings
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
+MODULES = (
+    "test_architecture_gates",
+    "test_golden_equivalence",
+    "test_determinism",
+    "test_phase2a_frontend",
+)
+
+
+def main():
+    t0 = time.monotonic()
+    warnings.simplefilter("error", ResourceWarning)
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    for mod in MODULES:
+        suite.addTests(loader.loadTestsFromName(mod))
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    dt = time.monotonic() - t0
+    ok = result.wasSuccessful()
+    print(
+        f"ALL GATES {'PASS' if ok else 'FAIL'}: "
+        f"ran={result.testsRun} failures={len(result.failures)} "
+        f"errors={len(result.errors)} skipped={len(result.skipped)} "
+        f"elapsed={dt:.2f}s"
+    )
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

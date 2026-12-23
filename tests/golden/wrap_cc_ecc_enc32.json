@@ -1,0 +1,68 @@
+{
+  "metadata": {
+    "top_module": "wrap_cc_ecc_enc32",
+    "total_paths": 1,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "wrap_cc_ecc_enc32.data_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 20.2,
+      "comb_fo4": 18.7,
+      "ff_overhead": 1.5,
+      "startpoint": "wrap_cc_ecc_enc32.u_dut.data[0]",
+      "worst_operator": "Reduction Xor",
+      "worst_op_delay": 9.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Const/Param",
+          "signal": "wrap_cc_ecc_enc32.u_dut.data[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Tree Xor 19-op",
+          "signal": "wrap_cc_ecc_enc32.u_dut.codeword",
+          "bit_width": 1,
+          "cumulative": 8.0
+        },
+        {
+          "delay": 9.0,
+          "operator": "Reduction Xor",
+          "signal": "wrap_cc_ecc_enc32.u_dut.data_o.parity",
+          "bit_width": 38,
+          "cumulative": 17.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_ecc_enc32.u_dut.data_o",
+          "cumulative": 17.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_ecc_enc32.data_d",
+          "cumulative": 17.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_ecc_enc32.data_q_dpin",
+          "cumulative": 18.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_ecc_enc32.data_q_dpin",
+          "cumulative": 20.2
+        }
+      ]
+    }
+  ]
+}

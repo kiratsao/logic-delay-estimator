@@ -23,7 +23,8 @@ LAYER_MAP = {
     "fo4_state": (0, 1),
     "utils": (0, 2),
     "const_eval": (1, 0),
-    "ast_extract": (1, 1),
+    "type_algebra": (1, 1),
+    "ast_extract": (1, 2),
     "delay_calc": (2, 0),
     "cache_contract": (3, 0),
     "hierarchy": (4, 0),
@@ -66,7 +67,8 @@ class ArchitectureGatesTest(unittest.TestCase):
         adj = {m: set() for m in all_mods}
         for mod in sorted(all_mods):
             src_path = os.path.join(SRC, f"{mod}.py")
-            tree = ast.parse(open(src_path, "r", encoding="utf-8").read(), filename=src_path)
+            with open(src_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=src_path)
             src_rank = LAYER_MAP[mod]
             for lineno, target, is_top in _iter_internal_imports(tree, all_mods):
                 if not is_top:
@@ -171,7 +173,8 @@ class ArchitectureGatesTest(unittest.TestCase):
         unreg_writes = []
         for modname in sorted(internal_mods):
             src_path = os.path.join(SRC, f"{modname}.py")
-            tree = ast.parse(open(src_path, "r", encoding="utf-8").read(), filename=src_path)
+            with open(src_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=src_path)
             for node in ast.walk(tree):
                 targets = []
                 if isinstance(node, ast.Assign):
@@ -209,7 +212,8 @@ class ArchitectureGatesTest(unittest.TestCase):
             if modname == "knobs":
                 continue
             src_path = os.path.join(SRC, f"{modname}.py")
-            text = open(src_path, "r", encoding="utf-8").read()
+            with open(src_path, "r", encoding="utf-8") as fh:
+                text = fh.read()
             tree = ast.parse(text, filename=src_path)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == "environ":
@@ -263,9 +267,10 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 12)
+        self.assertEqual(len(py_files), 13)
         for fn in py_files:
-            raw = open(os.path.join(SRC, fn), "rb").read()
+            with open(os.path.join(SRC, fn), "rb") as fh:
+                raw = fh.read()
             self.assertNotIn(b"\r", raw, f"{fn}: contains CR")
             self.assertNotIn(b"\t", raw, f"{fn}: contains TAB")
             self.assertTrue(raw.endswith(b"\n"), f"{fn}: missing trailing LF")
@@ -276,7 +281,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 12)
+        self.assertEqual(len(rows), 13)
 
     def test_06_pyslang_api_probes(self):
         import pyslang

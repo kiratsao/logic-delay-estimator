@@ -19,8 +19,14 @@ from manifest import GOLDEN_CASES  # noqa: E402
 CASE_MAP = {c["case_id"]: c for c in GOLDEN_CASES}
 
 
+def _read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
 def _delay_multiset(json_path):
-    data = json.load(open(json_path, "r", encoding="utf-8"))
+    with open(json_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
     return sorted(
         (
             round(p["total_fo4"], 6),
@@ -42,7 +48,7 @@ class DeterminismTest(unittest.TestCase):
     def test_01_same_process_double_run_matches_golden(self):
         for cid in ("t07_prefix_dyn", "t05_packed_struct"):
             case = CASE_MAP[cid]
-            gold_bytes = open(os.path.join(GOLDEN_DIR, f"{cid}.json"), "rb").read()
+            gold_bytes = _read_bytes(os.path.join(GOLDEN_DIR, f"{cid}.json"))
             with tempfile.TemporaryDirectory(prefix=f"lde_dbl_{cid}_") as tmpdir:
                 out1 = os.path.join(tmpdir, "run1.json")
                 out2 = os.path.join(tmpdir, "run2.json")
@@ -61,22 +67,22 @@ class DeterminismTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode, 0, f"Double-run failed on {cid}:\n{proc.stderr[-1500:]}")
-                b1 = open(out1, "rb").read()
-                b2 = open(out2, "rb").read()
+                b1 = _read_bytes(out1)
+                b2 = _read_bytes(out2)
                 self.assertEqual(b1, b2, f"Same-process double-run mismatch on {cid}")
                 self.assertEqual(b1, gold_bytes, f"Same-process output drifted vs golden on {cid}")
 
     def test_02_cross_interpreter_pythonhashseed(self):
-        for cid in ("t04_generate_hier", "t07_prefix_dyn", "wrap_cc_rr_arb8"):
+        for cid in ("t04_generate_hier", "t07_prefix_dyn", "wrap_cc_rr_arb8", "wrap_cc_ecc_enc32"):
             case = CASE_MAP[cid]
-            gold_bytes = open(os.path.join(GOLDEN_DIR, f"{cid}.json"), "rb").read()
+            gold_bytes = _read_bytes(os.path.join(GOLDEN_DIR, f"{cid}.json"))
             with tempfile.TemporaryDirectory(prefix=f"lde_seed_{cid}_") as tmpdir:
                 for seed in ("1", "42", "999"):
                     out = os.path.join(tmpdir, f"seed_{seed}.json")
                     proc = run_case(case, out, env={"PYTHONHASHSEED": seed})
                     self.assertEqual(proc.returncode, 0, f"{cid} seed={seed} failed:\n{proc.stderr[-1500:]}")
                     self.assertEqual(
-                        open(out, "rb").read(),
+                        _read_bytes(out),
                         gold_bytes,
                         f"{cid} differed under PYTHONHASHSEED={seed}",
                     )
@@ -92,8 +98,8 @@ class DeterminismTest(unittest.TestCase):
                 self.assertEqual(p_on.returncode, 0, p_on.stderr[-1500:])
                 self.assertEqual(p_off.returncode, 0, p_off.stderr[-1500:])
                 self.assertEqual(
-                    open(on_out, "rb").read(),
-                    open(off_out, "rb").read(),
+                    _read_bytes(on_out),
+                    _read_bytes(off_out),
                     f"LDE_O1_MEMO=0 vs 1 mismatch on {cid}",
                 )
 
@@ -108,15 +114,15 @@ class DeterminismTest(unittest.TestCase):
                 self.assertEqual(p_on.returncode, 0, p_on.stderr[-1500:])
                 self.assertEqual(p_off.returncode, 0, p_off.stderr[-1500:])
                 self.assertEqual(
-                    open(on_out, "rb").read(),
-                    open(off_out, "rb").read(),
+                    _read_bytes(on_out),
+                    _read_bytes(off_out),
                     f"LDE_SCANCACHE_OFF=1 vs default mismatch on {cid}",
                 )
 
     def test_05_single_vs_two_shard_equivalence(self):
         for cid in ("t07_prefix_dyn", "t09_reconv_loop"):
             case = CASE_MAP[cid]
-            gold_bytes = open(os.path.join(GOLDEN_DIR, f"{cid}.json"), "rb").read()
+            gold_bytes = _read_bytes(os.path.join(GOLDEN_DIR, f"{cid}.json"))
             with tempfile.TemporaryDirectory(prefix=f"lde_sh_{cid}_") as tmpdir:
                 s1 = os.path.join(tmpdir, "s1.json")
                 s2 = os.path.join(tmpdir, "s2.json")
@@ -136,7 +142,7 @@ class DeterminismTest(unittest.TestCase):
                 pm = subprocess.run(mcmd, cwd=ROOT, env=env, capture_output=True, text=True)
                 self.assertEqual(pm.returncode, 0, f"{cid} shard-merge failed:\n{pm.stderr[-1500:]}")
                 self.assertEqual(
-                    open(merged, "rb").read(),
+                    _read_bytes(merged),
                     gold_bytes,
                     f"Shard-merged JSON differed from single-process golden on {cid}",
                 )
@@ -193,7 +199,8 @@ class DeterminismTest(unittest.TestCase):
         }
         for cid, rmap in renames.items():
             case = CASE_MAP[cid]
-            orig_sv = open(os.path.join(ROOT, case["files"][0]), "r", encoding="utf-8").read()
+            with open(os.path.join(ROOT, case["files"][0]), "r", encoding="utf-8") as fh:
+                orig_sv = fh.read()
             renamed_sv = _rename_sv_identifiers(orig_sv, rmap)
             with tempfile.TemporaryDirectory(prefix=f"lde_ren_{cid}_") as tmpdir:
                 rsv_path = os.path.join(tmpdir, "renamed.sv")

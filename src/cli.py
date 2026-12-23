@@ -2095,6 +2095,68 @@ def _main_impl():
     port_map = {}
     inst_map = {}
 
+    # Collect elaborated TypeParameter/TypeAlias bitWidths per module definition
+    # (conflicting widths across multiple instances fail closed to None -> omitted).
+    elab_type_bits = {}
+    _seen_inst_ids = set()
+
+    def _walk_elab_scope(scope_sym, bucket, depth):
+        if scope_sym is None or depth > 32:
+            return
+        for mem in scope_sym:
+            mk = str(getattr(mem, "kind", ""))
+            if "TypeParameter" in mk:
+                t_obj = getattr(getattr(getattr(mem, "typeAlias", None), "targetType", None), "type", None)
+            elif "TypeAlias" in mk:
+                t_obj = getattr(getattr(mem, "targetType", None), "type", None)
+            elif "Instance" in mk and "Array" not in mk:
+                _collect_elab_type_bits(mem, depth + 1)
+                continue
+            elif "InstanceArray" in mk:
+                for elem in getattr(mem, "elements", []) or []:
+                    _collect_elab_type_bits(elem, depth + 1)
+                continue
+            elif "GenerateBlock" in mk and not getattr(mem, "isUninstantiated", False):
+                _walk_elab_scope(mem, bucket, depth + 1)
+                continue
+            else:
+                continue
+            bw = getattr(t_obj, "bitWidth", None)
+            nm = getattr(mem, "name", "")
+            if nm and isinstance(bw, int) and bw > 0:
+                key = f"__bits__{nm}"
+                if key not in bucket:
+                    bucket[key] = bw
+                elif bucket[key] != bw:
+                    bucket[key] = None
+
+    def _collect_elab_type_bits(inst_sym, depth=0):
+        if inst_sym is None or depth > 32:
+            return
+        try:
+            ipath = getattr(inst_sym, "hierarchicalPath", None) or str(getattr(inst_sym, "name", ""))
+        except Exception:
+            ipath = ""
+        if ipath and ipath in _seen_inst_ids:
+            return
+        if ipath:
+            _seen_inst_ids.add(ipath)
+        try:
+            def_name = str(inst_sym.definition.name)
+            body = inst_sym.body
+        except Exception:
+            return
+        if body is None:
+            return
+        bucket = elab_type_bits.setdefault(def_name, {})
+        _walk_elab_scope(body, bucket, depth)
+
+    try:
+        for _ti in comp.getRoot().topInstances:
+            _collect_elab_type_bits(_ti)
+    except Exception as _etb_err:
+        logger.debug("[BITS-COLLECT] skipped: %s", _etb_err)
+
     # Pre-pass: collect every function declaration from PackageDeclaration
     # subtrees across all syntax trees. Per-module func_map (built below)
     # gets merged on top of this baseline so a module-local function
@@ -2212,6 +2274,9 @@ def _main_impl():
                     # naming the PREVIOUS module (or None for the first).
                     fo4_state._CUR_MODULE[0] = mod_name
                     pmap = extract_param_values(mod_json)
+                    for _bk, _bv in (elab_type_bits.get(mod_name) or {}).items():
+                        if _bv is not None and _bk not in pmap:
+                            pmap[_bk] = _bv
                     # W25-C (ledger 47.2 part C): census-only sibling --
                     # body localparams sit under the SAME
                     # ParameterDeclarationStatement wrapper extract_param_
@@ -2243,8 +2308,13 @@ def _main_impl():
                     if _by_psig and _scan_bare_ifgen(mod_json, mod_name):
                         _t_psig = time.time()
                         for _ps, _rec in _by_psig.items():
-                            _cm = dict(pmap)
-                            _cm.update(_rec.get('params') or {})
+                            _ov = {k: v for k, v in (elab_type_bits.get(mod_name) or {}).items()
+                                   if v is not None}
+                            _ov.update(_rec.get('params') or {})
+                            _cm = extract_param_values(mod_json, overrides=_ov)
+                            for _pk, _pv in pmap.items():
+                                if _pk not in _cm:
+                                    _cm[_pk] = _pv
                             fo4_state._PSIG_CTX[0] = (mod_name, _ps)
                             try:
                                 _pm = {}

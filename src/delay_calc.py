@@ -4,8 +4,10 @@ import time
 import logging
 import hashlib
 import fo4_state
-from const_eval import (_eval_const_int, _r3_eval, _r3_expr_text,
-                        _W31_CEVAL_BIN, _W31_CEVAL_TOK, _w31_ceval)
+from const_eval import (_eval_const_int, _extract_invocation_args,
+                        _extract_sys_name, _r3_eval, _r3_expr_text,
+                        _unwrap_prop_seq_expr, _W31_CEVAL_BIN,
+                        _W31_CEVAL_TOK, _w31_ceval)
 from knobs import (env_flag01 as _env_flag01, env_int_cap as _env_int_cap,
                    W31_A_ON as _W31_A_ON, W31_ANY as _W31_ANY,
                    W31_B_ON as _W31_B_ON, W31_C_ON as _W31_C_ON,
@@ -5451,6 +5453,61 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
         if isinstance(inner, dict): return calculate_tree_delay(inner, ctx, _depth + 1)
         return (0.0, [_make_stage(0.0, "Empty", signal="cast")])
+    if kind == "SignedCastExpression":
+        inner = node.get("inner") or node.get("expression") or node.get("expr") or {}
+        if isinstance(inner, dict): return calculate_tree_delay(inner, ctx, _depth + 1)
+        return (0.0, [_make_stage(0.0, "Empty", signal="signed_cast")])
+    if kind == "InvocationExpression":
+        _sys_fn = _extract_sys_name(node.get("left"))
+        if _sys_fn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0"):
+            _cv = _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES)
+            if _cv is not None:
+                return (0.0, [_make_stage(0.0, "Const", signal=f"{_sys_fn}({_cv})")])
+            _sargs = _extract_invocation_args(node)
+            if len(_sargs) == 1:
+                _arg = _sargs[0]
+                _ad, _ast = calculate_tree_delay(_arg, ctx, _depth + 1)
+                _aw = max(1, _node_width(_arg, global_signal_map, elaborator_inst_map))
+                if _sys_fn == "$countones":
+                    _sd = max(1, _log2_ceil(_aw)) * 2.0
+                    _sl = "Popcount"
+                elif _sys_fn in ("$onehot", "$onehot0"):
+                    _sd = max(1, _log2_ceil(_aw)) * 2.0
+                    _sl = "OneHotCheck"
+                elif _sys_fn == "$clog2":
+                    _sd = _log2_ceil(max(_aw, 2)) * fo4_state.MUX_DELAY
+                    _sl = "Clog2"
+                else:
+                    _sd = 0.0
+                    _sl = "Bits"
+                _out = list(_ast)
+                _out.append(_make_stage(_sd, _sl, bit_width=_aw, signal=f"{_sys_fn}(...)"))
+                return (_ad + _sd, _out)
+    if kind == "PowerExpression":
+        _pcv = _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES)
+        if _pcv is not None:
+            return (0.0, [_make_stage(0.0, "Const", signal=f"pow({_pcv})")])
+        _pl = node.get("left") or {}
+        _pr = node.get("right") or {}
+        _plv = _eval_const_int(_pl, fo4_state._GLOBAL_PARAM_VALUES)
+        _pw = max(1, _node_width(node, global_signal_map, elaborator_inst_map))
+        if _plv == 2:
+            _rd, _rst = calculate_tree_delay(_pr, ctx, _depth + 1)
+            _sd = op_fo4("<<", max(_pw, 2))
+            _out = list(_rst)
+            _out.append(_make_stage(_sd, "Pow2Shift", bit_width=_pw, signal="2**(...)"))
+            return (_rd + _sd, _out)
+        _ld, _lst = calculate_tree_delay(_pl, ctx, _depth + 1)
+        _rd, _rst = calculate_tree_delay(_pr, ctx, _depth + 1)
+        fo4_state._DIAG_B3_OPS["**"] = fo4_state._DIAG_B3_OPS.get("**", 0) + 1
+        if fo4_state._DIAG_B3_OPS["**"] == 1:
+            logging.getLogger(__name__).warning(
+                "[B3-POWER] non-constant general exponent '**' -- "
+                "conservative multiply fallback billed (width=%d)", _pw)
+        _sd = op_fo4("*", _pw)
+        _out = list(_lst if _ld >= _rd else _rst)
+        _out.append(_make_stage(_sd, "PowerFallback", bit_width=_pw, signal="(**)"))
+        return (max(_ld, _rd) + _sd, _out)
     if kind == "ConditionalPredicate":
         worst_d, worst_st = -1.0, [_make_stage(0.0, "Empty", signal="[empty pred]")]
         if _M3_ON: _m3w = None; _m3ix = []
@@ -5799,11 +5856,20 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                     if norm_name != name: _w31_store(memo, norm_name, result, current_path, _depth)
                     return result
             current_path.add(name); current_path.add(norm_name)
-            sub_d, sub_st = _w4_walk_signal(lookup_name, global_signal_map[lookup_name], ctx, _depth + 1)
-            # W28-M3: A keeps the walk kid; B weighs it against every kid of
-            # this frame (a failed Bug-2 aggregate's kids included).
-            if _M3_ON: _m3_keep(_m3_kid()); _m3_keepB_from(range(_m3_kid() + 1), _m3_kid())
-            current_path.discard(name); current_path.discard(norm_name)
+            try:
+                sub_d, sub_st = _w4_walk_signal(lookup_name, global_signal_map[lookup_name], ctx, _depth + 1)
+                # W28-M3: A keeps the walk kid; B weighs it against every kid of
+                # this frame (a failed Bug-2 aggregate's kids included).
+                if _M3_ON: _m3_keep(_m3_kid()); _m3_keepB_from(range(_m3_kid() + 1), _m3_kid())
+                if (not name.endswith("_dpin") and '[' not in name
+                        and fo4_state._ARRAY_BASE_INDEX.get(name + "[", ())
+                        and isinstance(global_signal_map[lookup_name], dict)
+                        and global_signal_map[lookup_name].get("kind") != "ArtificialMux"):
+                    agg = _aggregate_elem_max(name, ctx, _depth)
+                    if agg is not None and agg[0] > sub_d:
+                        sub_d, sub_st = agg
+            finally:
+                current_path.discard(name); current_path.discard(norm_name)
             result = (sub_d, _with_signal(sub_st, name))
             _memo_store_x(memo, name, result, current_path, _depth)
             if norm_name != name: _memo_store_x(memo, norm_name, result, current_path, _depth)
@@ -6643,7 +6709,34 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 identity = 1 if compound_op == "&" else 0
                 init_const = _eval_const_int(branches[0]) if branches else None
                 if init_const is None or init_const != identity:
-                    terms = [branches[0]] + terms
+                    _unwrap_init = False
+                    _b0 = branches[0]
+                    _mux_key = node.get("__key") or ""
+                    _b0_left = extract_single_name(_b0.get("left")) if isinstance(_b0, dict) else ""
+                    if (isinstance(_b0, dict)
+                            and _binop_op_text(_b0) == compound_op
+                            and not _has_opposite_binop(_b0.get("right"))
+                            and _mux_key
+                            and _b0_left
+                            and '[' in _b0_left
+                            and "[?]" not in _b0_left
+                            and (_b0_left == _mux_key or _b0_left.endswith("." + _mux_key))
+                            and global_signal_map.get(_b0_left) is node):
+                        _mux_base = _b0_left.split('[', 1)[0]
+                        _base_drv = global_signal_map.get(_mux_base)
+                        if isinstance(_base_drv, dict):
+                            _base_val = _eval_const_int(_base_drv)
+                            _is_lit_zero = (
+                                _base_drv.get("kind") == "UnbasedUnsizedLiteralExpression"
+                                and isinstance(_base_drv.get("literal"), dict)
+                                and _base_drv["literal"].get("text", "").strip() == "'0"
+                            )
+                            if _base_val == identity or (identity == 0 and _is_lit_zero):
+                                _unwrap_init = True
+                    if _unwrap_init:
+                        terms = [_b0.get("right")] + terms
+                    else:
+                        terms = [_b0] + terms
 
                 n_inputs = len(terms)
                 if n_inputs <= 1:
@@ -7485,6 +7578,22 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 "sig": sig.render()[:80],
             })
             fo4_state._WIDTH_DIAG["hits"] += 1
+        if op == "**":
+            _plv2 = _eval_const_int(node.get("left"), fo4_state._GLOBAL_PARAM_VALUES)
+            if _plv2 == 2:
+                op_delay = op_fo4("<<", max(width, 2))
+                _blabel = "Pow2Shift"
+            else:
+                fo4_state._DIAG_B3_OPS["**"] = fo4_state._DIAG_B3_OPS.get("**", 0) + 1
+                if fo4_state._DIAG_B3_OPS["**"] == 1:
+                    logging.getLogger(__name__).warning(
+                        "[B3-POWER] non-constant general exponent '**' -- "
+                        "conservative multiply fallback billed (width=%d)", width)
+                op_delay = op_fo4("*", width)
+                _blabel = "PowerFallback"
+            out = list(l_st if l_d >= r_d else r_st)
+            out.append(_make_stage(op_delay, _blabel, bit_width=width, signal=sig))
+            return (max(l_d, r_d) + op_delay, out)
         op_delay = op_fo4(op, width)
         if l_d >= r_d:
             out = list(l_st)
@@ -7790,6 +7899,15 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         if kind == "CastExpression":
             inner = n.get("expression") or n.get("expr") or n.get("right") or {}
             return probe(inner) if isinstance(inner, dict) else 0
+        if kind == "SignedCastExpression":
+            inner = n.get("inner") or n.get("expression") or n.get("expr") or {}
+            return probe(inner) if isinstance(inner, dict) else 0
+        if kind == "InvocationExpression":
+            _sfn = _extract_sys_name(n.get("left"))
+            if _sfn in ("$onehot", "$onehot0"):
+                return 1
+            if _sfn in ("$clog2", "$bits", "$countones"):
+                return 32
         # 1-bit-result short-circuit: comparisons, logical ops, and unary
         # reductions all produce a single-bit result no matter how wide
         # their operands are. Use AST kind first, then fall back to the
@@ -8230,6 +8348,17 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
         rv = _node_is_const_subtree(inner, elaborator_inst_map, _depth + 1)
         fo4_state._NODE_CONST_CACHE[nid] = rv
         return rv
+    if kind == "SignedCastExpression":
+        inner = node.get("inner") or node.get("expression") or node.get("expr") or {}
+        rv = _node_is_const_subtree(inner, elaborator_inst_map, _depth + 1)
+        fo4_state._NODE_CONST_CACHE[nid] = rv
+        return rv
+    if kind == "InvocationExpression":
+        _sfn = _extract_sys_name(node.get("left"))
+        if _sfn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0"):
+            if _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES) is not None:
+                fo4_state._NODE_CONST_CACHE[nid] = True
+                return True
 
     if kind in ("IdentifierName", "ScopedName", "MemberAccessExpression"):
         nm = extract_single_name(node) or ""
@@ -8287,6 +8416,8 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
         return _operand_snippet(node.get("expression") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
     if k == "CastExpression":
         return _operand_snippet(node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
+    if k == "SignedCastExpression":
+        return _operand_snippet(node.get("inner") or node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
     if k in ("ConcatenationExpression", "MultipleConcatenation"):
         # Render `{a, b, c}` with each operand leaf-stripped via the
         # standard snippet, so the path display reads `{a, b, c}` instead
@@ -8885,8 +9016,8 @@ def _eq_const_operand(node):
     # Unwrap parens/casts: `is_svd = (sig == const)` and enum casts wrap the
     # comparison, so the OR operand is a ParenthesizedExpression, not the `==`.
     for _ in range(6):
-        if isinstance(node, dict) and node.get("kind") in ("ParenthesizedExpression", "CastExpression"):
-            node = node.get("expression") or node.get("expr") or node.get("right") or {}
+        if isinstance(node, dict) and node.get("kind") in ("ParenthesizedExpression", "CastExpression", "SignedCastExpression"):
+            node = node.get("inner") or node.get("expression") or node.get("expr") or node.get("right") or {}
         else:
             break
     if not isinstance(node, dict):

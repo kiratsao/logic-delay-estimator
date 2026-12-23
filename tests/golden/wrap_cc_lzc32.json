@@ -11,12 +11,12 @@
       "rank": 1,
       "endpoint": "wrap_cc_lzc32.cnt_q_dpin",
       "is_terminal": true,
-      "total_fo4": 19.4,
-      "comb_fo4": 17.9,
+      "total_fo4": 15.0,
+      "comb_fo4": 13.5,
       "ff_overhead": 1.5,
       "startpoint": "wrap_cc_lzc32.in_i",
-      "worst_operator": "Mux 4:1 (priority)",
-      "worst_op_delay": 5.1,
+      "worst_operator": "Mux2:1",
+      "worst_op_delay": 1.7,
       "stages": [
         {
           "delay": 0.0,
@@ -27,64 +27,69 @@
         {
           "delay": 0.0,
           "operator": "Wire",
-          "signal": "wrap_cc_lzc32.u_dut.in_tmp[k*2]",
+          "signal": "wrap_cc_lzc32.u_dut.in_tmp[0]",
           "cumulative": 0.0
-        },
-        {
-          "delay": 1.0,
-          "operator": "Or",
-          "signal": "(u_dut.in_tmp[k*2] | u_dut.in_tmp[k*2+1])",
-          "bit_width": 1,
-          "cumulative": 1.0
-        },
-        {
-          "delay": 5.1,
-          "operator": "Mux 4:1 (priority)",
-          "signal": "wrap_cc_lzc32.u_dut.sel_nodes[2**?-1+l*2]",
-          "cumulative": 6.1
         },
         {
           "delay": 1.6,
           "operator": "Eq",
-          "signal": "(u_dut.sel_nodes[2**?-1+l*2] == 1'b1)",
+          "signal": "(u_dut.in_tmp[0] == 1'b1)",
           "bit_width": 1,
-          "cumulative": 7.7
+          "cumulative": 1.6
         },
         {
           "delay": 1.7,
           "operator": "Mux2:1",
-          "signal": "((u_dut.sel_nodes[2**?-1+l*2] == 1'b1) ? u_dut.index_nodes[2**?-1+l*2] : u_dut.index_nodes[2**?-1+l*2+1])",
-          "cumulative": 9.4
+          "signal": "wrap_cc_lzc32.u_dut.index_nodes[15]",
+          "cumulative": 3.3
         },
         {
-          "delay": 5.1,
-          "operator": "Mux 4:1 (priority)",
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "wrap_cc_lzc32.u_dut.index_nodes[7]",
+          "cumulative": 5.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "wrap_cc_lzc32.u_dut.index_nodes[3]",
+          "cumulative": 6.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "wrap_cc_lzc32.u_dut.index_nodes[1]",
+          "cumulative": 8.4
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
           "signal": "wrap_cc_lzc32.u_dut.index_nodes[0]",
-          "cumulative": 14.5
+          "cumulative": 10.1
         },
         {
           "delay": 1.7,
           "operator": "Mux2:1",
           "signal": "wrap_cc_lzc32.u_dut.cnt_o",
-          "cumulative": 16.2
+          "cumulative": 11.8
         },
         {
           "delay": 0.0,
           "operator": "Wire",
           "signal": "wrap_cc_lzc32.cnt_d",
-          "cumulative": 16.2
+          "cumulative": 11.8
         },
         {
           "delay": 1.7,
           "operator": "Mux 2:1 (priority)",
           "signal": "wrap_cc_lzc32.cnt_q_dpin",
-          "cumulative": 17.9
+          "cumulative": 13.5
         },
         {
           "delay": 1.5,
           "operator": "FF Overhead",
           "signal": "-> wrap_cc_lzc32.cnt_q_dpin",
-          "cumulative": 19.4
+          "cumulative": 15.0
         }
       ]
     },
