@@ -1,0 +1,233 @@
+{
+  "metadata": {
+    "top_module": "t07_prefix_dyn",
+    "total_paths": 4,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t07_prefix_dyn.idx_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 23.6,
+      "comb_fo4": 22.1,
+      "ff_overhead": 1.5,
+      "startpoint": "t07_prefix_dyn.cand",
+      "worst_operator": "Mux 65:1 (decoded)",
+      "worst_op_delay": 11.9,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t07_prefix_dyn.cand",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "t07_prefix_dyn.u_find.accum_or[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 5.0,
+          "operator": "Prefix Or 32-op",
+          "signal": "t07_prefix_dyn.u_find.accum_or[31]",
+          "bit_width": 1,
+          "cumulative": 5.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "t07_prefix_dyn.u_find.accum_or[32]",
+          "bit_width": 1,
+          "cumulative": 6.0
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_find.accum_or[32])",
+          "cumulative": 6.5
+        },
+        {
+          "delay": 2.0,
+          "operator": "Tree And 3-op",
+          "signal": "t07_prefix_dyn.u_find.out_int[33]",
+          "bit_width": 1,
+          "cumulative": 8.5
+        },
+        {
+          "delay": 11.9,
+          "operator": "Mux 65:1 (decoded)",
+          "signal": "t07_prefix_dyn.u_find.hit_idx",
+          "cumulative": 20.4
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "t07_prefix_dyn.idx_d",
+          "cumulative": 20.4
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t07_prefix_dyn.idx_q_dpin",
+          "cumulative": 22.1
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t07_prefix_dyn.idx_q_dpin",
+          "cumulative": 23.6
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t07_prefix_dyn.bit_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 13.4,
+      "comb_fo4": 11.9,
+      "ff_overhead": 1.5,
+      "startpoint": "t07_prefix_dyn.cand",
+      "worst_operator": "DynSel 64:1",
+      "worst_op_delay": 10.2,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t07_prefix_dyn.cand",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 10.2,
+          "operator": "DynSel 64:1",
+          "signal": "t07_prefix_dyn.cand[dyn_sel]",
+          "bit_width": 64,
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t07_prefix_dyn.bit_q_dpin",
+          "cumulative": 11.9
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t07_prefix_dyn.bit_q_dpin",
+          "cumulative": 13.4
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t07_prefix_dyn.hit_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 11.7,
+      "comb_fo4": 10.2,
+      "ff_overhead": 1.5,
+      "startpoint": "t07_prefix_dyn.cand",
+      "worst_operator": "Prefix Or 32-op",
+      "worst_op_delay": 5.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t07_prefix_dyn.cand",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "t07_prefix_dyn.u_find.accum_or[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 5.0,
+          "operator": "Prefix Or 32-op",
+          "signal": "t07_prefix_dyn.u_find.accum_or[31]",
+          "bit_width": 1,
+          "cumulative": 5.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "t07_prefix_dyn.u_find.accum_or[32]",
+          "bit_width": 1,
+          "cumulative": 6.0
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_find.accum_or[32])",
+          "cumulative": 6.5
+        },
+        {
+          "delay": 2.0,
+          "operator": "Tree And 3-op",
+          "signal": "t07_prefix_dyn.u_find.hit_vec",
+          "bit_width": 1,
+          "cumulative": 8.5
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "t07_prefix_dyn.hit_d",
+          "cumulative": 8.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t07_prefix_dyn.hit_q_dpin",
+          "cumulative": 10.2
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t07_prefix_dyn.hit_q_dpin",
+          "cumulative": 11.7
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "t07_prefix_dyn.elem_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 4.9,
+      "comb_fo4": 3.4,
+      "ff_overhead": 1.5,
+      "startpoint": "t07_prefix_dyn.dyn_data",
+      "worst_operator": "DynSel 2:1",
+      "worst_op_delay": 1.7,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t07_prefix_dyn.dyn_data",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "DynSel 2:1",
+          "signal": "t07_prefix_dyn.dyn_data[arr_idx]",
+          "bit_width": 2,
+          "cumulative": 1.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t07_prefix_dyn.elem_q_dpin",
+          "cumulative": 3.4
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t07_prefix_dyn.elem_q_dpin",
+          "cumulative": 4.9
+        }
+      ]
+    }
+  ]
+}

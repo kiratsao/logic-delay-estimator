@@ -1,0 +1,165 @@
+{
+  "metadata": {
+    "top_module": "t05_packed_struct",
+    "total_paths": 3,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t05_packed_struct.out_nibble_dpin",
+      "is_terminal": true,
+      "total_fo4": 23.1,
+      "comb_fo4": 21.6,
+      "ff_overhead": 1.5,
+      "startpoint": "t05_packed_struct.in_pkts",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 8.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t05_packed_struct.in_pkts",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.4,
+          "operator": "DynSel 4:1",
+          "signal": "t05_packed_struct.in_pkts[idx].data",
+          "bit_width": 4,
+          "cumulative": 3.4
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(in_pkts[idx].data + 16'd1)",
+          "bit_width": 16,
+          "cumulative": 11.4
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t05_packed_struct.flat_data",
+          "cumulative": 13.1
+        },
+        {
+          "delay": 6.8,
+          "operator": "DynSel 16:1",
+          "signal": "t05_packed_struct.flat_data[slice_sel*4+:4]",
+          "bit_width": 16,
+          "cumulative": 19.9
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t05_packed_struct.out_nibble_dpin",
+          "cumulative": 21.6
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t05_packed_struct.out_nibble_dpin",
+          "cumulative": 23.1
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t05_packed_struct.out_desc_nibble_dpin",
+      "is_terminal": true,
+      "total_fo4": 23.1,
+      "comb_fo4": 21.6,
+      "ff_overhead": 1.5,
+      "startpoint": "t05_packed_struct.in_pkts",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 8.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t05_packed_struct.in_pkts",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.4,
+          "operator": "DynSel 4:1",
+          "signal": "t05_packed_struct.in_pkts[idx].data",
+          "bit_width": 4,
+          "cumulative": 3.4
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(in_pkts[idx].data + 16'd1)",
+          "bit_width": 16,
+          "cumulative": 11.4
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t05_packed_struct.flat_data",
+          "cumulative": 13.1
+        },
+        {
+          "delay": 6.8,
+          "operator": "DynSel 16:1",
+          "signal": "t05_packed_struct.flat_data[?-:4]",
+          "bit_width": 16,
+          "cumulative": 19.9
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t05_packed_struct.out_desc_nibble_dpin",
+          "cumulative": 21.6
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t05_packed_struct.out_desc_nibble_dpin",
+          "cumulative": 23.1
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t05_packed_struct.out_pkt_dpin",
+      "is_terminal": true,
+      "total_fo4": 6.6,
+      "comb_fo4": 5.1,
+      "ff_overhead": 1.5,
+      "startpoint": "t05_packed_struct.in_pkts",
+      "worst_operator": "DynSel 4:1",
+      "worst_op_delay": 3.4,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t05_packed_struct.in_pkts",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.4,
+          "operator": "DynSel 4:1",
+          "signal": "t05_packed_struct.nxt_pkt",
+          "bit_width": 4,
+          "cumulative": 3.4
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t05_packed_struct.out_pkt_dpin",
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t05_packed_struct.out_pkt_dpin",
+          "cumulative": 6.6
+        }
+      ]
+    }
+  ]
+}

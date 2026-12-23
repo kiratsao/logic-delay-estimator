@@ -1,0 +1,246 @@
+{
+  "metadata": {
+    "top_module": "t03_arith_param",
+    "total_paths": 5,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "t03_arith_param.cmp_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 28.9,
+      "comb_fo4": 27.4,
+      "ff_overhead": 1.5,
+      "startpoint": "t03_arith_param.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 8.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t03_arith_param.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{1'b0,a}",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t03_arith_param.sum_d",
+          "bit_width": 16,
+          "cumulative": 8.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t03_arith_param.diff_d",
+          "bit_width": 16,
+          "cumulative": 16.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Ge",
+          "signal": "(diff_d >= a)",
+          "bit_width": 16,
+          "cumulative": 24.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "t03_arith_param.cmp_d",
+          "cumulative": 25.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t03_arith_param.cmp_q_dpin",
+          "cumulative": 27.4
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t03_arith_param.cmp_q_dpin",
+          "cumulative": 28.9
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "t03_arith_param.sum_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 19.2,
+      "comb_fo4": 17.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t03_arith_param.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 8.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t03_arith_param.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{1'b0,a}",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t03_arith_param.sum_d",
+          "bit_width": 16,
+          "cumulative": 8.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t03_arith_param.diff_d",
+          "bit_width": 16,
+          "cumulative": 16.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t03_arith_param.sum_q_dpin",
+          "cumulative": 17.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t03_arith_param.sum_q_dpin",
+          "cumulative": 19.2
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "t03_arith_param.mul_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 15.2,
+      "comb_fo4": 13.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t03_arith_param.a[7:0]",
+      "worst_operator": "Mul",
+      "worst_op_delay": 12.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t03_arith_param.a[7:0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 12.0,
+          "operator": "Mul",
+          "signal": "t03_arith_param.mul_d",
+          "bit_width": 8,
+          "cumulative": 12.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t03_arith_param.mul_q_dpin",
+          "cumulative": 13.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t03_arith_param.mul_q_dpin",
+          "cumulative": 15.2
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "t03_arith_param.cout_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 11.2,
+      "comb_fo4": 9.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t03_arith_param.a",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 8.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t03_arith_param.a",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{1'b0,a}",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 8.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t03_arith_param.cout_d",
+          "bit_width": 16,
+          "cumulative": 8.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t03_arith_param.cout_q_dpin",
+          "cumulative": 9.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t03_arith_param.cout_q_dpin",
+          "cumulative": 11.2
+        }
+      ]
+    },
+    {
+      "rank": 5,
+      "endpoint": "t03_arith_param.idx_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 7.2,
+      "comb_fo4": 5.7,
+      "ff_overhead": 1.5,
+      "startpoint": "t03_arith_param.a[IDX_W-1:0]",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 4.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "t03_arith_param.a[IDX_W-1:0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 4.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "t03_arith_param.idx_d",
+          "bit_width": 4,
+          "cumulative": 4.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "t03_arith_param.idx_q_dpin",
+          "cumulative": 5.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> t03_arith_param.idx_q_dpin",
+          "cumulative": 7.2
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "metadata": {
+    "top_module": "wrap_cc_popcount32",
+    "total_paths": 1,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "wrap_cc_popcount32.popcount_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 67.2,
+      "comb_fo4": 65.7,
+      "ff_overhead": 1.5,
+      "startpoint": "wrap_cc_popcount32.data_i",
+      "worst_operator": "Popcount Tree 256-op",
+      "worst_op_delay": 64.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_popcount32.data_i",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_popcount32.u_dut.data_i[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 64.0,
+          "operator": "Popcount Tree 256-op",
+          "signal": "wrap_cc_popcount32.u_dut.popcount_o",
+          "bit_width": 9,
+          "cumulative": 64.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_popcount32.popcount_d",
+          "cumulative": 64.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_popcount32.popcount_q_dpin",
+          "cumulative": 65.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_popcount32.popcount_q_dpin",
+          "cumulative": 67.2
+        }
+      ]
+    }
+  ]
+}

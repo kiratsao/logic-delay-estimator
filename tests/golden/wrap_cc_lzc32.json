@@ -1,0 +1,154 @@
+{
+  "metadata": {
+    "top_module": "wrap_cc_lzc32",
+    "total_paths": 2,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "wrap_cc_lzc32.cnt_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 19.4,
+      "comb_fo4": 17.9,
+      "ff_overhead": 1.5,
+      "startpoint": "wrap_cc_lzc32.in_i",
+      "worst_operator": "Mux 4:1 (priority)",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_lzc32.in_i",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_lzc32.u_dut.in_tmp[k*2]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Or",
+          "signal": "(u_dut.in_tmp[k*2] | u_dut.in_tmp[k*2+1])",
+          "bit_width": 1,
+          "cumulative": 1.0
+        },
+        {
+          "delay": 5.1,
+          "operator": "Mux 4:1 (priority)",
+          "signal": "wrap_cc_lzc32.u_dut.sel_nodes[2**?-1+l*2]",
+          "cumulative": 6.1
+        },
+        {
+          "delay": 1.6,
+          "operator": "Eq",
+          "signal": "(u_dut.sel_nodes[2**?-1+l*2] == 1'b1)",
+          "bit_width": 1,
+          "cumulative": 7.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "((u_dut.sel_nodes[2**?-1+l*2] == 1'b1) ? u_dut.index_nodes[2**?-1+l*2] : u_dut.index_nodes[2**?-1+l*2+1])",
+          "cumulative": 9.4
+        },
+        {
+          "delay": 5.1,
+          "operator": "Mux 4:1 (priority)",
+          "signal": "wrap_cc_lzc32.u_dut.index_nodes[0]",
+          "cumulative": 14.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "wrap_cc_lzc32.u_dut.cnt_o",
+          "cumulative": 16.2
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_lzc32.cnt_d",
+          "cumulative": 16.2
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_lzc32.cnt_q_dpin",
+          "cumulative": 17.9
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_lzc32.cnt_q_dpin",
+          "cumulative": 19.4
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "wrap_cc_lzc32.empty_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 12.9,
+      "comb_fo4": 11.4,
+      "ff_overhead": 1.5,
+      "startpoint": "wrap_cc_lzc32.in_i",
+      "worst_operator": "Reduction Or",
+      "worst_op_delay": 7.5,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_lzc32.in_i",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_lzc32.u_dut.in_i",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 7.5,
+          "operator": "Reduction Or",
+          "signal": "(|u_dut.in_i)",
+          "bit_width": 32,
+          "cumulative": 7.5
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_dut.in_i)",
+          "cumulative": 8.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "wrap_cc_lzc32.u_dut.empty_o",
+          "cumulative": 9.7
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_lzc32.empty_d",
+          "cumulative": 9.7
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_lzc32.empty_q_dpin",
+          "cumulative": 11.4
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_lzc32.empty_q_dpin",
+          "cumulative": 12.9
+        }
+      ]
+    }
+  ]
+}
