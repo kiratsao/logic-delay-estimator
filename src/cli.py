@@ -2505,6 +2505,265 @@ def _main_impl():
             logger.warning("[DIAG] eager-compose guard tripped (>100k drain rounds); stopping")
             break
     fo4_state._LAZY_FROZEN[0] = True
+    # Populate post-eager-compose non-parameter symbol leaves for _safe_param_map()
+    # without altering _SIGNAL_LEAF_NAMES (legacy lazy/eager _is_parameter_name parity).
+    fo4_state._NONPARAM_LEAF_NAMES.clear()
+    for _sk in global_signal_map:
+        _lf = _sk.rsplit('.', 1)[-1]
+        _b = _lf.find('[')
+        if _b >= 0:
+            _lf = _lf[:_b]
+        if _lf:
+            fo4_state._NONPARAM_LEAF_NAMES.add(_lf)
+            if _lf.endswith('_dpin') and len(_lf) > 5:
+                fo4_state._NONPARAM_LEAF_NAMES.add(_lf[:-5])
+    _np_sym_kinds = (
+        pyslang.ast.SymbolKind.Variable,
+        pyslang.ast.SymbolKind.Net,
+        pyslang.ast.SymbolKind.Port,
+        pyslang.ast.SymbolKind.MultiPort,
+        pyslang.ast.SymbolKind.InterfacePort,
+        pyslang.ast.SymbolKind.ModportPort,
+        pyslang.ast.SymbolKind.Iterator,
+        pyslang.ast.SymbolKind.ClockVar,
+        pyslang.ast.SymbolKind.PatternVar,
+        pyslang.ast.SymbolKind.ClassProperty,
+    )
+    _np_stmt_vdecl = pyslang.ast.StatementKind.VariableDeclaration
+    _np_stmt_block = pyslang.ast.StatementKind.Block
+    _np_stmt_foreach = pyslang.ast.StatementKind.ForeachLoop
+    _np_pat_var = pyslang.ast.PatternKind.Variable
+    _np_sym_genblk = pyslang.ast.SymbolKind.GenerateBlock
+    _np_sym_genarr = pyslang.ast.SymbolKind.GenerateBlockArray
+    _np_sym_proc = pyslang.ast.SymbolKind.ProceduralBlock
+    _np_sym_cont = pyslang.ast.SymbolKind.ContinuousAssign
+    _np_sym_subr = pyslang.ast.SymbolKind.Subroutine
+    _np_sym_sblk = pyslang.ast.SymbolKind.StatementBlock
+    _np_sym_modport = pyslang.ast.SymbolKind.Modport
+    _np_sym_clkblk = pyslang.ast.SymbolKind.ClockingBlock
+    _np_sym_class = pyslang.ast.SymbolKind.ClassType
+    _np_sym_inst = pyslang.ast.SymbolKind.Instance
+    _np_sym_instarr = pyslang.ast.SymbolKind.InstanceArray
+    _np_sym_var = pyslang.ast.SymbolKind.Variable
+    _np_sym_net = pyslang.ast.SymbolKind.Net
+    _np_sym_cprop = pyslang.ast.SymbolKind.ClassProperty
+    _np_sym_farg = pyslang.ast.SymbolKind.FormalArgument
+    _np_sym_iter = pyslang.ast.SymbolKind.Iterator
+    _np_expr_call = pyslang.ast.ExpressionKind.Call
+    _np_expr_named = pyslang.ast.ExpressionKind.NamedValue
+    _np_no_loc = pyslang.SourceLocation.NoLocation
+    _np_out = fo4_state._NONPARAM_LEAF_NAMES
+    _np_seen = set()
+    _np_keepalive = []
+    _np_prune = tuple(p.lower() for p in (cfg.get("prune_instance_substrings") or ()))
+
+    def _np_proc_cb(node):
+        _nk = getattr(node, "kind", None)
+        if _nk == _np_stmt_vdecl:
+            _vs = getattr(node, "symbol", None)
+            if _vs is not None and _vs.name:
+                _np_out.add(_vs.name)
+        elif _nk == _np_stmt_block:
+            _br = getattr(node, "blockSymbol", None)
+            if _br is not None:
+                for _bm in _br:
+                    if getattr(_bm, "kind", None) in _np_sym_kinds and _bm.name:
+                        _np_out.add(_bm.name)
+        elif _nk == _np_stmt_foreach:
+            for _ld in getattr(node, "loopDims", ()):
+                _lv = getattr(_ld, "loopVar", None)
+                if _lv is not None and _lv.name:
+                    _np_out.add(_lv.name)
+        elif _nk == _np_pat_var:
+            _pv = getattr(node, "variable", None)
+            if _pv is not None and _pv.name:
+                _np_out.add(_pv.name)
+        elif _nk == _np_expr_named:
+            _nsym = getattr(node, "symbol", None)
+            if getattr(_nsym, "kind", None) == _np_sym_iter and _nsym.name:
+                _np_out.add(_nsym.name)
+        elif _nk == _np_expr_call:
+            _sub = getattr(node, "subroutine", None)
+            if (
+                getattr(_sub, "kind", None) == _np_sym_subr
+                and getattr(_sub, "location", None) != _np_no_loc
+                and id(_sub) not in _np_seen
+            ):
+                _np_seen.add(id(_sub))
+                _np_keepalive.append(_sub)
+                _sub.visit(_np_proc_cb)
+                for _sm in _sub:
+                    if getattr(_sm, "kind", None) in (_np_sym_var, _np_sym_farg) and _sm.name:
+                        _np_out.add(_sm.name)
+                _ps = getattr(_sub, "parentScope", None)
+                if _ps is not None and id(_ps) not in _np_seen:
+                    _np_seen.add(id(_ps))
+                    _np_keepalive.append(_ps)
+                    for _pm in _ps:
+                        _pmk = getattr(_pm, "kind", None)
+                        if _pmk in _np_sym_kinds:
+                            if _pm.name:
+                                _np_out.add(_pm.name)
+                            if _pmk in (_np_sym_var, _np_sym_net, _np_sym_cprop):
+                                _pini = getattr(_pm, "initializer", None)
+                                if _pini is not None:
+                                    _pini.visit(_np_proc_cb)
+
+    def _np_walk_inst(sym, pruned=False):
+        _nm_l = (getattr(sym, "name", "") or "").lower()
+        _is_pruned = pruned or bool(_np_prune and any(_p in _nm_l for _p in _np_prune))
+        _sk = getattr(sym, "kind", None)
+        if _sk == _np_sym_inst:
+            for _pc in getattr(sym, "portConnections", ()):
+                _pexpr = getattr(_pc, "expression", None)
+                if _pexpr is not None:
+                    _pexpr.visit(_np_proc_cb)
+            if not _is_pruned:
+                _np_walk_scope(sym.body)
+        elif _sk == _np_sym_instarr:
+            for _el in getattr(sym, "elements", ()):
+                _np_walk_inst(_el, pruned=_is_pruned)
+
+    def _np_walk_scope(scope):
+        if scope is None:
+            return
+        _key = id(scope)
+        if _key in _np_seen:
+            return
+        _np_seen.add(_key)
+        _np_keepalive.append(scope)
+        for _sym in scope:
+            _sk = getattr(_sym, "kind", None)
+            if _sk in _np_sym_kinds:
+                if _sym.name:
+                    _np_out.add(_sym.name)
+                if _sk in (_np_sym_var, _np_sym_net, _np_sym_cprop):
+                    _ini = getattr(_sym, "initializer", None)
+                    if _ini is not None:
+                        _ini.visit(_np_proc_cb)
+            elif _sk == _np_sym_genblk:
+                if not getattr(_sym, "isUninstantiated", False):
+                    _np_walk_scope(_sym)
+            elif _sk == _np_sym_genarr:
+                for _ge in _sym.entries:
+                    if not getattr(_ge, "isUninstantiated", False):
+                        _np_walk_scope(_ge)
+            elif _sk in (_np_sym_sblk, _np_sym_modport, _np_sym_clkblk, _np_sym_class):
+                _np_walk_scope(_sym)
+            elif _sk in (_np_sym_proc, _np_sym_cont):
+                _sym.visit(_np_proc_cb)
+            elif _sk == _np_sym_subr:
+                if getattr(_sym, "location", None) == _np_no_loc or id(_sym) in _np_seen:
+                    continue
+                _np_seen.add(id(_sym))
+                _np_keepalive.append(_sym)
+                _sym.visit(_np_proc_cb)
+                for _sm in _sym:
+                    if getattr(_sm, "kind", None) in (_np_sym_var, _np_sym_farg) and _sm.name:
+                        _np_out.add(_sm.name)
+            elif _sk in (_np_sym_inst, _np_sym_instarr):
+                _np_walk_inst(_sym)
+
+    _np_roots = (
+        list(elab_inst_map.values())
+        + list(fo4_state._PSIG_WIDTH_BODIES.values())
+        + list(fo4_state._PACKAGE_BODIES)
+        + list(getattr(comp.getRoot(), "compilationUnits", ()))
+    )
+    for _ebody in _np_roots:
+        if _ebody is None:
+            continue
+        try:
+            _np_walk_scope(_ebody)
+        except Exception as _np_exc:
+            logger.debug(f"[NONPARAM] scope walk skipped: {_np_exc}")
+
+    # Universal SyntaxTree non-parameter declaration scan across user trees only
+    # (covers GenericClassDef, ClassDeclaration, VariablePattern, ForeachLoopList,
+    # let/assertion ports, etc. without touching built-in std methods).
+    try:
+        _SK = pyslang.syntax.SyntaxKind
+
+        def _np_add_tok(_tok):
+            if _tok is None:
+                return
+            _raw = (getattr(_tok, "rawText", "") or "").strip()
+            _val = (getattr(_tok, "valueText", "") or _raw).strip()
+            if _val and (_val[0].isalpha() or _val[0] in ("_", "$") or _raw.startswith("\\")):
+                _np_out.add(_val)
+                if _raw.startswith("\\") and _raw != _val:
+                    _np_out.add(_raw)
+
+        def _np_syn_decls(_nd):
+            for _d in getattr(_nd, "declarators", ()):
+                _np_add_tok(getattr(_d, "name", None))
+
+        def _np_syn_cprop(_nd):
+            _d = getattr(_nd, "declaration", None)
+            if _d is not None:
+                _np_syn_decls(_d)
+
+        def _np_syn_decl_name(_nd):
+            _np_add_tok(getattr(getattr(_nd, "declarator", None), "name", None))
+
+        def _np_syn_name(_nd):
+            _np_add_tok(getattr(_nd, "name", None))
+
+        def _np_syn_vpat(_nd):
+            _np_add_tok(getattr(_nd, "variableName", None))
+
+        def _np_syn_foreach(_nd):
+            for _lv in getattr(_nd, "loopVariables", ()):
+                _np_add_tok(getattr(_lv, "identifier", _lv))
+
+        def _np_syn_clocking(_nd):
+            for _d in getattr(_nd, "decls", ()):
+                _np_add_tok(getattr(_d, "name", None))
+
+        def _np_syn_array_method(_nd):
+            if getattr(_nd, "constraints", None) is not None:
+                return
+            _m = getattr(_nd, "method", None)
+            _got_explicit = False
+            if _m is not None and getattr(_m, "kind", None) == _SK.InvocationExpression:
+                _al = getattr(_m, "arguments", None)
+                _params = list(getattr(_al, "parameters", ())) if _al is not None else []
+                if len(_params) == 1 and getattr(_params[0], "kind", None) == _SK.OrderedArgument:
+                    _e = getattr(_params[0], "expr", None)
+                    while _e is not None and getattr(_e, "kind", None) in (
+                        _SK.SimplePropertyExpr,
+                        _SK.SimpleSequenceExpr,
+                        _SK.ParenthesizedExpression,
+                    ):
+                        _e = getattr(_e, "expr", getattr(_e, "expression", None))
+                    if _e is not None and getattr(_e, "kind", None) == _SK.IdentifierName:
+                        _np_add_tok(getattr(_e, "identifier", None))
+                        _got_explicit = True
+            if not _got_explicit and getattr(_nd, "args", None) is not None:
+                _np_out.add("item")
+
+        _np_syn_table = {
+            _SK.DataDeclaration: _np_syn_decls,
+            _SK.NetDeclaration: _np_syn_decls,
+            _SK.UserDefinedNetDeclaration: _np_syn_decls,
+            _SK.PortDeclaration: _np_syn_decls,
+            _SK.LocalVariableDeclaration: _np_syn_decls,
+            _SK.ClassPropertyDeclaration: _np_syn_cprop,
+            _SK.ForVariableDeclaration: _np_syn_decl_name,
+            _SK.FunctionPort: _np_syn_decl_name,
+            _SK.ImplicitAnsiPort: _np_syn_decl_name,
+            _SK.ExplicitAnsiPort: _np_syn_name,
+            _SK.AssertionItemPort: _np_syn_name,
+            _SK.VariablePattern: _np_syn_vpat,
+            _SK.ForeachLoopList: _np_syn_foreach,
+            _SK.ClockingItem: _np_syn_clocking,
+            _SK.ArrayOrRandomizeMethodExpression: _np_syn_array_method,
+        }
+        for _st in comp.getSyntaxTrees():
+            _st.root.visit(lookup_table=_np_syn_table)
+    except Exception as _np_exc:
+        logger.debug(f"[NONPARAM] syntax scan skipped: {_np_exc}")
+    _np_keepalive.clear()
     # W22 A2: elab_inst_map / _PSIG_WIDTH_BODIES stop growing exactly
     # here (see hierarchy.py:126/:132/:993 for the only three writers, all
     # pre-freeze); the W1/W2 width-body caches are belt-and-braces cleared at

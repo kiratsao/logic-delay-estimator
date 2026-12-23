@@ -12,6 +12,7 @@ from const_eval import (
     _extract_invocation_args,
     _extract_sys_name,
     _unwrap_prop_seq_expr,
+    contains_unsized_fill_one,
 )
 from utils import get_text_safe
 
@@ -228,7 +229,99 @@ def interval_from_width(width, signedness):
     return None
 
 
-def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, memo=None):
+def _unwrap_eval_parens(node, limit=8):
+    cur = node
+    for _ in range(limit):
+        cur = _unwrap_prop_seq_expr(cur)
+        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+            nxt = cur.get("expression") or cur.get("expr")
+            if isinstance(nxt, dict):
+                cur = nxt
+                continue
+        break
+    return cur
+
+
+def _is_strict_zero_prefix(node, const_map, depth=0):
+    """True only for literal '0, literal 0, or strict int-0 IdentifierName."""
+    if depth > 16:
+        return False
+    n = _unwrap_eval_parens(node)
+    if not isinstance(n, dict):
+        return False
+    k = n.get("kind", "")
+    if k == "UnbasedUnsizedLiteralExpression":
+        lit = n.get("literal")
+        return isinstance(lit, dict) and (lit.get("text") or "").strip() == "'0"
+    if k in ("IntegerLiteralExpression", "IntegerVectorExpression"):
+        v = _eval_const_int(n, None)
+        return isinstance(v, int) and not isinstance(v, bool) and v == 0
+    if k == "IdentifierName" and const_map:
+        ident = n.get("identifier")
+        nm = (ident.get("text") or "").strip() if isinstance(ident, dict) else ""
+        if nm in const_map:
+            v = const_map[nm]
+            return isinstance(v, int) and not isinstance(v, bool) and v == 0
+        if "." in nm:
+            leaf = nm.rsplit(".", 1)[-1]
+            if leaf in const_map:
+                v = const_map[leaf]
+                return isinstance(v, int) and not isinstance(v, bool) and v == 0
+    return False
+
+
+def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
+    """Evaluate CastExpression.left strictly (no casts, vectors, '1, bool, or float)."""
+    if depth > 16:
+        return None
+    n = _unwrap_eval_parens(node)
+    if not isinstance(n, dict):
+        return None
+    k = n.get("kind", "")
+    if k == "IntegerLiteralExpression":
+        lit = n.get("literal")
+        txt = (lit.get("text") or "").strip().replace("_", "") if isinstance(lit, dict) else ""
+        if not txt or "'" in txt:
+            return None
+        try:
+            v = int(txt, 10)
+            return v
+        except ValueError:
+            return None
+    if k == "IdentifierName" and const_map and type_lookup is not None:
+        ident = n.get("identifier")
+        nm = (ident.get("text") or "").strip() if isinstance(ident, dict) else ""
+        info = type_lookup(nm) if nm else None
+        if not (isinstance(info, tuple) and len(info) == 2 and info[0] == "size"):
+            return None
+        if nm in const_map:
+            v = const_map[nm]
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+        if "." in nm:
+            leaf = nm.rsplit(".", 1)[-1]
+            if leaf in const_map:
+                v = const_map[leaf]
+                return v if isinstance(v, int) and not isinstance(v, bool) else None
+        return None
+    left = n.get("left")
+    right = n.get("right")
+    if isinstance(left, dict) and isinstance(right, dict):
+        op_tok = n.get("operatorToken")
+        op = (get_text_safe(op_tok) if isinstance(op_tok, dict) else "").strip()
+        if op in ("+", "-", "*"):
+            lv = _eval_strict_cast_width(left, const_map, type_lookup, depth + 1)
+            rv = _eval_strict_cast_width(right, const_map, type_lookup, depth + 1)
+            if lv is None or rv is None:
+                return None
+            if op == "+":
+                return lv + rv
+            if op == "-":
+                return lv - rv
+            return lv * rv
+    return None
+
+
+def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, memo=None, type_lookup=None):
     """Conservative 2-state interval propagation; returns None (fail-closed) if unknown."""
     n = _unwrap_prop_seq_expr(node)
     if not isinstance(n, dict):
@@ -243,9 +336,11 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
     res = None
     k = n.get("kind", "")
 
-    if k in ("IntegerVectorExpression", "IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression"):
+    if contains_unsized_fill_one(n):
+        res = None
+    elif k in ("IntegerVectorExpression", "IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression"):
         cv = _eval_const_int(n, const_map)
-        if cv is not None:
+        if cv is not None and isinstance(cv, int) and not isinstance(cv, bool):
             sig = _literal_signedness(n)
             if sig is Signedness.UNSIGNED and cv < 0:
                 res = None
@@ -256,18 +351,18 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
             e for e in (n.get("expressions") or [])
             if isinstance(e, dict) and e.get("kind") not in ("Comma", "CommaToken")
         ]
-        # Common safe zero-extension pattern: {Z'd0, x}
-        if len(exprs) == 2 and _eval_const_int(exprs[0], const_map) == 0:
-            inner_iv = eval_interval(exprs[1], width_lookup, signed_lookup, const_map, memo)
+        # Safe leading zero-extension pattern: {Z1'd0, ..., x}
+        if len(exprs) >= 2 and all(_is_strict_zero_prefix(e, const_map) for e in exprs[:-1]):
+            inner_iv = eval_interval(exprs[-1], width_lookup, signed_lookup, const_map, memo, type_lookup)
             if inner_iv is not None and inner_iv.lo >= 0:
                 res = Interval(inner_iv.lo, inner_iv.hi, Signedness.UNSIGNED)
     elif k == "CastExpression":
         inner = n.get("expression") or n.get("expr") or n.get("right") or {}
-        inner_iv = eval_interval(inner, width_lookup, signed_lookup, const_map, memo)
+        inner_iv = eval_interval(inner, width_lookup, signed_lookup, const_map, memo, type_lookup)
         if inner_iv is not None and inner_iv.signedness is Signedness.UNSIGNED:
             left = n.get("left") or n.get("type") or {}
-            cw = _eval_const_int(left, const_map)
-            if isinstance(cw, int) and 0 < cw <= MAX_INTERVAL_WIDTH:
+            cw = _eval_strict_cast_width(left, const_map, type_lookup=type_lookup)
+            if isinstance(cw, int) and not isinstance(cw, bool) and 0 < cw <= MAX_INTERVAL_WIDTH:
                 mask_max = (1 << cw) - 1
                 if inner_iv.lo >= 0 and inner_iv.hi <= mask_max:
                     res = inner_iv
@@ -275,7 +370,7 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
                     res = Interval(0, mask_max, Signedness.UNSIGNED)
     elif k == "SignedCastExpression":
         inner = n.get("inner") or n.get("expression") or n.get("expr") or {}
-        inner_iv = eval_interval(inner, width_lookup, signed_lookup, const_map, memo)
+        inner_iv = eval_interval(inner, width_lookup, signed_lookup, const_map, memo, type_lookup)
         signing = n.get("signing", {})
         stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
         if inner_iv is not None:
@@ -287,19 +382,19 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
         fn = _extract_sys_name(n.get("left"))
         args = _extract_invocation_args(n)
         if fn == "$clog2" and len(args) == 1:
-            aiv = eval_interval(args[0], width_lookup, signed_lookup, const_map, memo)
+            aiv = eval_interval(args[0], width_lookup, signed_lookup, const_map, memo, type_lookup)
             if aiv is not None and aiv.lo >= 0:
                 hi_log = 0 if aiv.hi <= 1 else (aiv.hi - 1).bit_length()
                 lo_log = 0 if aiv.lo <= 1 else (aiv.lo - 1).bit_length()
                 res = Interval(lo_log, hi_log, Signedness.UNSIGNED)
     elif k == "ConditionalExpression":
-        liv = eval_interval(n.get("left"), width_lookup, signed_lookup, const_map, memo)
-        riv = eval_interval(n.get("right"), width_lookup, signed_lookup, const_map, memo)
+        liv = eval_interval(n.get("left"), width_lookup, signed_lookup, const_map, memo, type_lookup)
+        riv = eval_interval(n.get("right"), width_lookup, signed_lookup, const_map, memo, type_lookup)
         if liv is not None and riv is not None and liv.signedness is riv.signedness:
             res = Interval(min(liv.lo, riv.lo), max(liv.hi, riv.hi), liv.signedness)
     elif k in ("IdentifierName", "ScopedName", "MemberAccessExpression", "IdentifierSelectName", "ElementSelectExpression"):
-        cv = _eval_const_int(n, const_map)
-        if cv is not None:
+        cv = None if contains_unsized_fill_one(n) else _eval_const_int(n, const_map)
+        if cv is not None and isinstance(cv, int) and not isinstance(cv, bool):
             sig = Signedness.UNSIGNED if cv >= 0 else Signedness.SIGNED
             res = Interval(cv, cv, sig)
         elif width_lookup is not None and signed_lookup is not None:
@@ -312,13 +407,14 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
         if isinstance(left, dict) and isinstance(right, dict):
             op_tok = n.get("operatorToken", {})
             op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
-            liv = eval_interval(left, width_lookup, signed_lookup, const_map, memo)
-            riv = eval_interval(right, width_lookup, signed_lookup, const_map, memo)
+            liv = eval_interval(left, width_lookup, signed_lookup, const_map, memo, type_lookup)
+            riv = eval_interval(right, width_lookup, signed_lookup, const_map, memo, type_lookup)
             if liv is not None and riv is not None:
                 sig = _combine_operand_signedness(liv.signedness, riv.signedness)
                 if sig is Signedness.UNSIGNED and liv.lo >= 0 and riv.lo >= 0:
                     if op == "+":
-                        res = Interval(liv.lo + riv.lo, liv.hi + riv.hi, Signedness.UNSIGNED)
+                        # Use lo=0 so modular wraparound cannot overestimate lo.
+                        res = Interval(0, liv.hi + riv.hi, Signedness.UNSIGNED)
                     elif op == "-" and liv.lo >= riv.hi:
                         res = Interval(liv.lo - riv.hi, liv.hi - riv.lo, Signedness.UNSIGNED)
                     elif op == "&":
@@ -355,9 +451,13 @@ def fold_unsigned_add_cmp(iv_x, c1, c2, width, op):
     """
     if iv_x is None or iv_x.signedness is not Signedness.UNSIGNED or iv_x.lo < 0:
         return None
-    if not isinstance(c1, int) or not isinstance(c2, int) or c1 < 0 or c2 < 0:
+    if (
+        not isinstance(c1, int) or isinstance(c1, bool)
+        or not isinstance(c2, int) or isinstance(c2, bool)
+        or c1 < 0 or c2 < 0
+    ):
         return None
-    if not isinstance(width, int) or width <= 0 or width > MAX_INTERVAL_WIDTH:
+    if not isinstance(width, int) or isinstance(width, bool) or width <= 0 or width > MAX_INTERVAL_WIDTH:
         return None
     if op not in ("<", "<=", ">", ">=", "==", "!="):
         return None

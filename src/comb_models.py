@@ -14,7 +14,12 @@ Implements the first-principles models from docs/BLUEPRINT.md sec 3 & 4.2:
 import heapq
 import math
 
-from const_eval import _eval_const_int, _unwrap_prop_seq_expr, is_unsized_fill_one
+from const_eval import (
+    _eval_const_int,
+    _unwrap_prop_seq_expr,
+    contains_unsized_fill_one,
+    eval_safe_unsigned_leaf_int,
+)
 from type_algebra import Signedness
 from utils import get_text_safe
 
@@ -35,71 +40,12 @@ def _unparen(node, limit=8):
     return cur
 
 
-def _contains_unsized_fill_one(node):
-    """True iff node or any descendant is an unsized fill-1 literal ('1)."""
-    stack = [node]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            if is_unsized_fill_one(cur):
-                return True
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            for it in cur:
-                if isinstance(it, (dict, list)):
-                    stack.append(it)
-    return False
-
-
-def _contains_signed_syntax(node):
-    """True iff node contains explicit signed literal/cast syntax."""
-    stack = [node]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            k = cur.get("kind", "")
-            if k == "SignedCastExpression":
-                return True
-            if k == "IntegerVectorExpression":
-                base_node = cur.get("base")
-                btxt = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
-                if "s" in btxt:
-                    return True
-            elif k == "IntegerLiteralExpression":
-                lit = cur.get("literal")
-                ltxt = (lit.get("text", "") if isinstance(lit, dict) else "").strip().lower()
-                if "'" in ltxt and ltxt.split("'", 1)[1][:1] == "s":
-                    return True
-            elif k == "InvocationExpression":
-                left = cur.get("left")
-                if isinstance(left, dict):
-                    ident = left.get("identifier")
-                    if isinstance(ident, dict) and (ident.get("text") or "").strip() == "$signed":
-                        return True
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            for it in cur:
-                if isinstance(it, (dict, list)):
-                    stack.append(it)
-    return False
+_contains_unsized_fill_one = contains_unsized_fill_one
 
 
 def _eval_safe_const_int(node, const_map=None, allow_signed=True):
-    """Evaluate const int while failing closed on unsized '1 (and optionally signed/negative)."""
-    if node is None or _contains_unsized_fill_one(node):
-        return None
-    if not allow_signed and _contains_signed_syntax(node):
-        return None
-    val = _eval_const_int(node, const_map)
-    if val is None:
-        return None
-    if not allow_signed and val < 0:
-        return None
-    return val
+    """Evaluate non-negative unsigned leaf const int (delegates to const_eval)."""
+    return eval_safe_unsigned_leaf_int(node, const_map)
 
 
 def _bin_op_text(node):
@@ -678,6 +624,180 @@ def analyze_root_self_hold(node, is_self_q_fn):
     return None
 
 
+def match_onehot_shift_decoder(node, const_map=None, signed_fn=None, width_fn=None, en_ok_fn=None):
+    """Match `en ? (1 << addr) : 0` (or reversed polarity) with strict safety checks.
+
+    Requires exact integer 1 (not '1 or 1'sb1), exact 0, unsigned addr with
+    1 <= width <= 8, non-pattern predicate, and en_ok_fn(en) if supplied.
+    """
+    if signed_fn is None or width_fn is None:
+        return None
+    n = _unwrap_transparent_cast(node)
+    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+        return None
+    pred = _unwrap_pred_node(n.get("predicate"))
+    if pred is None:
+        return None
+    if en_ok_fn is not None and not en_ok_fn(pred):
+        return None
+    left = _unparen(n.get("left"))
+    right = _unparen(n.get("right"))
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return None
+
+    l_is_zero = (
+        (left.get("kind") == "UnbasedUnsizedLiteralExpression"
+         and isinstance(left.get("literal"), dict)
+         and (left["literal"].get("text") or "").strip() == "'0")
+        or _eval_safe_const_int(left, const_map, allow_signed=False) == 0
+    )
+    r_is_zero = (
+        (right.get("kind") == "UnbasedUnsizedLiteralExpression"
+         and isinstance(right.get("literal"), dict)
+         and (right["literal"].get("text") or "").strip() == "'0")
+        or _eval_safe_const_int(right, const_map, allow_signed=False) == 0
+    )
+    if l_is_zero == r_is_zero:
+        return None
+    en_inverted = bool(l_is_zero)
+    shift_node = right if en_inverted else left
+    if _bin_op_text(shift_node) not in ("<<", "<<<"):
+        return None
+    s_base = shift_node.get("left")
+    s_addr = _unparen(shift_node.get("right"))
+    if not isinstance(s_base, dict) or not isinstance(s_addr, dict):
+        return None
+    if _eval_safe_const_int(s_base, const_map, allow_signed=False) != 1:
+        return None
+    if signed_fn(s_addr) is not Signedness.UNSIGNED:
+        return None
+    w_addr = width_fn(s_addr)
+    if not isinstance(w_addr, int) or isinstance(w_addr, bool) or w_addr < 1 or w_addr > 8:
+        return None
+    return {
+        "en": pred,
+        "addr": s_addr,
+        "addr_width": w_addr,
+        "en_inverted": en_inverted,
+    }
+
+
+def analyze_onehot_decode_or_bit(
+    terms, resolve_bit_select_fn, const_map=None, signed_fn=None, width_fn=None, en_ok_fn=None
+):
+    """Match OR of P >= 2 independent one-hot shift-decoder bit-selects.
+
+    Preserves mandatory en_p gating: OR_p (en_p && (unsigned_addr_p == bit_idx)).
+    """
+    if not terms or len(terms) < 2 or resolve_bit_select_fn is None:
+        return None
+    matched = []
+    for term in terms:
+        resolved = resolve_bit_select_fn(term)
+        if resolved is None:
+            return None
+        drv, bit_idx, dec_w = resolved
+        if (
+            drv is None
+            or not isinstance(bit_idx, int)
+            or isinstance(bit_idx, bool)
+            or not isinstance(dec_w, int)
+            or isinstance(dec_w, bool)
+            or bit_idx < 0
+            or bit_idx >= dec_w
+        ):
+            return None
+        dec = match_onehot_shift_decoder(
+            drv,
+            const_map=const_map,
+            signed_fn=signed_fn,
+            width_fn=width_fn,
+            en_ok_fn=en_ok_fn,
+        )
+        if dec is None:
+            return None
+        if bit_idx >= (1 << dec["addr_width"]):
+            return None
+        entry = dict(dec)
+        entry["bit_idx"] = bit_idx
+        matched.append(entry)
+    return matched
+
+
+def match_factored_add_mux(node, ast_equal_fn):
+    """Match `sel ? (base + A) : (base + B)` (commutative +) or matching `-`."""
+    n = _unwrap_transparent_cast(node)
+    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+        return None
+    pred = _unwrap_pred_node(n.get("predicate"))
+    if pred is None:
+        return None
+    left = _unparen(n.get("left"))
+    right = _unparen(n.get("right"))
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return None
+    lop = _bin_op_text(left)
+    rop = _bin_op_text(right)
+    if lop not in ("+", "-") or lop != rop:
+        return None
+    ll, lr = left.get("left"), left.get("right")
+    rl, rr = right.get("left"), right.get("right")
+    if not all(isinstance(x, dict) for x in (ll, lr, rl, rr)):
+        return None
+    if lop == "+":
+        for base_l, other_l in ((ll, lr), (lr, ll)):
+            for base_r, other_r in ((rl, rr), (rr, rl)):
+                if ast_equal_fn(base_l, base_r):
+                    return ("+", pred, base_l, other_l, other_r)
+        return None
+    # Subtraction is non-commutative: only base - A vs base - B, or A - base vs B - base.
+    if ast_equal_fn(ll, rl):
+        return ("-", pred, ll, lr, rr)
+    if ast_equal_fn(lr, rr):
+        return ("-", pred, lr, ll, rl)
+    return None
+
+
+def match_unsigned_abs_diff(node, ast_equal_fn, signed_fn=None):
+    """Match unsigned `|x - y|` written as `(x >= y) ? (x - y) : (y - x)` (any polarity)."""
+    if signed_fn is None:
+        return None
+    n = _unwrap_transparent_cast(node)
+    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+        return None
+    pred = _unwrap_pred_node(n.get("predicate"))
+    left = _unparen(n.get("left"))
+    right = _unparen(n.get("right"))
+    if pred is None or not isinstance(left, dict) or not isinstance(right, dict):
+        return None
+    if _bin_op_text(left) != "-" or _bin_op_text(right) != "-":
+        return None
+    ll, lr = left.get("left"), left.get("right")
+    rl, rr = right.get("left"), right.get("right")
+    if not all(isinstance(x, dict) for x in (ll, lr, rl, rr)):
+        return None
+    if not (ast_equal_fn(ll, rr) and ast_equal_fn(lr, rl)):
+        return None
+    x_node, y_node = _unparen(ll), _unparen(lr)
+    pop = _bin_op_text(pred)
+    if pop not in ("<", "<=", ">", ">="):
+        return None
+    pl, pr = pred.get("left"), pred.get("right")
+    if not isinstance(pl, dict) or not isinstance(pr, dict):
+        return None
+    if ast_equal_fn(pl, x_node) and ast_equal_fn(pr, y_node):
+        if pop not in (">=", ">"):
+            return None
+    elif ast_equal_fn(pl, y_node) and ast_equal_fn(pr, x_node):
+        if pop not in ("<=", "<"):
+            return None
+    else:
+        return None
+    if signed_fn(x_node) is not Signedness.UNSIGNED or signed_fn(y_node) is not Signedness.UNSIGNED:
+        return None
+    return (x_node, y_node)
+
+
 __all__ = [
     "_contains_unsized_fill_one",
     "dadda_levels",
@@ -688,4 +808,8 @@ __all__ = [
     "barrel_shift_delay",
     "simplify_masked_eq",
     "analyze_root_self_hold",
+    "match_onehot_shift_decoder",
+    "analyze_onehot_decode_or_bit",
+    "match_factored_add_mux",
+    "match_unsigned_abs_diff",
 ]

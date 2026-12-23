@@ -1073,6 +1073,11 @@ _PARAM_COLLISION_DEFAULTED = set()
 # or derived from them; excluded from _safe_param_map() so instance overrides
 # cannot silently prune or fold against a default value.
 _OVERRIDABLE_PARAM_NAMES = set()
+# Post-eager-compose non-parameter symbol leaves (driven/FF/generate/undriven/
+# block-local variables, nets, and ports) excluded from delay_calc._safe_param_map().
+_NONPARAM_LEAF_NAMES = set()
+# Version-keyed cache for delay_calc._safe_param_map().
+_SAFE_PARAM_MAP_CACHE = {}
 # [ARMRES]: can a priority-mux site's arm conditions be resolved at
 # ELABORATION? Classifies every loop-origin priority mux by what its selects
 # are made of, so the real designs answer "how many sites could (a) actually
@@ -1520,6 +1525,8 @@ def reset_global_state():
     _DIAG_FEATAB["launch_hits"] = 0
     _PARAM_COLLISION_DEFAULTED.clear()
     _OVERRIDABLE_PARAM_NAMES.clear()
+    _NONPARAM_LEAF_NAMES.clear()
+    _SAFE_PARAM_MAP_CACHE.clear()
     _DIAG_ARMRES["evaluable"] = 0
     _DIAG_ARMRES["const_unevaluable"] = 0
     _DIAG_ARMRES["runtime"] = 0
@@ -2390,6 +2397,7 @@ STATE_REGISTRY = MappingProxyType({
     '_NEXT_HEARTBEAT': StateSpec('_NEXT_HEARTBEAT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_NODE_CONST_CACHE': StateSpec('_NODE_CONST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NONPARAM_LEAF_NAMES': StateSpec('_NONPARAM_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_O1_MEMO_ON': StateSpec('_O1_MEMO_ON', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_OVERRIDABLE_PARAM_NAMES': StateSpec('_OVERRIDABLE_PARAM_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PACKAGE_BODIES': StateSpec('_PACKAGE_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -2432,6 +2440,7 @@ STATE_REGISTRY = MappingProxyType({
     '_R3_TYPES': StateSpec('_R3_TYPES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_RESCUED_SEEN': StateSpec('_RESCUED_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_RUN_FAILURES': StateSpec('_RUN_FAILURES', 'reset_per_run', 'transient_scaffold', 'postprocess'),
+    '_SAFE_PARAM_MAP_CACHE': StateSpec('_SAFE_PARAM_MAP_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SCAN_CACHE': StateSpec('_SCAN_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE_STAT': StateSpec('_SCAN_CACHE_STAT', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SIGNAL_DEADLINE': StateSpec('_SIGNAL_DEADLINE', 'reset_per_run', 'transient_scaffold', 'delay_walk'),

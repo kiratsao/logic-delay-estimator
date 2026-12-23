@@ -3,12 +3,24 @@ import ast as _pyast
 import time
 import logging
 import hashlib
+from types import MappingProxyType
 import fo4_state
+from bool_opt import (
+    find_absorbed_indices,
+    flatten_gf2_xor,
+    flatten_gf2_xor_terms,
+    huffman_xor_tree_delay,
+    qm_sop_delay,
+    simplify_const_eq_disjunction,
+)
 from comb_models import (
-    _contains_unsized_fill_one,
+    _eval_safe_const_int,
+    analyze_onehot_decode_or_bit,
     analyze_root_self_hold,
     barrel_shift_delay,
     dadda_csa_cpa_delay,
+    match_factored_add_mux,
+    match_unsigned_abs_diff,
     naf_nonzero_count,
     priority_mux_envelope,
     prove_mutually_exclusive_predicates,
@@ -17,8 +29,18 @@ from comb_models import (
 from const_eval import (_eval_const_int, _extract_invocation_args,
                         _extract_sys_name, _r3_eval, _r3_expr_text,
                         _unwrap_prop_seq_expr, _W31_CEVAL_BIN,
-                        _W31_CEVAL_TOK, _w31_ceval)
-from type_algebra import Signedness, infer_signedness
+                        _W31_CEVAL_TOK, _w31_ceval,
+                        contains_unsized_fill_one,
+                        eval_safe_unsigned_leaf_int,
+                        is_safe_zero_leaf)
+from type_algebra import (
+    Signedness,
+    can_simplify_unsigned_div_mod,
+    eval_interval,
+    fold_unsigned_add_cmp,
+    infer_signedness,
+    is_high_slice_provably_zero,
+)
 from knobs import (env_flag01 as _env_flag01, env_int_cap as _env_int_cap,
                    W31_A_ON as _W31_A_ON, W31_ANY as _W31_ANY,
                    W31_B_ON as _W31_B_ON, W31_C_ON as _W31_C_ON,
@@ -68,15 +90,16 @@ class RunCtx:
     current_path is set per root before each top-level call (mutated in place
     during recursion). wmemo (W24-B, ledger 46.1b) is the WALKED-KEY memo --
     see _w4_walk_signal -- shared across roots exactly like `memo`."""
-    __slots__ = ("signal_map", "memo", "current_path", "rhs_deps", "inst_map", "wmemo")
+    __slots__ = ("signal_map", "memo", "current_path", "rhs_deps", "inst_map", "wmemo", "in_icg_en")
 
-    def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None):
+    def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False):
         self.signal_map = signal_map
         self.memo = memo
         self.current_path = current_path
         self.rhs_deps = rhs_deps
         self.inst_map = inst_map
         self.wmemo = wmemo if wmemo is not None else {}
+        self.in_icg_en = bool(in_icg_en)
 
 
 class DepSet(set):
@@ -5265,21 +5288,36 @@ def _make_signed_lookup(elaborator_inst_map):
 
 
 def _safe_param_map():
-    """Return global param map excluding collided (K6) and overridable params (K6c)."""
+    """Return global param map excluding collided, overridable, signal, non-param, and port names."""
     cm = fo4_state._GLOBAL_PARAM_VALUES
     coll = fo4_state._PARAM_COLLISION_DEFAULTED
     over = fo4_state._OVERRIDABLE_PARAM_NAMES
-    if not coll and not over:
+    nonp = fo4_state._NONPARAM_LEAF_NAMES
+    sigs = fo4_state._SIGNAL_LEAF_NAMES
+    ports = fo4_state._KNOWN_PORTS
+    if not coll and not over and not nonp and not sigs and not ports:
         return cm
-    excl = (coll | over) if (coll and over) else (coll or over)
-    return {k: v for k, v in cm.items() if k not in excl and k.rsplit(".", 1)[-1] not in excl}
+    key = (
+        id(cm), len(cm),
+        id(coll), len(coll),
+        id(over), len(over),
+        id(nonp), len(nonp),
+        id(sigs), len(sigs),
+        id(ports), len(ports),
+    )
+    cache = fo4_state._SAFE_PARAM_MAP_CACHE
+    if cache.get("key") == key:
+        return cache["map"]
+    excl = coll | over | nonp | sigs | ports
+    res = {k: v for k, v in cm.items() if k not in excl and k.rsplit(".", 1)[-1] not in excl}
+    cache["key"] = key
+    cache["map"] = res
+    return res
 
 
 def _safe_const_int(node):
-    """Evaluate const int failing closed on unsized '1 (K3) and collided params (K6)."""
-    if node is None or _contains_unsized_fill_one(node):
-        return None
-    return _eval_const_int(node, _safe_param_map())
+    """Evaluate unsigned leaf const int failing closed on '1, casts, signed, compound, and excluded params."""
+    return eval_safe_unsigned_leaf_int(node, _safe_param_map())
 
 
 def _all_literal_int_brackets(suffix):
@@ -5288,22 +5326,8 @@ def _all_literal_int_brackets(suffix):
 
 
 def _is_lit_zero_node(n):
-    """True only for literal 0, '0, or safe constant integer expressions evaluating to 0."""
-    cur = n
-    for _ in range(6):
-        cur = _unwrap_prop_seq_expr(cur)
-        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
-            nxt = cur.get("expression") or cur.get("expr")
-            if isinstance(nxt, dict):
-                cur = nxt
-                continue
-        break
-    if not isinstance(cur, dict):
-        return False
-    if cur.get("kind") == "UnbasedUnsizedLiteralExpression":
-        lit = cur.get("literal")
-        return isinstance(lit, dict) and (lit.get("text") or "").strip() == "'0"
-    return _safe_const_int(cur) == 0
+    """True only for literal '0 or a safe unsigned leaf const equal to 0."""
+    return is_safe_zero_leaf(n, _safe_param_map())
 
 
 def _is_proven_const_zero(expr, st, global_signal_map):
@@ -5312,6 +5336,10 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         return True
     if not _is_const_only(st):
         return False
+    if (len(st) == 1 and isinstance(st[0], dict)
+            and st[0].get("operator") == "Const/Param"
+            and st[0].get("signal") == "[high-slice-0]"):
+        return True
     nm = extract_single_name(expr)
     if nm and nm in global_signal_map:
         drv = global_signal_map.get(nm)
@@ -5379,6 +5407,357 @@ def _is_self_q_expr(arm, current_path):
         if xn and (xn + "_dpin") in current_path:
             return True
     return False
+
+
+def _has_incomplete_stop(st):
+    """True iff stage chain contains LoopBreak or any non-INPUT_PORT stop."""
+    for s in (st or ()):
+        if not isinstance(s, dict):
+            continue
+        if s.get("operator") == "LoopBreak":
+            return True
+        stop = s.get("stop")
+        if isinstance(stop, dict) and stop.get("cls") != "INPUT_PORT":
+            return True
+    return False
+
+
+_INTRINSIC_1B_KINDS = frozenset((
+    "EqualityExpression", "InequalityExpression",
+    "CaseEqualityExpression", "CaseInequalityExpression",
+    "WildcardEqualityExpression", "WildcardInequalityExpression",
+    "LessThanExpression", "GreaterThanExpression",
+    "LessThanEqualExpression", "GreaterThanEqualExpression",
+    "LogicalAndExpression", "LogicalOrExpression",
+    "LogicalImplicationExpression", "LogicalEquivalenceExpression",
+    "UnaryLogicalNotExpression",
+    "UnaryBitwiseAndExpression", "UnaryBitwiseOrExpression",
+    "UnaryBitwiseXorExpression", "UnaryBitwiseNandExpression",
+    "UnaryBitwiseNorExpression", "UnaryBitwiseXnorExpression",
+))
+_INTRINSIC_1B_BINOPS = frozenset(("==", "!=", "===", "!==", "==?", "!=?", "<", ">", "<=", ">=", "&&", "||", "->", "<->"))
+_INTRINSIC_1B_UNOPS = frozenset(("!", "|", "&", "^", "~|", "~&", "~^", "^~"))
+
+
+def _make_strict_width_fn(global_signal_map, elaborator_inst_map):
+    """Width lookup immune to stale defaulted flags on _NODE_WIDTH_CACHE hits (D1)."""
+    def _w(_nd):
+        cur = _unwrap_parens_shallow(_nd)
+        if not isinstance(cur, dict):
+            return None
+        ck = cur.get("kind", "")
+        if ck == "IntegerVectorExpression":
+            sz = cur.get("size")
+            stxt = (sz.get("text", "") if isinstance(sz, dict) else "").strip()
+            return int(stxt) if (stxt.isdigit() and int(stxt) > 0) else None
+        if ck in _INTRINSIC_1B_KINDS:
+            return 1
+        tok = cur.get("operatorToken")
+        op_txt = (get_text_safe(tok) if isinstance(tok, dict) else (cur.get("operator") or "")).strip()
+        if isinstance(cur.get("left"), dict) and isinstance(cur.get("right"), dict) and op_txt in _INTRINSIC_1B_BINOPS:
+            return 1
+        if isinstance(cur.get("operand"), dict) and cur.get("left") is None and cur.get("right") is None and op_txt in _INTRINSIC_1B_UNOPS:
+            return 1
+        if ck in (
+            "IdentifierName", "IdentifierSelectName",
+            "MemberAccessExpression", "ScopedName", "ElementSelectExpression",
+        ):
+            nm = extract_single_name(cur)
+            if nm and "[?]" not in nm and ":" not in nm and not _has_part_select(cur):
+                ew = get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                if ew > 0 and not fo4_state._LAST_WIDTH_DEFAULTED[0]:
+                    return ew
+            return 1 if _is_proven_1b(cur, elaborator_inst_map) else None
+        w = _node_width(cur, global_signal_map, elaborator_inst_map)
+        if w >= 2:
+            return w
+        if w == 1 and _is_proven_1b(cur, elaborator_inst_map):
+            return 1
+        return None
+    return _w
+
+
+def _expr_exact_width(node, strict_w_fn):
+    """Return exact self-determined bit-width for literals, concats, and signals."""
+    n = _unwrap_parens_shallow(node)
+    if not isinstance(n, dict):
+        return None
+    if contains_unsized_fill_one(n):
+        return None
+    k = n.get("kind", "")
+    if k == "IntegerVectorExpression":
+        sz = n.get("size")
+        stxt = (sz.get("text", "") if isinstance(sz, dict) else "").strip()
+        if stxt.isdigit() and int(stxt) > 0:
+            return int(stxt)
+        return None
+    if k == "ConcatenationExpression":
+        total = 0
+        items = [
+            e for e in (n.get("expressions") or [])
+            if isinstance(e, dict) and e.get("kind") not in ("Comma", "CommaToken")
+        ]
+        if not items:
+            return None
+        for e in items:
+            ew = _expr_exact_width(e, strict_w_fn)
+            if ew is None:
+                return None
+            total += ew
+        return total if total > 0 else None
+    return strict_w_fn(n)
+
+
+def _is_lsb0_packed_vector(elaborator_inst_map, nm):
+    """Return (True, width) iff nm resolves to a simple LSB-0 packed [W-1:0] vector."""
+    if not nm or not elaborator_inst_map or "[" in nm or "." not in nm:
+        return (False, 0)
+    inst_path, sig = nm.rsplit(".", 1)
+    body = elaborator_inst_map.get(inst_path)
+    if body is None:
+        return (False, 0)
+    try:
+        sym = body.find(sig)
+        if sym is None:
+            return (False, 0)
+        t = getattr(sym, "type", None)
+        if t is None:
+            return (False, 0)
+        if not (getattr(t, "isIntegral", False) and getattr(t, "isSimpleBitVector", False)):
+            return (False, 0)
+        fr = getattr(t, "fixedRange", None)
+        if fr is None:
+            return (False, 0)
+        left = getattr(fr, "left", None)
+        right = getattr(fr, "right", None)
+        lower = getattr(fr, "lower", None)
+        if (
+            isinstance(left, int)
+            and isinstance(right, int)
+            and isinstance(lower, int)
+            and right == 0
+            and lower == 0
+            and left >= 0
+        ):
+            return (True, left + 1)
+    except Exception:
+        return (False, 0)
+    return (False, 0)
+
+
+def _parse_static_bit_select(name):
+    """Parse `base[k]` with canonical decimal int k; return (base, k) or None."""
+    if not name or "[" not in name or not name.endswith("]"):
+        return None
+    base, rest = name.split("[", 1)
+    m = re.fullmatch(r"(0|[1-9][0-9]*)\]", rest)
+    if not m or not base:
+        return None
+    return (base, int(m.group(1)))
+
+
+def _parse_static_slice_bounds(name):
+    """Parse `base[hi:lo]` or `base[k]` with canonical decimal ints; return (base, hi, lo) or None."""
+    if not name or "[" not in name or not name.endswith("]"):
+        return None
+    base, rest = name.split("[", 1)
+    if not base:
+        return None
+    m1 = re.fullmatch(r"(0|[1-9][0-9]*)\]", rest)
+    if m1:
+        b = int(m1.group(1))
+        return (base, b, b)
+    m2 = re.fullmatch(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)\]", rest)
+    if m2:
+        hi, lo = int(m2.group(1)), int(m2.group(2))
+        if hi >= lo:
+            return (base, hi, lo)
+    return None
+
+
+def _unwrap_parens_shallow(node, limit=6):
+    cur = node
+    for _ in range(limit):
+        cur = _unwrap_prop_seq_expr(cur)
+        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+            nxt = cur.get("expression") or cur.get("expr")
+            if isinstance(nxt, dict):
+                cur = nxt
+                continue
+        break
+    return cur
+
+
+_FLIP_CMP_OP = MappingProxyType({
+    "<": ">",
+    "<=": ">=",
+    ">": "<",
+    ">=": "<=",
+    "==": "==",
+    "!=": "!=",
+})
+
+
+def _match_add_const_cmp(op, left, right, const_map):
+    """Match `(x + C1) <op> C2` (or commutative/flipped) with safe unsigned consts."""
+    if op not in _FLIP_CMP_OP:
+        return None
+    l_c = _eval_safe_const_int(left, const_map, allow_signed=False)
+    r_c = _eval_safe_const_int(right, const_map, allow_signed=False)
+    if r_c is not None and l_c is None:
+        add_n, c2_n, c2, eff_op = _unwrap_parens_shallow(left), right, r_c, op
+    elif l_c is not None and r_c is None:
+        add_n, c2_n, c2, eff_op = _unwrap_parens_shallow(right), left, l_c, _FLIP_CMP_OP[op]
+    else:
+        return None
+    if not isinstance(add_n, dict):
+        return None
+    a_tok = add_n.get("operatorToken")
+    a_op = (get_text_safe(a_tok) if isinstance(a_tok, dict) else (add_n.get("operator") or "")).strip()
+    if a_op != "+":
+        return None
+    al = add_n.get("left")
+    ar = add_n.get("right")
+    if not isinstance(al, dict) or not isinstance(ar, dict):
+        return None
+    alc = _eval_safe_const_int(al, const_map, allow_signed=False)
+    arc = _eval_safe_const_int(ar, const_map, allow_signed=False)
+    if arc is not None and alc is None:
+        return (add_n, al, ar, arc, c2_n, c2, eff_op)
+    if alc is not None and arc is None:
+        return (add_n, ar, al, alc, c2_n, c2, eff_op)
+    return None
+
+
+def _is_bool_or_1b_en(pred_node, elaborator_inst_map, global_signal_map):
+    """True iff pred_node is proven 1-bit or a boolean predicate expression."""
+    p = _unwrap_parens_shallow(pred_node)
+    if not isinstance(p, dict):
+        return False
+    if _is_proven_1b(p, elaborator_inst_map):
+        return True
+    pk = p.get("kind", "")
+    if pk in ("EqualityExpression", "InequalityExpression", "LogicalAndExpression", "LogicalOrExpression"):
+        return True
+    tok = p.get("operatorToken")
+    op = (get_text_safe(tok) if isinstance(tok, dict) else (p.get("operator") or "")).strip()
+    if op in ("==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||", "!"):
+        return True
+    return _make_strict_width_fn(global_signal_map, elaborator_inst_map)(p) == 1
+
+
+def _try_onehot_decode_or(terms, raw_d, ctx, _depth, sig):
+    """Attempt consumer-side one-hot decode OR materialization (data cone only)."""
+    if ctx.in_icg_en or not terms or len(terms) < 2:
+        return None
+    gsm = ctx.signal_map
+    emap = ctx.inst_map
+    strict_w = _make_strict_width_fn(gsm, emap)
+    sgn_fn = _make_signed_lookup(emap)
+    cmap = _safe_param_map()
+
+    def _resolve_bit_sel(term):
+        t = _unwrap_parens_shallow(term)
+        if not isinstance(t, dict) or t.get("kind") not in ("IdentifierSelectName", "ElementSelectExpression"):
+            return None
+        nm = extract_single_name(t)
+        parsed = _parse_static_bit_select(nm)
+        if parsed is None:
+            return None
+        base_nm, bit_idx = parsed
+        if base_nm in ctx.current_path:
+            return None
+        if fo4_state._ARRAY_BASE_INDEX.get(base_nm + "[", ()):
+            return None
+        ok_vec, dec_w = _is_lsb0_packed_vector(emap, base_nm)
+        if not ok_vec:
+            return None
+        drv = gsm.get(base_nm)
+        if not isinstance(drv, dict):
+            return None
+        return (drv, bit_idx, dec_w)
+
+    matched = analyze_onehot_decode_or_bit(
+        terms,
+        _resolve_bit_sel,
+        const_map=cmap,
+        signed_fn=lambda n: infer_signedness(n, signed_lookup=sgn_fn),
+        width_fn=strict_w,
+        en_ok_fn=lambda p: _is_bool_or_1b_en(p, emap, gsm),
+    )
+    if not matched:
+        return None
+
+    port_ds = []
+    win_d, win_st = -1.0, []
+    for item in matched:
+        ed, est = calculate_tree_delay(item["en"], ctx, _depth + 1)
+        ad, ast = calculate_tree_delay(item["addr"], ctx, _depth + 1)
+        if _has_incomplete_stop(est) or _has_incomplete_stop(ast):
+            return None
+        ed = max(0.0, ed)
+        ad = max(0.0, ad)
+        en_inv = item["en_inverted"]
+        en_total = ed + (0.5 if en_inv else 0.0)
+        cmp_d = op_fo4("==", item["addr_width"])
+        cmp_total = ad + cmp_d
+        if en_total >= cmp_total:
+            p_base_d, p_base_st = en_total, list(est)
+            if en_inv:
+                p_base_st.append(_make_stage(0.5, "Unary LogNot", signal="!en"))
+        else:
+            p_base_d, p_base_st = cmp_total, list(ast)
+            p_base_st.append(_make_stage(cmp_d, "Eq (onehot-dec)", bit_width=item["addr_width"], signal=f"addr=={item['bit_idx']}"))
+        p_d = p_base_d + 1.0
+        p_st = p_base_st + [_make_stage(1.0, "And (onehot-en)", bit_width=1, signal=f"en&&addr=={item['bit_idx']}")]
+        port_ds.append(p_d)
+        if p_d > win_d:
+            win_d, win_st = p_d, p_st
+    mat_d = huffman_xor_tree_delay(port_ds, xor_delay=1.0)
+    if mat_d >= raw_d:
+        return None
+    or_d = round(max(0.0, mat_d - win_d), 6)
+    out = list(win_st)
+    out.append(_make_stage(or_d, f"OneHotDecOr {len(matched)}-p", bit_width=1, signal=sig))
+    return (win_d + or_d, out)
+
+
+def _try_gf2_xor(gf2_res, raw_d, ctx, _depth, sig, width):
+    """Price a flattened GF(2) XOR result with stop-safety and min(gf2, raw)."""
+    if gf2_res is None:
+        return None
+    surv = gf2_res["surviving"]
+    canc = gf2_res["cancelled"]
+    had_cancel = gf2_res["had_cancellation"]
+    if not had_cancel and len(surv) < 3:
+        return None
+    for c_leaf in canc:
+        _, cst = calculate_tree_delay(c_leaf, ctx, _depth + 1)
+        if _has_incomplete_stop(cst):
+            return None
+    if not surv:
+        return (0.0, [_make_stage(0.0, "Const/Param", signal="[gf2-xor-0]")])
+    surv_arrs = []
+    worst_d, worst_st = -1.0, []
+    for s_leaf in surv:
+        sd, sst = calculate_tree_delay(s_leaf, ctx, _depth + 1)
+        sd = max(0.0, sd)
+        surv_arrs.append(sd)
+        if (sd > worst_d
+                or (sd == worst_d and _is_const_only(worst_st) and not _is_const_only(sst))):
+            worst_d, worst_st = sd, sst
+    if len(surv) == 1:
+        out = list(worst_st)
+        out.append(_make_stage(0.0, "GF2-Xor (cancel)", bit_width=width, signal=sig))
+        return (max(0.0, worst_d), out)
+    gf2_d = huffman_xor_tree_delay(surv_arrs, xor_delay=1.6)
+    if gf2_d > raw_d or (not had_cancel and gf2_d >= raw_d):
+        return None
+    worst_d = max(0.0, worst_d)
+    step_d = round(max(0.0, gf2_d - worst_d), 6)
+    out = list(worst_st)
+    out.append(_make_stage(step_d, f"GF2-Xor {len(surv)}-op", bit_width=width, signal=sig))
+    return (worst_d + step_d, out)
 
 
 def _flatten_priority_ternary(node, is_self_q_fn):
@@ -6009,6 +6388,36 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
         # prefixed key -- corrupting every subsequent reader of the signal.
         norm_name = _normalize_brackets(name) if name and '[' in name else name
 
+        if (kind in ("IdentifierSelectName", "ElementSelectExpression")
+                and name and name not in global_signal_map and norm_name not in global_signal_map):
+            _sl_parsed = _parse_static_slice_bounds(name)
+            if _sl_parsed is not None:
+                _sl_base, _sl_hi, _sl_lo = _sl_parsed
+                if (
+                    _sl_base not in ctx.current_path
+                    and not fo4_state._ARRAY_BASE_INDEX.get(_sl_base + "[", ())
+                ):
+                    _ok_vec, _vec_w = _is_lsb0_packed_vector(elaborator_inst_map, _sl_base)
+                    if _ok_vec and _sl_hi < _vec_w:
+                        _sl_drv = global_signal_map.get(_sl_base)
+                        if isinstance(_sl_drv, dict):
+                            _sw = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
+                            _ss = _make_signed_lookup(elaborator_inst_map)
+                            _sl_iv = eval_interval(
+                                _sl_drv,
+                                width_lookup=_sw,
+                                signed_lookup=lambda _n: infer_signedness(_n, signed_lookup=_ss),
+                                const_map=_safe_param_map(),
+                            )
+                            if is_high_slice_provably_zero(_sl_iv, _sl_lo):
+                                ctx.current_path.add(_sl_base)
+                                try:
+                                    _, _dst = calculate_tree_delay(_sl_drv, ctx, _depth + 1)
+                                finally:
+                                    ctx.current_path.discard(_sl_base)
+                                if not _has_incomplete_stop(_dst):
+                                    return (0.0, [_make_stage(0.0, "Const/Param", signal="[high-slice-0]")])
+
         # M1 (W2-C3, ruled), SUBSUMED W24-B (ledger 46.1b): a chain that
         # billed an en-pin mux used to be a hard memo-write VOID (an en-pin
         # firing anywhere inside this evaluation's window skipped every
@@ -6602,8 +7011,19 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
 
         _sh = analyze_root_self_hold(node, _self_q)
         if _depth == 0 and _sh is not None and _sh["kind"] == "sync_clear_hold":
-            clr_d, clr_st = calculate_tree_delay(_sh["clear"], ctx, _depth + 1)
-            en_d, en_st = calculate_tree_delay(_sh["enable"], ctx, _depth + 1)
+            _saved_icg = ctx.in_icg_en
+            _saved_memo = ctx.memo
+            _saved_wmemo = ctx.wmemo
+            ctx.in_icg_en = True
+            ctx.memo = {}
+            ctx.wmemo = {}
+            try:
+                clr_d, clr_st = calculate_tree_delay(_sh["clear"], ctx, _depth + 1)
+                en_d, en_st = calculate_tree_delay(_sh["enable"], ctx, _depth + 1)
+            finally:
+                ctx.in_icg_en = _saved_icg
+                ctx.memo = _saved_memo
+                ctx.wmemo = _saved_wmemo
             d_d, d_st = calculate_tree_delay(_sh["data"], ctx, _depth + 1)
             if _is_const_only(clr_st) and _is_const_only(en_st) and _is_const_only(d_st):
                 return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-?:]")])
@@ -6649,16 +7069,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                         and all(_is_const_only(st) for _, st in _data_chains)):
                     return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-?:]")])
 
-                def _strict_width_fn(_nd):
-                    _w = _node_width(_nd, global_signal_map, elaborator_inst_map)
-                    if _w == 1 and fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]:
-                        return None
-                    return _w
+                _strict_width_fn = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
 
-                if prove_mutually_exclusive_predicates(
-                        _sel_nodes, _ast_equal,
-                        const_map=_safe_param_map(),
-                        width_fn=_strict_width_fn):
+                if (not any(_has_incomplete_stop(_st) for _, _st in _sel_chains + _data_chains)
+                        and prove_mutually_exclusive_predicates(
+                            _sel_nodes, _ast_equal,
+                            const_map=_safe_param_map(),
+                            width_fn=_strict_width_fn)):
                     _cands = [(max(0.0, d), 1, i, st) for i, (d, st) in enumerate(_data_chains)]
                     _cands.extend((max(0.0, d), 0, i, st) for i, (d, st) in enumerate(_sel_chains))
                     _wd, _is_d, _wi, _wst = max(
@@ -6717,22 +7134,36 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
         if _M3_ON: _m3w = None; _m3ix = [_m3l, _m3r]
 
         cond_d, cond_st = -1.0, []
-        for k, v in node.items():
-            if k in ("left", "right", "kind", "operator", "operatorToken"): continue
-            if isinstance(v, dict):
-                d, st = calculate_tree_delay(v, ctx, _depth + 1)
-                if _M3_ON: _m3ix.append(_m3_kid())
-                if d > cond_d:
-                    cond_d, cond_st = d, st
-                    if _M3_ON: _m3w = _m3_kid()
-            elif isinstance(v, list):
-                for item in v:
-                    if isinstance(item, dict):
-                        d, st = calculate_tree_delay(item, ctx, _depth + 1)
-                        if _M3_ON: _m3ix.append(_m3_kid())
-                        if d > cond_d:
-                            cond_d, cond_st = d, st
-                            if _M3_ON: _m3w = _m3_kid()
+        _direct_icg = (_sh is not None and _sh["kind"] == "direct")
+        if _direct_icg:
+            _saved_icg = ctx.in_icg_en
+            _saved_memo = ctx.memo
+            _saved_wmemo = ctx.wmemo
+            ctx.in_icg_en = True
+            ctx.memo = {}
+            ctx.wmemo = {}
+        try:
+            for k, v in node.items():
+                if k in ("left", "right", "kind", "operator", "operatorToken"): continue
+                if isinstance(v, dict):
+                    d, st = calculate_tree_delay(v, ctx, _depth + 1)
+                    if _M3_ON: _m3ix.append(_m3_kid())
+                    if d > cond_d:
+                        cond_d, cond_st = d, st
+                        if _M3_ON: _m3w = _m3_kid()
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, dict):
+                            d, st = calculate_tree_delay(item, ctx, _depth + 1)
+                            if _M3_ON: _m3ix.append(_m3_kid())
+                            if d > cond_d:
+                                cond_d, cond_st = d, st
+                                if _M3_ON: _m3w = _m3_kid()
+        finally:
+            if _direct_icg:
+                ctx.in_icg_en = _saved_icg
+                ctx.memo = _saved_memo
+                ctx.wmemo = _saved_wmemo
 
         cond_d = max(0.0, cond_d)
         # All-const ternary -> compile-time constant.
@@ -6778,6 +7209,63 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                     break
         candidates = [(cond_d, cond_st), (l_d, l_st), (r_d, r_st)]
         max_d, max_st = max(candidates, key=lambda x: x[0])
+        _raw_t_d = max_d + op_delay
+        if (_mux_label == "Mux2:1"
+                and not _has_incomplete_stop(cond_st)
+                and not _has_incomplete_stop(l_st)
+                and not _has_incomplete_stop(r_st)):
+            _t_sgn_fn = _make_signed_lookup(elaborator_inst_map)
+            _t_sw = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
+            _abs_pair = match_unsigned_abs_diff(
+                node, _ast_equal,
+                signed_fn=lambda _n: infer_signedness(_n, signed_lookup=_t_sgn_fn),
+            )
+            if _abs_pair is not None:
+                _xa, _xb = _abs_pair
+                _wa, _wb = _t_sw(_xa), _t_sw(_xb)
+                if isinstance(_wa, int) and isinstance(_wb, int) and _wa > 0 and _wb > 0:
+                    _aw = max(_wa, _wb)
+                    _ad, _ast = calculate_tree_delay(_xa, ctx, _depth + 1)
+                    _bd, _bst = calculate_tree_delay(_xb, ctx, _depth + 1)
+                    _ad, _bd = max(0.0, _ad), max(0.0, _bd)
+                    _base_d, _base_st = (_ad, _ast) if _ad >= _bd else (_bd, _bst)
+                    _step_d = max(op_fo4("-", _aw), op_fo4("<", _aw)) + fo4_state.MUX_DELAY
+                    if _base_d + _step_d < _raw_t_d:
+                        _out = list(_base_st)
+                        _out.append(_make_stage(_step_d, "AbsDiff (unsigned)", bit_width=_aw,
+                                                signal=LazySignal(_sig_ternary, node)))
+                        return (_base_d + _step_d, _out)
+            _fac = match_factored_add_mux(node, _ast_equal)
+            if _fac is not None:
+                _fop, _fsel, _fbase, _fa, _fb = _fac
+                _fw = _t_sw(node)
+                if _fw is None:
+                    _fws = [_t_sw(_x) for _x in (_fbase, _fa, _fb)]
+                    _fws = [x for x in _fws if isinstance(x, int) and x > 0]
+                    _fw = max(_fws) if _fws else None
+                if isinstance(_fw, int) and _fw > 0:
+                    _bsd, _bsst = calculate_tree_delay(_fbase, ctx, _depth + 1)
+                    _sd, _sst = calculate_tree_delay(_fsel, ctx, _depth + 1)
+                    _fad, _fast = calculate_tree_delay(_fa, ctx, _depth + 1)
+                    _fbd, _fbst = calculate_tree_delay(_fb, ctx, _depth + 1)
+                    _bsd, _sd = max(0.0, _bsd), max(0.0, _sd)
+                    _fad, _fbd = max(0.0, _fad), max(0.0, _fbd)
+                    _mc_d, _mc_st = max((_sd, _sst), (_fad, _fast), (_fbd, _fbst), key=lambda t: t[0])
+                    _mux_tot_d = _mc_d + fo4_state.MUX_DELAY
+                    _op_d = op_fo4(_fop, _fw)
+                    _fac_tot = max(_bsd, _mux_tot_d) + _op_d
+                    if _fac_tot < _raw_t_d:
+                        if _bsd >= _mux_tot_d:
+                            _out = list(_bsst)
+                            _out.append(_make_stage(_op_d, f"AddMuxFactor ({_fop})", bit_width=_fw,
+                                                    signal=LazySignal(_sig_ternary, node)))
+                        else:
+                            _out = list(_mc_st)
+                            _out.append(_make_stage(fo4_state.MUX_DELAY, "Mux2:1 (factored)",
+                                                    signal=LazySignal(_sig_ternary, node)))
+                            _out.append(_make_stage(_op_d, f"AddMuxFactor ({_fop})", bit_width=_fw,
+                                                    signal=LazySignal(_sig_ternary, node)))
+                        return (_fac_tot, _out)
         if _M3_ON: _m3_mark_ternary(candidates, (_m3w, _m3l, _m3r), _m3ix)
         # Predicate/branch snippet, deferred (C1a): _sig_ternary locates the
         # predicate via the standard 'predicate' field and unwraps a
@@ -6785,7 +7273,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
         sig = LazySignal(_sig_ternary, node)
         out = list(max_st)
         out.append(_make_stage(op_delay, _mux_label, signal=sig))
-        return (max_d + op_delay, out)
+        return (_raw_t_d, out)
 
     if kind == "ArtificialPopcount":
         # Synth from walker for accumulator-style for-loop popcount patterns.
@@ -6842,8 +7330,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             worst_st = [_make_stage(0.0, "Empty", signal="[empty popcount]")]
         acc_op = node.get("acc_op", "+")
         if acc_op == "+" and n >= 1:
+            _pop_sgn = _make_signed_lookup(elaborator_inst_map)
             _all_1b = True
             for _pop_op in ops:
+                if infer_signedness(_pop_op, signed_lookup=_pop_sgn) is not Signedness.UNSIGNED:
+                    _all_1b = False
+                    break
                 if _is_proven_1b(_pop_op, elaborator_inst_map):
                     continue
                 _pw = _node_width(_pop_op, global_signal_map, elaborator_inst_map)
@@ -7203,6 +7695,22 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 layer_delay = layers * (1.6 if compound_op == "^" else 1.0)
                 label_op = {"&": "And", "|": "Or", "^": "Xor"}[compound_op]
                 label = f"Tree {label_op} {n_inputs}-op"
+                _raw_red_d = red_worst_d + layer_delay
+                if compound_op == "^":
+                    _gf2_res = flatten_gf2_xor_terms(terms, const_map=_safe_param_map(), max_nodes=256)
+                    _gf2_hit = _try_gf2_xor(
+                        _gf2_res, _raw_red_d, ctx, _depth,
+                        LazySignal(_mux_signal, [], terms, label), 1,
+                    )
+                    if _gf2_hit is not None:
+                        return _gf2_hit
+                elif compound_op == "|":
+                    _oh_hit = _try_onehot_decode_or(
+                        terms, _raw_red_d, ctx, _depth,
+                        LazySignal(_mux_signal, [], terms, label),
+                    )
+                    if _oh_hit is not None:
+                        return _oh_hit
                 if compound_op == "^":
                     # W5-C2 DIAG [XORTREE]: every reclassified parity fold.
                     fo4_state._DIAG_XORTREE["count"] += 1
@@ -7214,7 +7722,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 out.append(_make_stage(layer_delay, label, bit_width=1,
                                        signal=LazySignal(_mux_signal, [], terms, label)))
                 if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
-                return (red_worst_d + layer_delay, out)
+                return (_raw_red_d, out)
 
             # AOI parallel: at least one term carries an opposite-polarity
             # inner binop, so each iteration contributes a per-input gate
@@ -7533,11 +8041,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                     isinstance(_s0, dict) and _s0.get("operator") == "LoopBreak"
                     for _d0, _st0 in all_chains for _s0 in _st0
                 )):
-            def _mux_strict_w(_nd):
-                _w = _node_width(_nd, global_signal_map, elaborator_inst_map)
-                if _w == 1 and fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]:
-                    return None
-                return _w
+            _mux_strict_w = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
             if prove_mutually_exclusive_predicates(
                     selects, _ast_equal,
                     const_map=_safe_param_map(),
@@ -7734,6 +8238,24 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             if op_chains and all(_is_const_only(st) for _, st in op_chains):
                 return (0.0, [_make_stage(0.0, "Const/Param", signal=f"[const-{op}-tree]")])
 
+            if op in ("&&", "||", "&", "|") and len(operands) >= 2:
+                _abs_idxs = find_absorbed_indices(op, operands, _ast_equal)
+                if _abs_idxs:
+                    _keep_pairs = [
+                        (o, ch) for _idx, (o, ch) in enumerate(zip(operands, op_chains))
+                        if _idx not in _abs_idxs or _has_incomplete_stop(ch[1])
+                    ]
+                    if _keep_pairs and len(_keep_pairs) < len(operands):
+                        operands = [o for o, _ in _keep_pairs]
+                        op_chains = [ch for _, ch in _keep_pairs]
+                        worst_d, worst_st = -1.0, []
+                        for _ad, _ast in op_chains:
+                            if (_ad > worst_d
+                                    or (_ad == worst_d and _is_const_only(worst_st) and not _is_const_only(_ast))):
+                                worst_d, worst_st = _ad, _ast
+                        if len(operands) == 1:
+                            return (max(0.0, worst_d), list(worst_st))
+
             # Drop const operands from && / || trees so a genvar/parameter
             # operand (e.g. `expr && g_uop`) doesn't show up in the snippet
             # as a runtime input and doesn't inflate the layer count. The
@@ -7855,11 +8377,37 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
                 return (worst_d + layer_delay, out)
             layer_delay = layers * per_layer
+            _raw_fl_d = worst_d + layer_delay
             sig = LazySignal(_sig_tree, operands, op)
+            if op in ("||", "|") and len(operands) >= 2:
+                if not any(_has_incomplete_stop(_ch[1]) for _ch in op_chains):
+                    _qm_sgn = _make_signed_lookup(elaborator_inst_map)
+                    _qm_sw = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
+                    _qm = simplify_const_eq_disjunction(
+                        operands, _ast_equal,
+                        const_map=_safe_param_map(),
+                        signed_fn=lambda _n: infer_signedness(_n, signed_lookup=_qm_sgn),
+                        width_fn=_qm_sw,
+                        max_width=6,
+                    )
+                    if _qm is not None:
+                        if _qm[0] == "const":
+                            return (0.0, [_make_stage(0.0, "Const/Param", signal=f"[qm-sop -> {_qm[1]}]")])
+                        _qx, _n_imp, _max_lit, _has_inv, _qw = _qm[1], _qm[3], _qm[4], _qm[5], _qm[6]
+                        _qxd, _qxst = calculate_tree_delay(_qx, ctx, _depth + 1)
+                        _sop_d = qm_sop_delay(_n_imp, _max_lit, bool(_has_inv))
+                        if max(0.0, _qxd) + _sop_d < _raw_fl_d:
+                            _out = list(_qxst)
+                            _out.append(_make_stage(_sop_d, f"QM-SOP ({_n_imp}pi/{_qw}b)",
+                                                    bit_width=_qw, signal=sig))
+                            return (max(0.0, _qxd) + _sop_d, _out)
+                _oh_hit = _try_onehot_decode_or(operands, _raw_fl_d, ctx, _depth, sig)
+                if _oh_hit is not None:
+                    return _oh_hit
             out = list(worst_st) if worst_st else [_make_stage(0.0, "Empty", signal="[empty tree]")]
             out.append(_make_stage(layer_delay, label, bit_width=width, signal=sig))
             if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
-            return (worst_d + layer_delay, out)
+            return (_raw_fl_d, out)
 
         l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1)
         _m3l = _m3_kid() if _M3_ON else None
@@ -7893,6 +8441,44 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                                         bit_width=_mc, signal=sig))
                 return (max(0.0, _xd) + _meq_d, _out)
 
+        if op in ("<", "<=", ">", ">=", "==", "!="):
+            _ac_cmap = _safe_param_map()
+            _ac_hit = _match_add_const_cmp(op, node.get("left"), node.get("right"), _ac_cmap)
+            if _ac_hit is not None and not _has_incomplete_stop(l_st) and not _has_incomplete_stop(r_st):
+                _add_n, _ac_x, _c1_n, _c1, _c2_n, _c2, _eff_op = _ac_hit
+                _ac_sgn = _make_signed_lookup(elaborator_inst_map)
+                _ac_sw = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
+                _s_add = infer_signedness(_add_n, signed_lookup=_ac_sgn)
+                _s_x = infer_signedness(_ac_x, signed_lookup=_ac_sgn)
+                if _s_add is Signedness.UNSIGNED and _s_x is Signedness.UNSIGNED:
+                    _wx = _expr_exact_width(_ac_x, _ac_sw)
+                    _wc1 = _expr_exact_width(_c1_n, _ac_sw)
+                    _wc2 = _expr_exact_width(_c2_n, _ac_sw)
+                    if (isinstance(_wx, int) and _wx > 0
+                            and isinstance(_wc1, int) and _wc1 > 0
+                            and isinstance(_wc2, int) and _wc2 > 0):
+                        _w_cmp = max(_wx, _wc1, _wc2)
+                        _iv_x = eval_interval(
+                            _ac_x,
+                            width_lookup=_ac_sw,
+                            signed_lookup=lambda _n: infer_signedness(_n, signed_lookup=_ac_sgn),
+                            const_map=_ac_cmap,
+                        )
+                        _folded = fold_unsigned_add_cmp(_iv_x, _c1, _c2, _w_cmp, _eff_op)
+                        if _folded is not None:
+                            if _folded[0] == "const":
+                                return (0.0, [_make_stage(0.0, "Const/Param",
+                                                          signal=f"[add-cmp -> {int(_folded[1])}]")])
+                            _xd, _xst = calculate_tree_delay(_ac_x, ctx, _depth + 1)
+                            _cmp_d = op_fo4(_eff_op, _w_cmp)
+                            _opt_d = max(0.0, _xd) + _cmp_d
+                            _raw_d = max(l_d, r_d) + op_fo4(op, _w_cmp)
+                            if _opt_d < _raw_d:
+                                _out = list(_xst)
+                                _out.append(_make_stage(_cmp_d, f"{_op_label(_eff_op)} (add-cmp)",
+                                                        bit_width=_w_cmp, signal=sig))
+                                return (_opt_d, _out)
+
         if op == "^":
             if _is_proven_const_zero(node.get("left"), l_st, global_signal_map):
                 _out = list(r_st)
@@ -7904,6 +8490,11 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 _out.append(_make_stage(0.0, "Xor (const-0)", signal=sig))
                 if _M3_ON: _m3_keep(_m3l); _m3_keepB_from([_m3l, _m3r], _m3l)
                 return (max(0.0, l_d), _out)
+            _gf2_res = flatten_gf2_xor(node, const_map=_safe_param_map(), max_nodes=256)
+            _gf2_raw = max(0.0, max(l_d, r_d)) + op_fo4("^", 1)
+            _gf2_hit = _try_gf2_xor(_gf2_res, _gf2_raw, ctx, _depth, sig, None)
+            if _gf2_hit is not None:
+                return _gf2_hit
 
         # Constant-by shift = wire reroute (0 delay): propagate left side.
         # Trigger on either a literal right operand OR a right-operand chain
@@ -8148,13 +8739,39 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                     return (_bd + _sd, _out)
         if op in ("/", "%"):
             _r_cv = _safe_const_int(node.get("right"))
-            if _r_cv is not None and _r_cv > 0 and (_r_cv & (_r_cv - 1)) == 0:
+            if _r_cv is not None and _r_cv > 0:
                 _sgn_fn = _make_signed_lookup(elaborator_inst_map)
                 if infer_signedness(node, signed_lookup=_sgn_fn) is Signedness.UNSIGNED:
-                    _bd = max(0.0, l_d)
-                    _out = list(l_st)
-                    _out.append(_make_stage(0.0, f"{_op_label(op)}Pow2 (const)", bit_width=width, signal=sig))
-                    return (_bd, _out)
+                    if (_r_cv & (_r_cv - 1)) == 0:
+                        _bd = max(0.0, l_d)
+                        _out = list(l_st)
+                        _out.append(_make_stage(0.0, f"{_op_label(op)}Pow2 (const)", bit_width=width, signal=sig))
+                        return (_bd, _out)
+                    if (_r_cv >= 3
+                            and not _has_incomplete_stop(l_st)
+                            and not _has_incomplete_stop(r_st)
+                            and infer_signedness(node.get("left"), signed_lookup=_sgn_fn) is Signedness.UNSIGNED):
+                        _dm_sw = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
+                        _dm_iv = eval_interval(
+                            node.get("left"),
+                            width_lookup=_dm_sw,
+                            signed_lookup=lambda _n: infer_signedness(_n, signed_lookup=_sgn_fn),
+                            const_map=_safe_param_map(),
+                        )
+                        if can_simplify_unsigned_div_mod(_dm_iv, _r_cv):
+                            _bd = max(0.0, l_d)
+                            if op == "/":
+                                _opt_d = min(op_fo4(">=", width), op_fo4("/", width))
+                                _lbl = "Div (cmp<2C)"
+                            else:
+                                _opt_d = min(
+                                    max(op_fo4(">=", width), op_fo4("-", width)) + fo4_state.MUX_DELAY,
+                                    op_fo4("%", width),
+                                )
+                                _lbl = "Mod (sub<2C)"
+                            _out = list(l_st)
+                            _out.append(_make_stage(_opt_d, _lbl, bit_width=width, signal=sig))
+                            return (_bd + _opt_d, _out)
         if op in ("<<", ">>", "<<<", ">>>"):
             _sgn_fn = _make_signed_lookup(elaborator_inst_map)
             _data_sgn = infer_signedness(node.get("left"), signed_lookup=_sgn_fn)

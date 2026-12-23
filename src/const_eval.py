@@ -68,6 +68,121 @@ def is_unsized_fill_one(node):
     return text == "'1"
 
 
+def contains_unsized_fill_one(node):
+    """Return True iff node or any descendant is an unsized fill literal `'1`."""
+    stack = [node]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        if isinstance(cur, dict):
+            seen.add(cid)
+            if is_unsized_fill_one(cur):
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            seen.add(cid)
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def contains_cast_expression(node):
+    """Return True iff node or any descendant is a CastExpression node."""
+    stack = [node]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        if isinstance(cur, dict):
+            seen.add(cid)
+            if cur.get("kind") == "CastExpression":
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            seen.add(cid)
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def contains_signed_syntax(node):
+    """Return True iff node or any descendant contains explicit signed syntax."""
+    stack = [node]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        if isinstance(cur, dict):
+            seen.add(cid)
+            k = cur.get("kind", "")
+            if k == "SignedCastExpression":
+                return True
+            if k == "IntegerVectorExpression":
+                base_node = cur.get("base")
+                btxt = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
+                if "s" in btxt:
+                    return True
+            elif k == "IntegerLiteralExpression":
+                lit = cur.get("literal")
+                ltxt = (lit.get("text", "") if isinstance(lit, dict) else "").strip().lower()
+                if "'" in ltxt and ltxt.split("'", 1)[1][:1] == "s":
+                    return True
+            elif k == "InvocationExpression":
+                if _extract_sys_name(cur.get("left")) == "$signed":
+                    return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            seen.add(cid)
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+_SAFE_UNSIGNED_LEAF_KINDS = frozenset({
+    "IntegerLiteralExpression",
+    "IntegerVectorExpression",
+    "IdentifierName",
+})
+
+
+def eval_safe_unsigned_leaf_int(node, const_map=None):
+    """Evaluate non-negative unsigned leaf const int; fail closed on compound/signed/cast/'1."""
+    n = _unwrap_prop_seq_expr(node)
+    if not isinstance(n, dict) or n.get("kind", "") not in _SAFE_UNSIGNED_LEAF_KINDS:
+        return None
+    if contains_unsized_fill_one(n) or contains_cast_expression(n) or contains_signed_syntax(n):
+        return None
+    val = _eval_const_int(n, const_map)
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+
+def is_safe_zero_leaf(node, const_map=None):
+    """True iff node is literal '0 or a safe unsigned leaf const equal to 0."""
+    n = _unwrap_prop_seq_expr(node)
+    if not isinstance(n, dict):
+        return False
+    if n.get("kind") == "UnbasedUnsizedLiteralExpression":
+        lit = n.get("literal")
+        return isinstance(lit, dict) and (lit.get("text") or "").strip() == "'0"
+    return eval_safe_unsigned_leaf_int(n, const_map) == 0
+
+
 def _extract_sys_name(node):
     """Return system function text (e.g. '$clog2') if node is a SystemName."""
     if not isinstance(node, dict):
@@ -487,11 +602,13 @@ def _eval_const_int(node, const_map=None):
             ident = node.get("identifier", {})
             nm = ident.get("text", "") if isinstance(ident, dict) else ""
             if nm in const_map:
-                return const_map[nm]
+                v = const_map[nm]
+                return v if isinstance(v, int) and not isinstance(v, bool) else None
             if '.' in nm:
                 leaf = nm.rsplit('.', 1)[-1]
                 if leaf in const_map:
-                    return const_map[leaf]
+                    v = const_map[leaf]
+                    return v if isinstance(v, int) and not isinstance(v, bool) else None
         return None
     if k == "CastExpression":
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
@@ -694,6 +811,11 @@ __all__ = [
     "_trunc_mod",
     "_unwrap_prop_seq_expr",
     "is_unsized_fill_one",
+    "contains_unsized_fill_one",
+    "contains_cast_expression",
+    "contains_signed_syntax",
+    "eval_safe_unsigned_leaf_int",
+    "is_safe_zero_leaf",
     "_extract_sys_name",
     "_extract_invocation_args",
     "_extract_bits_target_name",

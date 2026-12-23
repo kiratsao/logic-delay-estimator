@@ -18,6 +18,7 @@ MODULES = (
     "test_phase2a_frontend",
     "test_phase2b_frontend",
     "test_phase3a_comb",
+    "test_phase3b_bool_arith",
 )
 
 
