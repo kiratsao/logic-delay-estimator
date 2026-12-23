@@ -25,7 +25,8 @@ LAYER_MAP = {
     "const_eval": (1, 0),
     "type_algebra": (1, 1),
     "ast_extract": (1, 2),
-    "delay_calc": (2, 0),
+    "comb_models": (2, 0),
+    "delay_calc": (2, 1),
     "cache_contract": (3, 0),
     "hierarchy": (4, 0),
     "reporting": (4, 0),
@@ -155,7 +156,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_extract", "cli", "delay_calc", "hierarchy", "utils", "compare_outputs"):
+        for modname in ("ast_extract", "cli", "comb_models", "delay_calc", "hierarchy", "utils", "compare_outputs"):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -267,7 +268,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 13)
+        self.assertEqual(len(py_files), 14)
         for fn in py_files:
             with open(os.path.join(SRC, fn), "rb") as fh:
                 raw = fh.read()
@@ -281,7 +282,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 13)
+        self.assertEqual(len(rows), 14)
 
     def test_06_pyslang_api_probes(self):
         import pyslang

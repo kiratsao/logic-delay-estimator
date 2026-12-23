@@ -14,19 +14,25 @@
       "total_fo4": 20.2,
       "comb_fo4": 18.7,
       "ff_overhead": 1.5,
-      "startpoint": "wrap_cc_ecc_enc32.u_dut.data[0]",
+      "startpoint": "wrap_cc_ecc_enc32.data_i",
       "worst_operator": "Reduction Xor",
       "worst_op_delay": 9.0,
       "stages": [
         {
           "delay": 0.0,
-          "operator": "Const/Param",
-          "signal": "wrap_cc_ecc_enc32.u_dut.data[0]",
+          "operator": "Startpoint",
+          "signal": "wrap_cc_ecc_enc32.data_i",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_ecc_enc32.u_dut.data[2]",
           "cumulative": 0.0
         },
         {
           "delay": 8.0,
-          "operator": "Tree Xor 19-op",
+          "operator": "Tree Xor 18-op",
           "signal": "wrap_cc_ecc_enc32.u_dut.codeword",
           "bit_width": 1,
           "cumulative": 8.0

@@ -1069,6 +1069,10 @@ _DIAG_NOSEL_MUX = {"accumulate": 0, "last_write": 0, "multi_driver": 0,
 # DEFAULT (not a real resolution) -- an arm condition touching one of these
 # can never be "confidently" evaluated.
 _PARAM_COLLISION_DEFAULTED = set()
+# Names declared with `parameter` (not `localparam`) anywhere in the design,
+# or derived from them; excluded from _safe_param_map() so instance overrides
+# cannot silently prune or fold against a default value.
+_OVERRIDABLE_PARAM_NAMES = set()
 # [ARMRES]: can a priority-mux site's arm conditions be resolved at
 # ELABORATION? Classifies every loop-origin priority mux by what its selects
 # are made of, so the real designs answer "how many sites could (a) actually
@@ -1515,6 +1519,7 @@ def reset_global_state():
     _FEATAB_FROM[0] = ""
     _DIAG_FEATAB["launch_hits"] = 0
     _PARAM_COLLISION_DEFAULTED.clear()
+    _OVERRIDABLE_PARAM_NAMES.clear()
     _DIAG_ARMRES["evaluable"] = 0
     _DIAG_ARMRES["const_unevaluable"] = 0
     _DIAG_ARMRES["runtime"] = 0
@@ -2386,6 +2391,7 @@ STATE_REGISTRY = MappingProxyType({
     '_NODE_CONST_CACHE': StateSpec('_NODE_CONST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_O1_MEMO_ON': StateSpec('_O1_MEMO_ON', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_OVERRIDABLE_PARAM_NAMES': StateSpec('_OVERRIDABLE_PARAM_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PACKAGE_BODIES': StateSpec('_PACKAGE_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_COLLISION_DEFAULTED': StateSpec('_PARAM_COLLISION_DEFAULTED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_LEAF_NEGATIVE_CACHE': StateSpec('_PARAM_LEAF_NEGATIVE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),

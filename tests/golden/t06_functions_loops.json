@@ -11,12 +11,12 @@
       "rank": 1,
       "endpoint": "t06_functions_loops.out_sum_dpin",
       "is_terminal": true,
-      "total_fo4": 19.2,
-      "comb_fo4": 17.7,
+      "total_fo4": 15.2,
+      "comb_fo4": 13.7,
       "ff_overhead": 1.5,
       "startpoint": "t06_functions_loops.vals[0]",
-      "worst_operator": "Popcount Tree 4-op",
-      "worst_op_delay": 16.0,
+      "worst_operator": "Popcount CSA(2)+CPA 4-op",
+      "worst_op_delay": 12.0,
       "stages": [
         {
           "delay": 0.0,
@@ -31,23 +31,23 @@
           "cumulative": 0.0
         },
         {
-          "delay": 16.0,
-          "operator": "Popcount Tree 4-op",
+          "delay": 12.0,
+          "operator": "Popcount CSA(2)+CPA 4-op",
           "signal": "t06_functions_loops.sum_acc",
           "bit_width": 10,
-          "cumulative": 16.0
+          "cumulative": 12.0
         },
         {
           "delay": 1.7,
           "operator": "Mux 2:1 (priority)",
           "signal": "t06_functions_loops.out_sum_dpin",
-          "cumulative": 17.7
+          "cumulative": 13.7
         },
         {
           "delay": 1.5,
           "operator": "FF Overhead",
           "signal": "-> t06_functions_loops.out_sum_dpin",
-          "cumulative": 19.2
+          "cumulative": 15.2
         }
       ]
     },

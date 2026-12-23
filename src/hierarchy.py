@@ -15,7 +15,7 @@ _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 _TRAIL_RANGE_RE = re.compile(r'\[([^\[\]]*:[^\[\]]*)\]$')
 from utils import (_psig_warn_once, extract_signals, get_safe,
                    prefix_identifiers)
-from const_eval import _eval_const_int
+from const_eval import _eval_const_int, is_unsized_fill_one
 from knobs import env_flag01 as _env_flag01, env_raw
 from ast_extract import (_psig_of_body_memo, _resolve_module_signals, register_assignment,
                          _int_params_of_body, _r3_eval)
@@ -2039,6 +2039,7 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
     Token text is read as `rawText`, which is exactly what the JSON writer put
     in a token's "text" field (an escaped identifier keeps its backslash).
     """
+    from pyslang.parsing import TokenKind
     from pyslang.syntax import SyntaxKind
 
     # The JSON walk RETURNED at these kinds, so a matched node NESTED under one
@@ -2052,21 +2053,83 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
     pruned_under = frozenset(
         [getattr(SyntaxKind, k) for k in fo4_state._PARAM_DECL_KINDS]
         + [SyntaxKind.GenvarDeclaration, SyntaxKind.EnumType])
+    _unresolved_param_names = set()
 
-    def _init_value(decl):
-        """The declarator initializer's int value, or None. The ONE initializer
-        EXPRESSION is re-serialised (a few hundred bytes) because
-        _eval_const_int is a JSON-dict evaluator -- so the value map stays
-        exactly what the full-tree walk produced, at a cost bounded by the
-        number of parameters instead of by the size of the tree."""
+    def _has_unsized_fill_one(expr_json):
+        stack = [expr_json]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                if is_unsized_fill_one(cur):
+                    return True
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+        return False
+
+    def _refs_any_ident(expr_json, names):
+        if expr_json is None or not names:
+            return False
+        stack = [expr_json]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                tok = cur.get("identifier")
+                if isinstance(tok, dict):
+                    txt = (tok.get("text") or "").strip()
+                    if txt and txt in names:
+                        return True
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+        return False
+
+    def _init_value_ex(decl):
+        """Return (int_value_or_None, expr_json_or_None), failing closed on '1 (K3)."""
         init = getattr(decl, "initializer", None)   # TypeAssignment has none
         if init is None:
-            return None
+            return (None, None)
         expr = getattr(init, "expr", init)          # EqualsValueClause -> expr
-        return _eval_const_int(json.loads(expr.to_json()),
-                               fo4_state._GLOBAL_PARAM_VALUES)
+        expr_json = json.loads(expr.to_json())
+        if _has_unsized_fill_one(expr_json):
+            return (None, expr_json)
+        return (_eval_const_int(expr_json, fo4_state._GLOBAL_PARAM_VALUES), expr_json)
+
+    def _record_param_value(nm, val, expr_json, is_overridable=False):
+        if is_overridable or _refs_any_ident(expr_json, fo4_state._OVERRIDABLE_PARAM_NAMES):
+            fo4_state._OVERRIDABLE_PARAM_NAMES.add(nm)
+        if (_refs_any_ident(expr_json, fo4_state._PARAM_COLLISION_DEFAULTED)
+                or _refs_any_ident(expr_json, _unresolved_param_names)):
+            fo4_state._PARAM_COLLISION_DEFAULTED.add(nm)
+            val = None
+        if nm in fo4_state._GLOBAL_PARAM_VALUES:
+            if val is None or fo4_state._GLOBAL_PARAM_VALUES[nm] != val:
+                fo4_state._PARAM_COLLISION_DEFAULTED.add(nm)
+        elif nm in _unresolved_param_names:
+            fo4_state._PARAM_COLLISION_DEFAULTED.add(nm)
+        elif val is not None:
+            fo4_state._GLOBAL_PARAM_VALUES[nm] = val
+        else:
+            _unresolved_param_names.add(nm)
 
     def _on_param_decl(node):
+        kw_kind = getattr(getattr(node, "keyword", None), "kind", None)
+        is_param_kw = (
+            kw_kind == TokenKind.ParameterKeyword
+            or (
+                kw_kind == TokenKind.Unknown
+                and getattr(getattr(node, "parent", None), "kind", None)
+                == SyntaxKind.ParameterPortList
+            )
+        )
         for d in node.declarators:
             # A SEPARATED list: its Comma tokens come through as items and have
             # no `.name` (the JSON walk skipped them on the missing "name" field).
@@ -2079,10 +2142,8 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
             out.add(nm)
             # Also try to record the int value when statically resolvable, so
             # part-select width sizing works on bounds like `arr[NEnt:NEnt-G_RDY]`.
-            if nm not in fo4_state._GLOBAL_PARAM_VALUES:
-                val = _init_value(d)
-                if val is not None:
-                    fo4_state._GLOBAL_PARAM_VALUES[nm] = val
+            val, expr_json = _init_value_ex(d)
+            _record_param_value(nm, val, expr_json, is_overridable=is_param_kw)
 
     def _on_genvar_decl(node):
         for ident in node.identifiers:
@@ -2136,7 +2197,8 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
         # and the resolved VALUE (param-values map) so `sig == kMember`
         # comparisons can be const-folded (e.g. the 1-bit complementary-==
         # tautology fold).
-        _auto = 0
+        _auto = 0  # None once an explicit initializer fails to resolve (K6b)
+        _auto_overridable = False
         for mem in node.members:
             if mem.kind != SyntaxKind.Declarator:
                 continue  # skip Comma / punctuation tokens
@@ -2144,12 +2206,27 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
             if not nm:
                 continue
             out.add(nm)
-            val = _init_value(mem)
+            has_init = getattr(mem, "initializer", None) is not None
+            val, expr_json = _init_value_ex(mem)
+            mem_over = _auto_overridable if not has_init else False
             if val is None:
-                val = _auto  # auto-increment fallback
-            if nm not in fo4_state._GLOBAL_PARAM_VALUES:
-                fo4_state._GLOBAL_PARAM_VALUES[nm] = val
+                if has_init or _auto is None:
+                    _auto = None
+                    _auto_overridable = False
+                    _record_param_value(nm, None, expr_json, is_overridable=mem_over)
+                    continue
+                val = _auto  # auto-increment fallback only when predecessor resolved
+            elif (_refs_any_ident(expr_json, fo4_state._PARAM_COLLISION_DEFAULTED)
+                  or _refs_any_ident(expr_json, _unresolved_param_names)):
+                _auto = None
+                _auto_overridable = False
+                _record_param_value(nm, None, expr_json, is_overridable=mem_over)
+                continue
+            if has_init:
+                mem_over = _refs_any_ident(expr_json, fo4_state._OVERRIDABLE_PARAM_NAMES)
+            _record_param_value(nm, val, expr_json, is_overridable=mem_over)
             _auto = val + 1
+            _auto_overridable = mem_over
 
     table = {getattr(SyntaxKind, k): _on_param_decl
              for k in fo4_state._PARAM_DECL_KINDS}

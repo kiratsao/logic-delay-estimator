@@ -111,6 +111,27 @@ GOLDEN_CASES = [
         "files": [CC_PKG, f"{CC_ROOT}/src/cc_ecc_encode.sv", CC_WRAP],
         "terminal_only": True,
     },
+    {
+        "case_id": "wrap_cc_counter16",
+        "top": "wrap_cc_counter16",
+        "args": ["-DSYNTHESIS", CC_INC],
+        "files": [f"{CC_ROOT}/src/cc_delta_counter.sv", f"{CC_ROOT}/src/cc_counter.sv", CC_WRAP],
+        "terminal_only": True,
+    },
+    {
+        "case_id": "wrap_cc_fifo8",
+        "top": "wrap_cc_fifo8",
+        "args": ["-DSYNTHESIS", CC_INC],
+        "files": [CC_PKG, f"{CC_ROOT}/src/cc_fifo.sv", CC_WRAP],
+        "terminal_only": True,
+    },
+    {
+        "case_id": "wrap_cc_gray2bin16",
+        "top": "wrap_cc_gray2bin16",
+        "args": ["-DSYNTHESIS", CC_INC],
+        "files": [f"{CC_ROOT}/src/cc_gray_to_binary.sv", CC_WRAP],
+        "terminal_only": True,
+    },
 ]
 
 # Pre-existing real open-source gaps tracked for future Phase 2 waves.

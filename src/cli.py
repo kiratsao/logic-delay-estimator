@@ -32,8 +32,8 @@ from delay_calc import (_hotspot_wrap, _operand_snippet,
                         calculate_tree_delay)
 from hierarchy import (_build_global_param_leaves, build_hybrid_hierarchy,
                        deepfind_census_line, scancache_census_line)
-from ast_extract import (extract_decl_widths, _has_loop_generate, _int_params_of_body,
-                         _psig_of_body, _reachable_visit_key,
+from ast_extract import (extract_decl_widths, _has_loop_generate, _has_param_for_loop,
+                         _int_params_of_body, _psig_of_body, _reachable_visit_key,
                          _scan_bare_ifgen, extract_function_decls, extract_param_values,
                          _census_scan_wrapper_params,
                          parse_module_interface, walk_json_for_assignments)
@@ -1911,6 +1911,27 @@ def _main_impl():
         # false conflicts (the dead Slow==0 arm's gen_or/gen_and/gen_xor
         # collide with gen_bit's identically-named LIVE arms). fo4_state._SITE_OCC
         # counting and recursion are unaffected by in_unsel.
+        def _record_inst_psig(_def_name, _body_obj):
+            if not _def_name or _body_obj is None:
+                return
+            try:
+                _iparams = _int_params_of_body(_body_obj)
+                if not _iparams:
+                    return
+                _ps = _psig_of_body(_body_obj)
+                rec = fo4_state._IFGEN_SELECTION.setdefault(
+                    _def_name, {}).setdefault(
+                        _ps,
+                        {'sel': set(), 'unsel': set(),
+                         'loop_sel': set(), 'loop_unsel': set(),
+                         'params': None})
+                if rec['params'] is None:
+                    rec['params'] = _iparams
+            except Exception as _se:
+                fo4_state._IFGEN_FALLBACK_COUNT[0] += 1
+                _psig_warn_once(("survey-inst", _def_name),
+                                f"inst psig record failed: {_se!r}")
+
         def _survey_sites(scope, parent_def, depth=0, psig_ctx=None,
                           in_array=False, in_unsel=False):
             if depth > 200:
@@ -1939,6 +1960,7 @@ def _main_impl():
                     if _cdef:
                         fo4_state._SITE_SELTYPE.setdefault(
                             (parent_def, mname), set()).add(_cdef)
+                        _record_inst_psig(_cdef, mbody)
                     _survey_sites(mbody, _cdef, depth + 1,
                                   psig_ctx=[None, mbody], in_array=False)
                     continue
@@ -1986,6 +2008,7 @@ def _main_impl():
                         if _ecdef:
                             fo4_state._SITE_SELTYPE.setdefault(
                                 (parent_def, mname), set()).add(_ecdef)
+                            _record_inst_psig(_ecdef, _ebody)
                         _survey_sites(_ebody, _ecdef, depth + 1,
                                       psig_ctx=[None, _ebody], in_array=False)
                 elif _tag == 'genblock' or _tag == 'genarray':
@@ -2040,9 +2063,9 @@ def _main_impl():
         # remain individually warn-once'd, which is the intended granularity.
         _top_def = get_safe(target_inst, "body")
         _top_defn = get_safe(_top_def, "definition")
-        _survey_sites(_top_def,
-                      get_safe(_top_defn, "name", "") or top_name,
-                      psig_ctx=[None, _top_def])
+        _top_dname = get_safe(_top_defn, "name", "") or top_name
+        _record_inst_psig(_top_dname, _top_def)
+        _survey_sites(_top_def, _top_dname, psig_ctx=[None, _top_def])
         # Conflict guard: a label both selected AND unselected for the same
         # (def, psig) means the value-psig under-keys the real selection
         # space (e.g. a $bits(T)-dependent condition). Drop that psig ->
@@ -2301,9 +2324,12 @@ def _main_impl():
                     _has_bare_ig = _scan_bare_ifgen(mod_json, mod_name, quick=True)
                     if _has_bare_ig:
                         fo4_state._PSIG_SCAN_HITS.append(mod_name)
-                    if _by_psig:
+                    if _by_psig and any(
+                        r.get('sel') or r.get('unsel') or r.get('loop_sel') or r.get('loop_unsel')
+                        for r in _by_psig.values()
+                    ):
                         fo4_state._PSIG_SURVEY_DEFS.append(mod_name)
-                    if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json)):
+                    if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json) or _has_param_for_loop(mod_json)):
                         if _has_bare_ig:
                             _scan_bare_ifgen(mod_json, mod_name)
                         _t_psig = time.time()

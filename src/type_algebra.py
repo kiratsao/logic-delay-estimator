@@ -109,7 +109,15 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None):
     signed_lookup:
         Optional callable(node_or_name) -> Signedness for signal/symbol lookups.
     """
-    n = _unwrap_prop_seq_expr(node)
+    n = node
+    for _ in range(8):
+        n = _unwrap_prop_seq_expr(n)
+        if isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression":
+            inner = n.get("expression") or n.get("expr")
+            if isinstance(inner, dict):
+                n = inner
+                continue
+        break
     if not isinstance(n, dict):
         return Signedness.UNKNOWN
     k = n.get("kind", "")

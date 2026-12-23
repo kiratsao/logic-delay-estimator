@@ -488,7 +488,10 @@ class Phase2BFrontendTest(unittest.TestCase):
             self.assertIn("truncation=0", pl.stdout + pl.stderr)
             depths[name] = dl["paths"][0]["comb_fo4"]
             ops_by_style[name] = [st["operator"] for st in dl["paths"][0]["stages"]]
-        self.assertIn("Mux2:1", ops_by_style["s_func"], f"s_func dropped case mux: {ops_by_style['s_func']}")
+        self.assertTrue(
+            any(op in ("Mux2:1", "Mux 4:1 (decoded)") for op in ops_by_style["s_func"]),
+            f"s_func dropped case mux: {ops_by_style['s_func']}",
+        )
         spread = max(depths.values()) - min(depths.values())
         self.assertLessEqual(spread, 3.5, f"Excessive style spread: {depths}")
 

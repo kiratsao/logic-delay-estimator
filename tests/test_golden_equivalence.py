@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 2A golden equivalence gate (15 passing + 0 Phase-2 xfails)."""
+"""Wave 3A golden equivalence gate (18 passing + 0 Phase-2 xfails)."""
 
 import json
 import os
@@ -14,10 +14,10 @@ from manifest import GOLDEN_CASES, KNOWN_PHASE2_XFAILS  # noqa: E402
 
 
 class GoldenEquivalenceTest(unittest.TestCase):
-    def test_all_15_golden_cases_byte_identical(self):
+    def test_all_18_golden_cases_byte_identical(self):
         with open(os.path.join(GOLDEN_DIR, "rpt_body_sha256.json"), "r", encoding="utf-8") as fh:
             expected_rpt_shas = json.load(fh)
-        self.assertEqual(len(GOLDEN_CASES), 15)
+        self.assertEqual(len(GOLDEN_CASES), 18)
         for case in GOLDEN_CASES:
             cid = case["case_id"]
             gold_json_path = os.path.join(GOLDEN_DIR, f"{cid}.json")

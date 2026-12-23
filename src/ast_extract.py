@@ -31,7 +31,7 @@ from utils import (_psig_warn_once, _syntax_text, extract_signals, mux_trace_ide
 from const_eval import _eval_const_int, _r3_eval, _r3_expr_text
 from knobs import W31_B_ON as _W31_B_ON
 
-__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_has_loop_generate', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
+__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_has_loop_generate', '_has_param_for_loop', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
 
 
 def _has_loop_generate(mod_json):
@@ -41,6 +41,31 @@ def _has_loop_generate(mod_json):
         cur = stack.pop()
         if isinstance(cur, dict):
             if cur.get("kind") == "LoopGenerate":
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def _has_param_for_loop(mod_json):
+    """True iff mod_json contains a ForLoopStatement and declares parameters."""
+    has_for = False
+    has_param = False
+    stack = [mod_json]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            k = cur.get("kind", "")
+            if k == "ForLoopStatement":
+                has_for = True
+            elif k in ("ParameterDeclaration", "ParameterPortList", "TypeParameterDeclaration"):
+                has_param = True
+            if has_for and has_param:
                 return True
             for v in cur.values():
                 if isinstance(v, (dict, list)):
@@ -291,25 +316,6 @@ def _scalar_base_name(nm):
     if not nm:
         return ""
     return nm.split("[", 1)[0].split(".", 1)[0]
-
-
-def _poison_embedded_inc_dec(node, scalar_env):
-    """Poison any tracked scalar modified by an embedded ++/-- inside node."""
-    stack = [node]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            if cur.get("kind", "") in _CONST_FOR_INC_DEC_KINDS:
-                base_nm = _scalar_base_name(extract_single_name(cur.get("operand")))
-                if base_nm in scalar_env:
-                    scalar_env[base_nm] = None
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            for it in cur:
-                if isinstance(it, (dict, list)):
-                    stack.append(it)
 
 
 def _poison_modified_scalars(node, scalar_env):
@@ -904,9 +910,18 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             fo4_state._GEN_SCOPE_STACK.pop()
 
     if kind == "LoopGenerate":
+        _SINGLE_GEN_KINDS = (
+            "ContinuousAssign", "ProceduralBlock",
+            "LoopGenerate", "IfGenerate", "CaseGenerate",
+        )
         gv, init_val, bound, cmp_op, step, _lf_reason = _extract_genvar_bounds(json_node, const_map)
         block = json_node.get("block", {})
-        members = block.get("members", []) if isinstance(block, dict) else []
+        if isinstance(block, dict) and "members" in block:
+            members = block.get("members", [])
+        elif isinstance(block, dict) and block.get("kind") in _SINGLE_GEN_KINDS:
+            members = [block]
+        else:
+            members = []
         _dbg = logging.getLogger(__name__)
         # W23-LOOPFORM: bounds resolved but the comparison/step form is
         # unrecognised -- never a silent '<'/+1 default. PER-SITE, no dedup.
@@ -923,7 +938,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                       and cmp_op is not None and step is not None
                       and (not has_local_decl or can_mangle))
         if (unrollable and isinstance(block, dict)
-                and block.get("kind") not in ("GenerateBlock", "HierarchyInstantiation")):
+                and block.get("kind") not in ("GenerateBlock", "HierarchyInstantiation") + _SINGLE_GEN_KINDS):
             # P-2 (ledger 50.36): a body that is a single statement without
             # begin/end has no `members`, so the unroll below walks nothing.
             _gen_noblock_warn(gv)
@@ -3882,7 +3897,11 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                             continue
                         port_name = get_text_safe(conn.get("name"))
                         expr = conn.get("expr")
-                        if not expr and conn.get("kind") == "ImplicitNamedPortConnection":
+                        if not expr and (
+                            conn.get("kind") == "ImplicitNamedPortConnection"
+                            or (conn.get("kind") == "NamedPortConnection"
+                                and port_name and "openParen" not in conn)
+                        ):
                             expr = {"kind": "IdentifierName", "identifier": {"text": port_name}}
                         if port_name and expr:
                             connections.append({"port": port_name, "expr": expr})
