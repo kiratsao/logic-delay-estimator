@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "min_match_rate": 0.9,
+  "min_bus_dedup_spearman": 0.7879,
+  "min_top_k_recall": 0.5,
+  "max_unsupported_count": 0,
+  "max_worst_underestimate_drop": 5.0,
+  "baseline_worst_underestimate": -71.1,
+  "baseline_matched_stem_count": 31,
+  "baseline_spearman": 0.837863,
+  "baseline_deep_cone_spearman": 0.656655,
+  "baseline_deep_cone_mae": 12.061111,
+  "baseline_top_k_recall": 0.625,
+  "per_design_min_matched": {
+    "calib_alu_mix": 6,
+    "calib_cam_prio16": 3,
+    "calib_carry_chain12": 1,
+    "calib_wide_mux16": 1,
+    "t01_basic_comb": 5,
+    "t02_mux_priority": 4,
+    "t03_arith_param": 5,
+    "t04_generate_hier": 2,
+    "t09_reconv_loop": 4
+  }
+}
