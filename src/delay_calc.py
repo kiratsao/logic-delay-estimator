@@ -1,0 +1,9851 @@
+import os
+import re
+import ast as _pyast
+import time
+import logging
+import hashlib
+import fo4_state
+
+_BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
+from utils import (_canonical_ast, _log2_ceil, _make_stage, _materialize_stages,
+                   _normalize_brackets, _syntax_text, mux_trace_idents,
+                   extract_signals, extract_single_name, get_text_safe, LazySignal)
+
+# Elab services, injected once per run by cli via set_elab_services(). This
+# replaces the old per-call `import hierarchy` shims: it removes the hot-path
+# module lookup AND the delay_calc<->hierarchy circular import (delay_calc no
+# longer imports hierarchy anywhere; cli, which already imports both, does the
+# wiring). cli binds these AFTER any hotspot patch, so the hotspot-wrapped
+# versions are captured and the [HOTSPOT] labels still fire. They live at module
+# scope (not only in RunCtx) because _node_width and _node_is_const_subtree call
+# them from outside the RunCtx path.
+_is_parameter_name = None
+get_bit_width_from_elaborator = None
+_lazy_splice_for = None
+# W23-C (ledger 45.0 part C): hierarchy._inst_params, injected the same way
+# as the three services above -- gives the R3 layer's pure, ctx-less
+# functions (_r3_sel_width, _part_select_width) a way to look up an
+# instance's ELABORATED parameters without a delay_calc<->hierarchy import
+# cycle. Optional (default None): a caller on the old 3-arg signature (or
+# a unit test that never wires it) simply gets no overlay -- every plug
+# point checks for None before using it.
+_inst_params_svc = None
+
+
+def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_params=None):
+    """Inject the hierarchy-owned elab services once per run (from cli)."""
+    global _is_parameter_name, get_bit_width_from_elaborator, _lazy_splice_for, _inst_params_svc
+    _is_parameter_name = is_parameter_name
+    get_bit_width_from_elaborator = get_bit_width
+    _lazy_splice_for = lazy_splice_for
+    _inst_params_svc = inst_params
+
+
+class RunCtx:
+    """Bundles the invariant delay-phase state so calculate_tree_delay and
+    _aggregate_elem_max take (node, ctx, _depth) instead of a 7-positional
+    signature. signal_map / memo / rhs_deps / inst_map are shared across roots;
+    current_path is set per root before each top-level call (mutated in place
+    during recursion). wmemo (W24-B, ledger 46.1b) is the WALKED-KEY memo --
+    see _w4_walk_signal -- shared across roots exactly like `memo`."""
+    __slots__ = ("signal_map", "memo", "current_path", "rhs_deps", "inst_map", "wmemo")
+
+    def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None):
+        self.signal_map = signal_map
+        self.memo = memo
+        self.current_path = current_path
+        self.rhs_deps = rhs_deps
+        self.inst_map = inst_map
+        self.wmemo = wmemo if wmemo is not None else {}
+
+
+class DepSet(set):
+    """W24-B (ledger 46.1b): ctx.current_path is an instance of this class
+    instead of a plain set. Every `x in current_path` / `x not in
+    current_path` test anywhere in the walk -- the 14-ish DFS-stack
+    membership tests enumerated by the B1 audit (identifier-revisit, array-
+    base revisit, prefix/enum/struct-member sibling-blocking, the
+    nameform/symbolic loop cuts, the M1 en-pin test, the aggregate walk --
+    delay_calc.py and nowhere else, per the audit's grep) -- records the
+    tested name into the CURRENT _TAINT_STACK frame's slot 1 (TESTED) with
+    zero per-site bookkeeping, by overriding just this one dunder. `.add` /
+    `.discard` (stack push/pop) are UNCHANGED (inherited from set) -- only
+    membership TESTS are dependency-relevant; a push/pop is not itself a
+    test of anything. _memo_lookup / _memo_store use plain set algebra
+    (`<=`, `.isdisjoint`) on the stored frozensets, which CPython resolves
+    via the C-level set-vs-set fast path (bypasses this override) -- so
+    computing E/N from an already-recorded TESTED set never inflates it
+    further; only the ORIGINAL application-level tests do."""
+    __slots__ = ()
+
+    def __contains__(self, item):
+        _stack = fo4_state._TAINT_STACK
+        if _stack:
+            _stack[-1][1].add(item)
+        return set.__contains__(self, item)
+
+
+# W24-B (ledger 46.1b): per-entry and per-key bounds for the dependency
+# memo (ctx.memo / ctx.wmemo). The prototype measured |TESTED| unbounded
+# (max 1,047 on spr_decode_huge) -- an oversized entry is DROPPED (never
+# stored, counted in fo4_state._W22["o1_oversize_drops"]) rather than kept:
+# a dropped entry only costs a re-walk on a future read, never a wrong
+# number. _O1_MEMO_CAP bounds the per-key entry LIST (multiple valid
+# entries -- different (E, N) contexts -- can coexist for one name); a
+# list at the cap evicts its OLDEST entry (FIFO, counted in
+# fo4_state._W22["o1_key_evictions"]) to make room, per the B1 audit's
+# "short per-name entry list (cap 8, FIFO)" recommendation.
+#
+# W25 (ledger 47.2, section A -- pre-registered, MEASURED not guessed): the
+# W24-A field run showed a depth-~210 reconvergent cone whose |TESTED| runs
+# an order of magnitude past 512 (spr_decode_huge's fixture, the one the
+# 512/8 defaults were calibrated on, is depth 13 and never gets there),
+# turning the "dropped entry costs a re-walk" design note into a
+# self-sustaining drop-causes-rewalk loop (a 90s TIMEOUT -> 0.98s on the
+# depth-214/|TESTED|=913 scratch fixture at cap 512 -> 1024; 2048 and
+# unbounded measured IDENTICAL to 1024 -- a step function at the cone's
+# own |TESTED|, not a gradient). The per-key axis separately saturates at
+# 64 on a loop-cut fixture (63 true (E,N) variants at one key). BOTH caps
+# stay FINITE -- unbounded is measurably unsafe: on long-cycle configs the
+# per-key list grows to 5,348-6,800 entries and the linear scan in
+# _memo_lookup becomes the bottleneck. Raised 512 -> 4096 and 8 -> 64;
+# FIFO eviction policy kept (LRU measured real but dominated by capacity:
+# 11.9% at cap 8, 0% at cap >= 32). Both remain env-overridable, read once
+# at import, so a field run can sweep either cap without a rebuild --
+# diagnostic knobs only, not part of the documented CLI surface:
+#   LDE_O1_TESTED_CAP  overrides _O1_TESTED_CAP (default 4096)
+#   LDE_O1_MEMO_CAP    overrides _O1_MEMO_CAP   (default 64)
+# W25 fresh-context verification round, item 9 (V1 minor, hygiene): a
+# bad value (e.g. "abc") used to raise an unhandled ValueError AT IMPORT
+# -- before any run, any logger, anything -- and 0/negative parsed fine
+# but then behaved as an effective cap of 1 (len(...) > 0 is true for
+# any non-empty TESTED set / per-key list, so every entry looked
+# oversized and was dropped). Same validated-fallback idiom as item 1
+# (LDE_PARAM_CENSUS_TOP's shape, cli.py ~3290): a bad or out-of-range
+# value falls back to the documented default with ONE loud WARNING
+# naming the bad value, never a crash.
+def _env_int_cap(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(raw)
+        if val < 1:
+            raise ValueError(raw)
+        return val
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "[O1-MEMO] %s=%r is not a positive integer -- falling back "
+            "to the default %s", name, raw, default)
+        return default
+
+
+_O1_TESTED_CAP = _env_int_cap("LDE_O1_TESTED_CAP", 4096)
+_O1_MEMO_CAP = _env_int_cap("LDE_O1_MEMO_CAP", 64)
+
+# W27 (ledger 48.1, the pre-registered resolving measurement) -- OFF by
+# default, diagnostic only, never on a shipping path. The feasibility study
+# hinges on one question the counters as they stand CANNOT answer: the field
+# reports ~900K o1_invalid_hits per terminal, i.e. the same memo key is
+# re-entered with a stack state that no stored (E, N) entry satisfies about a
+# million times. Two readings, with opposite architectural consequences:
+#   (a) the delay at that key genuinely DIFFERS by arrival path -- the (E, N)
+#       test is telling the truth, the cone is pervasively path-dependent, and
+#       no memo scheme (and no single global propagation) can serve it; or
+#   (b) the (E, N) test is CONSERVATIVE -- it rejects an entry whose value the
+#       re-walk then recomputes IDENTICALLY, so the path-dependence is an
+#       artefact of the dependency bookkeeping, not of the delay model.
+# LDE_W27_AGREE=1 decides it by measurement instead of by argument: every
+# invalid hit parks the delays it just rejected under that key, and the next
+# _memo_store for the SAME key compares the freshly recomputed delay against
+# them. Agreement means the rejection was conservative (reading b); a
+# different number means the value really is path-dependent (reading a).
+# Rejections whose re-walk never reaches a store (the store can still be
+# refused by depth_trunc or the TESTED cap) are counted UNRESOLVED rather
+# than silently assumed either way. Counters land in fo4_state._W27 and are
+# printed on the same per-terminal line as the W22 counters. (That is the
+# scheme as first built; the W28-M1 note below supersedes its pairing, its
+# verdicts and its counters.)
+#
+# W26 fresh-context verifier round, THREE FIXES to this instrument (all
+# found by measurement, none by reading):
+#  V1 -- PARK OVERWRITE WAS SILENT AND BIASED. A second invalid hit on a
+#    key overwrites the first key's park, and the first rejection then
+#    reached no bucket AND no counter. MEASURED on the depth-34 proxy:
+#    1,393 of 4,403 rejections (31.6%) vanished that way, and they were
+#    NOT a random sample -- overwritten parks run 27% AGREE against 71%
+#    for kept ones, so the loss biased the headline AGREE rate UP. (Net
+#    effect once counted: 69.85% unbiased vs 69.23% shipped, so the
+#    headline survives, but an uncounted 31.6% is exactly the silent-drop
+#    class this project keeps ruling against.) Now counted in
+#    w27_park_overwritten, and the accounting closes:
+#    agree + differ + park_overwritten + unresolved_rejections ==
+#    o1_invalid_hits.
+#  V2 -- THE KEY WAS AMBIGUOUS ACROSS TWO MEMO DICTS. There are two
+#    (ctx.memo and ctx.wmemo); parking under the bare key let a rejection
+#    in one be "resolved" by a store in the other. Measured cross-dict
+#    collisions were ZERO on every fixture, i.e. latent not live, but the
+#    park key now carries the dict identity so it cannot happen at all.
+#  V3 -- THE DIFF SAMPLE CAP SILENTLY BOUNDED THE FIELD TIE-BREAKER. The
+#    [W27-DIFF] sample list stops at 20 per terminal, and 48.1's 50-95%
+#    tie-breaker ("what fraction of REPORTED-path stages sit at a
+#    DIFFERING key") is read off those lines -- so on the field's ~900K
+#    rejections it would have been computed from 20 keys and would have
+#    undercounted TOWARDS GO. w27_differ_keys now counts DISTINCT
+#    differing keys independently of the sample cap, and the cap is
+#    env-tunable (LDE_W27_DIFF_SAMPLES).
+#
+# W28-M1 (ledger 50.0, the measurement that decides A1''), FIVE MORE:
+#  P1 -- PAIRING BY EVALUATION (pairing token "eval_frame"). A rejection is
+#    judged against the RESULT OF THE EVALUATION THAT MADE IT, whatever exit
+#    path that evaluation takes. Round 1 paired a park with a later STORE at
+#    the same (dict, key, depth), and a fresh-context verifier measured what
+#    that cannot see: an evaluation that rejects and then returns WITHOUT
+#    storing. The array-base-revisit LoopBreak below was all 294 unresolved
+#    rejections on deep reconvergent stress benchmarks;
+#    the other two were a name AND norm_name double rejection where only
+#    `name` is stored, and a DynSel rejection whose full name is a map key
+#    and falls through to the identifier branch's own lookup of that key.
+#    Mechanism: the two functions whose lookup HIT is returned as the call's
+#    own result -- calculate_tree_delay (its _impl returns the DynSel and
+#    identifier hits as is; the norm_name hit only re-tags the last stage's
+#    signal, which moves neither the delay nor the stage count) and
+#    _w4_walk_signal (its wmemo hit) -- run their body inside an EVALUATION
+#    FRAME (_w27_eval_frame, armed only): an empty park list pushed on
+#    _W27_EVAL. _memo_lookup appends each rejection to the TOP list, which
+#    is the innermost open evaluation, i.e. the one that made the lookup
+#    (all four lookup sites sit directly in those two bodies, and every
+#    nested evaluation opens its own frame first). At a normal return the
+#    frame pops its list and resolves every park against the returned
+#    (delay, len(stages)): "a rejected entry equals the call's result" is
+#    then exactly "serving it would have produced this call's result". On
+#    an exception exit (budget abort, AstDepthError, KeyboardInterrupt) the
+#    frame pops and its parks are counted still_parked -- never dropped,
+#    never judged against a value nobody computed. Stores resolve nothing.
+#    stale_unpaired and park_overwritten are therefore 0 by construction:
+#    the first counts a rejection made with NO open frame (a lookup site
+#    outside both framed bodies -- none exists), the second has no
+#    mechanism left at all (nothing is keyed, so nothing can be displaced).
+#    Both stay on the line, and cli.py logs a LOUD PAIRING DEFECT if either
+#    is ever nonzero.
+#  P2 -- THREE-WAY VERDICT on (delay, stage count) pairs, never on stage
+#    contents (a stage list may hold C1a LazySignal renderers; len() is the
+#    only safe read): conservative / partial / necessary, plus delay_only.
+#  P3 -- REROUTE BIT: fo4_state._W27_REROUTE is read when a frame opens; a
+#    move by the time it closes means one of the four reroute sites
+#    (S1/S6/S11/S15, marked below) fired somewhere inside that evaluation.
+#  P4 -- the counters are defined, and the identity they satisfy is stated,
+#    at fo4_state._W27; cli.py prints and checks it for every terminal.
+#  P5 -- COST ([W27-COST] line, fo4_state._w27_cost_line): wall ns spent in
+#    the rejecting scans and in every _memo_store, with the sizes that
+#    drive them. Sizes are len() only -- a membership test on current_path
+#    would go through DepSet.__contains__ and record into TESTED.
+#    PERF-2a (ledger 50.13) appends the re-walk remainder: the frame-pop
+#    and memo-hit TESTED unions, timed (see _W27_COST, _w27_merge).
+# Knob OFF all of this costs one module-global boolean test per
+# calculate_tree_delay, _w4_walk_signal and _memo_store call, one per
+# _memo_lookup call that finds entries under its key, and one per frame-pop
+# merge and per memo hit.
+_W27_AGREE_ON = fo4_state._W27_AGREE_ON
+# P1 state, armed only, reset per terminal by cli.py. _W27_EVAL holds one
+# park list per open evaluation frame (innermost last); a park is
+# (key, [(round(delay, 6), len(stages)) of every entry its lookup
+# rejected]). _W27_LIVE counts the parks held in open frames and is what
+# _W27_PENDING_CAP bounds (a study knob, so a hard ceiling stops a
+# pathological run from growing it without bound); _W27_UNWOUND counts the
+# parks whose frame exited by exception. still_parked = both. Kept HERE and
+# not in fo4_state so the shard capture, which walks fo4_state's containers
+# by name, is byte-identical with the knob off.
+_W27_EVAL = []
+_W27_LIVE = [0]
+_W27_UNWOUND = [0]
+_W27_PENDING_CAP = _env_int_cap("LDE_W27_PENDING_CAP", 200000)
+_W27_DIFF_SAMPLE_CAP = _env_int_cap("LDE_W27_DIFF_SAMPLES", 20)
+# Distinct keys with a non-conservative verdict. Separate from the sample
+# list on purpose (V3): the sample list is for reading, this is for counting.
+_W27_DIFF_KEYS = set()
+# P5, armed only, reset per terminal by cli.py: rejects / reject_scan_ns /
+# entries_scanned / sum_entry_n (sum |N|) / sum_path_at_reject (sum
+# |current_path|) over the _memo_lookup calls that ended in a rejection;
+# stores / store_ns / sum_tested_at_store (sum |TESTED|) over _memo_store.
+# PERF-2a (ledger 50.13), the re-walk remainder, appended: merges /
+# merge_ns / sum_merged (sum |TESTED| of the popped frame) over the two
+# frame-pop TESTED unions (_w4_walk_signal and the calculate_tree_delay
+# wrapper; a pop with no caller frame merges nothing and is not counted),
+# and hit_merges / hit_merge_ns over the E/N unions into the frame at a
+# memo HIT (_memo_lookup and _memo_lookup_armed). Each window brackets the
+# union statement(s) only, so it also holds one perf_counter_ns call.
+# PERF-2b (ledger 50.24, design alpha), appended: alias_merges counts the
+# wrapper pops whose EMPTY parent TESTED took the child's set object instead
+# of a copy; merges / merge_ns / sum_merged still count every pop, aliased
+# or not, so merge_ns per merge and ns per name stay comparable with the
+# PERF-2a lines.
+_W27_COST = {"rejects": 0, "reject_scan_ns": 0, "entries_scanned": 0,
+             "sum_entry_n": 0, "sum_path_at_reject": 0, "stores": 0,
+             "store_ns": 0, "sum_tested_at_store": 0, "merges": 0,
+             "merge_ns": 0, "sum_merged": 0, "hit_merges": 0,
+             "hit_merge_ns": 0, "alias_merges": 0}
+
+
+# ---------------------------------------------------------------------------
+# W28-M2 -- THE A2 REGION (ledger 50.5; LDE_M2_REGION=1). Count-only: the
+# engine never reads anything in this section. QUESTION: what fraction of
+# identifier-branch walk entries occur where none of the eight non-loop-cut,
+# value-relevant current_path sites is even TESTED anywhere in the entry's
+# subtree (A2 -- a plain memo without (E, N) -- is exact only there)? The
+# sites were relocated in HEAD from the 49.1 table at 8979260 by exact line
+# content: the ledger's "seven" plus S2, which the code shows is value-
+# relevant (a sibling on the stack drops out of the DynSel fallback's
+# worst-of):
+#   S1  DynSel base on the stack           S2  DynSel fallback sibling filter
+#   S6  Bug-3b enum sibling filter         S11 M4-P1b struct-member skip
+#   S12 nameform rescue (loop-cut-shaped: on the stack -> LoopBreak)
+#   S13 symbolic-index rescue (loop-cut-shaped)
+#   S14 C1 en-pin (a ternary node, root-local)
+#   S15 _aggregate_elem_max deeper filter
+# Not hooked: the loop cuts S3/S5 and the five value-irrelevant sites
+# S4/S7/S8/S9/S10. Each hook sits immediately before its test, behind a
+# guard that mirrors the test's short-circuit, so it fires iff at least one
+# DepSet test at that line runs (one event per visit, not per iteration).
+#
+# FRAMES (_M2_STACK, frame = [first_all, first_noalias, route]): one per
+# identifier-kind node, opened in the calculate_tree_delay wrapper and
+# closed there on every exit; route is 0 until the DynSel branch (2) or the
+# identifier branch (1) starts, and only route 1/2 frames are counted. One
+# more per _w4_walk_signal walk (route 0, never counted) so a wmemo entry
+# records only what ITS walk tested. A site marks every frame on the stack
+# whose slot is still 0 -- unset frames always form a top suffix, so the
+# marking stops at the first set one (amortised O(1)) -- and each frame
+# ends up holding the FIRST site tested in its subtree. first_noalias skips
+# S12/S13, so an entry whose only sites were those two is still
+# loop_cut_only_noalias.
+#
+# MEMO CARRY: a memo hit replays no site, so the spec's entry/exit snapshot
+# misclassifies an entry whose subtree was served from the memo (measured
+# on the prototype: 388 of 622 site-tested entries). A memo entry stored by
+# a marked evaluation records its (first_all, first_noalias) in
+# _M2_ENTRY_SITE, keyed by id() of the entry tuple -- the memo is run-wide
+# and the FIFO eviction in _memo_store is the only removal, which drops the
+# record, so no id is reused while its entry is live -- and a real HIT on it
+# re-marks the stack with the negated site (= reached via the memo).
+#
+# Kept here and not in fo4_state (only the booleans live there) so the
+# shard capture, which walks fo4_state's containers by name, is byte-
+# identical with the knob off. Knob off: one module-global boolean test per
+# hooked site (the sites M2 shares with M3 test _M23_ON once).
+_M2_ON = fo4_state._M2_ON
+_M2_SITES = (1, 2, 6, 11, 12, 13, 14, 15)
+_M2_ALIAS = frozenset((12, 13))
+_M2_ID_KINDS = frozenset(("IdentifierName", "IdentifierSelectName",
+                          "MemberAccessExpression", "ElementSelectExpression",
+                          "ScopedName"))
+_M2_STACK = []
+_M2_ENTRY_SITE = {}
+# Per-terminal, zeroed by cli.py (_m2_reset). first_S<k> counts a site-
+# tested entry by the ABSOLUTE value of its first site (direct or via the
+# memo), so the first_S<k> sum equals site_tested; site_tested_via_memo is
+# the subset whose first site arrived through a memo hit.
+_M2_CNT = {}
+
+
+def _m2_reset():
+    del _M2_STACK[:]
+    for _k in ("id_entries", "loop_cut_only", "site_tested",
+               "site_tested_via_memo", "unclassified_aborted",
+               "aborted_site_tested", "loop_cut_only_noalias",
+               "dynsel_entries", "stack_defect"):
+        _M2_CNT[_k] = 0
+    for _k in _M2_SITES:
+        _M2_CNT["first_S%d" % _k] = 0
+
+
+_m2_reset()
+
+
+def _m2_mark(k, slot):
+    st = _M2_STACK
+    i = len(st) - 1
+    while i >= 0 and st[i][slot] == 0:
+        st[i][slot] = k
+        i -= 1
+
+
+def _m2_site(k):
+    _m2_mark(k, 0)
+    if k not in _M2_ALIAS:
+        _m2_mark(k, 1)
+
+
+def _m2_carry(ent):
+    s = _M2_ENTRY_SITE.get(id(ent))
+    if s is not None:
+        _m2_mark(-abs(s[0]), 0)
+        if s[1]:
+            _m2_mark(-abs(s[1]), 1)
+
+
+def _m2_open():
+    f = [0, 0, 0]
+    _M2_STACK.append(f)
+    return f
+
+
+def _m2_close(f, aborted):
+    c = _M2_CNT
+    if not _M2_STACK or _M2_STACK.pop() is not f:
+        c["stack_defect"] += 1
+    r = f[2]
+    if r == 2:
+        c["dynsel_entries"] += 1
+        return
+    if r != 1:
+        return
+    c["id_entries"] += 1
+    if aborted:
+        c["unclassified_aborted"] += 1
+        if f[0]:
+            c["aborted_site_tested"] += 1
+        return
+    if f[0]:
+        c["site_tested"] += 1
+        if f[0] < 0:
+            c["site_tested_via_memo"] += 1
+        c["first_S%d" % abs(f[0])] += 1
+    else:
+        c["loop_cut_only"] += 1
+    if not f[1]:
+        c["loop_cut_only_noalias"] += 1
+
+
+def _m2_region_line(signal, status):
+    """The per-terminal [M2-REGION] line (armed only; cli.py prints it on
+    every exit path of a terminal). Returns (line, failed identities); a
+    failed identity prints reconcile=MISMATCH and n/a fractions -- never a
+    clean fraction over an accounting that does not close."""
+    c = _M2_CNT
+    lco, st, ua = c["loop_cut_only"], c["site_tested"], c["unclassified_aborted"]
+    na = c["loop_cut_only_noalias"]
+    first = [c["first_S%d" % k] for k in _M2_SITES]
+    bad = []
+    if lco + st + ua != c["id_entries"]:
+        bad.append("loop_cut_only+site_tested+unclassified_aborted=%d!=id_entries=%d"
+                   % (lco + st + ua, c["id_entries"]))
+    if sum(first) != st:
+        bad.append("sum(first_S*)=%d!=site_tested=%d" % (sum(first), st))
+    if c["site_tested_via_memo"] > st:
+        bad.append("site_tested_via_memo>site_tested")
+    if c["aborted_site_tested"] > ua:
+        bad.append("aborted_site_tested>unclassified_aborted")
+    if not lco <= na <= lco + st:
+        bad.append("loop_cut_only_noalias=%d outside [%d,%d]" % (na, lco, lco + st))
+    if c["stack_defect"] or _M2_STACK:
+        bad.append("frame stack defect=%d left_open=%d"
+                   % (c["stack_defect"], len(_M2_STACK)))
+    den = lco + st
+    if den and not bad and fo4_state._O1_MEMO_ON[0]:
+        fr = "%.4f" % (lco / den)
+        fr_na = "%.4f" % (na / den)
+    else:
+        fr = fr_na = "n/a"
+    line = ("[M2-REGION] %s: status=%s id_entries=%d loop_cut_only=%d "
+            "site_tested=%d site_tested_via_memo=%d unclassified_aborted=%d "
+            "aborted_site_tested=%d %s loop_cut_only_noalias=%d "
+            "dynsel_entries=%d w22_walk_entries=%d reconcile=%s "
+            "a2_region_frac=%s a2_region_frac_noalias=%s"
+            % (signal, status, c["id_entries"], lco, st,
+               c["site_tested_via_memo"], ua, c["aborted_site_tested"],
+               " ".join("first_S%d=%d" % (k, n) for k, n in zip(_M2_SITES, first)),
+               na, c["dynsel_entries"], fo4_state._W22["walk_entries"],
+               "MISMATCH" if bad else "OK", fr, fr_na))
+    return line, bad
+
+
+# ---------------------------------------------------------------------------
+# W28-M3 -- THE (E, N) SHADOW WITH THE A1'' DROP SIMULATED (ledger 50.5;
+# LDE_M3_SHADOW=1, which requires LDE_W27_AGREE=1: the soundness leg IS the
+# W27 evaluation-frame pairing, and cli.py refuses M3 alone with exit 5).
+# Count-only: the real TESTED, E, N, lookups, stores and values are
+# untouched, and nothing in this section is ever consulted by the engine.
+#
+# SHADOW FRAMES (_M3_STACK, lockstep with fo4_state._TAINT_STACK, which
+# stays 4 slots -- _memo_store unpacks it as a strict 4-tuple):
+#   frame = [SH, KIDS, FIRE0, KEEP, RRT0, SHB, KEEPB]
+# SH / SHB are the shadow TESTED sets of columns A/AE and of column B:
+# M3DepSet (the current_path class cli.py picks only when armed) records
+# every membership test into both, next to the real TESTED. KIDS holds one
+# record per child evaluation in call order, (partsA, partsB, delay,
+# const_only) -- a popped frame, or a memo hit's own shadow signature.
+# FIRE0 / RRT0 are _M3_FIRE / _M3_RRT at the push. KEEP / KEEPB are the
+# winner marks set at every max-aggregation site (None = no mark = the
+# union of every kid). _m3_final combines the kids once, at the node's
+# first store or at its pop:
+#   A / AE: only KEEP's kids, unless _M3_FIRE moved inside the node (ledger
+#           49.44 as written: winner-only where no reroute fired);
+#   B:      KEEPB = the winner + every kid tied with it + every const-only
+#           kid (union at the merge-rule muxes, whose rule reads every
+#           branch), unless _M3_RRT moved (a reroute site was TESTED).
+# THREE COLUMNS, one frame design: A = the literal 49.44 rule (E' and N'
+# both from SH); AE = E' is the REAL E, N' from SH; B = the real E, N' from
+# SHB.
+#
+# MEMO-TRANSITIVE FENCE: a memo hit replays no reroute, so a counter
+# snapshot fence leaks through every subtree served from the memo. Each
+# lockstep entry records whether _M3_FIRE / _M3_RRT moved between its
+# storing frame's push and the store (carried moves included), and a real
+# HIT on it bumps the counter again, so every enclosing frame sees the
+# move. _M3_FIRE is bumped at the four W27 reroute fire sites, beside the
+# unchanged _W27_REROUTE bump; _W27_REROUTE itself is never replayed, so
+# the W27 lines are the same armed or not.
+#
+# TWO SHADOW LISTS per column, keyed (id(memo dict), key) and never reset
+# per terminal (the memo is run-wide):
+#   L (_M3_L, lockstep): one shadow signature per REAL entry, index-aligned
+#     with the real per-key list -- appended and evicted exactly where the
+#     real list is (a length mismatch is counted `desync` and the line
+#     reconciles MISMATCH). At every real lookup the column's first L-valid
+#     entry (the order _memo_lookup scans) and every L-valid entry are
+#     judged against the real outcome: at a hit at once (against the served
+#     value), at a rejection through the W27 evaluation frame that made it
+#     (the result it RETURNS). The every-valid-entry counts (L_*_anyvalid_
+#     differ) are the order-independent soundness test: the counterfactual
+#     list need not keep the real list's order.
+#   C (_M3_CL, counterfactual): the list A1'' would have built. It is
+#     looked up at every real lookup. A real rejection C can serve is
+#     C_rej_serve (judged at the evaluation frame, like W27) and SUSPENDS
+#     that column until the frame closes -- counterfactually the re-walk
+#     never happens, so its lookups (C_susp) and stores are not simulated.
+#     A real hit C cannot serve backfills C with the served entry's own
+#     shadow signature (the counterfactual engine re-walked and stored it).
+# Kept here and not in fo4_state, for the shard capture (see M2 above).
+_M3_ON = fo4_state._M3_ON
+_M23_ON = _M2_ON or _M3_ON
+_M3_COLS = ("A", "AE", "B")
+_M3_STACK = []
+_M3_FIRE = [0]    # reroute FIRES at the four W27 sites + memo replays
+_M3_RRT = [0]     # reroute-site TESTS evaluated + memo replays
+_M3_L = {}
+_M3_CL = {_c: {} for _c in _M3_COLS}
+_M3_SUSP = {_c: 0 for _c in _M3_COLS}
+_M3_EVAL = []     # one set per open W27 evaluation frame: the served columns
+# [M3-DIFF] samples, per terminal per column: the first _M3_DIFF_SAMPLE_CAP
+# soundness violation EVENTS, one sample each under its most specific kind
+# (rej_first_differ / rej_other_differ, hit_div / hit_other_differ,
+# rej_unresolved_differ, c_served_differ, c_hit_div), printed with the
+# per-terminal lines.
+# Samples only -- they never enter an identity; the [M3-SHADOW] counts stay
+# authoritative.
+_M3_DIFF_SAMPLE_CAP = _env_int_cap("LDE_M3_DIFF_SAMPLES", 20)
+_M3_DIFF = {_c: [] for _c in _M3_COLS}
+# Run-cumulative: per (id(memo dict), key), the distinct signature hashes
+# of the real (E, N) and of each column's (E', N') -- hashes, not sets, to
+# bound memory. Cumulative because the memo is run-wide: a key's variant
+# count is a property of the run so far, not of the terminal printing it.
+_M3_KEYSIG = {}
+_M3_HIST_COLS = ("real", "A", "AE", "B")
+_M3_COL_KEYS = ("L_hit_same", "L_hit_div", "L_hit_anyvalid_differ",
+                "L_rej_none", "L_rej_first_equal",
+                "L_rej_first_differ", "L_rej_anyvalid_differ", "L_unresolved",
+                "L_unresolved_certain_differ",
+                "C_hit_same", "C_hit_div", "C_hit_none", "C_rej_serve",
+                "C_rej_none", "C_susp", "served_equal", "served_differ",
+                "C_unresolved", "C_stores", "C_evictions")
+# Per-terminal, zeroed by cli.py (_m3_reset): shared counters, one counter
+# dict per column, and per-column store statistics [sum |E'|, sum |N'|,
+# {|N'|: stores}] (the histogram makes the p50/p90/max exact).
+_M3C = {}
+_M3_COL = {_c: {} for _c in _M3_COLS}
+_M3_STORE = {_c: [0, 0, {}] for _c in _M3_HIST_COLS}
+
+
+def _m3_reset():
+    del _M3_STACK[:]
+    del _M3_EVAL[:]
+    _M3_FIRE[0] = 0
+    _M3_RRT[0] = 0
+    for _c in _M3_COLS:
+        _M3_SUSP[_c] = 0
+        del _M3_DIFF[_c][:]
+        _d = _M3_COL[_c]
+        for _k in _M3_COL_KEYS:
+            _d[_k] = 0
+    for _k in ("lookups", "hits", "rejects", "real_stores", "real_evictions",
+               "desync", "fires_real", "fires_carried", "resolved",
+               "any_equal", "any_equal_eligible_carried", "rerouted_carried"):
+        _M3C[_k] = 0
+    for _c in _M3_HIST_COLS:
+        _s = _M3_STORE[_c]
+        _s[0] = 0
+        _s[1] = 0
+        _s[2].clear()
+
+
+_m3_reset()
+
+
+def _m23_memo_reset():
+    """A new run-wide memo (cli.py, once per _main_impl, armed only): every
+    table keyed by id() of a memo dict or entry lives exactly as long as
+    that memo, so a second run in one interpreter can never read a record
+    whose id a freed object reused -- M2's entry sites, M3's L and C lists
+    and its signature hashes."""
+    _M2_ENTRY_SITE.clear()
+    _M3_L.clear()
+    for _d in _M3_CL.values():
+        _d.clear()
+    _M3_KEYSIG.clear()
+
+
+class M3DepSet(DepSet):
+    """W28-M3 (armed only): cli.py builds current_path from this class only
+    when LDE_M3_SHADOW=1, so DepSet.__contains__ -- the hottest test of the
+    walk -- carries no knob test. Every membership test is recorded into
+    the real TESTED exactly as DepSet does, and into the top shadow frame's
+    SH and SHB."""
+    __slots__ = ()
+
+    def __contains__(self, item):
+        _stack = fo4_state._TAINT_STACK
+        if _stack:
+            _stack[-1][1].add(item)
+            _f = _M3_STACK[-1]
+            _f[0].add(item)
+            _f[5].add(item)
+        return set.__contains__(self, item)
+
+
+def _m3_fire():
+    """One real fire of a W27 reroute site (called inside its W27 gate)."""
+    _M3_FIRE[0] += 1
+    _M3C["fires_real"] += 1
+
+
+def _m3_kid():
+    return len(_M3_STACK[-1][1]) - 1
+
+
+def _m3_keep(idx):
+    """Column A/AE winner mark: keep only kid `idx`; None = a non-kid
+    default won, keep no kid."""
+    _M3_STACK[-1][3] = [] if idx is None else [idx]
+
+
+def _m3_keepB_from(kid_idxs, win_idx, union=False):
+    """Column B mark: the winner + every kid tied with it + every const-only
+    kid; `union` = keep every kid (a rule that reads all branches)."""
+    if union:
+        _M3_STACK[-1][6] = None
+        return
+    kids = _M3_STACK[-1][1]
+    wd = 0.0 if win_idx is None else kids[win_idx][2]
+    _M3_STACK[-1][6] = [i for i in kid_idxs if i is not None
+                        and (i == win_idx or kids[i][2] == wd or kids[i][3])]
+
+
+def _m3_first_max_real(kid_idxs, chains):
+    """The &&/|| const-drop re-pick: among the kids whose chain is not
+    const-only, the first with the strictly largest delay (the `if d >
+    worst_d` rule, seeded -1.0); None if there is none."""
+    kids = _M3_STACK[-1][1]
+    best, win = -1.0, None
+    for i, ch in zip(kid_idxs, chains):
+        if not _is_const_only(ch[1]) and kids[i][2] > best:
+            best, win = kids[i][2], i
+    return win
+
+
+def _m3_mark_ternary(candidates, kid_of, kid_idxs):
+    """c ? a : b -- the winner is the FIRST max over (cond, left, right),
+    exactly as the site's own max(); kid_of maps those to kid indices.
+    A helper, so the site's frame gains no closure cell."""
+    w = kid_of[max(range(3), key=lambda i: candidates[i][0])]
+    _m3_keep(w)
+    _m3_keepB_from(kid_idxs, w)
+
+
+def _m3_new_kid_union(res):
+    """A route that returns one NEW kid's result under a rule that reads
+    every branch (the accumulate-tree remodel): keep that kid for A/AE,
+    the union for B."""
+    _m3_keep(_m3_kid())
+    _m3_keepB_from([], None, union=True)
+    return res
+
+
+def _m3_final(fr):
+    kids = fr[1]
+    if kids:
+        sh = fr[0]
+        keep = fr[3]
+        if keep is None or _M3_FIRE[0] != fr[2]:
+            for k in kids:
+                sh |= k[0]
+        else:
+            for i in keep:
+                sh |= kids[i][0]
+        shb = fr[5]
+        keepb = fr[6]
+        if keepb is None or _M3_RRT[0] != fr[4]:
+            for k in kids:
+                shb |= k[1]
+        else:
+            for i in keepb:
+                shb |= kids[i][1]
+        fr[1] = []
+    return fr
+
+
+def _m3_push():
+    _M3_STACK.append([set(), [], _M3_FIRE[0], None, _M3_RRT[0], set(), None])
+
+
+def _m3_pop_merge(d_st):
+    """Pop the top shadow frame and hand it to the parent as a kid record.
+    d_st = the node's (delay, stages), or None on an exception exit (the
+    record is then never read: the unwind reaches cli.py)."""
+    fr = _m3_final(_M3_STACK.pop())
+    if _M3_STACK:
+        if d_st is None:
+            rec = (fr[0], fr[5], -1.0, False)
+        else:
+            rec = (fr[0], fr[5], d_st[0], _is_const_only(d_st[1]))
+        _M3_STACK[-1][1].append(rec)
+    return fr
+
+
+def _m23_open(node):
+    """calculate_tree_delay wrapper entry (armed only): the shadow frame,
+    and the M2 frame of an identifier-kind node (returned, else None)."""
+    if _M3_ON:
+        _m3_push()
+    if _M2_ON and isinstance(node, dict) and node.get("kind") in _M2_ID_KINDS:
+        return _m2_open()
+    return None
+
+
+def _m23_open_w4():
+    """_w4_walk_signal walk entry (armed only): shadow frame + route-0 M2
+    frame."""
+    if _M3_ON:
+        _m3_push()
+    return _m2_open() if _M2_ON else None
+
+
+def _m23_abort(m2f):
+    """Exception exit of a framed call (armed only)."""
+    if m2f is not None:
+        _m2_close(m2f, True)
+    if _M3_ON:
+        _m3_pop_merge(None)
+
+
+def _m23_close(m2f, delay, stages):
+    """Normal exit of the calculate_tree_delay wrapper (armed only)."""
+    if m2f is not None:
+        _m2_close(m2f, False)
+    if _M3_ON:
+        _m3_pop_merge((delay, stages))
+
+
+def _m23_reroute_test(k):
+    """A reroute site shared by M2 and M3 was TESTED (S1/S6/S11/S15; the
+    caller's guard mirrors the test's short-circuit)."""
+    if _M2_ON:
+        _m2_site(k)
+    if _M3_ON:
+        _M3_RRT[0] += 1
+
+
+def _m3_dir(e_real, n_real, cur):
+    """Which REAL test an entry fails at this lookup: E, N, both, or n/a
+    (it passes both -- it was refused by the depth-span check)."""
+    e_ok = e_real <= cur
+    n_ok = cur.isdisjoint(n_real)
+    if not (e_ok or n_ok):
+        return "both"
+    return "E" if not e_ok else "N" if not n_ok else "n/a"
+
+
+def _m3_sample(col, kind, key, cor, served, dr):
+    """One [M3-DIFF] sample (capped per terminal per column); cor is None
+    when no result exists (an unresolved rejection)."""
+    lst = _M3_DIFF[col]
+    if len(lst) < _M3_DIFF_SAMPLE_CAP:
+        lst.append((kind, str(key)[:120], cor, served, dr))
+
+
+def _m3_simulate(memo_dict, key, entries, cur, depth):
+    """The L leg of one real lookup: per column, (first L-valid pair,
+    {pair: dir} over every L-valid entry, in list order, the dir being that
+    of the first entry with the pair -- so the first pair's dir is the
+    first entry's), a pair being (round(delay, 6), stage count). None when
+    L is out of step with the real list."""
+    L = _M3_L.get((id(memo_dict), key))
+    if L is None or len(L) != len(entries):
+        _M3C["desync"] += 1
+        return None
+    maxd = fo4_state._DELAY_MAX_DEPTH
+    f_a = f_ae = f_b = None
+    v_a, v_ae, v_b = {}, {}, {}
+    for ent, sg in zip(entries, L):
+        if depth + ent[5] > maxd:
+            continue
+        pair = dr = None
+        if sg[0] <= cur and cur.isdisjoint(sg[1]):
+            pair = (round(ent[0], 6), len(ent[1]))
+            if pair not in v_a:
+                dr = _m3_dir(ent[2], ent[3], cur)
+                v_a[pair] = dr
+            if f_a is None:
+                f_a = pair
+        if ent[2] <= cur:
+            if cur.isdisjoint(sg[1]):
+                if pair is None:
+                    pair = (round(ent[0], 6), len(ent[1]))
+                if pair not in v_ae:
+                    if dr is None:
+                        dr = _m3_dir(ent[2], ent[3], cur)
+                    v_ae[pair] = dr
+                if f_ae is None:
+                    f_ae = pair
+            if cur.isdisjoint(sg[2]):
+                if pair is None:
+                    pair = (round(ent[0], 6), len(ent[1]))
+                if pair not in v_b:
+                    if dr is None:
+                        dr = _m3_dir(ent[2], ent[3], cur)
+                    v_b[pair] = dr
+                if f_b is None:
+                    f_b = pair
+    return {"A": (f_a, v_a), "AE": (f_ae, v_ae), "B": (f_b, v_b)}
+
+
+def _m3_c_append(col, lk, pair, sig, span, real):
+    """`real` = the originating real entry's (E, N): kept only so a
+    violation sample can name the real test the C entry fails."""
+    d = _M3_CL[col]
+    lst = d.get(lk)
+    if lst is None:
+        lst = d[lk] = []
+    lst.append((pair, sig[0], sig[1], span, real[0], real[1]))
+    cc = _M3_COL[col]
+    cc["C_stores"] += 1
+    if len(lst) > _O1_MEMO_CAP:
+        del lst[0]
+        cc["C_evictions"] += 1
+
+
+def _m3_c_lookup(lk, cur, depth, hit_pair, hit_ent, hit_sg):
+    """The C leg of one real lookup. At a real hit (hit_pair set) C is
+    judged against the served value and backfilled when it cannot serve;
+    at a rejection, returns {column: served pair} for the columns that
+    WOULD serve it -- (pair, dir), parked for the evaluation frame -- and
+    suspends them."""
+    served = {}
+    maxd = fo4_state._DELAY_MAX_DEPTH
+    for col in _M3_COLS:
+        cc = _M3_COL[col]
+        if _M3_SUSP[col] > 0:
+            cc["C_susp"] += 1
+            continue
+        first = fent = None
+        lst = _M3_CL[col].get(lk)
+        if lst:
+            for fent in lst:
+                if fent[1] <= cur and cur.isdisjoint(fent[2]) and depth + fent[3] <= maxd:
+                    first = fent[0]
+                    break
+        if hit_pair is not None:
+            if first is None:
+                cc["C_hit_none"] += 1
+                if hit_sg is not None:
+                    if col == "A":
+                        sig = (hit_sg[0], hit_sg[1])
+                    elif col == "AE":
+                        sig = (hit_ent[2], hit_sg[1])
+                    else:
+                        sig = (hit_ent[2], hit_sg[2])
+                    _m3_c_append(col, lk, hit_pair, sig, hit_ent[5],
+                                 (hit_ent[2], hit_ent[3]))
+            elif first == hit_pair:
+                cc["C_hit_same"] += 1
+            else:
+                cc["C_hit_div"] += 1
+                _m3_sample(col, "c_hit_div", lk[1], hit_pair, first,
+                           _m3_dir(fent[4], fent[5], cur))
+        elif first is None:
+            cc["C_rej_none"] += 1
+        else:
+            cc["C_rej_serve"] += 1
+            served[col] = (first, _m3_dir(fent[4], fent[5], cur))
+            if _M3_EVAL:
+                _M3_EVAL[-1].add(col)
+                _M3_SUSP[col] += 1
+    return served
+
+
+def _m3_hit(memo_dict, key, entries, i, res, cur, depth, framed):
+    """A real HIT on entries[i]: judge each column's first L-valid entry,
+    hand the parent frame the hit's shadow pseudo-kid (lockstep with the
+    real TESTED merge), replay its fence bits, and run the C leg."""
+    _M3C["hits"] += 1
+    ent = entries[i]
+    cor = (round(ent[0], 6), len(ent[1]))
+    lk = (id(memo_dict), key)
+    sg = _M3_L[lk][i] if res is not None else None
+    if framed:
+        if sg is not None:
+            kid = (sg[1] if not sg[0] else sg[0] | sg[1],
+                   sg[2] if not ent[2] else ent[2] | sg[2],
+                   ent[0], _is_const_only(ent[1]))
+        else:
+            kid = (ent[2] | ent[3], ent[2] | ent[3], ent[0],
+                   _is_const_only(ent[1]))
+        _M3_STACK[-1][1].append(kid)
+    if sg is not None:
+        if sg[3]:
+            _M3_FIRE[0] += 1
+            _M3C["fires_carried"] += 1
+        if sg[4]:
+            _M3_RRT[0] += 1
+        for col in _M3_COLS:
+            first, valid = res[col]
+            cc = _M3_COL[col]
+            if first is not None and first != cor:
+                cc["L_hit_div"] += 1
+                cc["L_hit_anyvalid_differ"] += 1
+                _m3_sample(col, "hit_div", key, cor, first, valid[first])
+            else:
+                cc["L_hit_same"] += 1
+                if len(valid) > 1 or (valid and cor not in valid):
+                    cc["L_hit_anyvalid_differ"] += 1
+                    p = next(q for q in valid if q != cor)
+                    _m3_sample(col, "hit_other_differ", key, cor, p, valid[p])
+    _m3_c_lookup(lk, cur, depth, cor, ent, sg)
+
+
+def _m3_unresolved(m3, key):
+    """A rejection that will never be judged (its evaluation unwound, or it
+    was not parked). If its L-valid entries already hold two distinct
+    (delay, stage count) pairs, at least one differs from whatever the
+    result would have been: a certain violation, counted and sampled."""
+    res, served = m3
+    for col in _M3_COLS:
+        cc = _M3_COL[col]
+        if res is not None:
+            cc["L_unresolved"] += 1
+            valid = res[col][1]
+            if len(valid) >= 2:
+                cc["L_unresolved_certain_differ"] += 1
+                p = next(iter(valid))
+                _m3_sample(col, "rej_unresolved_differ", key, None, p, valid[p])
+        if col in served:
+            cc["C_unresolved"] += 1
+
+
+def _m3_eval_close():
+    for _c in _M3_EVAL.pop():
+        _M3_SUSP[_c] -= 1
+
+
+def _m3_eval_unwind(parks):
+    _m3_eval_close()
+    for _park in parks:
+        _m3_unresolved(_park[2], _park[0])
+
+
+def _m3_resolve(parks, result, carried):
+    """The soundness leg: judge every parked rejection of one evaluation
+    against the result it returned (the W27 pairing). `carried` = _M3_FIRE
+    moved inside the evaluation -- the memo-transitive reroute bit."""
+    cor = (round(result[0], 6), len(result[1]))
+    c = _M3C
+    for _park in parks:
+        c["resolved"] += 1
+        if carried:
+            c["rerouted_carried"] += 1
+        if cor in _park[1]:
+            c["any_equal"] += 1
+            if not carried:
+                c["any_equal_eligible_carried"] += 1
+        res, served = _park[2]
+        for col in _M3_COLS:
+            cc = _M3_COL[col]
+            if res is not None:
+                first, anyv = res[col]
+                if first is None:
+                    cc["L_rej_none"] += 1
+                elif first == cor:
+                    cc["L_rej_first_equal"] += 1
+                else:
+                    cc["L_rej_first_differ"] += 1
+                    _m3_sample(col, "rej_first_differ", _park[0], cor, first,
+                               anyv[first])
+                if len(anyv) > 1 or (anyv and cor not in anyv):
+                    cc["L_rej_anyvalid_differ"] += 1
+                    if first == cor:
+                        p = next(q for q in anyv if q != cor)
+                        _m3_sample(col, "rej_other_differ", _park[0], cor, p,
+                                   anyv[p])
+            if col in served:
+                if served[col][0] == cor:
+                    cc["served_equal"] += 1
+                else:
+                    cc["served_differ"] += 1
+                    _m3_sample(col, "c_served_differ", _park[0], cor,
+                               served[col][0], served[col][1])
+
+
+def _memo_lookup_armed(memo_dict, key, entries, current_path, _depth):
+    """W28-M2/M3 (armed only; _memo_lookup branches here once it has found
+    entries, so the knob-off scan is untouched): _memo_lookup's scan,
+    verbatim, plus the M2 memo carry on a hit and the M3 simulation of this
+    lookup. The W27 scan time excludes the M3 simulation."""
+    if _M3_ON:
+        _M3C["lookups"] += 1
+        _res = _m3_simulate(memo_dict, key, entries, current_path, _depth)
+    if _W27_AGREE_ON:
+        _t0 = time.perf_counter_ns()
+    _stack = fo4_state._TAINT_STACK
+    for _i, _ent in enumerate(entries):
+        delay, stages, e_set, n_set, taint, span = _ent
+        if e_set <= current_path and current_path.isdisjoint(n_set):
+            if _depth + span > fo4_state._DELAY_MAX_DEPTH:
+                fo4_state._W22["o1_depth_span_rejects"] += 1
+                continue
+            if taint:
+                fo4_state._CAPPED_TAINT |= taint
+            if _stack:
+                _frame = _stack[-1]
+                if taint:
+                    _frame[0] |= taint
+                if _W27_AGREE_ON:
+                    _w27_hit_merge(_frame, e_set, n_set)
+                else:
+                    _frame[1] |= e_set
+                    _frame[1] |= n_set
+            if _M2_ON:
+                _m2_carry(_ent)
+            if _M3_ON:
+                _m3_hit(memo_dict, key, entries, _i, _res, current_path,
+                        _depth, bool(_stack))
+            return (delay, stages)
+    fo4_state._W22["o1_invalid_hits"] += 1
+    if _W27_AGREE_ON:
+        _scan_ns = time.perf_counter_ns() - _t0
+    _m3 = None
+    if _M3_ON:
+        _M3C["rejects"] += 1
+        _m3 = (_res, _m3_c_lookup((id(memo_dict), key), current_path, _depth,
+                                  None, None, None))
+    if _W27_AGREE_ON:
+        if not _w27_park(key, entries, current_path, _scan_ns, _m3) and _m3:
+            _m3_unresolved(_m3, key)
+    return None
+
+
+def _m23_evict(memo_dict, key, old):
+    """A real FIFO eviction is about to drop `old` (armed only)."""
+    if _M2_ON:
+        _M2_ENTRY_SITE.pop(id(old), None)
+    if _M3_ON:
+        _M3C["real_evictions"] += 1
+        L = _M3_L.get((id(memo_dict), key))
+        if L:
+            del L[0]
+
+
+def _m23_stored(memo_dict, key, entry, current_path, m3_fr):
+    """A REAL store just appended `entry` (armed only; never called for a
+    dropped store)."""
+    if _M2_ON and _M2_STACK and _M2_STACK[-1][0]:
+        _M2_ENTRY_SITE[id(entry)] = (_M2_STACK[-1][0], _M2_STACK[-1][1])
+    if _M3_ON:
+        _m3_stored(memo_dict, key, entry, current_path, m3_fr)
+
+
+def _m3_stored(memo_dict, key, entry, current_path, m3_fr):
+    fr = m3_fr if m3_fr is not None else _m3_final(_M3_STACK[-1])
+    e_r, n_r, span = entry[2], entry[3], entry[5]
+    sh = fr[0]
+    e_a = frozenset(n for n in sh if set.__contains__(current_path, n))
+    n_a = frozenset(n for n in sh if not set.__contains__(current_path, n))
+    n_b = frozenset(n for n in fr[5] if not set.__contains__(current_path, n))
+    # Memory: share the real (or an already-built) object wherever a shadow
+    # set is EQUAL to it (equality is only checked when the lengths match).
+    if len(e_a) == len(e_r) and e_a == e_r:
+        e_a = e_r
+    if len(n_a) == len(n_r) and n_a == n_r:
+        n_a = n_r
+    if len(n_b) == len(n_a) and n_b == n_a:
+        n_b = n_a
+    elif len(n_b) == len(n_r) and n_b == n_r:
+        n_b = n_r
+    lk = (id(memo_dict), key)
+    L = _M3_L.get(lk)
+    if L is None:
+        L = _M3_L[lk] = []
+    L.append((e_a, n_a, n_b, _M3_FIRE[0] != fr[2], _M3_RRT[0] != fr[4]))
+    _M3C["real_stores"] += 1
+    for col, e, n in (("real", e_r, n_r), ("A", e_a, n_a), ("AE", e_r, n_a),
+                      ("B", e_r, n_b)):
+        s = _M3_STORE[col]
+        s[0] += len(e)
+        ln = len(n)
+        s[1] += ln
+        s[2][ln] = s[2].get(ln, 0) + 1
+    ks = _M3_KEYSIG.get(lk)
+    if ks is None:
+        ks = _M3_KEYSIG[lk] = (set(), set(), set(), set())
+    ks[0].add(hash((e_r, n_r)))
+    ks[1].add(hash((e_a, n_a)))
+    ks[2].add(hash((e_r, n_a)))
+    ks[3].add(hash((e_r, n_b)))
+    pair = (round(entry[0], 6), len(entry[1]))
+    for col, sig in (("A", (e_a, n_a)), ("AE", (e_r, n_a)), ("B", (e_r, n_b))):
+        if not _M3_SUSP[col]:
+            _m3_c_append(col, lk, pair, sig, span, (e_r, n_r))
+
+
+def _m3_pct(hist, total, p):
+    """Nearest-rank percentile of a {value: count} histogram."""
+    if not total:
+        return 0
+    rank = -(-p * total // 100)
+    run = 0
+    for v in sorted(hist):
+        run += hist[v]
+        if run >= rank:
+            return v
+    return 0
+
+
+def _m3_lines(signal, status):
+    """The per-terminal M3 lines (armed only; cli.py prints them on every
+    exit path): one [M3-FENCE], one [M3-SHADOW] per column, one [M3-HIST]
+    per column, and each column's [M3-DIFF] samples after its [M3-SHADOW]
+    line. Returns [(logging level, text)]. sound is four-valued: NO on any
+    violation; else yes only when nothing is unresolved; else unjudged; n/a
+    when reconcile fails or the memo is off. A [M3-SHADOW] line reconciles
+    only if its own identities hold, W27 parked every rejection of the
+    terminal (pending_overflow == 0) and [M3-FENCE] reconciled; a failure
+    prints reconcile=MISMATCH with sound=n/a and n/a fractions plus a LOUD
+    line naming it."""
+    import resource
+    import sys as _sys
+    c = _M3C
+    out = []
+    memo_on = fo4_state._O1_MEMO_ON[0]
+    w = fo4_state._W27
+    w27_res = w["conservative"] + w["partial"] + w["necessary"]
+    bad = []
+    if not c["any_equal_eligible_carried"] <= c["any_equal"] <= c["resolved"]:
+        bad.append("any_equal_eligible_carried<=any_equal<=resolved")
+    if c["rerouted_carried"] > c["resolved"]:
+        bad.append("rerouted_carried>resolved")
+    if c["resolved"] != w27_res:
+        bad.append("resolved=%d!=w27 conservative+partial+necessary=%d"
+                   % (c["resolved"], w27_res))
+    if c["fires_real"] != fo4_state._W27_REROUTE[0]:
+        bad.append("fires_real=%d!=w27_reroute_fires=%d"
+                   % (c["fires_real"], fo4_state._W27_REROUTE[0]))
+    if _M3_FIRE[0] != c["fires_real"] + c["fires_carried"]:
+        bad.append("fire counter!=fires_real+fires_carried")
+    fence_bad = bad
+    frac = ("%.4f" % (c["any_equal_eligible_carried"] / c["resolved"])
+            if c["resolved"] and memo_on and not bad else "n/a")
+    out.append((logging.INFO,
+                "[M3-FENCE] %s: status=%s resolved=%d any_equal=%d "
+                "any_equal_eligible_carried=%d rerouted_carried=%d "
+                "fires_real=%d fires_carried=%d reconcile=%s "
+                "any_eligible_frac_carried=%s"
+                % (signal, status, c["resolved"], c["any_equal"],
+                   c["any_equal_eligible_carried"], c["rerouted_carried"],
+                   c["fires_real"], c["fires_carried"],
+                   "MISMATCH" if bad else "OK", frac)))
+    if bad:
+        out.append((logging.ERROR, "[M3-FENCE] RECONCILE MISMATCH at %s: %s"
+                    % (signal, "; ".join(bad))))
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if _sys.platform == "darwin":
+        rss //= 1024
+    inv = fo4_state._W22["o1_invalid_hits"]
+    lookups, hits, rejects = c["lookups"], c["hits"], c["rejects"]
+    for col in _M3_COLS:
+        d = _M3_COL[col]
+        wr = d["C_rej_none"] + d["C_hit_none"]
+        bad = []
+        if hits + rejects != lookups:
+            bad.append("hits+rejects!=lookups")
+        if d["L_hit_same"] + d["L_hit_div"] != hits:
+            bad.append("L_hit_same+L_hit_div!=hits")
+        if not d["L_hit_div"] <= d["L_hit_anyvalid_differ"] <= hits:
+            bad.append("L_hit_anyvalid_differ out of range")
+        if (d["L_rej_none"] + d["L_rej_first_equal"] + d["L_rej_first_differ"]
+                + d["L_unresolved"]) != rejects:
+            bad.append("L_rej_*+L_unresolved!=rejects")
+        if not (d["L_rej_first_differ"] <= d["L_rej_anyvalid_differ"]
+                <= d["L_rej_first_equal"] + d["L_rej_first_differ"]):
+            bad.append("L_rej_anyvalid_differ out of range")
+        if (d["C_hit_same"] + d["C_hit_div"] + d["C_hit_none"]
+                + d["C_rej_serve"] + d["C_rej_none"] + d["C_susp"]) != lookups:
+            bad.append("C_*!=lookups")
+        if d["served_equal"] + d["served_differ"] + d["C_unresolved"] != d["C_rej_serve"]:
+            bad.append("served_*+C_unresolved!=C_rej_serve")
+        if rejects != inv:
+            bad.append("rejects=%d!=o1_invalid_hits=%d" % (rejects, inv))
+        if c["real_evictions"] != fo4_state._W22["o1_key_evictions"]:
+            bad.append("real_evictions=%d!=o1_key_evictions=%d"
+                       % (c["real_evictions"], fo4_state._W22["o1_key_evictions"]))
+        if not d["L_unresolved_certain_differ"] <= d["L_unresolved"]:
+            bad.append("L_unresolved_certain_differ>L_unresolved")
+        if c["desync"]:
+            bad.append("L desync=%d" % c["desync"])
+        if w["pending_overflow"]:
+            bad.append("w27 pending_overflow=%d (M3 needs every rejection "
+                       "parked)" % w["pending_overflow"])
+        if fence_bad:
+            bad.append("[M3-FENCE] reconcile failed")
+        ok = memo_on and not bad
+        if not ok:
+            sound = "n/a"
+        elif (d["L_hit_div"] or d["L_hit_anyvalid_differ"]
+              or d["L_rej_anyvalid_differ"] or d["L_unresolved_certain_differ"]
+              or d["C_hit_div"] or d["served_differ"]):
+            sound = "NO"
+        elif d["L_unresolved"] or d["C_unresolved"]:
+            sound = "unjudged"
+        else:
+            sound = "yes"
+        wfrac = "%.4f" % (wr / rejects) if ok and rejects else "n/a"
+        lwfrac = "%.4f" % (d["L_rej_none"] / rejects) if ok and rejects else "n/a"
+        efrac = ("%.4f" % (d["C_evictions"] / c["real_evictions"])
+                 if ok and c["real_evictions"] else "n/a")
+        out.append((logging.INFO,
+                    "[M3-SHADOW] %s: col=%s status=%s lookups=%d hits=%d "
+                    "rejects=%d %s real_stores=%d real_evictions=%d "
+                    "would_reject_C=%d reconcile=%s sound=%s "
+                    "would_reject_frac=%s L_would_reject_frac=%s evict_frac=%s "
+                    "maxrss_kb=%d"
+                    % (signal, col, status, lookups, hits, rejects,
+                       " ".join("%s=%d" % (k, d[k]) for k in _M3_COL_KEYS),
+                       c["real_stores"], c["real_evictions"], wr,
+                       "MISMATCH" if bad else "OK", sound,
+                       wfrac, lwfrac, efrac, rss)))
+        if bad:
+            out.append((logging.ERROR, "[M3-SHADOW] RECONCILE MISMATCH at %s col=%s: %s"
+                        % (signal, col, "; ".join(bad))))
+        for kind, key, cor, served, dr in _M3_DIFF[col]:
+            out.append((logging.WARNING,
+                        "[M3-DIFF] %s: col=%s kind=%s key=%s correct=%s "
+                        "served=%s/%d dir=%s" % (signal, col, kind, key,
+                                                 "%s/%d" % cor if cor else "n/a",
+                                                 served[0], served[1], dr)))
+    stores = c["real_stores"]
+    for ix, col in enumerate(_M3_HIST_COLS):
+        bins = [0, 0, 0, 0, 0]
+        for ks in _M3_KEYSIG.values():
+            n = len(ks[ix])
+            bins[0 if n <= 1 else 1 if n <= 4 else 2 if n <= 16
+                 else 3 if n <= 64 else 4] += 1
+        s = _M3_STORE[col]
+        out.append((logging.INFO,
+                    "[M3-HIST] %s: col=%s keys=%d var_1=%d var_2_4=%d "
+                    "var_5_16=%d var_17_64=%d var_gt64=%d n_p50=%d n_p90=%d "
+                    "n_max=%d e_mean=%.1f n_mean=%.1f"
+                    % (signal, col, len(_M3_KEYSIG), bins[0], bins[1],
+                       bins[2], bins[3], bins[4],
+                       _m3_pct(s[2], stores, 50), _m3_pct(s[2], stores, 90),
+                       max(s[2]) if s[2] else 0,
+                       s[0] / stores if stores else 0.0,
+                       s[1] / stores if stores else 0.0)))
+    return out
+
+
+def _w27_eval_frame(fn, *args):
+    """P1 (armed only): run `fn(*args)` -- one evaluation -- inside its own
+    park list, and judge every rejection it made against what it returns.
+    An exception exit counts the parks still_parked and re-raises.
+    W28-M3 (armed only): the frame also holds the set of M3 columns whose
+    counterfactual list served one of its rejections (suspended until it
+    closes) and a _M3_FIRE snapshot (the memo-transitive reroute bit of
+    [M3-FENCE]); its parks carry the M3 simulation and are judged against
+    the same result."""
+    _parks = []
+    _W27_EVAL.append(_parks)
+    if _M3_ON:
+        _M3_EVAL.append(set())
+        _f0 = _M3_FIRE[0]
+    _rr0 = fo4_state._W27_REROUTE[0]
+    try:
+        result = fn(*args)
+    except BaseException:
+        _W27_EVAL.pop()
+        if _M3_ON:
+            _m3_eval_unwind(_parks)
+        if _parks:
+            _W27_LIVE[0] -= len(_parks)
+            _W27_UNWOUND[0] += len(_parks)
+        raise
+    _W27_EVAL.pop()
+    if _M3_ON:
+        _m3_eval_close()
+    if _parks:
+        _W27_LIVE[0] -= len(_parks)
+        _rerouted = fo4_state._W27_REROUTE[0] > _rr0
+        for _park in _parks:
+            _w27_resolve(_park[0], result, _park[1], _rerouted)
+        if _M3_ON:
+            _m3_resolve(_parks, result, _M3_FIRE[0] != _f0)
+    return result
+
+
+def _w27_park(key, entries, current_path, scan_ns, m3=None):
+    """P1/P5 (armed only; called by _memo_lookup on a rejection): bill the
+    rejecting scan and park the rejected (delay, stage count) pairs in the
+    innermost open evaluation frame. W28-M3: `m3` (the lookup's shadow
+    simulation) rides on the park; returns whether it was parked (an
+    unparked rejection is never judged, so M3 counts it unresolved)."""
+    _c = _W27_COST
+    _c["rejects"] += 1
+    _c["reject_scan_ns"] += scan_ns
+    _c["entries_scanned"] += len(entries)
+    _c["sum_entry_n"] += sum(len(_e[3]) for _e in entries)
+    _c["sum_path_at_reject"] += len(current_path)
+    if not _W27_EVAL:
+        fo4_state._W27["stale_unpaired"] += 1
+    elif _W27_LIVE[0] >= _W27_PENDING_CAP:
+        fo4_state._W27["pending_overflow"] += 1
+    else:
+        _pairs = [(round(_e[0], 6), len(_e[1])) for _e in entries]
+        _W27_EVAL[-1].append((key, _pairs) if m3 is None
+                             else (key, _pairs, m3))
+        _W27_LIVE[0] += 1
+        return True
+    return False
+
+
+def _w27_merge(parent, tested, alias=False):
+    """P5 re-walk remainder (armed only; the two frame-pop sites call this
+    instead of running `parent[1] |= tested` themselves): the union, timed,
+    counted, and its size summed so ns per name is derivable.
+    PERF-2b (ledger 50.24, design alpha): `alias` is True only from the
+    calculate_tree_delay wrapper's pop, and there an EMPTY parent TESTED
+    takes the child's set object instead of a copy -- the same decision the
+    knob-off wrapper makes inline (see it for the invariant). The aliased
+    pop is still timed, counted and sized as a merge, and also counted in
+    alias_merges; the _w4_walk_signal pop never passes `alias`."""
+    _aliased = alias and not parent[1] and not _PERF2B_OFF
+    if _aliased and _PERF2B_CHECK:
+        _perf2b_alias_check(tested)
+    _t0 = time.perf_counter_ns()
+    if _aliased:
+        parent[1] = tested
+    else:
+        parent[1] |= tested
+    _dt = time.perf_counter_ns() - _t0
+    _c = _W27_COST
+    _c["merges"] += 1
+    _c["merge_ns"] += _dt
+    _c["sum_merged"] += len(tested)
+    if _aliased:
+        _c["alias_merges"] += 1
+
+
+def _w27_hit_merge(frame, e_set, n_set):
+    """P5 re-walk remainder (armed only; both lookups call this at a HIT
+    instead of running the two unions themselves): the hit's E and N
+    merged into the frame's TESTED, timed and counted."""
+    _t0 = time.perf_counter_ns()
+    frame[1] |= e_set
+    frame[1] |= n_set
+    _dt = time.perf_counter_ns() - _t0
+    _c = _W27_COST
+    _c["hit_merges"] += 1
+    _c["hit_merge_ns"] += _dt
+
+
+def _w27_resolve(key, result, pairs, rerouted):
+    """P2: classify one rejection against the result of the evaluation that
+    made it (armed only; called by _w27_eval_frame)."""
+    _fd = round(result[0], 6)
+    _fn = len(result[1])
+    _eq = 0
+    _donly = False
+    for _d, _n in pairs:
+        if _d == _fd:
+            if _n == _fn:
+                _eq += 1
+            else:
+                _donly = True
+    _w = fo4_state._W27
+    if rerouted:
+        _w["rerouted"] += 1
+    if _donly:
+        _w["delay_only"] += 1
+    if _eq and not rerouted:
+        _w["any_equal_eligible"] += 1
+    if _eq == len(pairs):
+        _w["conservative"] += 1
+        if not rerouted:
+            _w["conservative_eligible"] += 1
+        return
+    _verdict = "partial" if _eq else "necessary"
+    _w[_verdict] += 1
+    # V3: count DISTINCT non-conservative keys independently of the sample
+    # cap. 48.1's field tie-breaker is read off these KEYS, so it must not
+    # be bounded by how many samples happen to be printed.
+    _W27_DIFF_KEYS.add(key)
+    _w["nonconservative_keys"] = len(_W27_DIFF_KEYS)
+    _smp = fo4_state._W27_DIFF_SAMPLES
+    if len(_smp) < _W27_DIFF_SAMPLE_CAP:
+        _smp.append((str(key)[:120], _fd, [_p[0] for _p in pairs[:8]],
+                     _verdict, _fn, [_p[1] for _p in pairs[:8]]))
+
+
+def _memo_lookup(memo_dict, key, current_path, _depth):
+    """Return the (delay, stages) of the first entry under `key` whose
+    dependency is satisfied by `current_path` (S): E <= S (every name the
+    writer needed ON the stack is on it) AND S.isdisjoint(N) (every name
+    the writer needed OFF the stack is off it) -- the two together are
+    EXACT (B1 design note): (S intersect TESTED) == E. `_depth` is the
+    CALLER's current recursion depth (threaded in by every call site, which
+    all already have it in scope): an entry that passes the E/N check is
+    ADDITIONALLY rejected (W24-fresh-context-V1b, counts
+    fo4_state._W22["o1_depth_span_rejects"], tries the next entry for this
+    key) when `_depth + entry.span > fo4_state._DELAY_MAX_DEPTH` -- serving
+    it here would let this walk skip past a depth its own creation never
+    had to survive, escaping a cap a fresh walk at this depth would hit
+    (see the _TAINT_STACK slot-3 docstring in fo4_state.py). None on a miss
+    (no entries, memo disabled, every entry E/N-rejected, or every
+    dependency-valid entry span-rejected -- all of the latter cases count
+    fo4_state._W22["o1_invalid_hits"], a stale/inapplicable hit that forces
+    a re-walk). A HIT restores the entry's taint into
+    fo4_state._CAPPED_TAINT and the current frame's taint slot (round-5
+    restore-on-hit, unchanged in spirit), and merges E and N into the
+    current frame's TESTED slot so a nested hit's dependency is never lost
+    to an enclosing memo write."""
+    if not fo4_state._O1_MEMO_ON[0]:
+        return None
+    entries = memo_dict.get(key)
+    if not entries:
+        return None
+    if _M23_ON:
+        return _memo_lookup_armed(memo_dict, key, entries, current_path, _depth)
+    if _W27_AGREE_ON:
+        _t0 = time.perf_counter_ns()
+    _stack = fo4_state._TAINT_STACK
+    for delay, stages, e_set, n_set, taint, span in entries:
+        if e_set <= current_path and current_path.isdisjoint(n_set):
+            if _depth + span > fo4_state._DELAY_MAX_DEPTH:
+                fo4_state._W22["o1_depth_span_rejects"] += 1
+                continue
+            if taint:
+                fo4_state._CAPPED_TAINT |= taint
+            if _stack:
+                _frame = _stack[-1]
+                if taint:
+                    _frame[0] |= taint
+                if _W27_AGREE_ON:
+                    _w27_hit_merge(_frame, e_set, n_set)
+                else:
+                    _frame[1] |= e_set
+                    _frame[1] |= n_set
+            return (delay, stages)
+    fo4_state._W22["o1_invalid_hits"] += 1
+    if _W27_AGREE_ON:
+        # Park what we just refused to serve in the innermost open
+        # evaluation frame -- the evaluation that made this lookup -- so it
+        # is judged against that evaluation's own result (P1 above).
+        _w27_park(key, entries, current_path, time.perf_counter_ns() - _t0)
+    return None
+
+
+# PERF-2a CHECKING MODE (ledger 50.13, neutrality proof item 1) --
+# LDE_PERF2A_CHECK=1, diagnostic only, OFF by default, read once at import.
+# Every real store ALSO computes E and N the pre-PERF-2a way and raises
+# RuntimeError naming the key on any difference (set equality, and both
+# sets of type frozenset). _PERF2A_CHECKED = [stores checked, mismatches]:
+# the mismatch is counted before the raise, so a caller that swallows the
+# exception still cannot hide it from an in-process reader
+# (scripts/perf_2a_tests.py). A bad value falls back to off with ONE loud
+# WARNING naming it, never a crash (the W25 item-9 idiom of _env_int_cap).
+# Knob off: one module-global boolean test per store.
+def _env_flag01(name, tag="PERF2A", fallback="checking off"):
+    raw = os.environ.get(name)
+    if raw is None or raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    logging.getLogger(__name__).warning(
+        "[%s] %s=%r is not 0 or 1 -- falling back to the default 0 "
+        "(%s)", tag, name, raw, fallback)
+    return False
+
+
+_PERF2A_CHECK = _env_flag01("LDE_PERF2A_CHECK")
+_PERF2A_CHECKED = [0, 0]
+
+
+def _perf2a_check(key, tested, current_path, e_set, n_set):
+    """The checking mode's comparison (called only when _PERF2A_CHECK):
+    the old E/N split, verbatim, against the new one. The old form reads
+    current_path with the base set.__contains__, so the check itself never
+    records into TESTED."""
+    e_old = frozenset(n for n in tested if set.__contains__(current_path, n))
+    n_old = frozenset(tested) - e_old
+    _PERF2A_CHECKED[0] += 1
+    if (type(e_set) is frozenset and type(n_set) is frozenset
+            and e_set == e_old and n_set == n_old):
+        return
+    _PERF2A_CHECKED[1] += 1
+    raise RuntimeError(
+        "[PERF2A-CHECK] E/N mismatch at key %r: E %s |%d| vs old |%d| "
+        "(equal=%s), N %s |%d| vs old |%d| (equal=%s)"
+        % (key, type(e_set).__name__, len(e_set), len(e_old), e_set == e_old,
+           type(n_set).__name__, len(n_set), len(n_old), n_set == n_old))
+
+
+# PERF-2b (ledger 50.24, design alpha) -- two diagnostic knobs, OFF by
+# default, read once at import, validated like LDE_PERF2A_CHECK (a bad value
+# falls back to 0 with ONE loud WARNING naming it, never a crash):
+#   LDE_PERF2B_OFF=1    the calculate_tree_delay wrapper's pop copies into an
+#                       empty parent TESTED as it did before PERF-2b -- a
+#                       permanent A/B switch, so alias-on and alias-off can
+#                       be shown to produce the IDENTICAL store stream in
+#                       one build.
+#   LDE_PERF2B_CHECK=1  (i) at every aliasing pop, before the assignment: the
+#                       child's TESTED is exactly a `set` and no live
+#                       _TAINT_STACK frame holds it (an id scan) --
+#                       RuntimeError naming the terminal otherwise; (ii) every
+#                       PERFORMED store folds (key, sorted E, sorted N, span,
+#                       repr(delay), len(stages)) into the terminal's sha256,
+#                       printed by cli.py as `[PERF2B-CHECK] <terminal>:
+#                       stores=<n> aliases=<n> digest=<hex>` on every exit
+#                       path of a terminal (the three [W27-COST] sites).
+# _PERF2B_TERM = [stores, aliases, sha256] of the open terminal (reset by
+# cli.py at its start); _PERF2B_RUN = [stores, aliases, violations] for the
+# process -- a violation is counted before the raise, so a caller that
+# swallows the exception still cannot hide it from an in-process reader
+# (scripts/perf_2b_tests.py). Kept HERE and not in fo4_state, so the shard
+# capture never sees them. Knob off: one module-global boolean test per
+# performed store and per aliasing pop.
+_PERF2B_OFF = _env_flag01("LDE_PERF2B_OFF", "PERF2B", "aliasing on")
+_PERF2B_CHECK = _env_flag01("LDE_PERF2B_CHECK", "PERF2B", "checking off")
+_PERF2B_TERM = [0, 0, hashlib.sha256()]
+_PERF2B_RUN = [0, 0, 0]
+
+
+def _perf2b_reset():
+    """Open a terminal's check-mode window (cli.py, at its start)."""
+    _PERF2B_TERM[:] = [0, 0, hashlib.sha256()]
+
+
+def _perf2b_line(signal):
+    """The per-terminal check-mode line (cli.py, on every exit path)."""
+    return ("[PERF2B-CHECK] %s: stores=%d aliases=%d digest=%s"
+            % (signal, _PERF2B_TERM[0], _PERF2B_TERM[1],
+               _PERF2B_TERM[2].hexdigest()))
+
+
+def _perf2b_alias_check(tested):
+    """Check mode (i), called at an aliasing pop BEFORE the assignment: the
+    object about to become the parent's TESTED is a plain set (never a memo
+    entry's frozenset, never the DepSet path itself) and no live frame holds
+    it -- the popped child frame must have been its only holder."""
+    _PERF2B_TERM[1] += 1
+    _PERF2B_RUN[1] += 1
+    _why = None
+    if type(tested) is not set:
+        _why = "the child TESTED is a %s, not a set" % type(tested).__name__
+    else:
+        _id = id(tested)
+        for _i, _f in enumerate(fo4_state._TAINT_STACK):
+            if id(_f[1]) == _id:
+                _why = ("live frame %d of %d already holds the child TESTED"
+                        % (_i, len(fo4_state._TAINT_STACK)))
+                break
+    if _why is None:
+        return
+    _PERF2B_RUN[2] += 1
+    raise RuntimeError("[PERF2B-CHECK] unsafe alias at terminal %s: %s"
+                       % (fo4_state._CUR_ROOT[0], _why))
+
+
+def _perf2b_fold(key, entry):
+    """Check mode (ii): one PERFORMED store into the terminal's digest."""
+    _PERF2B_TERM[0] += 1
+    _PERF2B_RUN[0] += 1
+    _PERF2B_TERM[2].update(repr((
+        key, sorted(map(repr, entry[2])), sorted(map(repr, entry[3])),
+        entry[5], repr(entry[0]), len(entry[1]))).encode())
+
+
+def _memo_store(memo_dict, key, value, current_path, _depth, frame=None,
+                _w27_timed=False, m3_fr=None):
+    """Store `value` = (delay, stages) under `key`, tagged with the
+    dependency the frame recorded while `value` was computed: E = TESTED
+    intersect current_path (C-level frozenset algebra, never through
+    DepSet.__contains__ -- PERF-2a below -- so this computation cannot
+    inflate TESTED itself),
+    N = TESTED - E, taint = the frame's own taint slot, span = the frame's
+    max_depth_seen slot MINUS `_depth` (W24-fresh-context-V1b: `_depth` is
+    THIS identifier's own recursion depth at the moment of the store,
+    threaded in by every call site -- every identifier-branch site already
+    has `_depth` in scope; _w4_walk_signal passes the `depth` it was called
+    at). `frame` defaults to the CURRENT _TAINT_STACK[-1] (every
+    identifier-branch call site: the caller has already discarded every
+    push it made, so the top frame is exactly this evaluation's own) --
+    _w4_walk_signal's wmemo write passes its OWN isolated frame explicitly,
+    since by the time it stores, that frame has already been popped and
+    merged into the (now top-of-stack) caller's frame. A no-op when the
+    memo is disabled (LDE_O1_MEMO=0), when TESTED exceeds _O1_TESTED_CAP
+    (counted, never stored oversized), or when the frame's depth_trunc slot
+    is set (W24-fresh-context-V1: this evaluation touched a DEPTH_LIMIT
+    truncation somewhere underneath it -- counted in o1_depth_drops, never
+    stored truncated; see the _TAINT_STACK slot-2 docstring in
+    fo4_state.py for why a value billed 0.0 by the depth cap must never be
+    memoized under a name a shallower caller could reach). The depth_trunc
+    refusal and the stored span are complementary, not redundant: refusal
+    stops a TRUNCATED value from being served anywhere; span stops a
+    perfectly VALID, untruncated value from being served somewhere its own
+    creation never had to survive (see _memo_lookup).
+
+    W28-M1 P5 (armed only): the whole call is timed for the [W27-COST]
+    line -- the same call re-entered with `_w27_timed=True` does the work.
+    A store resolves no W27 rejection (P1: rejections are judged against
+    their evaluation's result, stored or not).
+
+    W28-M2/M3 (armed only): a real store records the storing evaluation's
+    M2 site and M3 shadow signature (`m3_fr` = _w4_walk_signal's popped
+    shadow frame, the analogue of `frame`); a FIFO eviction drops both.
+    With M3 armed the timed call includes that shadow work."""
+    if not fo4_state._O1_MEMO_ON[0]:
+        return
+    if _W27_AGREE_ON and not _w27_timed:
+        _t0 = time.perf_counter_ns()
+        _memo_store(memo_dict, key, value, current_path, _depth, frame, True,
+                    m3_fr)
+        _dt = time.perf_counter_ns() - _t0
+        _c = _W27_COST
+        _c["stores"] += 1
+        _c["store_ns"] += _dt
+        _f = frame
+        if _f is None and fo4_state._TAINT_STACK:
+            _f = fo4_state._TAINT_STACK[-1]
+        if _f is not None:
+            _c["sum_tested_at_store"] += len(_f[1])
+        return
+    if frame is None:
+        if not fo4_state._TAINT_STACK:
+            return
+        frame = fo4_state._TAINT_STACK[-1]
+    _taint, _tested, _depth_trunc, _max_depth_seen = frame
+    if _depth_trunc:
+        fo4_state._W22["o1_depth_drops"] += 1
+        return
+    if len(_tested) > _O1_TESTED_CAP:
+        fo4_state._W22["o1_oversize_drops"] += 1
+        return
+    # PERF-2a (ledger 50.13, candidate "v3"): E and N by C-level set algebra.
+    # The old form -- E = frozenset(n for n in TESTED if set.__contains__(
+    # current_path, n)), N = frozenset(TESTED) - E -- spent ~75 % of a store
+    # at field size in that Python generator (50.9). Nothing is mutated:
+    # _tested and current_path are only read.
+    # NO TESTED INFLATION: frozenset.intersection with a set-subclass
+    # argument (DepSet / M3DepSet) takes CPython's PyAnySet_Check branch,
+    # which probes the hash tables with set_contains_entry in C and never
+    # dispatches to the type's __contains__; .difference's argument is E, a
+    # frozenset. So this cannot record into TESTED any more than the old
+    # base-class set.__contains__ could (pinned by scripts/perf_2a_tests.py
+    # (b): a counting DepSet subclass records 0 calls here, 1 on a real
+    # `in` test).
+    # NEUTRALITY -- E and N are the SAME SETS as before (the checking mode
+    # below proves it store by store); only their hash-table layout, i.e.
+    # iteration order, may differ. The 50.13 order audit, every consumer of
+    # E, N and TESTED (lines at 1519048; the function named is where each
+    # lives now), none of which observes iteration order:
+    #   L83 add        DepSet.__contains__ / M3DepSet.__contains__ record
+    #                  into TESTED -- a set add.
+    #   L304/L453 len  _w27_park's sum |N| and the armed store's |TESTED|
+    #                  (plus the TESTED-cap test above and the armed pop
+    #                  merge's |TESTED|) -- sizes only.
+    #   L385           _memo_lookup / _memo_lookup_armed: E <= S and
+    #                  S.isdisjoint(N) -- membership only.
+    #   L395-396, L1827, L2092  in-place unions into the frame's TESTED: the
+    #                  lookup HIT merge (both lookups) and the two frame-pop
+    #                  merges (_w4_walk_signal, the calculate_tree_delay
+    #                  wrapper) -- the result's CONTENTS are order-free;
+    #                  TESTED's own layout may differ, and TESTED reaches
+    #                  nothing but len, this split and further unions.
+    #   L466           this line: membership, now C-level.
+    #   M2/M3 (armed only) read E and N by len, <=, isdisjoint, |, == and
+    #                  hash() of a frozenset (order-independent by
+    #                  construction); M2 keys by id(entry), unchanged.
+    # No consumer iterates E or N to pick a first element, print a member
+    # or build an ordered result, and neither reaches any report file.
+    _ft = frozenset(_tested)
+    _e_set = _ft.intersection(current_path)
+    _n_set = _ft.difference(_e_set)
+    if _PERF2A_CHECK:
+        _perf2a_check(key, _tested, current_path, _e_set, _n_set)
+    _span = _max_depth_seen - _depth
+    entry = (value[0], value[1], _e_set, _n_set, frozenset(_taint), _span)
+    _lst = memo_dict.get(key)
+    if _lst is None:
+        memo_dict[key] = [entry]
+    else:
+        _lst.append(entry)
+        if len(_lst) > _O1_MEMO_CAP:
+            if _M23_ON:
+                _m23_evict(memo_dict, key, _lst[0])
+            del _lst[0]
+            # W25 (ledger 47.2, section A): this FIFO eviction used to be
+            # completely silent -- the per-key axis was unmeasured in the
+            # field. Count it so a future run can say whether the per-key
+            # cap is also binding, instead of the axis staying invisible.
+            fo4_state._W22["o1_key_evictions"] += 1
+    if _PERF2B_CHECK:
+        _perf2b_fold(key, entry)
+    if _M23_ON:
+        _m23_stored(memo_dict, key, entry, current_path, m3_fr)
+
+
+# W30 guard bookkeeping (ledger 50.36 condition 1; fo4_state._W30_HW /
+# _W30_XSPAN_CACHE / _W30_GUARD). _memo_lookup / _memo_store stay verbatim
+# (scripts/perf_3_tests.py (g) pins their text); every call site stores
+# through _memo_store_x and calls _w30x_hit after a hit. Nothing here
+# changes what is stored, served or billed.
+_W30_XSPAN = fo4_state._W30_XSPAN_CACHE
+_W30_HW = fo4_state._W30_HW
+
+
+def _w30x_hit(key, _depth):
+    """A ctx.memo / wmemo HIT at `_depth`: the deepest point a fresh walk of
+    the served value could reach is at most `_depth` + the key's extent
+    bound; raise the terminal's high-water mark to it and flag the terminal
+    when it crosses the depth guard (a key with no recorded bound counts as
+    crossing)."""
+    b = _depth + _W30_XSPAN.get(key, fo4_state._DELAY_MAX_DEPTH + 1)
+    if b > fo4_state._DELAY_MAX_DEPTH:
+        fo4_state._W30_GUARD[0] = True
+    if b > _W30_HW[0]:
+        _W30_HW[0] = b
+
+
+def _memo_store_x(memo_dict, key, value, current_path, _depth, frame=None,
+                  m3_fr=None):
+    """_memo_store, after recording an extent bound for the value under its
+    key: the terminal's high-water mark (raised to the storing frame's
+    max_depth_seen) minus `_depth` -- everything this evaluation reached,
+    directly or through a hit, is at or above the mark. W31 (e): a store
+    made while a W30 pass 2 is on the stack marks the storing frame with the
+    W30 provenance mark (the entry keeps it, a hit restores it); the bound is
+    recorded only while the bookkeeping is armed (_W30_BOOKL)."""
+    if _W30_IN[0]:
+        _mf = frame
+        if _mf is None and fo4_state._TAINT_STACK:
+            _mf = fo4_state._TAINT_STACK[-1]
+        if _mf is not None:
+            _mf[0].add(_W30_MARK)
+    if _W30_BOOKL[0] and fo4_state._O1_MEMO_ON[0]:
+        f = frame
+        if f is None and fo4_state._TAINT_STACK:
+            f = fo4_state._TAINT_STACK[-1]
+        if f is not None and not f[2]:
+            hw = _W30_HW[0]
+            if f[3] > hw:
+                hw = _W30_HW[0] = f[3]
+            if hw - _depth > _W30_XSPAN.get(key, -1):
+                _W30_XSPAN[key] = hw - _depth
+    _memo_store(memo_dict, key, value, current_path, _depth, frame,
+                m3_fr=m3_fr)
+
+
+# ---------------------------------------------------------------------------
+# W31-UNDER (ledger docs/WIDTH_PROVENANCE_DIAG.md 50.40 charter, 50.41
+# pre-code decisions): remove walk UNDER-counts, so numbers may only RISE.
+# LDE_W31_OFF=1 (master) restores the W30 build byte for byte; per item
+# LDE_W31_A_OFF / _B_OFF / _C_OFF / _E_OFF=1 (all read once). Attribution:
+# an item that raises a value at a site adds a taint tag "<W31-...>" to the
+# current frame's slot 0 and to fo4_state._CAPPED_TAINT; the round-5 taint
+# machinery carries it through frame pops, memo entries and memo hits, and
+# cli.py hands every terminal to _w31_close_terminal BEFORE its per-root
+# capped-taint snapshot, which strips the W31 tags -- so they never reach
+# [UNROLL-CAP-IN-REPORT] or _RUN_FAILURES (exit codes unchanged) -- and
+# names the endpoint in the item's census (fo4_state._DIAG_W31).
+# ---------------------------------------------------------------------------
+_W31_OFF = _env_flag01("LDE_W31_OFF", "W31-UNDER", "W31 on")
+
+
+def _w31_item_on(item):
+    return not _W31_OFF and not _env_flag01(
+        "LDE_W31_%s_OFF" % item, "W31-UNDER", "item (%s) on" % item.lower())
+
+
+_W31_A_ON = _w31_item_on("A")
+_W31_B_ON = _w31_item_on("B")
+_W31_C_ON = _w31_item_on("C")
+_W31_E_ON = _w31_item_on("E")
+_W31_D_ON = _w31_item_on("D")
+_W31_PS_ON = _w31_item_on("PS")
+_W31_ANY = _W31_A_ON or _W31_B_ON or _W31_C_ON
+# [DEPTHMEMO] (ledger 50.45 R2 (i)): on in every W31 run (cli.py names every
+# terminal whose walk touched the depth guard -- D-DEPTHMEMO).
+_W31_DM_ON = not _W31_OFF
+# Every W31 taint tag starts with _W31_TAG; one tag per item (the sites are
+# named in the census, the endpoints by the tag), so a frame's taint grows
+# by at most three names.
+_W31_TAG = "<W31"
+# Item (a)'s structural cost guard: an enumerated read whose map holds more
+# elements than this (before stack filtering -- a pure function of the
+# frozen map, so shard- and memo-safe) keeps today's cap, LOUD through
+# [PORT-CAP32]. Diagnostic knob LDE_W31_UNCAP_MAX (default 4096).
+_W31_UNCAP_MAX = _env_int_cap("LDE_W31_UNCAP_MAX", 4096)
+# item -> the item changed a walk in this process (the guard rule, below).
+_W31_RAN = {"uncap": False, "slice2d": False, "looplp": False,
+            "slice1d": False, "portslice": False}
+_W31_ITEM_TAGS = (("uncap", "<W31-UNCAP"), ("slice2d", "<W31-SLICE2D"),
+                  ("looplp", "<W31-LOOPLP"), ("slice1d", "<W31-SLICE1D"))
+# R1 = (i) (ledger 50.43): the FALL tags -- a value W31 billed BELOW today's
+# route for that read, by mechanism: P-4 (a false LoopBreak + spurious gate
+# over a slice-written vector's merged / whole-bucket driver removed) and
+# port-slice (a port slice read billed by the slice's own elements).
+_W31_COVER_TAGS = (("cover_p4", "<W31-COVER-P4>"), ("cover_p4c", "<W31-COVER-P4C>"),
+                   ("cover_ps", "<W31-COVER-PS>"))
+# read name -> the keys of its base provably outside the read's selects.
+_W31_OUTSIDE = {}
+# Item (b): the map keys a localparam-substituted generate walk wrote (their
+# nodes carry `__w31lp`, ast_extract._w31_stamp), and every key of a bucket
+# whose base today's walk merged and the (b) walk does not (`__w31um`):
+# today a read of it went through that merged driver -- a read of one now
+# carries the P-4 fall tag (a superset: the engine cannot evaluate the
+# merged driver that no longer exists).
+_W31_LP_KEYS = set()
+_W31_UM_KEYS = set()
+# Item (e), [W30-HEALED] precision (ledger 50.40 (e), 50.41 decision 3).
+# PROVENANCE: the slot-0 mark _W30_MARK is added to the current frame and
+# the terminal's taint set when W30's pass 2 starts walking and on a W30
+# aggregate hit, and to the storing frame of every ctx.memo / wmemo store
+# made while a pass 2 is on the stack (_W30_IN = its nesting depth); memo
+# entries keep it and hits restore it, so it reaches every value that
+# consumed W30's work. cli.py names a terminal only when W30 is active AND
+# the mark is in its taint AND it touched the guard (still a superset;
+# completeness is empirical -- G5 -- the mark cannot see W30 changing which
+# entries EXIST), and discards the mark before the capped-taint snapshot.
+# COST, PRE-SCAN ARMED: the guard bookkeeping (_W30_BOOKL: the extent bounds
+# _memo_store_x records and _w30x_hit reads) runs only when a structural
+# scan of the frozen map finds a W30 chain candidate or a W31 candidate
+# (_w31_book_arm); a pass 2 or a W31 change that finds it unarmed arms it
+# then and poisons the terminal (_w30_book_late: complete, imprecise,
+# counted). With (e) off it is always armed (the W30 build).
+_W30_MARK = "<W31-W30PROV>"
+_W30_IN = [0]
+_W30_BOOKL = [True]
+_W31_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*")
+
+
+def _w31_reset(gmap, em=None):
+    """cli.py, once per run, before the delay loop (after the map is frozen
+    and _ARRAY_BASE_INDEX is built); `em` = the elaborated instance map (the
+    R2 census's parameter-evaluated selects, the parked markers'
+    declarations)."""
+    for _k in _W31_RAN:
+        _W31_RAN[_k] = False
+    _W31_OUTSIDE.clear()
+    _W31_PS_CHAIN.clear()
+    _W31_PM.clear()
+    _W31_SIG.clear()
+    _W31_SEEDIX.clear()
+    _W31_R2_WD.clear()
+    _W31_DSM_REC.clear()
+    _W31_SG_REFS.clear()
+    _W31_SG_LEAF.clear()
+    _W31_SG_KR.clear()
+    _W31_SG_OV.clear()
+    _W31_DT.clear()
+    _W31_DLEAF.clear()
+    _W31_DOUT.clear()
+    _W31_DOUT_STAT[:] = [0.0, 0]
+    _W31_DK.clear()
+    _W31_DREAD.clear()
+    for _v in _W31_PARKED.values():
+        _v.clear()
+    _W31B.clear()
+    _W31B_KEYS.clear()
+    _W31C_MUTE[0] = 0
+    if _W31_C_ON or _W31_D_ON:
+        _w31b_build(gmap)
+    if not _W31_OFF:
+        _prev_em = fo4_state._R3_ELABMAP[0]
+        if em is not None:
+            fo4_state._R3_ELABMAP[0] = em
+        try:
+            _t0 = time.time()
+            _w31_r2_static(gmap)
+            _W31_R2_STAT[:] = [time.time() - _t0, len(_W31_SG_REFS)]
+            _w31_parked_scan(gmap, em)
+            if _W31_D_ON:
+                _w31_dguard_build(gmap)
+        finally:
+            fo4_state._R3_ELABMAP[0] = _prev_em
+    _W31_LP_KEYS.clear()
+    _W31_UM_KEYS.clear()
+    if _W31_B_ON and fo4_state._DIAG_W31["looplp_sites"]:
+        _W31_LP_KEYS.update(k for k, v in gmap.items()
+                            if type(v) is dict and v.get("__w31lp"))
+        # every key of a bucket (b) un-merged: today read it through the
+        # merged base driver
+        for k in _W31_LP_KEYS:
+            if gmap[k].get("__w31um") and '[' in k:
+                _W31_UM_KEYS.update(fo4_state._ARRAY_BASE_INDEX.get(
+                    k[:k.find('[') + 1], ()))
+
+
+def _w31_um_read(name):
+    """Item (b): a key of a bucket the (b) walk un-merged is walked -- today
+    it was read through the merged base driver (a false LoopBreak + gate):
+    the P-4 fall tag, the key a [W31-COVER] site."""
+    s = fo4_state._DIAG_W31["cover_sites"]
+    if name not in s:
+        s[name] = "P-4"
+    _w31_tag("<W31-COVER-P4>")
+
+
+def _w31_lp_read(name):
+    """Item (b): a key only a localparam-substituted generate walk wrote is
+    being walked -- its readers carry "<W31-LOOPLP>"."""
+    _w31_tag("<W31-LOOPLP>")
+    _w31_ran("looplp")
+
+
+def _w31_tag(tag):
+    """The value being computed was raised by a W31 change: the tag into the
+    current frame's taint slot (memo entries keep it, hits restore it) and
+    into the terminal's taint set."""
+    fo4_state._CAPPED_TAINT.add(tag)
+    if fo4_state._TAINT_STACK:
+        fo4_state._TAINT_STACK[-1][0].add(tag)
+
+
+# [DYNSEL-MEMO] (ledger 50.57), PRE-EXISTING (W30 and earlier; W32): the
+# dynamic-select result is memoised under one key per read NAME,
+# extract_single_name(node) -- for a runtime index often the base's ('w[?]'
+# for a ternary index), so in a multi-root run a runtime-indexed read reuses
+# the result a read with a DIFFERENT index stored (tcv y[4] 10.2 multi-root
+# vs 13.8 single-root, 50.56 FAIL 2). In every W31 run (as [DEPTHMEMO]) a
+# dynamic-select memo HIT whose served entry was not stored by a read of the
+# same text (_w31_dsm_text; an entry stored by any other route counts as
+# different: a superset) tags "<W31-DYNSEL>" -- the round-5 taint machinery
+# carries it through memo entries, hits and frame pops -- and cli.py names
+# the terminal (fo4_state._DIAG_DYNSELMEMO) and strips the tag before the
+# capped-taint snapshot. The entry is the read NAME's, so the identifier
+# route reaches it too (`w[P ? 4 : 5]` with P a parameter is not runtime-
+# indexed, yet names 'w[?]' like `w[s ? 2 : 3]`): its two ctx.memo lookups
+# tag a hit on an entry the dynamic-select path stored unless a read of the
+# same text stored it (_w31_dsm_ident) -- with the dynamic-select lookup,
+# every lookup of ctx.memo, the only dict that path stores into.
+# Bookkeeping only: nothing stored, served or billed changes.
+_W31_DSM_ON = not _W31_OFF
+_W31_DSM_TAG = "<W31-DYNSEL>"
+# id(a stored dynamic-select stages list) -> (that list, the storing read's
+# node); the list is held, so its id cannot be reused while recorded
+_W31_DSM_REC = {}
+
+
+def _w31_dsm_store(node, stages):
+    """[DYNSEL-MEMO]: a dynamic-select result `stages` was stored under its
+    read's name by the read `node`."""
+    _W31_DSM_REC[id(stages)] = (stages, node)
+
+
+def _w31_dsm_hit(node, stages):
+    """[DYNSEL-MEMO]: a dynamic-select memo hit served `stages` to the read
+    `node` -- tag the value unless a read of the same text stored it."""
+    rec = _W31_DSM_REC.get(id(stages))
+    if rec is not None:
+        if rec[1] is node:
+            return
+        t = _w31_dsm_text(rec[1])
+        if t is not None and t == _w31_dsm_text(node):
+            return
+    _w31_tag(_W31_DSM_TAG)
+
+
+def _w31_dsm_ident(node, stages):
+    """[DYNSEL-MEMO]: an identifier-route memo hit served `stages` to the
+    read `node` -- tag the value iff the dynamic-select path stored that
+    entry from a read of a different text (an entry any other route stored
+    is that route's own)."""
+    rec = _W31_DSM_REC.get(id(stages))
+    if rec is None or rec[1] is node:
+        return
+    t = _w31_dsm_text(rec[1])
+    if t is None or t != _w31_dsm_text(node):
+        _w31_tag(_W31_DSM_TAG)
+
+
+def _w31_dsm_text(node):
+    """[DYNSEL-MEMO]: a read node's structure as text -- kind, token text
+    and children, keys sorted, trivia skipped (_canonical_ast's content),
+    iterative, so a deep index cannot reach the interpreter's recursion
+    limit inside a walk; None past 4,096 nodes (unknown: different)."""
+    out, todo, n = [], [node], 0
+    while todo:
+        x = todo.pop()
+        if type(x) is str:
+            out.append(x)
+            continue
+        n += 1
+        if n > 4096:
+            return None
+        if isinstance(x, dict):
+            out.append("%s{" % x.get("kind", ""))
+            t = x.get("text")
+            if isinstance(t, str):
+                out.append("text:%r," % t)
+            todo.append("}")
+            for k in sorted((k for k, v in x.items() if k != "trivia"
+                             and isinstance(v, (dict, list))), reverse=True):
+                todo.append(x[k])
+                todo.append("%s:" % k)
+        elif isinstance(x, list):
+            out.append("[")
+            todo.append("]")
+            todo.extend(reversed(x))
+    return "".join(out)
+
+
+def _w31_ran(item):
+    """Item `item` changed a walk in this process: from here on every
+    terminal whose walk touches the depth guard is named by the item's guard
+    rule (a memo state the item changed can move it -- D-DEPTHMEMO)."""
+    if not _W31_RAN[item]:
+        _W31_RAN[item] = True
+        if not _W30_BOOKL[0]:
+            _w30_book_late()
+
+
+def _w30_book_late():
+    """Item (e): a W30 pass 2 or a W31 change met the guard bookkeeping
+    unarmed (the pre-scan found no candidate): arm it from here on and
+    poison this terminal (keys stored before have no bound, so every later
+    hit on them counts as crossing -- complete, imprecise), counted LOUD in
+    fo4_state._DIAG_W31["book_late"]."""
+    _W30_BOOKL[0] = True
+    _W30_HW[0] = 2 * fo4_state._DELAY_MAX_DEPTH + 2
+    fo4_state._W30_GUARD[0] = True
+    fo4_state._DIAG_W31["book_late"].add(fo4_state._CUR_ROOT[0])
+
+
+def _w30_book_prescan(gmap):
+    """Item (e): True iff some map key B[k] has an RHS root (parentheses
+    off) with an & | ^ operand that is literally B[k-1] -- what every W30
+    pass 2 needs (_w30_link_at's link)."""
+    for key, node in gmap.items():
+        if not isinstance(key, str) or not key.endswith("]"):
+            continue
+        m = _W30_KEY_RE.match(key)
+        if m is None:
+            continue
+        inner = _w30_unparen(node)
+        if _w30_opof(inner) not in _W30_OPS:
+            continue
+        kp = str(int(m.group(2)) - 1)
+        base = m.group(1)
+        if (_w30_is_self(inner.get("left"), base, kp)
+                or _w30_is_self(inner.get("right"), base, kp)):
+            return True
+    return False
+
+
+def _w31_book_arm(gmap):
+    """cli.py, once per run after the map is frozen and the W31 indexes are
+    built: item (e)'s cost variant arms the guard bookkeeping only for a
+    design with a candidate -- a W30 chain, or a structure a W31 item can
+    change (an enumeration over more than 32 elements, an eligible 2-D base,
+    a key only a W31-unrolled loop produced). Returns the reasons (empty =
+    unarmed), or None with (e) off (always armed). [DEPTHMEMO] (ledger 50.45
+    R2 (i)) reads the same bookkeeping on EVERY terminal of every W31 run, so
+    it arms it unconditionally (reason "depthmemo"): an entry stored before
+    a late arming has no extent, and the hidden depth of hits beneath it is
+    exactly what the census must see (D-DEPTHMEMO)."""
+    if not _W31_E_ON:
+        _W30_BOOKL[0] = True
+        return None
+    why = ["depthmemo"] if _W31_DM_ON else []
+    if not _W30_OFF and _w30_book_prescan(gmap):
+        why.append("w30-chain")
+    if _W31_A_ON and (
+            any(len(v) > 32 for v in fo4_state._ARRAY_BASE_INDEX.values())
+            or any(len(v) > 32 for v in fo4_state._STRUCT_MEMBER_CHILDREN.values())):
+        why.append("w31-uncap")
+    if _W31B:
+        why.append("w31-slice2d")
+    if _W31_LP_KEYS:
+        why.append("w31-looplp")
+    _W30_BOOKL[0] = bool(why)
+    return why
+
+
+def _w31_close_terminal(signal_name, w30_tr):
+    """cli.py, per terminal, right before the capped-taint snapshot: strip the
+    W31 tags from fo4_state._CAPPED_TAINT and name the endpoint -- by tag
+    (its value carries an item's raise), else by the item's guard rule
+    (a DEPTH_LIMIT truncation in this walk, or a guard-crossing memo hit,
+    after the item first changed a walk)."""
+    ct = fo4_state._CAPPED_TAINT
+    tags = [t for t in ct if t.startswith(_W31_TAG)] if ct else ()
+    if tags:
+        ct.difference_update(tags)
+    guard = w30_tr or fo4_state._W30_GUARD[0]
+    d = fo4_state._DIAG_W31
+    if _W31_LP_KEYS and signal_name in _W31_LP_KEYS:
+        d["looplp_eps"].add(signal_name)    # the root's own key
+    if _W31_UM_KEYS and signal_name in _W31_UM_KEYS:
+        d["cover_p4"].add(signal_name)      # ... a key of an un-merged base
+    for item, tag in _W31_COVER_TAGS:
+        if tags and tag in tags:
+            d[item].add(signal_name)
+    for item, pfx in _W31_ITEM_TAGS:
+        if tags and any(t.startswith(pfx) for t in tags):
+            d[item + "_eps"].add(signal_name)
+        elif guard and _W31_RAN[item]:
+            d[item + "_guard"].add(signal_name)
+
+
+def _w31_uncap_walked(kind, base):
+    """Item (a): an enumeration walked past the old cap -- counted per site
+    (the wide-read cache's evidence: with the memo on, a wide read is walked
+    once, not once per reader)."""
+    _w31_ran("uncap")
+    site = kind + ":" + base
+    w = fo4_state._DIAG_W31["uncap_walks"]
+    w[site] = w.get(site, 0) + 1
+
+
+def _w31_uncap_hit(kind, base, n):
+    """Item (a): an enumeration walked past the old cap and its worst element
+    lies past it -- the site's value rose."""
+    site = kind + ":" + base
+    s = fo4_state._DIAG_W31["uncap_sites"]
+    if site not in s:
+        s[site] = n
+    _w31_tag("<W31-UNCAP>")
+
+
+def _w31_still_capped(kind, base, n):
+    """Item (a): the read keeps today's cap (the structural guard tripped, or
+    the capped elements produced nothing to extend) -- [PORT-CAP32] names
+    it, LOUD, exactly as it names every capped read with W31 off."""
+    _pc = fo4_state._DIAG_PORTCAP32
+    if kind + ":" + base not in _pc:
+        _pc[kind + ":" + base] = n
+
+
+# R2 (ledger 50.43), WITHDRAWN TO W32 (ledger 50.57, ruling (D)): the ROOT
+# SIBLING SEED. cli.py starts every root's walk with each key of the root's
+# `base[` bucket on the stack, so that `pend_cnt_nx[g_id]` (symbolic) and
+# `pend_cnt_nx[0]` (literal) -- two spellings of ONE element -- cannot
+# re-enter each other (a duplicate Compound+Mux layer). It also cuts every
+# PROVABLY DIFFERENT element: an internal chain-element root (acc[39] =
+# acc[38] | x[39]) bills LoopBreak + one gate -- a possible UNDER-count. R2
+# seeded only the siblings NOT provably distinct from the root
+# (_provably_distinct_elems: both all-literal, a selector pair provably
+# disjoint -- the acceptance spec of scripts/invariant_tests.py), under a
+# static per-array depth guard whose W is not an upper bound of the walk
+# (50.56). Withdrawn: every array keeps the OLD seed in every mode (HEAD's;
+# the LDE_W31_R2_OFF=1 path of 50.56), and the arrays R2 would have
+# narrowed are named by a LOUD structural census instead ([W31-SEED]
+# r2_withdrawn= / [W31-SEED-WD], cli.py) -- W32's field target list.
+_W31_SIG = {}            # key -> _literal_elem_sig(key) (per run)
+# The seed split per bucket (_w31_seed_split): prefix -> (bucket frozenset,
+# keys with no literal signature, {literal signature: keys} when every
+# literal key is a point select of one shape -- non-distinct iff equal --,
+# else None: the pairwise rule).
+_W31_SEEDIX = {}
+# THE R2 CENSUS (ledger 50.57), computed by R2's STATIC per-array guard
+# (ledger 50.47, ruling (B)), unchanged: for each array bucket B R2 would
+# narrow (a root of B whose seed would leave a provably distinct sibling
+# off), from the design alone, the sibling-dependency graph -- a link
+# B[k] -> B[j] when B[j] is reachable from B[k]'s driver through signals
+# that are not elements of B (structural driver walk, every signal's
+# references resolved once); L = the longest chain of links, d = the
+# largest number of walk levels one link spends beyond the identifier
+# route's 2 (the driver expression's nesting along the link as the walk
+# counts it: one level per nested expression node, one per parenthesis
+# layer, plus the identifier route of every non-B signal the link
+# crosses), and (ledger 50.49, ruling (B')) D_out(B) = the deepest walk of
+# the cones B's chain elements read OUTSIDE B (levels to the operand's root
+# + its D_out depth, _w31_dout; a chain element's own leaf level -- a read
+# of a top input / undriven name at e + 1, a constant at its e -- included,
+# 50.52 (2)); W = L x (2 + d) + D_out(B) (NOT an upper bound of the walk,
+# 50.56: the numbers are W32's, not a decision). Computed once before the
+# walk (_w31_reset), deterministic and independent of run composition, memo
+# state, root order and sharding. A link's levels saturate at
+# _DELAY_MAX_DEPTH + 1, so a d of _DELAY_MAX_DEPTH - 1 is a lower bound.
+# _W31_R2_WD: prefix -> (L, d, D_out, W) for EVERY array R2 would narrow
+# that has a sibling chain (L >= 1), whatever its W; an array with L = 0 is
+# not listed (no element reaches a sibling, so withdrawing R2 changes
+# nothing there).
+_W31_R2_WD = {}
+_W31_R2_STAT = [0.0, 0]  # the static guard's seconds, signals resolved
+# D_out (ledger 50.49): the depth of the signal-dependency graph, a bounded
+# STRUCTURAL estimate -- memoised per signal, computed once before the walk,
+# never a delay walk (_w31_dout) -- over the driver references the static
+# guard resolves (_w31_refs: no name extraction of its own); a signal's own
+# driver levels count down to its leaves (top inputs, undriven names,
+# constants; ledger 50.52 (2)); W is not an upper bound of the walk (50.56).
+_W31_DOUT = {}            # signal -> depth, capped at _DELAY_MAX_DEPTH + 1
+_W31_DOUT_STAT = [0.0, 0]  # D_out's seconds, signals whose depth was computed
+# ITEM (d) PER COVERED READ (ledger 50.49): W = 2 + d_r + D_out(r), d_r the
+# levels the covering write's own expression spends beyond the identifier
+# route, D_out(r) the deepest cone it reads (an operand's identifier route 2
+# + its depth; a leaf of the write's own expression an operand with an
+# empty cone), both the max over the read's covering writes; the 1-D
+# covering rung applies iff W <= _DELAY_MAX_DEPTH, else the read takes
+# today's non-covering route (the P-4 over-count kept), named LOUDLY
+# ([W31-COVER-SKIP] d_not_applied=, cli.py; _DIAG_W31["dskip_sites"]).
+_W31_DK = {}              # 1-D covering-write key -> (d_k, D_k), before the walk
+_W31_DREAD = {}           # read name -> the rung reverted (static, cached)
+# LOUD markers for three PRE-EXISTING under-counts the W31 fixtures found,
+# PARKED BY NAME (ledger 50.47), each detected structurally where it occurs
+# (one scan of every driver before the walk; cli.py prints one ERROR line
+# per site + a header flag): kind -> {site: reads}.
+#   U1 a parenthesised sibling index (o[(i-1)]): the name form loses the
+#      index ('[?]'), so the read never resolves to its element;
+#   U2 a per-element child instance in a generate-for: its OUTPUT lands on
+#      ONE symbolic key ('o[i]': a PortCrossing from a child signal the
+#      child drives, under a genvar index) and the child instance reads an
+#      element of that same array (o[i-1]): the read resolves to no key, the
+#      sibling chain collapses onto the one symbolic key;
+#   U3 a bit read of an unpacked array element (m[59][0]) from outside the
+#      array: the read reaches the element only through the whole-bucket
+#      enumeration, every sibling blocked, so the element's chain is cut at
+#      once (a constant / startpoint / one gate).
+_W31_PARKED = {"U1": {}, "U2": {}, "U3": {}}
+_W31_IDENT_ONLY = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)\]$")
+
+
+def _w31_parked_scan(gmap, em):
+    """_W31_PARKED for the frozen map (see the block comment)."""
+    unp = {}
+
+    def unpacked(base):
+        if base not in unp:
+            r = False
+            i = base.rfind('.')
+            if em and i > 0 and base[:i] in em:
+                try:
+                    sym = em[base[:i]].find(base[i + 1:])
+                    r = bool(getattr(getattr(sym, "type", None),
+                                     "isUnpackedArray", False))
+                except Exception:
+                    r = False
+            unp[base] = r
+        return unp[base]
+
+    def genvar_index(scope, ident):
+        """`ident` is no member of the instance scope `scope`, or a genvar:
+        a loop index the per-element instances did not unroll."""
+        if not em or scope not in em:
+            return False
+        try:
+            sym = em[scope].find(ident)
+        except Exception:
+            return False
+        return sym is None or "Genvar" in str(getattr(sym, "kind", ""))
+
+    sym2 = {}    # U2 candidates: array base -> (symbolic key, child scope)
+    unres = {}   # array base -> the readers of an element resolving to no key
+    for key in sorted(gmap):
+        node = gmap[key]
+        if not isinstance(node, dict):
+            continue
+        m = _W31_IDENT_ONLY.search(key)
+        src = (extract_single_name(node.get("expr") or {})
+               if m and node.get("kind") == "PortCrossing" else None)
+        if (src and src in gmap and isinstance(gmap[src], dict)
+                and gmap[src].get("kind") != "PortCrossing"
+                and key.count('[') == 1 and '.' in key
+                and genvar_index(key[:key.find('[')].rsplit('.', 1)[0],
+                                 m.group(1))):
+            sym2[key[:key.find('[')]] = (key, src.rsplit('.', 1)[0] + '.')
+        kbase = key.split('[')[0]
+        todo = [node]
+        while todo:
+            n = todo.pop()
+            if isinstance(n, list):
+                todo.extend(n)
+                continue
+            if not isinstance(n, dict):
+                continue
+            k = n.get("kind")
+            if k == "IdentifierSelectName":
+                sels = [x for x in (n.get("selectors") or ())
+                        if isinstance(x, dict)]
+                nm = extract_single_name(n) or ""
+                if nm and nm not in gmap:
+                    unres.setdefault(nm.split('[')[0], []).append(key)
+                    for x in sels:
+                        sl = x.get("selector") or {}
+                        if (sl.get("kind") == "BitSelect"
+                                and (sl.get("expr") or {}).get("kind")
+                                == "ParenthesizedExpression" and '?' in nm):
+                            d = _W31_PARKED["U1"]
+                            d[nm] = d.get(nm, 0) + 1
+                            break
+                    if len(sels) == 2:
+                        sl = sels[0].get("selector") or {}
+                        lit = (sl.get("expr") or {}) if sl.get("kind") == \
+                            "BitSelect" else {}
+                        base = nm.split('[')[0]
+                        if (lit.get("kind") == "IntegerLiteralExpression"
+                                and (sels[1].get("selector") or {}).get("kind")
+                                == "BitSelect" and base != kbase
+                                and "%s[%s]" % (base, get_text_safe(
+                                    lit.get("literal"))) in gmap
+                                and unpacked(base)):
+                            d = _W31_PARKED["U3"]
+                            d[nm] = d.get(nm, 0) + 1
+            for kk, v in n.items():
+                if kk != "trivia" and isinstance(v, (dict, list)):
+                    todo.append(v)
+    for base, (key, scope) in sym2.items():
+        n = sum(1 for r in unres.get(base, ()) if r.startswith(scope))
+        if n:
+            _W31_PARKED["U2"][key] = n
+
+
+_W31_SG_REFS = {}        # signal -> its driver's references (see _w31_sg_refs)
+_W31_SG_LEAF = {}        # signal -> its driver's own leaf level (_w31_refs)
+_W31_SG_KR = {}          # bucket key -> its selects' ranges (_w31_sg_overlap)
+_W31_SG_OV = {}          # (bucket, read tail) -> the keys it touches
+_W31_DT = {}             # signal -> D_out's edges (_w31_dtargets)
+_W31_DLEAF = {}          # signal -> D_out's leaf level (_w31_dtargets)
+_W31_SG_EXPR = ("PortCrossing", "ArtificialMux", "InlinedStructReturn")
+_W31_SG_NAMES = ("IdentifierName", "IdentifierSelectName",
+                 "MemberAccessExpression", "ElementSelectExpression",
+                 "ScopedName")
+
+
+def _w31_sg_refs(node):
+    """The names a driver expression reads, each with the walk levels it
+    sits at: (name, e) with e = the number of expression nodes from the
+    driver's root (exclusive) to the name node (inclusive) -- iterative, so
+    a deep operator chain cannot overflow the interpreter stack. A name
+    node's own index expressions sit one level below it (a dynamic
+    select's selector walk). Returns (names, deep): deep = the level of the
+    deepest LEAF that is no name -- an expression node with no expression or
+    name below it (a constant), at its e -- or of a name node with no name
+    (at e + 1, its identifier route); -1 when there is none (ledger 50.49 /
+    50.52 (2): D_out counts a driver's own levels, not only those on edges
+    to map keys). A name's index expression counts its leaves, whatever
+    their kind, when it reads a name (the walk enters a dynamic index one
+    level below the name, _selector_is_runtime: a superset of it); an index
+    of constants only is never walked, so its leaves do not count."""
+    out = []
+    leaves = []     # per expression node: [has an expression / name child, e]
+    groups = []     # per index expression: [reads a name, its leaves]
+    deep = -1
+    todo = [(node, 0, None, None)]
+    while todo:
+        n, e, par, grp = todo.pop()
+        if isinstance(n, list):
+            todo.extend((x, e, par, grp) for x in reversed(n))
+            continue
+        if not isinstance(n, dict):
+            continue
+        k = n.get("kind")
+        if k in _W31_SG_NAMES:
+            if par is not None:
+                par[0] = True
+            if grp is not None:
+                grp[0] = True
+            nm = extract_single_name(n)
+            if nm:
+                out.append((nm, e))
+            elif e + 1 > deep:
+                deep = e + 1
+            for key in ("selectors", "select"):
+                v = n.get(key)
+                if isinstance(v, (dict, list)):
+                    g = [False, []]
+                    groups.append(g)
+                    todo.append((v, e + 1, None, g))
+            continue
+        step = 1 if (isinstance(k, str) and (k.endswith("Expression")
+                                             or k in _W31_SG_EXPR)) else 0
+        if step:
+            if par is not None:
+                par[0] = True
+            par = [False, e]
+            (leaves if grp is None else grp[1]).append(par)
+        for key, v in n.items():
+            if key != "trivia" and isinstance(v, (dict, list)):
+                todo.append((v, e + step, par, grp))
+    for g in groups:
+        if g[0]:
+            leaves.extend(g[1])
+    for has_child, e in leaves:
+        if not has_child and e > deep:
+            deep = e
+    return out, deep
+
+
+def _w31_sg_resolve(name, gmap):
+    """Where a read of `name` goes, as the walk resolves it: [(key, hops)]
+    for map keys (the exact / normalized key; a dotted-prefix field read; a
+    stripped array base), or [("[", prefix, tail)] for an enumerated read of
+    an array bucket; [] when nothing resolves (a startpoint)."""
+    if name in gmap:
+        return [(name, 1)]
+    nn = _normalize_brackets(name) if '[' in name else name
+    if nn in gmap:
+        return [(nn, 1)]
+    parts = name.split('.')
+    for i in range(len(parts) - 1, 0, -1):
+        pre = '.'.join(parts[:i])
+        if pre in gmap:
+            return [(pre, 2)]
+    if '[' in name:
+        base = name.split('[')[0]
+        if base in gmap:
+            return [(base, 1)]
+        pfx = base + "["
+        if pfx in fo4_state._ARRAY_BASE_INDEX:
+            return [("[", pfx, name[len(base):])]
+    elif (name + "[") in fo4_state._ARRAY_BASE_INDEX:
+        return [("[", name + "[", "")]
+    return []
+
+
+def _w31_sg_overlap(pfx, tail, keys):
+    """The bucket keys a read `pfx[:-1] + tail` can touch: every key whose
+    selects overlap the read's (an unresolved select overlaps everything;
+    a whole read touches all). The keys' own ranges are parsed once per
+    key per run (_W31_SG_KR)."""
+    rg = _w31_groups(tail) if tail else None
+    if not rg:
+        return list(keys)
+    whole = keys is fo4_state._ARRAY_BASE_INDEX.get(pfx)
+    if whole:
+        hit = _W31_SG_OV.get((pfx, tail))
+        if hit is not None:
+            return hit
+    pm = _w31_pm(pfx[:-1])
+    rr = [_w31_range(g, pm) for g in rg]
+    kr_of = _W31_SG_KR
+    cut = len(pfx) - 1
+    out = []
+    for k in keys:
+        krs = kr_of.get(k)
+        if krs is None:
+            kg = _w31_groups(k[cut:])
+            krs = kr_of[k] = [_w31_range(g, pm) for g in (kg or ())]
+        ok = True
+        for r, kr in zip(rr, krs):
+            if r is None:
+                continue
+            if kr is not None and (kr[1] < r[0] or kr[0] > r[1]):
+                ok = False
+                break
+        if ok:
+            out.append(k)
+    if whole:
+        _W31_SG_OV[(pfx, tail)] = out
+    return out
+
+
+def _w31_refs(sig, gmap):
+    """`sig`'s driver references, resolved as the walk resolves them:
+    [(target, e)] with target (key, hops) or ("[", prefix, tail) -- built once
+    per signal per run (_W31_SG_REFS), shared by the static R2 guard and
+    D_out (ledger 50.49: the third scan adds no name extraction of its own).
+    The same pass records the driver's own leaf level for D_out
+    (_W31_SG_LEAF): _w31_sg_refs' deep, and a name that resolves to nothing
+    (a top input, an undriven name: a startpoint) at e + 1 -- the identifier
+    route of a read whose cone is empty."""
+    r = _W31_SG_REFS.get(sig)
+    if r is None:
+        node = gmap.get(sig)
+        r = []
+        deep = -1
+        if isinstance(node, dict):
+            names, deep = _w31_sg_refs(node)
+            for nm, e in names:
+                res = _w31_sg_resolve(nm, gmap)
+                if not res and e + 1 > deep:
+                    deep = e + 1
+                for t in res:
+                    r.append((t, e))
+        _W31_SG_REFS[sig] = r
+        _W31_SG_LEAF[sig] = deep
+    return r
+
+
+def _w31_dtargets(sig, gmap):
+    """D_out's edges out of `sig`: (signal, levels from sig's driver root to
+    its root) -- an identifier read e + hops; a read of an array bucket the
+    keys its selects can touch (_w31_sg_overlap: an unresolved select
+    touches every key, a whole read all of them -- the static guard's rule
+    for a bucket's own reads, 50.47), each e + 1. A self-read is the root's
+    own LoopBreak (no level). Also records sig's leaf level (_W31_DLEAF,
+    ledger 50.49 / 50.52 (2)): its driver's own (_W31_SG_LEAF) and a bucket
+    read touching no key (an undriven element: a startpoint) at e + 1."""
+    out = _W31_DT.get(sig)
+    if out is not None:
+        return out
+    out = _W31_DT[sig] = []
+    refs = _w31_refs(sig, gmap)
+    leaf = _W31_SG_LEAF[sig]
+    for t, e in refs:
+        if t[0] == "[":
+            keys = fo4_state._ARRAY_BASE_INDEX.get(t[1], ())
+            hit = _w31_sg_overlap(t[1], t[2], keys)
+            if not hit and e + 1 > leaf:
+                leaf = e + 1
+            for k in hit:
+                if k != sig:
+                    out.append((k, e + 1))
+        elif t[0] != sig:
+            out.append((t[0], e + t[1]))
+    _W31_DLEAF[sig] = leaf
+    return out
+
+
+def _w31_dout(sig, gmap):
+    """D_out's depth of `sig` (ledger 50.49): the levels of the deepest walk
+    under sig's driver root -- the max of its own leaf level (_W31_DLEAF: a
+    leaf driver over top inputs or constants counts its levels, ledger
+    50.52 (2)) and, over its edges, levels + depth of the target; 0 with
+    neither -- memoised per signal (_W31_DOUT), capped at
+    _DELAY_MAX_DEPTH + 1 ('exceeds'); a signal that reaches a cycle of the
+    dependency graph is 'exceeds' too. Iterative DFS: on a back edge every
+    signal on the stack reaches the cycle. A structural estimate, never a
+    delay walk."""
+    dep = _W31_DOUT
+    v = dep.get(sig)
+    if v is not None:
+        return v
+    cap = fo4_state._DELAY_MAX_DEPTH + 1
+    # frame: [signal, its edge iterator, best so far (from its leaf level),
+    #         reaches a cycle, the levels of the edge its parent took to it]
+    it = iter(_w31_dtargets(sig, gmap))
+    stack = [[sig, it, min(max(_W31_DLEAF[sig], 0), cap), False, 0]]
+    on = {sig}
+    while stack:
+        fr = stack[-1]
+        pushed = False
+        if fr[2] < cap and not fr[3]:
+            for t, lv in fr[1]:
+                v = dep.get(t)
+                if v is not None:
+                    if lv + v > fr[2]:
+                        fr[2] = min(lv + v, cap)
+                        if fr[2] >= cap:
+                            break
+                elif t in on:
+                    for f in stack:
+                        f[3] = True
+                    break
+                elif t in gmap:
+                    on.add(t)
+                    it = iter(_w31_dtargets(t, gmap))
+                    stack.append([t, it, min(max(_W31_DLEAF[t], 0), cap),
+                                  False, lv])
+                    pushed = True
+                    break
+        if pushed:
+            continue
+        stack.pop()
+        on.discard(fr[0])
+        v = dep[fr[0]] = cap if fr[3] else fr[2]
+        _W31_DOUT_STAT[1] += 1
+        if stack:
+            par = stack[-1]
+            par[2] = min(max(par[2], fr[4] + v), cap)
+    return dep[sig]
+
+
+def _w31_r2_static(gmap):
+    """_W31_R2_WD for the frozen map (the R2 census, see the block
+    comment)."""
+    cap = fo4_state._DELAY_MAX_DEPTH + 1
+
+    def refs(sig):
+        return _w31_refs(sig, gmap)
+
+    for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
+        keys = fo4_state._ARRAY_BASE_INDEX[pfx]
+        if len(keys) < 2 or not any(_w31_seed_split(pfx, k)[1] for k in keys):
+            continue            # R2 would narrow no root of this array
+        bset = set(keys)
+        reach = {}              # non-B signal -> {B key: levels from its root}
+        state = {}              # 1 = on the DFS stack, 2 = done
+
+        def targets(sig):
+            """(B key, levels) and (non-B signal, levels to its root) a
+            signal's driver reaches in one hop."""
+            for t, e in refs(sig):
+                if t[0] == "[":
+                    hit = (_w31_sg_overlap(t[1], t[2], keys) if t[1] == pfx
+                           else fo4_state._ARRAY_BASE_INDEX.get(t[1], ()))
+                    for k in hit:
+                        yield k, e + 1
+                else:
+                    yield t[0], e + t[1]
+
+        def reach_of(sig):
+            """{B key: max levels} from `sig`'s driver root through non-B
+            signals (iterative two-phase post-order DFS; a signal still on
+            the stack is a cut, as the walk's revisit LoopBreak)."""
+            todo = [(sig, False)]
+            while todo:
+                cur, done = todo.pop()
+                if done:
+                    a = {}
+                    for t, lv in targets(cur):
+                        if t in bset:
+                            if lv > a.get(t, -1):
+                                a[t] = min(lv, cap)
+                        elif t in reach:
+                            for bk, bl in reach[t].items():
+                                v = min(lv + bl, cap)
+                                if v > a.get(bk, -1):
+                                    a[bk] = v
+                    reach[cur] = a
+                    state[cur] = 2
+                    continue
+                if cur in reach or state.get(cur) == 1:
+                    continue
+                state[cur] = 1
+                todo.append((cur, True))
+                for t, _lv in targets(cur):
+                    if (t not in bset and t in gmap and t not in reach
+                            and state.get(t) != 1):
+                        todo.append((t, False))
+            return reach.get(sig, {})
+
+        links = {}
+        dmax = 0
+        for k in sorted(keys):
+            lk = {}
+            for t, lv in targets(k):
+                if t in bset:
+                    if lv > lk.get(t, -1):
+                        lk[t] = min(lv, cap)
+                elif t in gmap:
+                    for bk, bl in reach_of(t).items():
+                        v = min(lv + bl, cap)
+                        if v > lk.get(bk, -1):
+                            lk[bk] = v
+            lk.pop(k, None)
+            links[k] = lk
+            for v in lk.values():
+                dmax = max(dmax, v - 2)
+        # L: the longest chain of links (iterative DFS; a cycle is cut)
+        lp, st = {}, {}
+        for k0 in sorted(keys):
+            if k0 in lp:
+                continue
+            stack = [(k0, iter(sorted(links[k0])))]
+            st[k0] = 1
+            best = {k0: 0}
+            while stack:
+                cur, it = stack[-1]
+                pushed = False
+                for t in it:
+                    if t in lp:
+                        best[cur] = max(best[cur], 1 + lp[t])
+                    elif st.get(t) != 1:
+                        st[t] = 1
+                        best[t] = 0
+                        stack.append((t, iter(sorted(links[t]))))
+                        pushed = True
+                        break
+                if pushed:
+                    continue
+                stack.pop()
+                st[cur] = 2
+                lp[cur] = best[cur]
+                if stack:
+                    par = stack[-1][0]
+                    best[par] = max(best[par], 1 + lp[cur])
+        L = max(lp.values()) if lp else 0
+        if not L:
+            continue            # no sibling chain: withdrawing R2 changes nothing
+        # D_out(B) (ledger 50.49): the deepest cone a chain element (a key
+        # with a link, or one a link reaches) reads outside B -- its own
+        # leaf level included (an input-only sub-expression, 50.52 (2))
+        chain = {k for k in keys if links[k]}
+        for lk in links.values():
+            chain.update(lk)
+        dout = 0
+        _t0 = time.time()
+        for k in sorted(chain):
+            for t, lv in _w31_dtargets(k, gmap):
+                if t not in bset:
+                    dout = max(dout, min(lv + _w31_dout(t, gmap), cap))
+            dout = max(dout, min(_W31_DLEAF[k], cap))
+        _W31_DOUT_STAT[0] += time.time() - _t0
+        _W31_R2_WD[pfx] = (L, dmax, dout, L * (2 + dmax) + dout)
+    # the cones of item (d)'s covering writes (ledger 50.49): their
+    # reference lists are resolved here, by this first scan, so D_out (the
+    # third) builds none of its own
+    todo = [k for pfx in sorted(_W31B) if _W31B[pfx][1] < 2
+            for lst in _W31B[pfx][0].values() for _a, _b, k in lst]
+    seen = set()
+    while todo:
+        sig = todo.pop()
+        if sig not in seen:
+            seen.add(sig)
+            todo.extend(t for t, _lv in _w31_dtargets(sig, gmap)
+                        if t not in seen and t in gmap)
+
+
+def _w31_dguard_build(gmap):
+    """_W31_DK for every key of every 1-D covering base (item (d), ledger
+    50.49): its d_k and D_k, before the walk. The key's own leaf level
+    (_W31_DLEAF, 50.52 (2)) counts as an operand with an empty cone."""
+    cap = fo4_state._DELAY_MAX_DEPTH + 1
+    _t0 = time.time()
+    for pfx in sorted(_W31B):
+        rows, dims = _W31B[pfx]
+        if dims >= 2:
+            continue
+        for lst in rows.values():
+            for _a, _b, k in lst:
+                dk = Dk = 0
+                for t, lv in _w31_dtargets(k, gmap):
+                    dk = max(dk, lv - 2)
+                    Dk = max(Dk, min(2 + _w31_dout(t, gmap), cap))
+                if _W31_DLEAF[k] >= 0:
+                    dk = max(dk, _W31_DLEAF[k] - 2)
+                    Dk = max(Dk, 2)
+                _W31_DK[k] = (dk, Dk)
+    _W31_DOUT_STAT[0] += time.time() - _t0
+
+
+def _w31_dskip(name, keys):
+    """Item (d)'s static guard for one covered read (see _W31_DK): True =
+    W > _DELAY_MAX_DEPTH, the read takes today's non-covering route (named
+    in _DIAG_W31["dskip_sites"] the first time it is met)."""
+    r = _W31_DREAD.get(name)
+    if r is None:
+        d = max(_W31_DK[k][0] for k in keys)
+        D = max(_W31_DK[k][1] for k in keys)
+        W = 2 + d + D
+        r = _W31_DREAD[name] = W > fo4_state._DELAY_MAX_DEPTH
+        if r:
+            fo4_state._DIAG_W31["dskip_sites"][name] = (d, D, W)
+    return r
+
+
+def _w31_seed_split(prefix, root):
+    """The root seed R2 would give `root` (the R2 census's eligibility test,
+    ledger 50.57): (the keys of `root`'s bucket that are NOT provably
+    distinct from it, whether any key was left off).
+    Same answer as _provably_distinct_elems over every pair, without the
+    pairwise loop for a bucket of point selects of one shape."""
+    ix = _W31_SEEDIX.get(prefix)
+    keys = fo4_state._ARRAY_BASE_INDEX.get(prefix, ())
+    if ix is None:
+        nonlit, by, shape = [], {}, None
+        for k in keys:
+            sg = _w31_sig(k)
+            if sg is None:
+                nonlit.append(k)
+                continue
+            toks = _W31_SIGTOK.findall(sg)
+            sh = tuple(p if p else None for p, r in toks)
+            if by is not None and (any(':' in r for p, r in toks if not p)
+                                   or (shape is not None and sh != shape)):
+                by = None
+            elif by is not None:
+                shape = sh
+                by.setdefault(sg, []).append(k)
+        ix = _W31_SEEDIX[prefix] = (frozenset(keys), tuple(nonlit), by)
+    bucket, nonlit, by = ix
+    rs = _w31_sig(root)
+    if rs is None:
+        return keys, False
+    if by is not None and rs in by:
+        seed = list(nonlit) + by[rs]
+        return seed, len(seed) < len(keys)
+    seed = [k for k in keys if k == root or not _provably_distinct_elems(k, root)]
+    return seed, len(seed) < len(keys)
+
+
+def _literal_elem_sig(key):
+    """The canonical all-literal selector signature of a key (`x[1-1]` ->
+    `x[0]`, `v[2:2]` -> `v[2]`, `s.f[3-2]` -> `s.f[1]`), or None for
+    anything not provably literal: no bracket, a nested or symbolic select,
+    a based literal, a negative index, an indexed part-select."""
+    if not key or '[' not in key:
+        return None
+    br = key.find('[')
+    out, i, n = [key[:br]], br, len(key)
+    while i < n:
+        c = key[i]
+        if c == '[':
+            j = key.find(']', i)
+            if j < 0:
+                return None
+            t = key[i + 1:j]
+            if '[' in t or '+:' in t or '-:' in t:
+                return None
+            if ':' in t:
+                h, _, l = t.partition(':')
+                h, l = _fold_literal_int(h), _fold_literal_int(l)
+                if h is None or l is None:
+                    return None
+                out.append('[%s]' % h if h == l else '[%s:%s]' % (h, l))
+            else:
+                v = _fold_literal_int(t)
+                if v is None:
+                    return None
+                out.append('[%s]' % v)
+            i = j + 1
+        elif c == '.':
+            j = i + 1
+            while j < n and key[j] not in '[.':
+                j += 1
+            out.append(key[i:j])
+            i = j
+        else:
+            return None
+    return ''.join(out)
+
+
+def _w31_sig(key):
+    s = _W31_SIG.get(key, _W30_MISS)
+    if s is _W30_MISS:
+        s = _W31_SIG[key] = _literal_elem_sig(key)
+    return s
+
+
+def _provably_distinct_elems(a, b):
+    """True only when keys `a` and `b` are provably DIFFERENT elements: both
+    all-literal, the same path, and some selector pair (at the same depth)
+    provably disjoint. Aliases (`v[2]` / `v[2:2]`), containment (`r[0]` /
+    `r[0][1]`, `arr[0]` / `arr[0].f`), overlap (`v[1:0]` / `v[0]`) and any
+    symbolic spelling are NOT -- the blocking must stand there."""
+    sa, sb = _w31_sig(a), _w31_sig(b)
+    if sa is None or sb is None:
+        return False
+    ta, tb = _W31_SIGTOK.findall(sa), _W31_SIGTOK.findall(sb)
+    for (pa, ra), (pb, rb) in zip(ta, tb):
+        if pa or pb:
+            if pa != pb:
+                return False
+            continue
+        la, _, ha = ra.partition(':')
+        lb, _, hb = rb.partition(':')
+        a0, a1 = sorted((int(la), int(ha or la)))
+        b0, b1 = sorted((int(lb), int(hb or lb)))
+        if a1 < b0 or b1 < a0:
+            return True
+    return False
+
+
+_W31_SIGTOK = re.compile(r"([^\[\]]+)|\[([^\]]*)\]")
+
+
+# Item (a)'s enumerations (and (c)'s rung entry and ancestor markers) live in
+# these helpers, NOT in the walk functions that call them: W31 adds no local
+# to _calculate_tree_delay_impl, _w4_walk_signal or _aggregate_elem_max,
+# whose frames sit tens to hundreds deep on the recursion stack (measured:
+# nine extra locals in the impl and one in _w4_walk_signal, with no other
+# change, added +2.15 % instructions and +1.07M page reclaims on deep-recursion benchmarks --
+# the interpreter's frame stack re-crossing its chunk boundaries).
+def _w31_uncap(n_struct):
+    """Item (a): walk every element of an enumeration over `n_struct` map
+    elements (structural guard; False = today's cap)."""
+    return _W31_A_ON and n_struct <= _W31_UNCAP_MAX
+
+
+# Item (a)'s WIDE-READ CACHE (ledger 50.43 pre-ship). An uncapped read's
+# TESTED set grows with its element count; past _O1_TESTED_CAP (4,096) the
+# store dropped it, so every reader re-walked every element (readers x n).
+# The port-agg / struct-member / aggregate helpers record whether their
+# walk went past the old cap (_W31_WIDE, assigned on every return), and
+# the store that immediately follows each helper (_w31_store -- no walk in
+# between) then caches the result EXACTLY (the same E/N validity check) up
+# to _W31_WIDE_CAP tested names. Every other store is today's.
+_W31_WIDE = [False]
+_W31_WIDE_CAP = _env_int_cap("LDE_W31_WIDE_CAP", 1 << 18)
+
+
+def _w31_store(memo_dict, key, value, current_path, _depth):
+    """_memo_store_x, with _O1_TESTED_CAP lifted to _W31_WIDE_CAP when the
+    enumeration helper just before walked past the old cap."""
+    global _O1_TESTED_CAP
+    if not _W31_WIDE[0]:
+        _memo_store_x(memo_dict, key, value, current_path, _depth)
+        return
+    cap = _O1_TESTED_CAP
+    _O1_TESTED_CAP = max(cap, _W31_WIDE_CAP)
+    try:
+        _memo_store_x(memo_dict, key, value, current_path, _depth)
+    finally:
+        _O1_TESTED_CAP = cap
+
+
+def _w31_dynsel_walk(base, indexed, enum_keys, ctx, _depth, m3ix, m3w):
+    """The dynamic-select fallback's enumeration: today's 32 elements, or
+    every element (W31(a)) -> (worst_d, worst_st, M3 winner kid)."""
+    current_path = ctx.current_path
+    gmap = ctx.signal_map
+    worst_d, worst_st = -1.0, []
+    cw = None
+    for i, k in enumerate(enum_keys if (len(enum_keys) > 32 and
+                                        _w31_uncap(len(indexed)))
+                          else enum_keys[:32]):
+        if i == 32:
+            cw = worst_d
+        current_path.add(k)
+        try:
+            d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+        finally:
+            current_path.discard(k)
+        if m3ix is not None: m3ix.append(_m3_kid())
+        if d > worst_d:
+            worst_d, worst_st = d, st
+            if m3ix is not None: m3w = _m3_kid()
+    if cw is not None:          # walked past the old cap
+        _w31_uncap_walked("dynsel", base)
+        if worst_d > cw:
+            _w31_uncap_hit("dynsel", base, len(indexed))
+    return worst_d, worst_st, m3w
+
+
+def _w31_portagg_walk(name, base, indexed, enum_keys, blocks, ctx, _depth,
+                      m3ix, agg_on, agg_win, agg_best_in, agg_inside, node):
+    """Bug-3b's enumeration: today's 32 elements, or (W31(a)) every element
+    -- a select read: today's 32 plus the in-range ones -- with the blocked
+    set `blocks` pushed ONCE around the walks (the hoist) -> (worst_d,
+    worst_st, M3 winner kid, the W15 diag state)."""
+    current_path = ctx.current_path
+    gmap = ctx.signal_map
+    worst_d, worst_st, m3w = -1.0, [], None
+    walk = (_w31_in_range(name, base, indexed, enum_keys, node)
+            if len(enum_keys) > 32 and _w31_uncap(len(indexed))
+            else enum_keys[:32])  # the cap: today's pathological-scan guard
+    for s in blocks: current_path.add(s)
+    cw = None
+    try:
+        for i, k in enumerate(walk):
+            if i == 32:
+                if not worst_st:
+                    # nothing to extend: today's fall-through
+                    _w31_still_capped("port-agg", base, len(enum_keys))
+                    break
+                cw = worst_d
+            d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+            if m3ix is not None: m3ix.append(_m3_kid())
+            if d > worst_d:
+                worst_d, worst_st = d, st
+                if m3ix is not None: m3w = _m3_kid()
+                if agg_on:
+                    agg_win = k
+            if agg_on:
+                rel = _agg_relation(name, k)
+                if rel == "inside":
+                    agg_inside = True
+                if d > agg_best_in and rel != "outside":
+                    agg_best_in = d
+    finally:
+        for s in blocks: current_path.discard(s)
+    if cw is not None:          # walked past the old cap
+        _w31_uncap_walked("port-agg", base)
+        if worst_d > cw:
+            _w31_uncap_hit("port-agg", base, len(indexed))
+    _W31_WIDE[0] = cw is not None
+    return worst_d, worst_st, m3w, agg_win, agg_best_in, agg_inside
+
+
+def _w31_smc_walk(name, smc, blocks, ctx, _depth, m3ix):
+    """The whole-struct read's member-children enumeration (from its S11
+    reroute-site hook on): today's 32 children, or (W31(a)) every child,
+    the blocked set pushed ONCE around the walks -> (worst_d, worst_st, M3
+    winner kid)."""
+    current_path = ctx.current_path
+    gmap = ctx.signal_map
+    if _M23_ON:
+        _m23_reroute_test(11)
+    uncap = len(smc) > 32 and _w31_uncap(len(smc))
+    if len(smc) > 32 and not uncap:
+        # P-1 (ledger 50.36), struct-member-children kind.
+        _pc = fo4_state._DIAG_PORTCAP32
+        if "struct-member:" + name not in _pc:
+            _pc["struct-member:" + name] = len(smc)
+    # The children walked: those off the caller's stack, tested on it
+    # before the blocks go up (the S11 site's DepSet test; the caller's
+    # blocked list already recorded every child, so TESTED is as today's).
+    walk, ncap = [], 0
+    for j, _c in enumerate(smc if uncap else smc[:32]):
+        if _c in current_path:
+            continue
+        walk.append(_c)
+        if j < 32:
+            ncap += 1
+    if uncap and not ncap and walk:
+        # nothing to extend: today's fall-through
+        _w31_still_capped("struct-member", name, len(smc))
+        walk = []
+    worst_d, worst_st, m3w = -1.0, [], None
+    if walk:
+        for _b in blocks:
+            current_path.add(_b)
+        current_path.add(name)
+    cw = None
+    try:
+        for i, _c in enumerate(walk):
+            if i == ncap:
+                if not worst_st:
+                    _w31_still_capped("struct-member", name, len(smc))
+                    break
+                cw = worst_d
+            _d, _st = _w4_walk_signal(_c, gmap[_c], ctx, _depth + 1)
+            if m3ix is not None: m3ix.append(_m3_kid())
+            if _d > worst_d:
+                worst_d, worst_st = _d, _st
+                if m3ix is not None: m3w = _m3_kid()
+    finally:
+        if walk:
+            current_path.discard(name)
+            for _b in blocks:
+                current_path.discard(_b)
+    if cw is not None:          # walked past the old cap
+        _w31_uncap_walked("struct-member", name)
+        if worst_d > cw:
+            _w31_uncap_hit("struct-member", name, len(smc))
+    _W31_WIDE[0] = cw is not None
+    return worst_d, worst_st, m3w
+
+
+def _w31_agg_walk(base, deeper_prefix, cand, deeper, ctx, _depth, m3ix,
+                  agg_on, agg_win, agg_best_in, agg_inside):
+    """The per-element aggregate's enumeration: today's 64 elements, or
+    (W31(a)) every element -> (worst_d, worst_st, M3 winner kid, the W15
+    diag state)."""
+    current_path = ctx.current_path
+    gmap = ctx.signal_map
+    worst_d, worst_st, m3w = -1.0, [], None
+    uncap, n = False, 0
+    if len(deeper) > 64 and _W31_A_ON:
+        n = sum(1 for k in cand if k.startswith(deeper_prefix))
+        uncap = _w31_uncap(n)
+    if len(deeper) > 64 and not uncap:
+        # P-1 (ledger 50.36), the per-element aggregate's 64-element kind.
+        _pc = fo4_state._DIAG_PORTCAP32
+        if "agg64:" + base not in _pc:
+            _pc["agg64:" + base] = len(deeper)
+    cw = None
+    for i, k in enumerate(deeper if uncap else deeper[:64]):
+        if i == 64:
+            if not worst_st:
+                # nothing to extend: today's fall-through
+                _w31_still_capped("agg64", base, len(deeper))
+                break
+            cw = worst_d
+        current_path.add(k)
+        try:
+            d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+        finally:
+            current_path.discard(k)
+        if m3ix is not None: m3ix.append(_m3_kid())
+        if d > worst_d:
+            worst_d, worst_st = d, st
+            if m3ix is not None: m3w = _m3_kid()
+            if agg_on:
+                agg_win = k
+        if agg_on:
+            rel = _agg_relation(base, k)
+            if rel == "inside":
+                agg_inside = True
+            if d > agg_best_in and rel != "outside":
+                agg_best_in = d
+    if cw is not None:          # walked past the old cap
+        _w31_uncap_walked("agg64", base)
+        if worst_d > cw:
+            _w31_uncap_hit("agg64", base, n)
+    _W31_WIDE[0] = cw is not None
+    return worst_d, worst_st, m3w, agg_win, agg_best_in, agg_inside
+
+
+def _w31b_rung(node, name, norm_name, ctx, _depth):
+    """Item (c)'s rung check for a read (the impl's frame keeps HEAD's
+    locals): its covering writes, then the floor marker -- a DepSet test, so
+    the memo keeps the floor's context apart -- then _w31b_resolve; None =
+    not eligible, or today's route."""
+    cov = _w31b_cover(name)
+    if cov is None and norm_name != name:
+        cov = _w31b_cover(norm_name)
+    if cov and _W31B_OFFM not in ctx.current_path:
+        if cov[1] < 2 and _w31_dskip(name, cov[0]):
+            return None         # item (d)'s static guard: today's route
+        return _w31b_resolve(node, name, cov[0], ctx, _depth, cov[1])
+    return None
+
+
+# Item (c)'s ancestor markers pushed by _w4_walk_signal: the marker added
+# for each eligible key walked, or None where it was already on the stack.
+_W31B_MSTACK = []
+
+
+def _w31b_enter(name, ctx):
+    m = _W31B_ANC + name
+    if set.__contains__(ctx.current_path, m):
+        _W31B_MSTACK.append(None)
+    else:
+        ctx.current_path.add(m)
+        _W31B_MSTACK.append(m)
+
+
+def _w31b_exit(ctx):
+    m = _W31B_MSTACK.pop()
+    if m is not None:
+        ctx.current_path.discard(m)
+
+
+def _w31b_unmarked(keys, current_path):
+    """An enumeration of an eligible base's bucket skips the keys whose
+    ancestor marker is on the stack: the covering rung walks a key unpushed
+    (its marker instead), and today's enumeration skips the keys on the
+    path -- an ancestor is skipped the same way (one lap round a cycle)."""
+    return [k for k in keys if (_W31B_ANC + k) not in current_path]
+
+
+def _w31_groups(tail):
+    """'[a][b:c]...' -> ['a', 'b:c', ...] (balanced brackets: a nested
+    select stays inside its group's text), None if `tail` is not exactly a
+    run of bracket groups."""
+    out, i, n = [], 0, len(tail)
+    while i < n:
+        if tail[i] != '[':
+            return None
+        depth, j = 0, i
+        while j < n:
+            if tail[j] == '[':
+                depth += 1
+            elif tail[j] == ']':
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n:
+            return None
+        out.append(tail[i + 1:j])
+        i = j + 1
+    return out
+
+
+# W31 constant evaluator (item (b)'s generate-scope localparams, ast_extract;
+# item (a)'s read bounds, _w31_int): $clog2, **, SV truncating / and %,
+# shifts, comparisons, ternary -- never a guess.
+_W31_CEVAL_TOK = re.compile(
+    r"\s*(\$clog2|\d+'[sS]?[dDhHbBoO][0-9a-fA-F_]+|'[01]|\d+"
+    r"|[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*"
+    r"|\*\*|<<<|>>>|<<|>>|<=|>=|==|!=|&&|\|\||[()+\-*/%?:<>!~&|^])")
+# binary operator -> (precedence, function); SV: ** binds tightest and is
+# right-associative, `/` and `%` truncate toward zero
+_W31_CEVAL_BIN = {
+    "**": (9, None), "*": (8, lambda a, b: a * b), "/": (8, None),
+    "%": (8, None), "+": (7, lambda a, b: a + b), "-": (7, lambda a, b: a - b),
+    "<<": (6, None), ">>": (6, None), "<<<": (6, None), ">>>": (6, None),
+    "<": (5, lambda a, b: int(a < b)), "<=": (5, lambda a, b: int(a <= b)),
+    ">": (5, lambda a, b: int(a > b)), ">=": (5, lambda a, b: int(a >= b)),
+    "==": (4, lambda a, b: int(a == b)), "!=": (4, lambda a, b: int(a != b)),
+    "&": (3, lambda a, b: a & b), "^": (2, lambda a, b: a ^ b),
+    "|": (1, lambda a, b: a | b), "&&": (0, lambda a, b: int(bool(a and b))),
+    "||": (-1, lambda a, b: int(bool(a or b)))}
+
+
+def _w31_ceval(text, cm):
+    """The integer value of a constant expression's text, identifiers from
+    `cm` (a dotted name by its last component), or None -- never a guess."""
+    toks, pos = [], 0
+    text = (text or "").strip()
+    while pos < len(text):
+        m = _W31_CEVAL_TOK.match(text, pos)
+        if not m:
+            return None
+        toks.append(m.group(1))
+        pos = m.end()
+    p = [0]
+
+    def peek():
+        return toks[p[0]] if p[0] < len(toks) else None
+
+    def unary():
+        t = peek()
+        if t is None:
+            return None
+        p[0] += 1
+        if t in ("-", "+", "!", "~"):
+            v = unary()
+            if v is None:
+                return None
+            return -v if t == "-" else v if t == "+" else int(not v) if t == "!" else ~v
+        if t == "(":
+            v = cond()
+            if peek() != ")":
+                return None
+            p[0] += 1
+            return v
+        if t == "$clog2":
+            if peek() != "(":
+                return None
+            p[0] += 1
+            v = cond()
+            if peek() != ")" or v is None or v < 0:
+                return None
+            p[0] += 1
+            return 0 if v <= 1 else (v - 1).bit_length()
+        if t[0].isdigit():
+            if "'" in t:
+                sz, _, rest = t.partition("'")
+                rest = rest.lstrip("sS")
+                base = {"d": 10, "h": 16, "b": 2, "o": 8}[rest[0].lower()]
+                try:
+                    return int(rest[1:].replace("_", ""), base)
+                except ValueError:
+                    return None
+            return int(t)
+        if t in ("'0", "'1"):
+            return int(t[1])
+        if t[0].isalpha() or t[0] == "_":
+            v = cm.get(t) if cm else None
+            if v is None and cm and "." in t:
+                v = cm.get(t.rsplit(".", 1)[-1])
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+        return None
+
+    def binary(minp):
+        a = unary()
+        while a is not None:
+            op = peek()
+            ent = _W31_CEVAL_BIN.get(op)
+            if ent is None or ent[0] < minp:
+                break
+            p[0] += 1
+            b = binary(ent[0] if op == "**" else ent[0] + 1)
+            if b is None:
+                return None
+            if op == "**":
+                if b < 0:
+                    return None
+                a = a ** b
+            elif op in ("/", "%"):
+                if b == 0:
+                    return None
+                q = abs(a) // abs(b)
+                q = q if (a >= 0) == (b >= 0) else -q
+                a = q if op == "/" else a - b * q
+            elif op in ("<<", "<<<"):
+                if b < 0:
+                    return None
+                a = a << b
+            elif op in (">>", ">>>"):
+                if b < 0:
+                    return None
+                a = a >> b
+            else:
+                a = ent[1](a, b)
+        return a
+
+    def cond():
+        c = binary(-1)
+        if c is not None and peek() == "?":
+            p[0] += 1
+            a = cond()
+            if peek() != ":":
+                return None
+            p[0] += 1
+            b = cond()
+            if a is None or b is None:
+                return None
+            return a if c else b
+        return c
+
+    try:
+        v = cond()
+    except (KeyError, IndexError, OverflowError, MemoryError):
+        return None
+    return v if (v is not None and p[0] == len(toks)) else None
+
+
+def _w31_int(txt, pm):
+    """The value of a select expression: literal + - * arithmetic
+    (_fold_literal_int), else _w31_ceval (/ % ** $clog2 >> ...) with the
+    identifiers from the instance's elaborated parameters `pm` (_w31_pm: a
+    dotted name by its last component); None when anything does not
+    resolve -- never a guess."""
+    t = txt.strip()
+    v = _fold_literal_int(t)
+    if v is not None:
+        return int(v)
+    return _w31_ceval(t, pm)
+
+
+def _w31_range(txt, pm):
+    """(lo, hi) of one select (N, h:l, a+:w, a-:w), None if not resolved."""
+    if '::' in txt or '?' in txt:
+        return None
+    for sep in ("+:", "-:"):
+        if sep in txt:
+            a, _, w = txt.partition(sep)
+            a, w = _w31_int(a, pm), _w31_int(w, pm)
+            if a is None or w is None or w < 1:
+                return None
+            return (a, a + w - 1) if sep == "+:" else (a - w + 1, a)
+    if ':' in txt:
+        h, _, l = txt.partition(':')
+        h, l = _w31_int(h, pm), _w31_int(l, pm)
+        if h is None or l is None:
+            return None
+        return (min(h, l), max(h, l))
+    v = _w31_int(txt, pm)
+    return None if v is None else (v, v)
+
+
+# Item (c), D-SLICEKEY2D (ledger 50.40 (c), 50.41 decision 5). A 2-D packed
+# array's writes are registered under their literal spellings only
+# (stage_out[1][0+:1]); a read whose slice differs (a +:2w read over two +:w
+# writes, a 1-bit read of a whole-row write) matches no key, and today only
+# the whole-bucket Bug-3b rung -- under the sibling blocks -- can reach it
+# (it truncates). The COVERING-WRITE rung, placed just before Bug-3b,
+# resolves such a read of an ELIGIBLE base (every key all-literal: D >= 2
+# bracket groups, or D-1 for a whole-row write, never both in one row, the
+# slices of a row pairwise disjoint) to the writes of its row that overlap
+# its bits: each walked even when a sibling block holds it, except one whose
+# ANCESTOR marker is on the stack (its own RHS is being walked: a real
+# cycle; marker pushed by _w4_walk_signal and cli's root seed). G1 FLOOR,
+# at the OUTERMOST rung only (the floor never feeds the cover chain: a read
+# met inside a covering walk -- the marker _W31B_INM on the stack, a DepSet
+# test -- bills its cover as is): today's resolution of the same read is
+# walked too, with the rung off (the marker _W31B_OFFM on the stack -- a
+# DepSet test, so the memo keeps the contexts apart) and its truncations
+# NOT booked (_W31C_MUTE); the read bills the cover only where it is
+# strictly above that floor (tagged "<W31-SLICE2D>"), or below it over a
+# false cut (P-4), else today's result byte for byte. Hot path: one dict
+# truth test per rung visit and one set truth test per walk while no base is
+# eligible (the index is built only for buckets holding a 2-group key).
+_W31B = {}           # 'base[' -> {row tuple: [(lo, hi, key), ...]}, D
+_W31B_KEYS = set()   # every key of an eligible base
+_W31B_ANC = "\x01w31anc:"
+_W31B_OFFM = "\x01w31off"
+_W31B_INM = "\x01w31in"
+_W31C_MUTE = [0]
+
+
+def _w31b_build(gmap):
+    """The eligible bases of the frozen map (see the block comment): D >= 2
+    for item (c), D = 1 for item (d) -- a 1-D vector whose bare base is no
+    key (a merged base is read through today's strip route)."""
+    big = 1 << 30
+    for pfx, keys in fo4_state._ARRAY_BASE_INDEX.items():
+        cut = len(pfx) - 1
+        two = any(k.find('][', cut) >= 0 for k in keys)
+        if (not _W31_C_ON) if two else (not _W31_D_ON or pfx[:-1] in gmap):
+            continue
+        parsed = []
+        for k in keys:
+            g = _w31_groups(k[cut:])
+            if not g:
+                break
+            parsed.append((k, g))
+        else:
+            dims = max(len(g) for _, g in parsed)
+            rows = {}
+            ok = dims >= 2 if two else dims == 1
+            for k, g in parsed:
+                if not ok:
+                    break
+                if len(g) == dims:
+                    rw = [_w31_int(t, None) for t in g[:-1]]
+                    rg = _w31_range(g[-1], None)
+                    if rg is None or None in rw:
+                        ok = False
+                        break
+                    rows.setdefault(tuple(rw), []).append((rg[0], rg[1], k))
+                elif len(g) == dims - 1:
+                    rw = [_w31_int(t, None) for t in g]
+                    if None in rw:
+                        ok = False
+                        break
+                    rows.setdefault(tuple(rw), []).append((0, big, k))
+                else:
+                    ok = False
+            if ok:
+                for lst in rows.values():
+                    lst.sort()
+                    if any(c <= b for (_a, b, _k), (c, _d, _k2)
+                           in zip(lst, lst[1:])):
+                        ok = False
+                        break
+            if ok:
+                _W31B[pfx] = (rows, dims)
+                _W31B_KEYS.update(keys)
+
+
+def _w31b_cover(name):
+    """(the covering writes of a read of an eligible base, in bit order, the
+    base's D), or None: same group count as the base, literal row, a literal
+    last select overlapping at least one write of that row."""
+    br = name.find('[')
+    if br < 0:
+        return None
+    ent = _W31B.get(name[:br + 1])
+    if ent is None:
+        return None
+    rows, dims = ent
+    g = _w31_groups(name[br:])
+    if not g or len(g) != dims:
+        return None
+    rw = [_w31_int(t, None) for t in g[:-1]]
+    rg = _w31_range(g[-1], None)
+    if rg is None or None in rw:
+        return None
+    lst = rows.get(tuple(rw))
+    if not lst:
+        return None
+    lo, hi = rg
+    cov = [k for a, b, k in lst if a <= hi and b >= lo]
+    if cov and sum(min(b, hi) - max(a, lo) + 1
+                   for a, b, k in lst if a <= hi and b >= lo) < hi - lo + 1:
+        fo4_state._DIAG_W31["slice2d_partial"].add(name)
+    return (cov, dims) if cov else None
+
+
+def _w31_false_cut(stage):
+    """A chain's first stage is a false cut: a LoopBreak, or a startpoint
+    whose name did not resolve (stop class TRUNCATION) -- never a real
+    input port or flop Q."""
+    op = stage.get("operator")
+    return op == "LoopBreak" or (
+        op == "Startpoint" and (stage.get("_stop") or {}).get("cls") == "TRUNCATION")
+
+
+def _w31b_resolve(node, name, cov, ctx, _depth, dims):
+    """The covering-write rung for one read (`cov` = its covering writes):
+    the covering writes' worst against TODAY'S resolution of the same read
+    (walked with the rung off, its truncations not booked):
+      cover > today          -> the cover (a rise; [W31-SLICE2D] / -1D);
+      cover < today, and today's winning chain starts at a FALSE CUT -- a
+        LoopBreak, or a TRUNCATION startpoint (a sibling-blocked name that
+        did not resolve): spurious gate(s) over the vector's whole-bucket /
+        merged driver, the P-4 class -> the cover (a FALL, ruled R1 = (i),
+        tagged for [W31-COVER] 'P-4');
+      otherwise              -> today's result byte for byte (a genuine
+        deeper element today's bucket reached stays: the G1 floor).
+    The floor is walked at the OUTERMOST rung only: a read met inside a
+    covering walk (_W31B_INM on the stack) bills its cover as is, so the
+    floor never feeds the cover chain. A covering write whose ancestor
+    marker is on the stack is a real cycle and is refused; the cover key
+    itself is NOT pushed (only the read name), so the walks under sibling
+    covers share one memo context (linear on DAG-shared slice chains).
+    None = today's route (every write refused, or nothing walked produced
+    a stage)."""
+    current_path = ctx.current_path
+    gmap = ctx.signal_map
+    if _M3_ON: _m3w = None; _m3ix = []
+    outer = _W31B_INM not in current_path
+    if outer: current_path.add(_W31B_INM)
+    wd, wst, anc = -1.0, [], False
+    try:
+        for ck in cov:
+            if (_W31B_ANC + ck) in current_path:      # a real cycle
+                anc = True
+                continue
+            addn = not set.__contains__(current_path, name)
+            if addn: current_path.add(name)
+            try:
+                cd, cst = _w4_walk_signal(ck, gmap[ck], ctx, _depth + 1)
+            finally:
+                if addn: current_path.discard(name)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if cd > wd:
+                wd, wst = cd, cst
+                if _M3_ON: _m3w = _m3_kid()
+    finally:
+        if outer: current_path.discard(_W31B_INM)
+    if anc:
+        fo4_state._DIAG_W31["slice2d_anc"].add(name)
+    if not wst:
+        return None
+    item = "slice2d" if dims >= 2 else "slice1d"
+    _w31_ran(item)
+    if not outer:
+        result = (max(0.0, wd), _with_signal(wst, name))
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+        _memo_store_x(ctx.memo, name, result, current_path, _depth)
+        return result
+    current_path.add(_W31B_OFFM)
+    _W31C_MUTE[0] += 1
+    try:
+        td, tst = calculate_tree_delay(node, ctx, _depth)
+    finally:
+        _W31C_MUTE[0] -= 1
+        current_path.discard(_W31B_OFFM)
+    if _M3_ON: _m3f = _m3_kid(); _m3ix.append(_m3f)
+    cv = max(0.0, wd)
+    if cv > td:
+        s = fo4_state._DIAG_W31[item + "_sites"]
+        if name not in s:
+            s[name] = len(cov)
+        _w31_tag("<W31-SLICE2D>" if dims >= 2 else "<W31-SLICE1D>")
+        result = (cv, _with_signal(wst, name))
+    elif cv < td and tst and _w31_false_cut(tst[0]):
+        # the mechanism is P-4's; a 2-D base's rung is item (c) (ruled 50.47)
+        s = fo4_state._DIAG_W31["cover_sites"]
+        if name not in s:
+            s[name] = "P-4" if dims < 2 else "P-4 via (c)"
+        _w31_tag("<W31-COVER-P4>" if dims < 2 else "<W31-COVER-P4C>")
+        result = (cv, _with_signal(wst, name))
+    else:
+        if cv < td:
+            fo4_state._DIAG_W31["slice2d_floor"].add(name)
+        result = (td, tst)
+        if _M3_ON: _m3w = _m3f
+    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+    _memo_store_x(ctx.memo, name, result, current_path, _depth)
+    return result
+
+
+def _w31_sel_tail(name, base, node):
+    """The bracket groups of a read `name` of `base`: the name's own, or --
+    where the name printer dropped an expression ('?', 'func(...)') -- the
+    read node's token text; None if neither is usable."""
+    t = name[len(base):]
+    if '?' not in t and '(...)' not in t:
+        return t
+    s = _syntax_text(node) if node is not None else ""
+    return s[len(base):] if s.startswith(base + "[") else None
+
+
+def _w31_in_range(name, base, indexed, enum_keys, node):
+    """Item (a), RANGE-RESTRICTED enumeration (ledger 50.41 decision 2): the
+    port-agg walk of a SELECT read of `base` walks today's first 32 elements
+    (the G1 floor: max over a superset of today's walk) plus every later
+    element not provably outside the read's selects -- the module's
+    parameters evaluated in the read's index (_w31_pm: module scope only;
+    _w31_ceval folds / % ** $clog2 >>), a key outside the range only when
+    both selects resolve and are disjoint. A whole-vector read walks
+    everything."""
+    if '[' not in name:
+        return enum_keys
+    tail = _w31_sel_tail(name, base, node)
+    if tail is None:
+        return enum_keys
+    out = _W31_OUTSIDE.get(base + tail)
+    if out is None:
+        out = frozenset()
+        rg = _w31_groups(tail)
+        if rg:
+            pm = _w31_pm(base)
+            rr = [_w31_range(g, pm) for g in rg]
+            if any(r is not None for r in rr):
+                o = []
+                for k in indexed:
+                    kg = _w31_groups(k[len(base):])
+                    if not kg:
+                        continue
+                    for r, g in zip(rr, kg):
+                        if r is None:
+                            continue
+                        kr = _w31_range(g, pm)
+                        if kr is not None and (kr[1] < r[0] or kr[0] > r[1]):
+                            o.append(k)
+                            break
+                out = frozenset(o)
+        _W31_OUTSIDE[base + tail] = out
+    if not out:
+        return enum_keys
+    return enum_keys[:32] + [k for k in enum_keys[32:] if k not in out]
+
+
+_W31_PM = {}         # instance path -> _w31_pm's parameters (per run)
+
+
+def _w31_pm(base):
+    """The elaborated MODULE-scope parameters of `base`'s instance, minus
+    every name a generate scope of its body declares as a parameter: a
+    read's bracket identifier is printed module-prefixed whatever scope
+    declared it, so a shadowing generate localparam must not be evaluated
+    as the module parameter (it stays unresolved: the read walks every
+    element). None if the instance body is unknown."""
+    if ('.' not in base or _inst_params_svc is None
+            or fo4_state._R3_ELABMAP[0] is None):
+        return None
+    ip = base.rsplit('.', 1)[0]
+    if ip in _W31_PM:
+        return _W31_PM[ip]
+    em = fo4_state._R3_ELABMAP[0]
+    body = em.get(ip)
+    if body is None:
+        body = fo4_state._PSIG_WIDTH_BODIES.get(ip)
+    pm = None
+    if body is not None:
+        gen, stack = set(), [(m, False) for m in body]
+        while stack:
+            sym, ingen = stack.pop()
+            k = str(getattr(sym, "kind", ""))
+            if k.endswith(("GenerateBlock", "GenerateBlockArray")):
+                stack.extend((m, True) for m in sym)
+            elif ingen and k.endswith("Parameter"):
+                gen.add(str(sym.name))
+        pm = {n: v for n, v in _inst_params_svc(ip, em).items() if n not in gen}
+    _W31_PM[ip] = pm
+    return pm
+
+
+# Item (4), PORT SLICE (ledger 50.43 pre-ship, a DIRECTION CHANGE). A
+# parent's slice read of a child port (`o[7:0]`, o wired to the child's
+# `out`, `out = v`, v written per element) strips to the whole name and
+# reaches Bug-3b's whole-bucket enumeration of v: since (a) uncapped it, the
+# read billed the WHOLE child vector's worst element (the capped W31-off
+# build did the same over its first 32 elements). The strip route now
+# carries the slice through bare whole-name aliases only (PortCrossing /
+# IdentifierName, at most 8 hops) to a 1-D bucket whose every key is one
+# resolved element (literal, or the instance's parameters), every name of
+# the chain declared with the same range: the read bills the worst
+# of the slice's own elements (walked under Bug-3b's blocks; today's cap
+# kept when (a) is off) wherever that is BELOW today's whole-name result --
+# a fall, named 'port-slice' by [W31-COVER] -- else today's result byte for
+# byte. LDE_W31_PS_OFF=1 restores today's route.
+_W31_PS_CHAIN = {}   # strip base -> (bucket, {index: key}, decl range) | None
+
+
+def _w31_decl_range(abs_name, inst_map):
+    """(lower, upper) of a packed declaration from the elaborated scope,
+    None when it does not resolve -- never a guess."""
+    i = abs_name.rfind('.')
+    if i < 0 or not inst_map or abs_name[:i] not in inst_map:
+        return None
+    try:
+        sym = inst_map[abs_name[:i]].find(abs_name[i + 1:])
+        r = getattr(getattr(sym, "type", None), "range", None)
+        return None if r is None else (int(r.lower), int(r.upper))
+    except Exception:
+        return None
+
+
+def _w31_ps_chain(base, gmap, inst_map):
+    """The bucket a strip base aliases (see the block comment), cached."""
+    if base in _W31_PS_CHAIN:
+        return _W31_PS_CHAIN[base]
+    out = None
+    names, node = [base], gmap[base]
+    for _ in range(8):
+        if node.get("kind") == "PortCrossing":
+            node = node.get("expr") or {}
+        if node.get("kind") != "IdentifierName":
+            break
+        nm = extract_single_name(node)
+        if not nm or '[' in nm or nm in names:
+            break
+        names.append(nm)
+        if nm in gmap:
+            node = gmap[nm]
+            continue
+        idx, pm = {}, _w31_pm(nm)
+        for key in fo4_state._ARRAY_BASE_INDEX.get(nm + "[", ()):
+            g = _w31_groups(key[len(nm):])
+            v = _w31_range(g[0], pm) if g and len(g) == 1 else None
+            if v is None or v[0] != v[1] or v[0] in idx:
+                idx = None
+                break
+            idx[v[0]] = key
+        if idx:
+            rg = {_w31_decl_range(n, inst_map) for n in names}
+            if len(rg) == 1 and None not in rg:
+                indexed = fo4_state._ARRAY_BASE_INDEX[nm + "["]
+                out = (nm, idx, rg.pop(), names,
+                       frozenset(names).union(indexed))
+        break
+    _W31_PS_CHAIN[base] = out
+    return out
+
+
+def _w31_ps_slice(name, base, node, result, ctx, _depth):
+    """Item (4) at the strip route: `result` is today's whole-name result
+    for the read `name` (node `node`) of `base`; returns it, or the worst of
+    the slice's own elements where that is below it. The slice's elements
+    are walked as Bug-3b walks them -- every bucket key and the chain's names
+    on the stack (pushed by C-level set algebra: per read, the cost is the
+    slice's, not the vector's), today's first-32 cap when (a) is off. A rise
+    against the W31-off build is impossible here without the whole route's
+    own [W31-UNCAP] tag (its worst then lay past the cap)."""
+    ch = _w31_ps_chain(base, ctx.signal_map, ctx.inst_map)
+    if ch is None:
+        return result
+    bucket, idx, (dlo, dhi), names, blk = ch
+    tail = _w31_sel_tail(name, base, node)
+    rg = _w31_groups(tail) if tail is not None else None
+    r = _w31_range(rg[0], _w31_pm(base)) if rg and len(rg) == 1 else None
+    if r is None or r[0] < dlo or r[1] > dhi:
+        return result
+    inside = [idx[i] for i in sorted(idx) if r[0] <= i <= r[1]]
+    if not inside or len(inside) == len(idx):
+        return result
+    _w31_ran("portslice")
+    current_path = ctx.current_path
+    gmap = ctx.signal_map
+    pfx = bucket + "["
+    indexed = fo4_state._ARRAY_BASE_INDEX[pfx]
+    if _w31_uncap(len(indexed)):
+        walk = [k for k in inside if k not in current_path]
+    else:                       # today's cap: the first 32 walked
+        ins = set(inside)
+        walk = [k for k in indexed if k not in current_path]
+        if _W31B and walk and pfx in _W31B:
+            walk = _w31b_unmarked(walk, current_path)
+        walk = [k for k in walk[:32] if k in ins]
+    if _W31B and walk and pfx in _W31B:
+        walk = _w31b_unmarked(walk, current_path)
+    if not walk:
+        return result
+    add = blk.difference(current_path)
+    if not set.__contains__(current_path, name):
+        add = add.union((name,))
+    if _M3_ON: _m3b = _m3_kid(); _m3w = None; _m3ix = [_m3b]
+    wd, wst = -1.0, []
+    current_path.update(add)
+    try:
+        for k in walk:
+            d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > wd:
+                wd, wst = d, st
+                if _M3_ON: _m3w = _m3_kid()
+    finally:
+        current_path.difference_update(add)
+    if wst and max(0.0, wd) < result[0]:
+        s = fo4_state._DIAG_W31["cover_sites"]
+        if name not in s:
+            s[name] = "port-slice"
+        _w31_tag("<W31-COVER-PS>")
+        result = (max(0.0, wd), _with_signal(wst, name))
+    elif _M3_ON:
+        _m3w = _m3b
+    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+    return result
+
+
+__all__ = ['op_fo4', 'calculate_tree_delay', 'RunCtx', 'DepSet', 'set_elab_services', '_node_width', '_part_select_width', '_has_part_select', '_node_is_const_subtree', '_eval_const_int', '_operand_snippet', '_compound_snippet', '_snippet_cap', '_op_label', '_with_signal', '_hotspot_wrap', '_is_const_only', '_node_binop_text', '_selfref_accumulate_op', '_is_decoded_select_chain', '_is_const_init_entry', '_aggregate_elem_max', '_ast_equal', '_eq_const_operand']
+
+
+def op_fo4(op, width):
+    """Bit-width-aware FO4 delay for combinational ops.
+    Width is the operand width (or output width for shifts/arith)."""
+    w = max(1, int(width))
+    if op in ("&", "|"):           return 1.0
+    if op in ("^", "~^", "^~"):    return 1.6
+    if op == "~":                  return 0.5
+    if op in ("+", "-"):           return max(1, _log2_ceil(w)) * 2.0  # C4 (step-10): 1-bit floor (w=1 add is a full-adder ~2.0, was 0.0->dropped). W1 first ensures only GENUINE 1-bit reaches here.
+    if op == "*":
+        # m4 (W2-C2): 1-bit floor per the C4 convention -- a 1x1 multiplier
+        # IS a single AND gate (1.0, the And coefficient); was 0.0->dropped.
+        if w <= 1:
+            fo4_state._DIAG_M4M5["mult_floor"] += 1
+            return 1.0
+        return _log2_ceil(w) * 4.0
+    if op in ("/", "%"):           return w * 2.0
+    if op in ("<", ">", "<=", ">="): return max(1, _log2_ceil(w)) * 2.0  # C4 (step-10): 1-bit relational floor (was 0.0->dropped)
+    if op in ("==", "!="):         return max(_log2_ceil(w) * 1.5, 1.6 + _log2_ceil(w) * 1.0)  # C6 (step-10): crossover-safe == (XNOR 1.6 + AND-tree); max() never LOWERS wide == (>=9b stays 1.5-form). NAIVE 1.6+log2*1.0 forbidden.
+    if op in ("===", "!==", "==?", "!=?"):
+        # B3 (W2-C2, ruled): case/wildcard equality bill exactly like == --
+        # XNOR-reduce with the C6 crossover guard. (X/Z-aware semantics don't
+        # change the synthesized comparator structure.)
+        fo4_state._DIAG_B3_OPS[op] = fo4_state._DIAG_B3_OPS.get(op, 0) + 1
+        return max(_log2_ceil(w) * 1.5, 1.6 + _log2_ceil(w) * 1.0)
+    if op == "**":
+        # B3 (W2-C2, ruled): no model exists for a general power operator --
+        # billing it as anything would silently mis-count. LOUD refusal.
+        fo4_state._DIAG_B3_OPS[op] = fo4_state._DIAG_B3_OPS.get(op, 0) + 1
+        raise RuntimeError("[B3] unmodeled operator '**' -- no FO4 model for "
+                           "a general power; refusing to bill it silently "
+                           "(const-exponent power should const-fold before "
+                           "reaching the delay walk)")
+    if op in ("<<", ">>", "<<<", ">>>"):
+        # m5 (W2-C2): 1-bit floor per the C4/C7 convention -- a 1-bit barrel
+        # with a live shift amount is still ONE 2:1 mux row (1.7); was
+        # 0.0->dropped. Wide widths keep the C7 log2(w)-row model.
+        if w <= 1:
+            fo4_state._DIAG_M4M5["shift_floor"] += 1
+            return fo4_state.MUX_DELAY
+        return _log2_ceil(w) * fo4_state.MUX_DELAY  # C7 (step-10): barrel = log2(w) rows of 2:1 mux (was *1.0 under-count)
+    if op == "?":                  return fo4_state.MUX_DELAY
+    if op == "ArtificialMux":      return fo4_state.MUX_DELAY
+    return 1.0
+
+
+def _diag_record_miss(cls, name, norm_name, global_signal_map):
+    """[DIAG] log-only: count a delay-loop lookup miss by class, and sample the
+    first 20 per class. Counting is O(1); the same-leaf nearest-key scan (O(map))
+    runs ONLY while a class still has <20 samples, so it is bounded per run.
+    ETA T1: for the INPUT_PORT class the sample carries ALL same-leaf keys
+    (cap 8) instead of first-only, so the paste-back exposes the exact
+    lookup-string vs registered-key diff (M1 prefix drift vs M1' relative
+    name vs decoration) -- see docs/EPSILON_f2_keyform_audit.md sec 4.
+    M4 discriminator (2026-07-06): INPUT_PORT samples additionally carry
+    CHILD keys (map keys under `<normname>.`, cap 8) so the real rows show
+    the m4p1_v2 signature directly -- whole-struct key ABSENT while
+    per-field sibling keys are PRESENT (docs/M4_registration_trace.md
+    sec 5). Same bounded-scan discipline: one pass, only while the class
+    has <20 samples."""
+    fo4_state._DIAG_MISS_CLASS[cls] += 1
+    _samps = fo4_state._DIAG_MISS_SAMPLES[cls]
+    if len(_samps) < 20:
+        _nn = norm_name or name or ""
+        _leaf = _nn.rsplit('.', 1)[-1].split('[')[0]
+        if not _leaf:
+            _near = ""
+        elif cls == "INPUT_PORT":
+            _pref = _nn + "."
+            _near = []
+            _children = []
+            for k in global_signal_map:
+                if len(_near) < 8 and k.rsplit('.', 1)[-1].split('[')[0] == _leaf:
+                    _near.append(k)
+                if len(_children) < 8 and k.startswith(_pref):
+                    _children.append(k)
+                if len(_near) >= 8 and len(_children) >= 8:
+                    break
+            _samps.append((name, _near, _children))
+            return
+        else:
+            _near = next((k for k in global_signal_map
+                          if k.rsplit('.', 1)[-1].split('[')[0] == _leaf), "")
+        _samps.append((name, _near))
+
+
+_LIT_ONLY_RE = re.compile(r"^[\s0-9+\-*()]+$")
+
+
+def _fold_literal_int(txt):
+    """ITEM-1 (i) (ruled 2026-08-11): the VALUE of a bracket expression
+    whose every operand is an INTEGER LITERAL, as a decimal string, or
+    None. Anything symbolic (`WCnt-1`, `mod.N-1`, a based literal `2'd1`)
+    returns None -- the deliberate preservation of SYMBOLIC arithmetic is
+    untouched. `/` and `%` are refused on purpose: SV integer division and
+    Python's disagree on negative operands, and the family in evidence
+    needs only `+ - *`. Negative results are refused (no registered key
+    has a negative index)."""
+    if not txt:
+        return None
+    t = txt.strip()
+    if not _LIT_ONLY_RE.match(t) or not any(c.isdigit() for c in t):
+        return None
+    if t.isdigit():
+        # Fast path: a plain decimal index is by far the commonest bracket
+        # content, and it needs no parse at all.
+        return str(int(t))
+    try:
+        tree = _pyast.parse(t, mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+
+    def _ev(n):
+        if isinstance(n, _pyast.Expression):
+            return _ev(n.body)
+        if isinstance(n, _pyast.Constant):
+            return n.value if (isinstance(n.value, int)
+                               and not isinstance(n.value, bool)) else None
+        if isinstance(n, _pyast.UnaryOp) and isinstance(
+                n.op, (_pyast.UAdd, _pyast.USub)):
+            v = _ev(n.operand)
+            if v is None:
+                return None
+            return v if isinstance(n.op, _pyast.UAdd) else -v
+        if isinstance(n, _pyast.BinOp) and isinstance(
+                n.op, (_pyast.Add, _pyast.Sub, _pyast.Mult)):
+            a, b = _ev(n.left), _ev(n.right)
+            if a is None or b is None:
+                return None
+            if isinstance(n.op, _pyast.Add):
+                return a + b
+            return a - b if isinstance(n.op, _pyast.Sub) else a * b
+        return None
+
+    v = _ev(tree)
+    if v is None or v < 0:
+        return None
+    return str(v)
+
+
+def _agg_sig(key):
+    """W15 sizing instrument: the fully-folded LITERAL selector signature of
+    a map key, or None if ANY part of the selector chain is not decidable.
+
+    Built on _fold_brackets (below) DELIBERATELY: that helper already applies
+    the `[N:N] -> [N]` collapse whose absence was S1 -- the round-2 defect
+    where two functions in one file disagreed about the same normalisation.
+    Reusing it sidesteps S1 rather than re-deriving it.
+
+    None is returned for: nested selectors (`acc[idx[0]]` -- the round-1
+    hole), symbolic indices, based literals, indexed part-selects. All of
+    those land in the UNDECIDABLE bucket, which is the default."""
+    if not key:
+        return None
+    _c = fo4_state._AGG_SIG_CACHE
+    if key in _c:
+        return _c[key]
+    if '[' not in key:
+        _c[key] = key
+        return key
+    _d = 0
+    for _ch in key:                     # any nesting at all is undecidable
+        if _ch == '[':
+            _d += 1
+            if _d > 1:
+                _c[key] = None
+                return None
+        elif _ch == ']':
+            _d -= 1
+    out = _fold_brackets(key)
+    for _m in fo4_state._BRACKET_RE.finditer(out):
+        _t = _m.group(1).strip()
+        if not re.fullmatch(r"\d+(?::\d+)?", _t):
+            out = None                  # symbolic / +: / based literal / ...
+            break
+    _c[key] = out
+    return out
+
+
+def _agg_tokens(sig):
+    """(literal-text, (lo, hi)) pairs for a folded signature, or None."""
+    if sig is None:
+        return None
+    toks, pos = [], 0
+    for _m in fo4_state._BRACKET_RE.finditer(sig):
+        _t = _m.group(1).strip()
+        if ':' in _t:
+            _a, _, _b = _t.partition(':')
+            _lo, _hi = int(_a), int(_b)
+            if _lo > _hi:
+                _lo, _hi = _hi, _lo
+        else:
+            _lo = _hi = int(_t)
+        toks.append((sig[pos:_m.start()], (_lo, _hi)))
+        pos = _m.end()
+    return toks, sig[pos:]
+
+
+def _agg_relation(request, winner):
+    """Is `winner` INSIDE what a read of `request` touches, provably OUTSIDE
+    it, or UNDECIDABLE?
+
+    THIS IS THE PREDICATE S2 GOT WRONG, so it is deliberately conservative:
+    UNDECIDABLE IS THE DEFAULT and every answer other than a proof lands
+    there. A phantom `outside` would manufacture evidence for a residual that
+    is not firing and send the next wave chasing nothing; an undercounted
+    `outside` only makes the reported size a LOWER BOUND, which is stated
+    wherever the number is printed.
+
+      inside      winner is a bracket-boundary sub-path of request AND every
+                  corresponding selector of the winner is CONTAINED in the
+                  request's.
+      outside     the literal path matches up to some bracket, and there the
+                  two selectors are provably DISJOINT.
+      undecidable everything else -- differing field paths, partial overlap
+                  (v[2:1] vs v[1:0]), a request narrower than the winner, or
+                  any selector that _agg_sig could not decide.
+    """
+    _rs, _ws = _agg_sig(request), _agg_sig(winner)
+    if _rs is None or _ws is None:
+        return "undecidable"
+    _rt, _wt = _agg_tokens(_rs), _agg_tokens(_ws)
+    if _rt is None or _wt is None:
+        return "undecidable"
+    _rtoks, _rtail = _rt
+    _wtoks, _wtail = _wt
+    if len(_wtoks) < len(_rtoks):
+        return "undecidable"            # request deeper than the winner
+    for _i, (_rtext, (_rlo, _rhi)) in enumerate(_rtoks):
+        _wtext, (_wlo, _whi) = _wtoks[_i]
+        if _rtext != _wtext:
+            return "undecidable"        # different field path: not proven
+        if _whi < _rlo or _wlo > _rhi:
+            return "outside"            # provably disjoint bits
+        if not (_rlo <= _wlo and _whi <= _rhi):
+            return "undecidable"        # partial overlap: NOT distinct (S2)
+    # every selector contained; the winner may carry a deeper tail/path
+    _rest = _wtoks[len(_rtoks)][0] if len(_wtoks) > len(_rtoks) else _wtail
+    if _rtail and not (_rest == _rtail or _rest.startswith(_rtail)):
+        return "undecidable"
+    return "inside"
+
+
+# The classifier's OWN acceptance table (ruled: the instrument must not run
+# without it passing). S1 rows pin the [N:N] collapse; the six S2 rows pin
+# alias / containment / overlap as NOT-outside. The POSITIVE rows are what
+# stop a classifier that answers "undecidable" to everything from passing
+# vacuously -- the w13_foldneg lesson.
+_AGG_SELFTEST_SIG = [
+    ("v[2:2]", "v[2]"), ("tgt_sel[0][1-1:0]", "tgt_sel[0][0]"),
+    ("v[1-1]", "v[0]"), ("r[1-1][0]", "r[0][0]"),
+    ("acc[idx[0]]", None), ("acc[g]", None), ("x[1 +: 2]", None),
+    ("x[2'd1]", None),
+]
+_AGG_SELFTEST_NOT_OUTSIDE = [
+    ("v[2]", "v[2:2]"), ("x[0]", "x[0:0]"),          # ALIAS: same bit
+    ("r[0]", "r[0][1]"), ("arr[0]", "arr[0].f"),     # CONTAINMENT
+    ("v[1:0]", "v[0]"), ("v[2:1]", "v[1:0]"),        # OVERLAP
+]
+_AGG_SELFTEST_OUTSIDE = [
+    ("v[1:0]", "v[3]"), ("r[0][0]", "r[1][0]"), ("v[0]", "v[1]"),
+    ("v[1:0]", "v[3:2]"),
+]
+
+
+def _agg_selftest():
+    """Fail LOUD before the instrument produces a single number."""
+    if fo4_state._AGG_SELFTEST_DONE[0]:
+        return
+    bad = []
+    for _k, _want in _AGG_SELFTEST_SIG:
+        _got = _agg_sig(_k)
+        if _got != _want:
+            bad.append(f"_agg_sig({_k!r}) = {_got!r}, expected {_want!r}")
+    for _a, _b in _AGG_SELFTEST_NOT_OUTSIDE:
+        if _agg_relation(_a, _b) == "outside":
+            bad.append(f"_agg_relation({_a!r}, {_b!r}) = 'outside' -- alias/"
+                       f"containment/overlap is NOT provably outside (S2)")
+    for _a, _b in _AGG_SELFTEST_OUTSIDE:
+        if _agg_relation(_a, _b) != "outside":
+            bad.append(f"_agg_relation({_a!r}, {_b!r}) = "
+                       f"{_agg_relation(_a, _b)!r}, expected 'outside' -- "
+                       f"a classifier that never proves 'outside' would pass "
+                       f"the S2 rows vacuously and size residual (a) as zero")
+    if bad:
+        raise RuntimeError(
+            "[AGG-REACH] classifier self-test FAILED; refusing to emit "
+            "sizing numbers from a predicate that cannot be trusted. This is "
+            "the same predicate S2 got wrong, so a bug here would manufacture "
+            "phantom OUTSIDE counts. Failures:\n  " + "\n  ".join(bad))
+    fo4_state._AGG_SELFTEST_DONE[0] = True
+
+
+def _agg_note(site, request, winner, worst_d, best_inside_d, relation,
+              inside_seen=False):
+    """Book one aggregate resolution. LOG-ONLY: nothing here touches billing.
+    Counts are NEVER capped (W10); only the printed samples are."""
+    fo4_state._AGG_COUNTS[site][relation] += 1
+    if relation != "outside":
+        return
+    # TRIAGE FIELD, and it matters: `outside` proves the winner is a
+    # DIFFERENT element from the one read -- it does NOT prove an over-count,
+    # because the winner may still sit in the read's transitive fan-in (a
+    # non-unrolled `acc[g] = acc[g-1] | a` chain is exactly that: a read of
+    # acc[3] winning on acc[0] is NOT inflated, acc[0] really is upstream).
+    # The discriminator is whether a candidate the read PROVABLY DOES touch
+    # was available and lost: then a lossy max was preferred over a covered
+    # answer, which is the unambiguous sub-class.
+    # (A first cut asked instead whether an EXACT key for the read existed.
+    # That was wrong for precisely the family that matters: a RANGE request
+    # folds to `v[1:0]`, which is never itself a key even though every bit it
+    # covers is one -- it graded the strongest witness as weak.)
+    fo4_state._AGG_RECORDS.append({
+        "inside_candidate_available": bool(inside_seen),
+        "site": site,
+        "endpoint_cut": fo4_state._CUR_ROOT[0],
+        "request": request,
+        "winner": winner,
+        "request_sig": _agg_sig(request),
+        "winner_sig": _agg_sig(winner),
+        "worst_d": round(worst_d, 4),
+        "best_inside_d": round(best_inside_d, 4),
+        "delta": round(worst_d - best_inside_d, 4),
+    })
+
+
+def _fold_brackets(name):
+    """ITEM-1 (i)+(ii): fold ALL-LITERAL bracket arithmetic and collapse a
+    single-bit part-select to a bit-select. `tgt_sel[0][1-1:0]` -> `[0:0]`
+    -> `[0]`, which is the form the design actually REGISTERS. `+:` / `-:`
+    indexed part-selects are never touched (their two halves are a base and
+    a WIDTH, not two endpoints). Pure string transform -- no map access, no
+    acceptance decision; the caller does both.
+
+    PRECISION (adversarial review): rung (i) never evaluates a symbolic
+    operand -- that is the W12-A family and stays verbatim. Rung (ii) is
+    orthogonal to symbol-vs-literal and DOES apply to a symbolic endpoint
+    pair: `[n:n]` -> `[n]`. That is deliberate and value-preserving (a
+    part-select whose two endpoints are the SAME expression selects exactly
+    the bit that the bit-select selects); the collapse fires only on
+    TEXTUAL equality of the two sides, so `[n:m]` with n and m spelled
+    differently is left alone even if they happen to be equal."""
+    if not name or '[' not in name:
+        return name
+
+    def _item(p):
+        p = p.strip()
+        if '+:' in p or '-:' in p:
+            return p                       # indexed part-select: leave alone
+        if ':' in p:
+            _l, _sep, _r = p.partition(':')
+            if ':' in _r:
+                return p                   # not a 2-part range: leave alone
+            _lf = _fold_literal_int(_l)
+            _rf = _fold_literal_int(_r)
+            _l2 = _lf if _lf is not None else _l.strip()
+            _r2 = _rf if _rf is not None else _r.strip()
+            if _l2 == _r2:
+                return _l2                 # (ii) [N:N] -> [N]
+            return _l2 + ':' + _r2
+        _f = _fold_literal_int(p)
+        return _f if _f is not None else p
+
+    def _repl(m):
+        return '[' + ','.join(_item(x) for x in m.group(1).split(',')) + ']'
+
+    return fo4_state._BRACKET_RE.sub(_repl, name)
+
+
+def _miss_rescue_nameform(name, global_signal_map):
+    """ITEM-1 (ruled 2026-08-11): the 122 were NAME-FORM misses on COMPOSED
+    instances -- the design registers `tgt_sel[0][0]` while the reader's
+    text is `tgt_sel[0][1-1:0]`. Returns (key, status):
+      'hit'      -- the folded name IS a registered key: rescued, walk it.
+      'arrayrow' -- the folded name is a ROW of a registered array (only
+                    `<cand>[...]` keys exist, e.g. `tgt_sel[1-1]` over
+                    `tgt_sel[0][*]`). Row semantics is a SEPARATE question
+                    per the ruling: counted named, never guessed (M4-P1b).
+      'ambiguous'-- the raw and bracket-normalized forms fold to two
+                    DIFFERENT registered keys; picking one is a guess.
+      'nohit'    -- folded, nothing matches.
+      'nofold'   -- nothing to fold.
+    Membership in the map is the only acceptance test; nothing is ever
+    fabricated, and a non-'hit' status keeps the pre-wave behaviour."""
+    if not name or '[' not in name:
+        return (None, "nofold")
+    _skip = {name}
+    _norm = _normalize_brackets(name)
+    _skip.add(_norm)
+    _cands = []
+    for _n in (name, _norm):
+        _f = _fold_brackets(_n)
+        if _f and _f not in _skip and _f not in _cands:
+            _cands.append(_f)
+    if not _cands:
+        return (None, "nofold")
+    # "unique exact hit" taken literally: the raw name and its
+    # bracket-normalized form can fold to two DIFFERENT registered keys, and
+    # picking one of those would be a guess.
+    _hits = [_c for _c in _cands if _c in global_signal_map]
+    if len(_hits) > 1:
+        return (None, "ambiguous")
+    if _hits:
+        return (_hits[0], "hit")
+    _rows = fo4_state._MAP_ROW_PARENTS[0]
+    if _rows is None:
+        _rows = {k.rsplit('[', 1)[0] for k in global_signal_map if '[' in k}
+        fo4_state._MAP_ROW_PARENTS[0] = _rows
+    for _c in _cands:
+        if _c in _rows:
+            return (None, "arrayrow")
+    return (None, "nohit")
+
+
+def _miss_rescue_nx(name, global_signal_map):
+    """W12-B (ruled): the Q side of a STRUCT-typed flop carries no key of
+    its own -- only `<base>_nx.<field>` is registered -- so the walk could
+    not recognise a legitimate flop-Q boundary and truncated instead of
+    billing the FF launch. `<base>_nx<rest>` EXISTING is the proof that
+    `<base><rest>` is that boundary, exactly as the `_dpin` rung already
+    treats its own suffix. Returns the proving key or None. Membership in
+    the map is the guard: nothing is fabricated."""
+    if not name:
+        return None
+    # ADVERSARIAL-REVIEW FIX (confirmed defect): a `_nx` sibling is a
+    # NAMING CONVENTION, not evidence of a register. Reviewer's repro: a
+    # design with NO always_ff anywhere, `assign a_nx = b ^ 4'h5` and a
+    # top input `a`, billed a fabricated 2.0 FF launch on `a`; and on the
+    # standard `cur_q <= cur_nx` pair the heuristic fired on the COMB
+    # `cur` while missing the genuine Q. So require STRUCTURAL proof of
+    # flop-ness first -- _p1_is_ff_q resolves a real `_dpin` key through
+    # the same probe ladder the QPIN classifier uses. The `_nx` key then
+    # only says WHICH register; it never decides THAT it is one.
+    if not _p1_is_ff_q(name, global_signal_map):
+        return None
+    _segs = name.split('.')
+    # Longest prefix first so the innermost register wins. The bracket
+    # split must be taken on the LAST SEGMENT of the head (the reviewer
+    # found that splitting the whole head at its first bracket collapsed
+    # every iteration onto the same outermost candidate, which is the one
+    # the comment warns against).
+    for _i in range(len(_segs), 0, -1):
+        _head = '.'.join(_segs[:_i])
+        _rest = name[len(_head):]
+        _last = _segs[_i - 1]
+        _lbase = _last.split('[', 1)[0]
+        _lsel = _last[len(_lbase):]
+        _cand = ('.'.join(_segs[:_i - 1] + [_lbase + "_nx" + _lsel])
+                 + _rest)
+        if _cand != name and _cand in global_signal_map:
+            return _cand
+    return None
+
+
+def _miss_rescue_symbolic(name, global_signal_map):
+    """W12-A (ruled, conservative): a loop body reads `x[n-1]` while the
+    registration for the same array carries the UNDECREMENTED SYMBOLIC
+    form `x[n]` (n is a loop variable with no single value, so this is
+    NOT a folding problem). Strip the arithmetic off each bracket down to
+    its leading identifier and accept the result ONLY if that exact key
+    exists. A bracket with no leading identifier (a literal index) is
+    left alone; zero matches keep the current behaviour. Returns the key
+    or None -- never a fabricated one."""
+    if not name or '[' not in name:
+        return None
+    import re as _re
+
+    def _strip(m):
+        # ADVERSARIAL-REVIEW FIX: the first cut took "the leading
+        # identifier", which also rewrote x[n+1] (a FORWARD reference),
+        # x[a+b], x[i*2], x[s.f], x[n?1:2] and x[HI:LO] (a part-select
+        # turned into a bit-select) -- all of them a different bit or a
+        # different element. Restrict to the RULED shape and nothing
+        # else: an identifier minus a LITERAL offset, optionally with a
+        # `:0` tail (`[n-1]`, `[w-1]`, `[g_idx-1:0]`).
+        _txt = m.group(1)
+        _m = _re.fullmatch(r"\s*([A-Za-z_]\w*)\s*-\s*\d+\s*(?::\s*0\s*)?",
+                           _txt)
+        if not _m:
+            return '[' + _txt + ']'
+        return '[' + _m.group(1) + ']'
+    _cand = fo4_state._BRACKET_RE.sub(_strip, name)
+    if _cand != name and _cand in global_signal_map:
+        return _cand
+    return None
+
+
+def _other_subclass(name, global_signal_map):
+    """ITEM-2 (c): name the old catch-all OTHER bucket. An unnamed class is
+    the same silent-skip pattern the project keeps removing, so every miss
+    that lands there is split by two cheap, decidable facts: does ANY key
+    in the map carry this leaf (prefix/scope drift -- actionable), and is
+    the reference hierarchical or bare. The leaf index is built ONCE per
+    run (the per-miss alternative is an O(map) scan)."""
+    idx = fo4_state._MAP_LEAF_INDEX[0]
+    if idx is None:
+        idx = {k.rsplit('.', 1)[-1].split('[')[0] for k in global_signal_map}
+        fo4_state._MAP_LEAF_INDEX[0] = idx
+    leaf = (name or "").rsplit('.', 1)[-1].split('[')[0]
+    where = "leaf-elsewhere" if leaf in idx else "leaf-absent"
+    shape = "hier" if "." in (name or "") else "bare"
+    return f"other-{where}-{shape}"
+
+
+def _miss_dump_common(name, global_signal_map):
+    """Shared record skeleton for the LDE_MISS_DUMP roster. One shape for
+    every outcome so the JSONL stays uniform for downstream tooling."""
+    _nm = name or ""
+    _norm = _normalize_brackets(_nm) if '[' in _nm else _nm
+    _base = _nm.split('[', 1)[0]
+    _leaf = _base.rsplit('.', 1)[-1]
+    _near = []
+    for _k in global_signal_map:
+        if _k.rsplit('.', 1)[-1].split('[')[0] == _leaf:
+            _near.append(_k)
+            if len(_near) >= 8:
+                break
+    return {
+        "name": _nm,
+        "normalized": _norm,
+        "base": _base,
+        "leaf": _leaf,
+        "scope": _nm.rsplit('.', 1)[0] if '.' in _nm else "",
+        "endpoint_cut": fo4_state._CUR_ROOT[0],
+        "same_leaf_keys": sorted(_near),
+        "base_in_map": _base in global_signal_map,
+        "norm_in_map": _norm in global_signal_map,
+        "base_dpin_in_map": (_base + "_dpin") in global_signal_map,
+    }
+
+
+def _diag_record_rescue(kind, name, key, global_signal_map):
+    """ITEM-3 (ruled 2026-08-11): close the residual I named at the end of
+    W12 -- a RESCUED site left the truncation roster AND the MISS_DUMP, so
+    the LOUD ledger went blind on exactly the sites a rescue can mis-bill
+    (measured gap 214 - 183 = 31). Rescues are now written into the same
+    dump under outcome='rescued', carrying the kind and the key that was
+    accepted, so every accepted key is auditable by name."""
+    if fo4_state._MISS_DUMP is None or global_signal_map is None:
+        return
+    _rec = _miss_dump_common(name, global_signal_map)
+    _rec.update({"outcome": "rescued", "ladder": "", "reason": kind,
+                 "accepted_key": key or "", "fold": ""})
+    fo4_state._MISS_RECORDS.append(_rec)
+
+
+def _note_rescue(kind, name, key, global_signal_map):
+    """The ONE place a rescue is booked: dedupe, count, sample, dump.
+
+    ADVERSARIAL-REVIEW FIX (confirmed defect). The first cut booked every
+    VISIT. A truncation result is memoized, so it is booked once per NAME;
+    the two loop-cut branches are deliberately NOT memoized (a loop verdict
+    is path-dependent), so their sites were booked TWICE and the ledger
+    over-counted -- measured on w13_nameform as `3 truncation + 2 rescued`
+    = 5 against a pre-wave roster of 4, and on w12_nxq as 1 + 4 = 5 against
+    4. Rescues are now deduped by (name, kind, key): a repeat visit to the
+    same site under the same verdict is booked once, while a site that
+    genuinely resolves DIFFERENTLY in two contexts still shows both,
+    because that is a real signal and not a double count."""
+    _seen = fo4_state._RESCUED_SEEN
+    _k = (name or "", kind, key or "")
+    if _k in _seen:
+        return
+    _seen.add(_k)
+    _mf = fo4_state._DIAG_MISS_FIX
+    _mf[kind] += 1
+    if len(_mf["samples"]) < 20:
+        _mf["samples"].append((kind, name, key))
+    _diag_record_rescue(kind.replace("_", "-"), name, key, global_signal_map)
+
+
+def _diag_record_outcome(outcome, name, ladder_cls=None,
+                         global_signal_map=None, fold=""):
+    """ITEM-2 (a)/(b): count what the walk actually DID at this leaf, as
+    opposed to what the ladder heuristic guessed. 'truncation' is the only
+    class that cuts a cone and therefore under-reports a total, so it also
+    keeps a named roster (full name, scope, endpoint) for the LOUD line.
+    W31(c): nothing is booked for a truncation inside the covering-write
+    rung's floor sub-walk (_W31C_MUTE) -- it re-walks today's resolution
+    only to compare against."""
+    if _W31C_MUTE[0] and outcome == "truncation":
+        return
+    fo4_state._DIAG_MISS_OUTCOME[outcome] = \
+        fo4_state._DIAG_MISS_OUTCOME.get(outcome, 0) + 1
+    if outcome != "truncation":
+        return
+    _sub = ladder_cls or "?"
+    if _sub == "OTHER" and global_signal_map is not None:
+        _sub = _other_subclass(name, global_signal_map)
+        fo4_state._DIAG_OTHER_SPLIT[_sub] = \
+            fo4_state._DIAG_OTHER_SPLIT.get(_sub, 0) + 1
+    _l = fo4_state._DIAG_TRUNC_LADDER
+    _l[_sub] = _l.get(_sub, 0) + 1
+    _nm = name or ""
+    _scope = _nm.rsplit('.', 1)[0] if '.' in _nm else ""
+    _sites = fo4_state._DIAG_TRUNC_SITES
+    if len(_sites) < 40:
+        _sites.append((_nm, _scope, fo4_state._CUR_ROOT[0], _sub))
+    # W11 (opt-in): the FULL roster, uncapped and undeduped. Each record
+    # carries the exact lookup string, its normalized form, the bracket-
+    # stripped base, and the same-leaf keys that DO exist in the map --
+    # i.e. the lookup-vs-registered-key diff, which is what identifies
+    # the family. (Nothing here changes billing.)
+    if fo4_state._MISS_DUMP is not None and global_signal_map is not None:
+        _rec = _miss_dump_common(_nm, global_signal_map)
+        # ITEM-1: `fold` names why the literal-fold rung did NOT rescue this
+        # site (arrayrow / nohit / nofold), so the remaining name-form
+        # families are sizeable straight out of the dump.
+        _rec.update({"outcome": outcome, "ladder": ladder_cls or "",
+                     "reason": _sub, "accepted_key": "", "fold": fold or ""})
+        fo4_state._MISS_RECORDS.append(_rec)
+
+
+def _diag_record_migration(old_cls, new_cls):
+    """[DIAG] log-only: (old_class -> new_class) migration counter. Row sums per
+    old class reproduce the delta-baseline (pre-refinement) counts, keeping the
+    real-design numbers comparable across classifier versions."""
+    _mig = fo4_state._DIAG_MISS_MIGRATION
+    _mig[(old_cls, new_cls)] = _mig.get((old_cls, new_cls), 0) + 1
+
+
+def _classify_miss_old(name):
+    """Delta-baseline classifier (d5a38ac), kept verbatim for the migration
+    table only. Precedence: INPUT_PORT > NAMEFORM > STARTPOINT > OTHER."""
+    _leaf = name.rsplit('.', 1)[-1].split('[')[0]
+    if _leaf and _leaf in fo4_state._INPUT_PORT_LEAVES and _leaf not in fo4_state._TOP_INPUT_LEAVES:
+        return "INPUT_PORT"
+    if fo4_state._NAMEFORM_RE.search(name):
+        return "NAMEFORM"
+    if _leaf and _leaf in fo4_state._TOP_INPUT_LEAVES:
+        return "STARTPOINT"
+    return "OTHER"
+
+
+def _qpin_probe_candidates(name):
+    """EPSILON R2/R3 name forms whose _dpin flop key the raw probe cannot see:
+    the raw name, its bracket-normalized form, and both again after stripping a
+    trailing struct-field path (segments after the last ']', or one trailing
+    dotted segment for unbracketed struct-flop reads)."""
+    cands = [name]
+    if '[' in name:
+        _norm = _normalize_brackets(name)
+        if _norm != name:
+            cands.append(_norm)
+    _rb = name.rfind(']')
+    if _rb >= 0:
+        if '.' in name[_rb:]:
+            _base = name[:_rb + 1]
+            cands.append(_base)
+            _bn = _normalize_brackets(_base)
+            if _bn != _base:
+                cands.append(_bn)
+    elif '.' in name:
+        cands.append(name.rsplit('.', 1)[0])
+    return cands
+
+
+# W8-W1: operators whose FO4 model actually scales with width. A defaulted
+# width on anything outside this set cannot move a number (`&`/`|` are flat
+# 1.0, `^` flat 1.6, mux flat 1.7) -- keeping the LOUD line to this subset is
+# what stops ~400 harmless corpus sites from drowning the signal.
+_WIDTH_SENSITIVE_OPS = frozenset((
+    "+", "-", "*", "/", "%", "<<", ">>", "<<<", ">>>",
+    "==", "!=", "===", "!==", "==?", "!=?", "<", ">", "<=", ">=",
+))
+
+
+def _r2_norm_operand(nm):
+    """W8-W R2b: strip, inside every bracket, prefixes that match the
+    operand's own scope chain (prefix_identifiers prefixes params INSIDE
+    selector brackets -- the E1 dump corruption). Pure string transform,
+    no pinned helper involved. Returns (normalized, base, select_text)."""
+    base = nm.split("[", 1)[0]
+    parts = base.split(".")
+    prefixes = [".".join(parts[:k]) + "."
+                for k in range(len(parts) - 1, 0, -1)]
+    out, buf, depth = [], [], 0
+    for ch in nm:
+        if ch == "[":
+            depth += 1
+            (out if depth == 1 else buf).append(ch)
+            continue
+        if ch == "]":
+            depth -= 1
+            if depth < 0:
+                return nm, base, nm[len(base):]
+            if depth == 0:
+                content = "".join(buf)
+                for _p in prefixes:
+                    content = content.replace(_p, "")
+                out.append(content)
+                out.append(ch)
+                buf = []
+            else:
+                buf.append(ch)
+            continue
+        (buf if depth >= 1 else out).append(ch)
+    if depth != 0:
+        return nm, base, nm[len(base):]
+    norm = "".join(out)
+    nbase = norm.split("[", 1)[0]
+    return norm, nbase, norm[len(nbase):]
+
+
+def _r3_sel_width(sel_text, mod):
+    """Width of one bracket-select TEXT: int for ranges/+:N/-:N (bounds via
+    the module's elaborated params, then the global scalar table), None for
+    a single index, 'UNEVAL' when bounds do not evaluate."""
+    from ast_extract import _r3_eval
+    pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
+    pm.update(fo4_state._R3_PARAMS.get("<packages>", {}))
+    pm.update(fo4_state._R3_PARAMS.get(mod, {}))
+    # W23-C (ledger 45.0 part C): layer the CURRENT instance's ELABORATED
+    # parameters (header + body localparams alike) over the module-default
+    # table above -- an instance override wins where the syntax-default
+    # text fold left the name unresolved or silently folded the default.
+    # fo4_state._R3_INST[0] is set by _r3_resolve from the SAME instance
+    # prefix this sel_text's operand was scoped under; '' / no injected
+    # service / no elaborator map means no overlay (unchanged behavior).
+    _ov = None
+    if fo4_state._R3_INST[0] and _inst_params_svc is not None and fo4_state._R3_ELABMAP[0] is not None:
+        _ov = _inst_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0])
+        pm.update(_ov)
+    st = sel_text.strip()
+    if fo4_state._R3_INST[0]:
+        # prefix_identifiers prepends the instance path onto EVERY
+        # identifier in an RHS subtree, including ones inside a bracket
+        # select ('WP' -> 'top.u16.WP') -- strip it so a bare-name lookup
+        # (either table) matches. A no-op when st carries no such prefix.
+        st = st.replace(fo4_state._R3_INST[0] + ".", "")
+    if "+:" in st or "-:" in st:
+        _bt = st.split("+:" if "+:" in st else "-:")[1]
+        n = _r3_eval(_bt, pm)
+        # W25-C (ledger 47.2 part C): census reference recording -- `mod`
+        # is already this function's formal parameter, so no extra lookup
+        # is needed.
+        fo4_state._census_record_ref(
+            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, _bt, n is None)
+        if n is not None:
+            # W24-C (hygiene C.i): census-mark by name, only the
+            # identifiers THIS successful eval actually consumed FROM the
+            # overlay (never the module-default table above).
+            fo4_state._census_mark_overlay(_ov, fo4_state._R3_INST[0],
+                                            fo4_state._IDENT_RE.findall(_bt))
+        return n if n is not None else "UNEVAL"
+    if ":" in st:
+        a_t, b_t = st.split(":", 1)
+        a = _r3_eval(a_t, pm)
+        b = _r3_eval(b_t, pm)
+        fo4_state._census_record_ref(
+            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, a_t, a is None)
+        fo4_state._census_record_ref(
+            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, b_t, b is None)
+        if a is None or b is None:
+            return "UNEVAL"
+        fo4_state._census_mark_overlay(
+            _ov, fo4_state._R3_INST[0],
+            fo4_state._IDENT_RE.findall(a_t) + fo4_state._IDENT_RE.findall(b_t))
+        return abs(a - b) + 1
+    return None
+
+
+def _r3_lookup_type(tname, mod):
+    """_R3_TYPES entry for tname: module scope first, then <packages>."""
+    if not tname:
+        return None
+    for sc in (mod, "<packages>"):
+        if not sc:
+            continue
+        t = fo4_state._R3_TYPES.get(sc, {}).get(tname)
+        if t is not None:
+            return t
+    return None
+
+
+def _r3_type_width(tname, mod, depth=0):
+    """Effective packed width of a NAMED type (alias chains followed,
+    struct = sum of members, union = max). None when anything in the
+    chain does not resolve (never-guess)."""
+    if depth > 8:
+        return None
+    t = _r3_lookup_type(tname, mod)
+    if t is None:
+        return None
+    if t.get("upd"):
+        return None       # typedef'd unpacked array: total is unknowable
+    k = t.get("k")
+    if k == "alias":
+        base_w = 1
+        if t.get("base"):
+            base_w = _r3_type_width(t["base"], mod, depth + 1)
+            if base_w is None:
+                return None
+        dims = t.get("dims")
+        if dims is None:
+            return None
+        w = base_w
+        for x in dims:
+            w *= x
+        return w
+    if k in ("struct", "union"):
+        total, mx = 0, 0
+        for me in t.get("members", {}).values():
+            mw = _r3_entry_width(me, mod, depth + 1)
+            if mw is None:
+                return None
+            total += mw
+            mx = max(mx, mw)
+        return mx if k == "union" else total
+    return None                    # "conflict" sentinel
+
+
+def _r3_entry_width(entry, mod, depth=0):
+    """Effective packed width of a (dims, upd, tname) entry. An unpacked
+    dimension makes the TOTAL unknowable (only the dim COUNT is stored),
+    so upd > 0 resolves to None here."""
+    dims, upd, tname = entry
+    if depth > 8 or dims is None or upd > 0:
+        return None
+    w = 1
+    if tname is not None:
+        tw = _r3_type_width(tname, mod, depth + 1)
+        if tw is None:
+            return None
+        w = tw
+    for x in dims:
+        w *= x
+    return w
+
+
+def _r3_materialize(state, mod):
+    """Expand ALIAS levels of state's type into indexable dims. R3c: a
+    typedef's OWN unpacked dims (`typedef ctl_t ctl_arr_t[4]`) transfer
+    into the state's upd -- both for alias levels and for a struct/union
+    typedef reached at the end (the S1 over-indexed death). None when an
+    alias level does not resolve."""
+    dims, upd, tname = state
+    depth = 0
+    while (not dims) and upd == 0 and tname is not None and depth < 8:
+        t = _r3_lookup_type(tname, mod)
+        if t is None:
+            break
+        if t.get("k") != "alias":
+            upd = t.get("upd", 0)     # struct/union typedef'd as an array
+            break
+        adims = t.get("dims")
+        if adims is None:
+            return None
+        dims = list(adims)
+        upd = t.get("upd", 0)
+        tname = t.get("base")
+        depth += 1
+    return (dims, upd, tname)
+
+
+def _r3_to_struct(tname, mod):
+    """Follow dimension-free alias levels to a struct/union type entry,
+    else None. A type level carrying its own unpacked dims cannot be
+    descended without an index."""
+    depth = 0
+    while depth < 8:
+        t = _r3_lookup_type(tname, mod)
+        if t is None or t.get("upd"):
+            return None
+        k = t.get("k")
+        if k in ("struct", "union"):
+            return t
+        if k == "alias" and not t.get("dims") and t.get("base"):
+            tname = t["base"]
+            depth += 1
+            continue
+        return None
+    return None
+
+
+def _r3_consume_index(dims, upd, tname, mod):
+    """One single-index consumption step (materializing alias/typedef
+    dims on demand). -> (dims, upd, tname, None) or (None,)*3+(reason,)."""
+    if upd == 0 and not dims:
+        mat = _r3_materialize((dims, upd, tname), mod)
+        if mat is None:
+            return None, None, None, "dims-unresolved"
+        dims, upd, tname = list(mat[0]), mat[1], mat[2]
+    if upd > 0:
+        return dims, upd - 1, tname, None
+    if dims:
+        return dims[1:], upd, tname, None
+    return None, None, None, "over-indexed"
+
+
+def _r3_apply_indexes(state, sels, mod):
+    """Consume INDEX selects mid-chain (unpacked dims first, then packed,
+    alias dims materialized on demand). Range selects are unruled before
+    a member step. -> (state, None) or (None, reason)."""
+    dims, upd, tname = state
+    if dims is None:
+        return None, "dims-unresolved"
+    dims = list(dims)
+    for st in sels:
+        sw = _r3_sel_width(st, mod)
+        if sw == "UNEVAL":
+            return None, "select-unresolved"
+        if isinstance(sw, int):
+            return None, "range-mid-chain"
+        dims, upd, tname, reason = _r3_consume_index(dims, upd, tname, mod)
+        if reason is not None:
+            return None, reason
+    return (dims, upd, tname), None
+
+
+def _r3_apply(state, sels, mod):
+    """Terminal width of state after its selects: a RANGE/+:N select is
+    exact and final; indexes consume dims. -> (width, None) or
+    (None, reason)."""
+    dims, upd, tname = state
+    if dims is None:
+        return None, "dims-unresolved"
+    dims = list(dims)
+    for st in sels:
+        sw = _r3_sel_width(st, mod)
+        if sw == "UNEVAL":
+            return None, "select-unresolved"
+        if isinstance(sw, int):
+            return sw, None
+        dims, upd, tname, reason = _r3_consume_index(dims, upd, tname, mod)
+        if reason is not None:
+            return None, reason
+    if upd > 0:
+        return None, "unpacked-array-read"
+    w = _r3_entry_width((tuple(dims), 0, tname), mod)
+    if w is None:
+        return None, "type-unresolved"
+    return w, None
+
+
+def _r3_chain_from(state, data, mod):
+    """Descend a DATA-segment chain [(name, [sels])...] from an already-
+    resolved base state: per-segment select consumption, struct-member
+    descent. -> (width, None) or (None, reason)."""
+    idx = 0
+    while True:
+        sels = data[idx][1]
+        if idx == len(data) - 1:
+            return _r3_apply(state, sels, mod)
+        state, reason = _r3_apply_indexes(state, sels, mod)
+        if state is None:
+            return None, reason
+        dims, upd, tname = state
+        if upd > 0:
+            return None, "member-of-unpacked"
+        if dims:
+            return None, "member-of-packed-array"
+        t = _r3_to_struct(tname, mod)
+        if t is None:
+            return None, "member-not-in-type" if tname else "type-unresolved"
+        idx += 1
+        member = t.get("members", {}).get(data[idx][0])
+        if member is None:
+            return None, "member-not-in-type"
+        state = (member[0], member[1], member[2])
+
+
+def _r3_chain(mod, data):
+    """Resolve a DATA-segment chain in module scope: base DECLARATION,
+    then _r3_chain_from. -> (width, None) or (None, reason)."""
+    entry = fo4_state._R3_DECL.get(mod, {}).get(data[0][0])
+    if entry is None:
+        return None, "base-not-found"
+    if entry == "__CONFLICT__":
+        return None, "module-decl-conflict"
+    return _r3_chain_from((entry[0], entry[1], entry[2]), data, mod)
+
+
+def _r3_member_chain(data):
+    """R3c S2: resolve a dotted chain whose BASE is itself a struct
+    MEMBER (the dropped-formal residue, e.g. enc.reenc_opc): every
+    global candidate for the base descends the full chain in its HOME
+    scope; a single resolved width wins (never-guess).
+    -> (width>1, None) or (None, reason)."""
+    cands = fo4_state._R3_MEMBER.get(data[0][0])
+    if not cands:
+        return None, "member-chain-no-candidate"
+    ws = set()
+    for (dims, upd, tname, home) in cands:
+        w, _r = _r3_chain_from((dims, upd, tname), data, home)
+        if w is None:
+            return None, "member-chain-unresolvable"
+        ws.add(w)
+    if len(ws) != 1:
+        return None, "member-chain-conflict"
+    w = ws.pop()
+    return (w, None) if w > 1 else (None, "member-chain-declared-1b")
+
+
+def _r3_1b_reason(parsed, mod, home=None):
+    """R3-E: a width-1 verdict is only 'declared-1b' when the SOURCE says
+    one bit -- a scalar declaration, a literal [n:n] range, or an index
+    select into a vector (an element is one bit by construction). When the
+    1 was COMPUTED from an expression range (parameters, arithmetic,
+    $clog2 ...) it gets its own reason and is reported LOUD: conflating
+    "genuinely one bit" with "my arithmetic landed on 1" is exactly the
+    silent-skip failure mode this project has been removing."""
+    import re as _re
+    _indexed = False
+    for _leaf, sels in parsed:
+        for st in sels:
+            if ":" in (st or "") or "+:" in (st or "") or "-:" in (st or ""):
+                # A range whose bounds are not plain integers was COMPUTED.
+                if not _re.fullmatch(r"[\d\s:]+", st or ""):
+                    return "computed-1b-from-expr-range"
+            else:
+                _indexed = True
+    if _indexed:
+        # An INDEX select into a vector yields one bit BY CONSTRUCTION --
+        # `num_nx[NEnt]` is the ruled example of a correct declared-1b,
+        # however the declaration's own bounds were written.
+        return "declared-1b"
+    scope = home if home is not None else mod
+    if scope and fo4_state._R3_EXPRDIM.get((scope, parsed[0][0])):
+        return "computed-1b-from-expr-range"
+    return "declared-1b"
+
+
+def _r3_note_computed_1b(operand, reason, mod):
+    """Roster the LOUD class so cli can name every site (uncapped operand
+    text -- the 60-char sample truncation hid exactly this evidence once)."""
+    if reason != "computed-1b-from-expr-range":
+        return
+    _c = fo4_state._DIAG_R3["computed1b"]
+    if len(_c) < 40:
+        _c.append((operand, mod or "(scope unresolved)"))
+
+
+def _r3_unique(cands, sels, which):
+    """Width via a GLOBAL uniqueness table (bare-name / struct-member).
+    Uniqueness is judged on the RESOLVED widths, each candidate resolved
+    in its HOME scope -- two textually different declarations that agree
+    on width still count as unique. -> (width>1, None) or (None, reason)."""
+    if not cands:
+        return None, which + "-no-candidate"
+    ws = set()
+    for (dims, upd, tname, home) in cands:
+        w, _r = _r3_apply((dims, upd, tname), sels, home)
+        if w is None:
+            return None, which + "-unresolvable"
+        ws.add(w)
+    if len(ws) != 1:
+        return None, which + "-conflict"
+    w = ws.pop()
+    if w > 1:
+        return w, None
+    _home = next(iter(cands))[3] if cands else None
+    _leaf = None
+    for (_d, _u, _t, _h) in cands:
+        _home = _h
+        break
+    _r = _r3_1b_reason([("", sels)], None, _home)
+    return None, which + "-" + _r
+
+
+def _r3_scope_module():
+    """Defining module of the CURRENT endpoint (its instance-path prefix
+    walked through inst_map) -- the scope a BARE operand belongs to, per
+    the endpoint-scope rule R2's dump/joiner validated. '' = unknown."""
+    cur = fo4_state._R3_TOP[0]
+    if not cur:
+        return ""
+    segs = [x.split("[", 1)[0]
+            for x in fo4_state._R3_SCOPE[0].split(".") if x]
+    if segs and segs[0] == cur:
+        segs = segs[1:]
+    for sg in segs:
+        nxt = None
+        for _inst in fo4_state._R3_INSTMAP.get(cur, []):
+            if _inst.get("name") == sg:
+                nxt = _inst.get("type")
+                break
+        if nxt is None:
+            return ""
+        cur = nxt
+    return cur
+
+
+def _r3_resolve(full_name):
+    """-> (width, kind, None) or (None, None, reason)."""
+    if not full_name:
+        return None, None, "empty-operand"
+    norm, _base, _sel = _r2_norm_operand(full_name)
+    segs, buf, depth = [], [], 0
+    for ch in norm:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == "." and depth == 0:
+            segs.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        segs.append("".join(buf))
+    if not segs:
+        return None, None, "empty-operand"
+    import re as _re
+    parsed = []
+    for sg in segs:
+        m = _re.match(r"(\w+)((?:\[[^\[\]]*\])*)$", sg)
+        if not m:
+            return None, None, "unparsed-segment"
+        parsed.append((m.group(1),
+                       _re.findall(r"\[([^\[\]]*)\]", m.group(2))))
+    # Phase A: greedily consume an instance-path prefix (the LAST segment
+    # is always data). R3b: a walk miss no longer aborts -- the remaining
+    # segments are retried as a DATA chain in the best-known module.
+    top = fo4_state._R3_TOP[0]
+    cur, i = top, 0
+    if len(parsed) > 1 and parsed[0][0] == top:
+        i = 1
+    while i < len(parsed) - 1:
+        nxt = None
+        for _inst in fo4_state._R3_INSTMAP.get(cur, []):
+            if _inst.get("name") == parsed[i][0]:
+                nxt = _inst.get("type")
+                break
+        if nxt is None:
+            break
+        cur = nxt
+        i += 1
+    if i > 0:
+        mod, kind0 = cur, "scoped"
+        # W23-C: the instance-path PREFIX just walked (NAME segments only,
+        # indices dropped -- same normalization _R3_SCOPE below uses),
+        # absolute from the design top exactly like elab_inst_map's keys.
+        fo4_state._R3_INST[0] = ".".join(sg[0] for sg in parsed[:i])
+    else:
+        mod, kind0 = _r3_scope_module(), "endpoint-scoped"
+        # W23-C: a BARE operand belongs to the endpoint's own instance --
+        # _R3_SCOPE[0] is already that absolute, index-stripped prefix.
+        fo4_state._R3_INST[0] = fo4_state._R3_SCOPE[0]
+    data = parsed[i:]
+    if mod:
+        w, reason = _r3_chain(mod, data)
+        if w is not None and w > 1:
+            return w, kind0, None
+        if w is not None:
+            reason = _r3_1b_reason(data, mod)
+            _r3_note_computed_1b(norm, reason, mod)
+    else:
+        reason = "module-unresolved"
+    # R3c S2 leg (a): package-scoped declarations -- FORMALS of PACKAGE
+    # functions land in _R3_DECL["<packages>"] (package-function formal parameters), a
+    # scope the module chain never consulted. Deterministic, collision-
+    # poisoned namespace: not a guess.
+    wp, rp = _r3_chain("<packages>", data)
+    if wp is not None and wp > 1:
+        return wp, "package-scoped", None
+    # Global fallbacks (v1 ladder, now type-aware and home-scoped).
+    if len(parsed) == 1:
+        w2, r2 = _r3_unique(fo4_state._R3_GLOBAL.get(parsed[0][0]),
+                            parsed[0][1], "bare")
+        if w2 is not None:
+            return w2, "bare-unique", None
+    else:
+        r2 = None
+    lf, lsels = parsed[-1]
+    w3, r3 = _r3_unique(fo4_state._R3_MEMBER.get(lf), lsels, "member")
+    if w3 is not None:
+        return w3, "member-unique", None
+    # R3c S2 leg (b): the chain's BASE resolved as a UNIQUE-width struct
+    # member (the dropped-formal residue enc.reenc_opc).
+    if len(parsed) > 1:
+        w4, r4 = _r3_member_chain(data)
+        if w4 is not None:
+            return w4, "member-chain", None
+    else:
+        r4 = None
+    return None, None, reason or r2 or r3 or r4
+
+
+def _w2_sized_literal_width(node):
+    """W-2: size of a sized literal that IS one whole direct operand
+    (`x == 2'd1` -> 2). SV max-of-operands semantics make that size a
+    LOWER BOUND on the operation width: UP versus the width-1 default,
+    never above truth. STRUCTURAL on purpose (adversarial-review fix):
+    a whole-subtree text scan leaked SELF-DETERMINED literals -- index
+    bounds (`x[2'd1]`), replication counts, shift amounts -- which do
+    NOT widen the operation. Only the direct left/right operands are
+    inspected, each stripped of outer parens, and only a FULL-match
+    sized literal counts. Local token-text only (no pinned helpers)."""
+    from ast_extract import _r3_expr_text
+    import re as _re
+    best = 0
+    for side in ("left", "right"):
+        txt = (_r3_expr_text(node.get(side)) or "").strip()
+        while txt.startswith("(") and txt.endswith(")"):
+            txt = txt[1:-1].strip()
+        m = _re.fullmatch(r"(\d+)\s*'\s*[sS]?[dDhHbBoO]\s*"
+                          r"[0-9a-fA-F_xzXZ?]+", txt)
+        if m:
+            best = max(best, int(m.group(1)))
+    return best if best > 1 else None
+
+
+def _w19_enum_const_name(n):
+    """W19 item 3: the normalized text of a direct operand that is a bare
+    or scoped NAME (parens unwrapped). Local token-text only -- calls no
+    pinned hotspot helper (same discipline as _w2_sized_literal_width)."""
+    while isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression":
+        n = n.get("expression") or n.get("expr")
+    if not isinstance(n, dict):
+        return None
+    if n.get("kind") not in ("IdentifierName", "ScopedName"):
+        return None
+    from ast_extract import _r3_expr_text
+    # RAW text: '::' is the discriminator between a genuinely
+    # package-SCOPED reference and a dotted hierarchical read (W19c
+    # verifier F1: an INSTANCE named like a package makes the two
+    # indistinguishable after normalization -- 'p1.kGo' the hierarchical
+    # field read leaked the enum width). Keep the raw form.
+    txt = (_r3_expr_text(n) or "").strip()
+    return txt or None
+
+
+def _w19_decl_leaf_blocklist():
+    """Lazy union of every leaf name declared as a SIGNAL in any module's
+    R3 decl table. The BARE enum-member key must never fire for a name
+    that is also a declared signal anywhere in the corpus -- the bugb
+    genvar-collision lesson (a global leaf-set matching a bare name
+    misclassified real signals). Built once per run, invalidated by the
+    run-state reset (the cache lives beside the tables it derives from)."""
+    bl = fo4_state.__dict__.get("_W19_DECL_LEAVES")
+    if bl is None:
+        bl = set()
+        for _m in fo4_state._R3_DECL.values():
+            if isinstance(_m, dict):
+                bl.update(_m.keys())
+        # W19 review fix (BLOCKING): parameters/localparams join the
+        # blocklist -- a same-named param must never inherit a foreign
+        # enum's base width (measured over-bill above SV truth).
+        bl.update(fo4_state._W19_PARAM_LEAVES)
+        fo4_state._W19_DECL_LEAVES = bl
+    return bl
+
+
+def _w19_enum_lookup(n):
+    """-> the registered enum-member width (int) or None. Exact scoped
+    key first (collision-safe: the full dotted text must match); the
+    BARE leaf only under TWO never-guess guards -- the table's own
+    width-conflict marker AND the declared-signal blocklist above."""
+    txt = _w19_enum_const_name(n)
+    if not txt:
+        return None
+    tab = fo4_state._ENUM_MEMBER_W
+    if "::" in txt:
+        # GENUINELY SCOPED reference (the '::' is preserved from the raw
+        # token text; the walker's dotted module-path prefix may precede
+        # it -- measured 't5_a.t5_pkg::kCollide'). The <pkg>::<member>
+        # pair around the LAST '::' is the exact key; explicit scoping
+        # needs no blocklist. A dotted-only text NEVER takes this
+        # channel (W19c verifier F1: 'p1.kGo' the hierarchical FIELD
+        # read of an instance named like a package must not match).
+        _pre, _mem = txt.rsplit("::", 1)
+        _scope = _pre.split(".")[-1]
+        w = tab.get(f"{_scope}.{_mem}")
+        if isinstance(w, int):
+            return w
+        leaf = _mem
+    elif "." in txt:
+        leaf = txt.rsplit(".", 1)[1]
+    else:
+        leaf = txt
+    w = tab.get(leaf)
+    if isinstance(w, int) and leaf not in _w19_decl_leaf_blocklist():
+        return w
+    return None
+
+
+def _w19_is_enum_const(n):
+    """W19 item 3 (ruled): scoped/imported enum members ARE constants.
+    The bare form already classified const via the param-leaf index; the
+    scoped/dotted form walked as a signal, was width-probed, defaulted,
+    and defaulted to 1-bit width. Additive-only:
+    can only turn a not-recognized constant INTO a constant."""
+    return _w19_enum_lookup(n) is not None
+
+
+def _w19_enum_const_width(n):
+    """W19 item 3: the enum base width as the operation-width floor --
+    the W-2 analogue for enum constants. SV max-of-operands semantics
+    make the member's self-determined width (its enum's base width) a
+    LOWER BOUND on the comparison width: UP versus the width-1 default,
+    never above truth. Widths <= 1 return None (no useful floor)."""
+    w = _w19_enum_lookup(n)
+    return w if isinstance(w, int) and w > 1 else None
+
+
+def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
+    """W-4b: descend into another signal's RHS with the CURRENT
+    assignment target set to that signal (exact -- the caller already
+    holds the name). Restored on the way out, including on the
+    AstDepthError / _SignalTimeout unwind.
+
+    W24-B (ledger 46.1b) walked-key memo: every caller of this function
+    pushes `name` onto ctx.current_path before calling and discards it
+    after (the identifier branch's exact-key / prefix / array-base-strip /
+    enum-fallback / struct-member-children / nameform / symbolic routes,
+    the DynSel base + enumerated-sibling walks, and _aggregate_elem_max's
+    per-element walk -- all 10 call sites the B1 audit named), so `name`'s
+    own evaluation is exactly the isolated subtree calculate_tree_delay
+    walks here. Memoizing it under ctx.wmemo (a SEPARATE namespace from
+    ctx.memo: keyed by the WALKED signal, not the READ spelling) catches
+    reuse ACROSS different read spellings that resolve to the same
+    underlying signal (two struct-field reads of the same prefix instance,
+    two array readers landing on the same enum-fallback sibling, ...) --
+    something a read-spelling-keyed memo alone cannot see. An isolated
+    _TAINT_STACK frame is pushed around the call so the wmemo entry's E/N
+    reflect only what THIS walk tested; it is unconditionally merged into
+    the caller's frame in the finally (same discipline as the wrapper
+    below), and the wmemo write -- using the isolated frame explicitly,
+    since by then the caller's (already-merged) frame is back on top --
+    only runs when the call returned normally.
+
+    W28-M1 P1 (armed only): a wmemo hit IS this call's result, so the call
+    is an evaluation and runs inside its own W27 evaluation frame (the
+    frame re-enters it with `_w27_framed=True`); its wmemo rejection is
+    judged against what it returns.
+
+    W28-M2/M3 (armed only): the walk also gets its own M2 frame (route 0,
+    never counted: it gives the wmemo entry its own site bit) and shadow
+    frame, both closed after the wmemo store."""
+    if _W27_AGREE_ON and not _w27_framed:
+        return _w27_eval_frame(_w4_walk_signal, name, node, ctx, depth, True)
+    fo4_state._W22["w4_calls"] += 1
+    if _W31_LP_KEYS and name in _W31_LP_KEYS:
+        _w31_lp_read(name)
+    if _W31_UM_KEYS and name in _W31_UM_KEYS:
+        _w31_um_read(name)
+    _prev = fo4_state._W4_LHS[0]
+    _prev_root = fo4_state._W4_RHS_ROOT[0]
+    fo4_state._W4_LHS[0] = name or ""
+    fo4_state._W4_RHS_ROOT[0] = node
+    if name:
+        _hit = _memo_lookup(ctx.wmemo, name, ctx.current_path, depth)
+        if _hit is not None:
+            if _W30_BOOKL[0]: _w30x_hit(name, depth)
+            fo4_state._W4_LHS[0] = _prev
+            fo4_state._W4_RHS_ROOT[0] = _prev_root
+            return _hit
+    if _M23_ON:
+        _m23f = _m23_open_w4()
+    fo4_state._TAINT_STACK.append([set(), set(), False, 0])
+    # W31(c): a key of an eligible 2-D base is an ANCESTOR while its own
+    # RHS is walked (the covering-write rung refuses it: a real cycle).
+    if _W31B_KEYS and name in _W31B_KEYS:
+        _w31b_enter(name, ctx)
+    try:
+        result = calculate_tree_delay(node, ctx, depth)
+    except BaseException:
+        if _M23_ON:
+            _m23_abort(_m23f)
+        raise
+    finally:
+        if _W31B_KEYS and name in _W31B_KEYS:
+            _w31b_exit(ctx)
+        _frame = fo4_state._TAINT_STACK.pop()
+        if fo4_state._TAINT_STACK:
+            fo4_state._TAINT_STACK[-1][0] |= _frame[0]
+            if _W27_AGREE_ON:
+                _w27_merge(fo4_state._TAINT_STACK[-1], _frame[1])
+            else:
+                fo4_state._TAINT_STACK[-1][1] |= _frame[1]
+            fo4_state._TAINT_STACK[-1][2] = fo4_state._TAINT_STACK[-1][2] or _frame[2]
+            fo4_state._TAINT_STACK[-1][3] = max(fo4_state._TAINT_STACK[-1][3], _frame[3])
+        fo4_state._W4_LHS[0] = _prev
+        fo4_state._W4_RHS_ROOT[0] = _prev_root
+    if _M23_ON:
+        _m3fr = _m3_pop_merge(result) if _M3_ON else None
+        if name:
+            _memo_store_x(ctx.wmemo, name, result, ctx.current_path, depth,
+                          frame=_frame, m3_fr=_m3fr)
+        if _m23f is not None:
+            _m2_close(_m23f, False)
+        return result
+    if name:
+        _memo_store_x(ctx.wmemo, name, result, ctx.current_path, depth,
+                      frame=_frame)
+    return result
+
+
+def _w4_shift_data_width(node, l_w, l_const, l_defaulted):
+    """W-4 (T4, ruled): the width that feeds a shift's C7 barrel model
+    is the DATA operand's (left), never the AMOUNT's. Ladder: MEASURED
+    left width (a DEFAULTED probe is NOT a measurement -- adversarial-
+    review finding 2 -- it falls through to the declaration rung) ->
+    sized-literal const data (33'd1 << idx: the decoder idiom; size>1
+    only, and the CALLER clamps it to max(size, old) -- SV 11.6.1
+    context widening means a lexically narrow literal must never LOWER
+    the billing, review finding 1) -> R3 declaration fallback on the
+    left operand text (funnel site "shift"; junk dies as
+    unparsed-segment). -> (width, how) or (None, None) = UNRESOLVED
+    (caller keeps the pre-W-4 billing verbatim -- never-guess)."""
+    if not l_const and not l_defaulted and l_w > 0:
+        return l_w, "data_measured"
+    from ast_extract import _r3_expr_text
+    import re as _re
+    txt = (_r3_expr_text(node.get("left")) or "").strip()
+    while txt.startswith("(") and txt.endswith(")"):
+        txt = txt[1:-1].strip()
+    m = _re.fullmatch(r"(\d+)\s*'\s*[sS]?[dDhHbBoO]\s*"
+                      r"[0-9a-fA-F_xzXZ?]+", txt)
+    if m and int(m.group(1)) > 1:
+        return int(m.group(1)), "data_const_literal"
+    if not l_const and txt:
+        w, _k = _r3_width_fallback(txt, "shift")
+        if w:
+            return w, "data_decl_fallback"
+        return None, "lhs-skip-nonconst-data"
+    # W-4b (ruled follow-up): CONST data (`1'b1 << amt` -- the real
+    # one-hot-decoder idiom; the size<=1 guard above correctly refuses
+    # its lexical width) takes its width from the ASSIGNMENT CONTEXT
+    # (SV 11.6.1). The current assignment target is exact (_W4_LHS, set
+    # at every walk descent), and its DECLARED width comes from the R3
+    # machinery. Scoped to the shift-data rung: the general
+    # context-width blindness stays FILED.
+    if l_const:
+        # Review fix (CONFIRMED regression): SV 11.6.1 propagation stops
+        # at SELF-DETERMINED operands -- a const-data shift inside a
+        # concat/replication member, a shift AMOUNT, a ?: condition, a
+        # call argument or an assignment-pattern member does NOT take
+        # the target's width (the reviewer measured 6x over-bills, some
+        # of them regressions vs W-4). Fire only where the shift IS the
+        # whole RHS of the current assignment -- an identity check
+        # against the walked root, never an inference about position.
+        _root = fo4_state._W4_RHS_ROOT[0]
+        # Pure parentheses are the ONLY pass-through unwrapped here: they
+        # carry no width semantics. A CAST (`33'(x)`) deliberately does,
+        # so it is never unwrapped -- its width is the cast's, not the
+        # target's.
+        for _ in range(8):
+            if (isinstance(_root, dict)
+                    and _root.get("kind") == "ParenthesizedExpression"
+                    and isinstance(_root.get("expression"), dict)):
+                _root = _root["expression"]
+            else:
+                break
+        if node is not _root:
+            return None, "lhs-not-rhs-root"
+        lhs = fo4_state._W4_LHS[0]
+        if not lhs:
+            return None, "lhs-unknown"
+        w, _k = _r3_width_fallback(lhs, "shift-lhs")
+        if w:
+            return w, "data_lhs_context"
+        # Registered targets carry the tool's synthetic D-pin suffix
+        # (`oh <= ...` registers oh_dpin); the DECLARED context is the
+        # flop's own signal. Exact suffix strip, never a fuzzy match.
+        if lhs.endswith("_dpin"):
+            w, _k = _r3_width_fallback(lhs[:-5], "shift-lhs")
+            if w:
+                return w, "data_lhs_context"
+        return None, "lhs-unresolved"
+    return None, "no-rung"
+
+
+def _r3_width_fallback(full_name, site):
+    """W8-W R3 (R3b coverage fix): AST-declaration width fallback for the
+    two instrumented default-to-1 consumer sites. Resolution ladder:
+    instance-path-scoped declaration chain (struct-member descent through
+    _R3_TYPES) -> endpoint-scoped chain for BARE operands -> bare-name
+    global-unique -> struct-member unique. Select arithmetic per segment
+    (range/+:N exact via that scope's elaborated params; single index
+    consumes one dim, alias dims materialized). NEVER-GUESS: conflicts
+    and unevaluable bounds skip, with the death reason counted in the
+    per-hook funnel (site is "red" or "op").
+    Returns (width>1, kind) or (None, None)."""
+    hooks = fo4_state._DIAG_R3["hooks"][site]
+    hooks["attempted"] += 1
+    w, kind, reason = _r3_resolve(full_name)
+    if w is not None:
+        hooks["resolved"] += 1
+        kd = fo4_state._DIAG_R3["kinds"]
+        kd[kind] = kd.get(kind, 0) + 1
+        return w, kind
+    reason = reason or "no-candidate"
+    hooks["skips"][reason] = hooks["skips"].get(reason, 0) + 1
+    if len(fo4_state._DIAG_R3["skip_samples"]) < 8:
+        fo4_state._DIAG_R3["skip_samples"].append(
+            (site, (full_name or "")[:60], reason))
+    return None, None
+
+
+def _p1_is_ff_q(name, global_signal_map):
+    """W2-C1 (P1 billing split): is this startpoint signal a flop Q? Fast
+    path is the exact self+'_dpin' probe; otherwise reuse the QPIN probe
+    ladder (bracket / struct-field / array-base aware) so billing agrees
+    with the miss classifier's notion of "flop Q read"."""
+    if not name:
+        return False
+    if (name + "_dpin") in global_signal_map:
+        return True
+    return _classify_miss_new(name, global_signal_map) == "QPIN"
+
+
+def _classify_miss_new(name, global_signal_map):
+    """EPSILON refined classifier (log-only; A3). Precedence:
+    QPIN (bracket/struct-field-aware) > INPUT_PORT > STARTPOINT (incl.
+    input-struct-field, and above NAMEFORM) > NAMEFORM > OTHER."""
+    for _cand in _qpin_probe_candidates(name):
+        if (_cand + "_dpin") in global_signal_map:
+            return "QPIN"                      # normalized / field-stripped exact
+        _base = _cand.split('[')[0]
+        if (_base + "_dpin") in global_signal_map:
+            return "QPIN"                      # brackets-stripped scalar flop
+        if _base in fo4_state._DPIN_ARRAY_BASES:
+            return "QPIN"                      # base[gv]_dpin sibling (symbolic site)
+    _leaf = name.rsplit('.', 1)[-1].split('[')[0]
+    if _leaf and _leaf in fo4_state._INPUT_PORT_LEAVES and _leaf not in fo4_state._TOP_INPUT_LEAVES:
+        return "INPUT_PORT"
+    if _leaf and _leaf in fo4_state._TOP_INPUT_LEAVES:
+        return "STARTPOINT"                    # R1: above NAMEFORM
+    # R4: input-struct-field -- the FIELD leaf misses the port sets, but a
+    # base segment (up to 3 trailing segments stripped) is a top input port.
+    _head = name
+    for _ in range(3):
+        if '.' not in _head:
+            break
+        _head = _head.rsplit('.', 1)[0]
+        _hleaf = _head.rsplit('.', 1)[-1].split('[')[0]
+        if _hleaf and _hleaf in fo4_state._TOP_INPUT_LEAVES:
+            return "STARTPOINT"
+    if fo4_state._NAMEFORM_RE.search(name):
+        return "NAMEFORM"
+    return "OTHER"
+
+
+def _big_mux_census(node, branches, label, capped_site, signal=""):
+    """W23-LOOPFORM section B item 6: log-only, once per SITE, for every
+    priority/decoded/case mux stage with >= 64 branches -- helps the field
+    adjudicate a large fan-in mux that is NOT a cap hit (a cap hit mints
+    exactly fo4_state._UNROLL_CAP arms; a big mux under the cap is genuine
+    RTL structure, e.g. the ~948-arm variant in ledger 45.0). Cheap: scans
+    only the first 8 branches for loop-induction identifiers.
+    Verifier fix V2c: `__key` (set by register_assignment's merge path) is
+    ABSENT for a top-level, unconditioned case-statement's first write
+    (register_assignment's plain-store branch never stamps a key) -- every
+    such case mux shared the literal '?' dedup key and only the FIRST one
+    in the whole run ever logged. Dedup key is `__key` when present, else
+    (label, signal) -- the stage's own rendered text.
+    Round-3 fix: (label, signal) alone still collides when two case muxes
+    share the SAME select/signal rendering but write DIFFERENT lhs (the
+    select is what the rendered snippet shows, not the lhs) -- e.g. two
+    70-way case statements on the same `sel` writing to different
+    variables. fo4_state._W4_LHS[0] (the terminal cli.py is CURRENTLY
+    computing -- set once per root, unchanged for the whole walk of that
+    root's RHS, so it is still correct here deep inside the recursion) is
+    now part of the key when `__key` is absent, and is also what prints in
+    the `lhs=` field instead of the honest-but-uninformative '?'."""
+    if len(branches) < 64:
+        return
+    # C1a: the dedup key is the stage's RENDERED text, so force the lazy
+    # signal here -- the census is one of the few EAGER consumers (it fires
+    # only for >= 64-arm muxes, so this costs nothing on the common path).
+    if type(signal) is LazySignal:
+        signal = signal.render()
+    _key_field = node.get("__key")
+    lhs = _key_field or fo4_state._W4_LHS[0] or "?"
+    dedup_key = _key_field if _key_field else (label, signal, fo4_state._W4_LHS[0])
+    if dedup_key in fo4_state._BIG_MUX_LOGGED:
+        return
+    fo4_state._BIG_MUX_LOGGED.add(dedup_key)
+    loop_idents = set()
+    for b in branches[:8]:
+        for ident in mux_trace_idents(b):
+            if ident in fo4_state._LOOPVAR_LEAVES:
+                loop_idents.add(ident)
+    logging.getLogger(__name__).info(
+        "[BIG-MUX] lhs=%s branches=%d label=%s capped=%s loop_vars=%s",
+        lhs, len(branches), label, "yes" if capped_site else "no",
+        ",".join(sorted(loop_idents)) if loop_idents else "-")
+
+
+def calculate_tree_delay(node, ctx, _depth=0):
+    """Recursively bill an expression-AST `node` and return (delay, stages).
+
+    THE numeric core: dispatches on node['kind'] (identifiers -> signal-map
+    lookup with memoization + LoopBreak self-reference cut; binary/unary ops ->
+    op_fo4(op, width); ternary -> mux model incl. the C1 en-pin case; concat /
+    select / reduction / compound-adder / decoded-vs-priority mux dispatch;
+    const folding), walking operands depth-first and keeping the WORST operand
+    chain. `ctx` is the per-run RunCtx (signal map, shared memo, per-root
+    current_path seed, elab services); `_depth` guards runaway recursion
+    (DEPTH_LIMIT -> truncation counted via fo4_state._DEPTH_LIMIT_HITS).
+    Returns (comb_delay_LD: float, stages: list of _make_stage dicts, worst
+    chain first-to-last).
+
+    W23-LOOPFORM round-4 fix 1(a) (memo-safe stamp -- closes the round-3
+    taint-vs-memo BLOCKER): this is now a thin wrapper around
+    _calculate_tree_delay_impl (the original body, moved verbatim below,
+    unchanged). ctx.memo caches (delay, stages) keyed by signal name for
+    the WHOLE run; a LATER terminal that hits the memo for a name whose
+    evaluation touched a capped site never re-enters this function for
+    that subtree, so adding the site to fo4_state._CAPPED_TAINT alone
+    (round-3) is invisible to it. Tagging the FIRST stage of THIS call's
+    own return value with `_capped=<site>` when `node` itself carries
+    `__capped` means the memoized STAGES list carries the mark forever --
+    the in-report scan's stamp check (cli.py) reads stage `_capped`
+    regardless of how the stage got into the path (fresh walk or memo
+    hit), so no wrapper restructuring of the memo read/write sites is
+    needed for this half of the fix (see fix 1(b), the companion restore-
+    on-hit half -- folded into MemoEntry.taint and _memo_lookup by W24-B,
+    ledger 46.1b, replacing the original round-4/5 _MEMO_TAINT dict).
+
+    W23-LOOPFORM round-5 fix 1 (BLOCKER, frame stack): the wrapper also
+    pushes/pops fo4_state._TAINT_STACK, one frame per node visited (a
+    strict superset of "identifier evaluation" -- see the docstring on
+    _TAINT_STACK in fo4_state.py for why a non-identifier node's frame is
+    a harmless pass-through). Push happens unconditionally before calling
+    the impl; the try/finally guarantees the matching pop fires even on
+    an exception unwind (_SignalTimeout/_GlobalTimeout), and the popped
+    frame is merged into the new top-of-stack (the caller's frame) so
+    taint recorded arbitrarily deep in a subtree surfaces at every
+    enclosing identifier's own memo-taint snapshot.
+
+    W24-B (ledger 46.1b): each frame is now `[taint_set, tested_set]`
+    (slot 0 unchanged from round-5; slot 1 is the new TESTED set DepSet.
+    __contains__ records into) -- the merge-on-pop below ORs BOTH slots,
+    so a dependency-memo write anywhere in this subtree sees everything
+    tested underneath it, exactly like taint already did.
+
+    W28-M1 P1 (armed only): _impl returns its DynSel / identifier memo hit
+    as this call's result, so every call is a W27 evaluation and _impl runs
+    inside its own evaluation frame; knob off this costs the one test.
+
+    W28-M2/M3 (armed only): the call also opens its shadow frame and, for an
+    identifier-kind node, its M2 frame; both close on every exit (an
+    exception exit closes the M2 frame as aborted). Knob off: two tests."""
+    _capped_tag = node.get("__capped") if isinstance(node, dict) else None
+    if _M23_ON:
+        _m23f = _m23_open(node)
+    fo4_state._TAINT_STACK.append([set(), set(), False, 0])
+    try:
+        if _W27_AGREE_ON:
+            delay, stages = _w27_eval_frame(_calculate_tree_delay_impl,
+                                            node, ctx, _depth)
+        else:
+            delay, stages = _calculate_tree_delay_impl(node, ctx, _depth)
+    except BaseException:
+        if _M23_ON:
+            _m23_abort(_m23f)
+        raise
+    finally:
+        _frame = fo4_state._TAINT_STACK.pop()
+        if fo4_state._TAINT_STACK:
+            fo4_state._TAINT_STACK[-1][0] |= _frame[0]
+            if _W27_AGREE_ON:
+                _w27_merge(fo4_state._TAINT_STACK[-1], _frame[1], True)
+            else:
+                # PERF-2b (ledger 50.24, design alpha): when the parent's
+                # TESTED is EMPTY it takes the child's set OBJECT instead of
+                # a copy (the same contents; LDE_PERF2B_OFF=1 copies).
+                # INVARIANT: the popped child frame is dead after this pop,
+                # and nothing else holds its TESTED object; nothing holds
+                # the parent's old (empty) one either -- every reader
+                # indexes the frame at use. Audited readers: DepSet /
+                # M3DepSet.__contains__ and the two lookups' HIT unions
+                # re-read _stack[-1][1] each time; _w4_walk_signal's
+                # isolated frame is only read by its _memo_store (len,
+                # frozenset) and its own pop still copies; _memo_store
+                # builds fresh frozensets and keeps no TESTED; the shard
+                # capture excludes _TAINT_STACK by name. NEVER alias at a
+                # memo HIT: E and N are frozensets shared with memo entries.
+                # LDE_PERF2B_CHECK=1 asserts the invariant at every alias.
+                _p = fo4_state._TAINT_STACK[-1]
+                if _p[1] or _PERF2B_OFF:
+                    _p[1] |= _frame[1]
+                else:
+                    if _PERF2B_CHECK:
+                        _perf2b_alias_check(_frame[1])
+                    _p[1] = _frame[1]
+            fo4_state._TAINT_STACK[-1][2] = fo4_state._TAINT_STACK[-1][2] or _frame[2]
+            fo4_state._TAINT_STACK[-1][3] = max(fo4_state._TAINT_STACK[-1][3], _frame[3])
+    if _M23_ON:
+        _m23_close(_m23f, delay, stages)
+    if _capped_tag and stages and not stages[0].get("_capped"):
+        stages = [dict(stages[0], _capped=_capped_tag)] + list(stages[1:])
+    return (delay, stages)
+
+
+def _calculate_tree_delay_impl(node, ctx, _depth=0):
+    """Original calculate_tree_delay dispatch body (unchanged), called
+    through the calculate_tree_delay() wrapper above (round-4 fix 1a)."""
+    # W24-fresh-context-V1b (depth-span half of the memo-hole fix): stamp
+    # the CURRENT frame's max_depth_seen slot with `_depth` UNCONDITIONALLY,
+    # before anything else (including the depth-limit check below), so the
+    # deepest point reached is recorded even on the call that trips the
+    # cap. See the _TAINT_STACK slot-3 docstring in fo4_state.py.
+    if fo4_state._TAINT_STACK:
+        _top_frame = fo4_state._TAINT_STACK[-1]
+        if _depth > _top_frame[3]:
+            _top_frame[3] = _depth
+    # W22 A1 (log-only instrument): every entry into the walk.
+    fo4_state._W22["walk_entries"] += 1
+    # RunCtx (step 8): unpack the invariant delay-phase state into the local
+    # names the body already uses, so the body is unchanged and only the
+    # recursive calls thread `ctx`. current_path is a shared mutable set (add/
+    # discard during recursion); the others are shared across roots.
+    global_signal_map = ctx.signal_map
+    memo = ctx.memo
+    current_path = ctx.current_path
+    rhs_dependencies = ctx.rhs_deps
+    elaborator_inst_map = ctx.inst_map
+    # Cooperative timeout check, throttled to one branch per N entries to keep
+    # the per-call overhead negligible. Either the per-signal deadline or the
+    # global timeout flag triggers a typed exception that the main loop catches.
+    fo4_state._ABORT_COUNTER[0] += 1
+    if fo4_state._ABORT_COUNTER[0] >= fo4_state._ABORT_CHECK_PERIOD:
+        fo4_state._ABORT_COUNTER[0] = 0
+        if fo4_state._GLOBAL_TIMED_OUT[0]: raise fo4_state._GlobalTimeout()
+        if fo4_state._SIGNAL_DEADLINE[0] > 0.0 and time.time() > fo4_state._SIGNAL_DEADLINE[0]:
+            raise fo4_state._SignalTimeout()
+        # W22 A3(iii): heartbeat, in the SAME already-throttled window
+        # (zero extra time.time() calls in the common non-firing case beyond
+        # the one this branch already pays).
+        fo4_state._w22_heartbeat_check(_depth)
+
+    if _depth > fo4_state._DELAY_MAX_DEPTH:
+        # m6 (throttled warn): everything below this depth is billed 0.0 --
+        # an under-count. Warn on the FIRST hit; total count reported at end
+        # of run so a truncated number is never log-silent.
+        fo4_state._DEPTH_LIMIT_HITS[0] += 1
+        if fo4_state._DEPTH_LIMIT_HITS[0] == 1:
+            logging.getLogger(__name__).warning(
+                "[DEPTH-LIMIT] expression recursion exceeded %d -- deeper "
+                "logic TRUNCATED to 0.0 (under-count); total count reported "
+                "at end of run", fo4_state._DELAY_MAX_DEPTH)
+        # W24-fresh-context-V1 (memo hole, verifier V1): stamp the CURRENT
+        # frame's depth_trunc slot so _memo_store refuses to cache whatever
+        # identifier/walked-key evaluation encloses this truncated subtree --
+        # a memo entry has no per-entry depth to gate a later, SHALLOWER
+        # reader on, so a stored truncated value would silently serve a
+        # wrong 0.0 to a caller that never should have hit the cap.
+        if fo4_state._TAINT_STACK:
+            fo4_state._TAINT_STACK[-1][2] = True
+        return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
+                                  signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
+    if not isinstance(node, dict):
+        return (0.0, [_make_stage(0.0, "Unknown", signal=str(node))])
+
+    # W23-LOOPFORM round-3 fix (V1, taint propagation -- replaces the
+    # refuted substring name-based fallback). ANY node walked while
+    # computing the CURRENT terminal's delay that carries `__capped` (the
+    # "module:var" cap-hit site id, stamped at every unroll site: V2a's
+    # ArtificialMux, the ArtificialPopcount handler below, and the
+    # fn-inline unroller's returned expr tree) marks the whole terminal as
+    # touched by that capped loop -- regardless of how deep this node sits
+    # or what shape wraps it (an identifier lookup, a struct field, a
+    # renamed endpoint stage). cli.py's terminal loop clears
+    # fo4_state._CAPPED_TAINT before each root and snapshots it right after
+    # calculate_tree_delay returns, so the end-of-run in-report scan can
+    # attribute a capped loop to a path structurally instead of by text.
+    _capped_tag = node.get("__capped")
+    if _capped_tag:
+        fo4_state._CAPPED_TAINT.add(_capped_tag)
+        # W23-LOOPFORM round-5 fix 1 (BLOCKER): unconditional ADD to the
+        # CURRENT frame's own set -- never a diff against a snapshot, so
+        # this records the touch even when _CAPPED_TAINT already had the
+        # site from an earlier, unrelated part of the same terminal.
+        if fo4_state._TAINT_STACK:
+            fo4_state._TAINT_STACK[-1][0].add(_capped_tag)
+
+    kind = node.get("kind", "")
+    text = node.get("text", "")
+
+    # UNIVERSAL const-binop / const-unary collapse. Any expression whose entire
+    # subtree resolves to compile-time constants (parameters, genvars, enum values,
+    # literals) folds to 0 delay regardless of operator. Syntactic check only -- no
+    # recursion through calculate_tree_delay -- so this is a cheap defensive backstop
+    # for paths that bypass the per-handler const-fold checks below.
+    if isinstance(node.get("left"), dict) and isinstance(node.get("right"), dict):
+        if _node_is_const_subtree(node, elaborator_inst_map):
+            return (0.0, [_make_stage(0.0, "Const/Param",
+                                      signal=LazySignal(_sig_operand, node))])
+    elif isinstance(node.get("operand"), dict):
+        if _node_is_const_subtree(node, elaborator_inst_map):
+            return (0.0, [_make_stage(0.0, "Const/Param",
+                                      signal=LazySignal(_sig_operand, node))])
+
+    # Numeric literals -- compile-time constants; emit a single Const/Param stage so
+    # parent ops can detect "all-const" subtrees and collapse delay.
+    if kind in ("IntegerLiteralExpression", "IntegerVectorExpression",
+                "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
+                "TimeLiteralExpression", "StringLiteralExpression"):
+        return (0.0, [_make_stage(0.0, "Const/Param",
+                                  signal=LazySignal(_sig_operand, node))])
+
+    if kind == "PortCrossing":
+        port_name = node.get("port_name", "unknown_port")
+        expr = node.get("expr")
+        d, st = calculate_tree_delay(expr, ctx, _depth + 1)
+        out = list(st)
+        out.append(_make_stage(0.0, "Wire", signal=f"-> .{port_name}"))
+        return (d, out)
+
+    if kind == "InlinedStructReturn":
+        # Whole-struct read of a struct field-return inline result (B): the
+        # struct's critical timing is its deepest field. Field reads resolve
+        # directly via the per-field keys registered at assignment time; this
+        # branch handles a read of the whole struct value.
+        fields = node.get("fields", {})
+        best_d, best_st = 0.0, [_make_stage(0.0, "Startpoint", signal=node.get("base", "struct"),
+                                            stop={"cls": "TRUNCATION",
+                                                  "raw": node.get("base", "struct")})]
+        if _M3_ON: _m3w = None; _m3ix = []
+        for _fnode in fields.values():
+            d, st = calculate_tree_delay(_fnode, ctx, _depth + 1)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > best_d:
+                best_d, best_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+        return (best_d, best_st)
+
+    # Concatenation `{a, b, c, ...}` and `MultipleConcatenation` `{N{x}}`.
+    # Walk only the operand list and pick the worst chain. Without this,
+    # the generic-children walker further down iterates the node's keys
+    # in `openBrace, expressions, closeBrace` order -- it hits openBrace
+    # first, emits a Passthrough fallback with text='{', sets worst_d=0,
+    # and the real operand Startpoints (also delay=0) can't displace
+    # worst_st via `d > worst_d`. Result: the path stage shows
+    # `Passthrough  {` with no real signal. Real-world hit: Path #24
+    # stage 0 had signal == '{' on a hazard-detect concat.
+    if kind in ("ConcatenationExpression", "MultipleConcatenation"):
+        # `expressions` holds the operand list (interleaved with Comma
+        # tokens, exactly like ArgumentList). MultipleConcatenation also
+        # has `concatenation.expressions` plus a `replicate` count expr.
+        operand_lists = []
+        if "expressions" in node:
+            operand_lists.append(node.get("expressions") or [])
+        inner = node.get("concatenation")
+        if isinstance(inner, dict) and "expressions" in inner:
+            operand_lists.append(inner.get("expressions") or [])
+        operands = []
+        for lst in operand_lists:
+            for it in lst:
+                if isinstance(it, dict) and it.get("kind") not in ("Comma", "Token"):
+                    operands.append(it)
+        # W6a-C1 CONST re-anchor (ruled): on an EQUAL-delay tie, a chain that
+        # starts at a non-const stop point displaces a const-literal start --
+        # `{1'b0, ff_q[...]}` anchors the path at the flop read, not at 1'b0
+        # (e.g. concat with constant padding). Delay is unchanged; only the origin
+        # (and therefore launch billing + [S] display) moves. The winning
+        # chain's head is COPIED before flagging so memoized sibling readers
+        # are never mutated.
+        def _starts_const(st):
+            return bool(st) and st[0].get("operator") == "Const/Param"
+        worst_d, worst_st = -1.0, []
+        if _M3_ON: _m3w = None; _m3ix = []
+        for o in operands:
+            d, st = calculate_tree_delay(o, ctx, _depth + 1)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > worst_d or (d == worst_d and st
+                               and _starts_const(worst_st)
+                               and not _starts_const(st)):
+                if d == worst_d and _starts_const(worst_st):
+                    fo4_state._DIAG_CONST_REANCH[0] += 1
+                    _h = dict(st[0])
+                    _h["_stop"] = dict(_h.get("_stop") or {"cls": "TRUNCATION"})
+                    _h["_stop"]["reanchored"] = True
+                    st = [_h] + list(st[1:])
+                worst_d, worst_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        # Render the concat itself as one logical Wire stage so the
+        # path stays readable.
+        snip = LazySignal(_sig_operand, node)
+        if not worst_st:
+            worst_st = [_make_stage(0.0, "Const/Param", signal=snip)]
+        out = list(worst_st)
+        out.append(_make_stage(0.0, "Wire", signal=snip))
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+        return (max(0.0, worst_d), out)
+
+    # Parens / casts / conditional-pattern wrappers: recurse into the inner expression.
+    if kind == "ParenthesizedExpression":
+        inner = node.get("expression") or node.get("expr") or {}
+        if isinstance(inner, dict):
+            # W30-PREFIX: mark the inner node of a parenthesised RHS root
+            # (layer by layer) for the binary-op hook's identity pre-check.
+            if node is _W30_RR[0] or node is _W30_PI[0]:
+                _W30_PI[0] = inner
+            return calculate_tree_delay(inner, ctx, _depth + 1)
+        return (0.0, [_make_stage(0.0, "Empty", signal="()")])
+    if kind == "CastExpression":
+        inner = node.get("expression") or node.get("expr") or node.get("right") or {}
+        if isinstance(inner, dict): return calculate_tree_delay(inner, ctx, _depth + 1)
+        return (0.0, [_make_stage(0.0, "Empty", signal="cast")])
+    if kind == "ConditionalPredicate":
+        worst_d, worst_st = -1.0, [_make_stage(0.0, "Empty", signal="[empty pred]")]
+        if _M3_ON: _m3w = None; _m3ix = []
+        for c in node.get("conditions", []) or []:
+            if isinstance(c, dict):
+                expr = c.get("expr", c)
+                d, st = calculate_tree_delay(expr, ctx, _depth + 1)
+                if _M3_ON: _m3ix.append(_m3_kid())
+                if d > worst_d:
+                    worst_d, worst_st = d, st
+                    if _M3_ON: _m3w = _m3_kid()
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+        return (max(0.0, worst_d), worst_st)
+
+    # Dynamic bit/part select: data[addr] where addr is a runtime signal -> N:1 MUX.
+    # We must distinguish a runtime selector (Port/Variable) from a genvar / parameter
+    # (resolved at elaboration time) -- otherwise generate-for loops over arrays would
+    # be mis-charged a MUX per iteration. Use the elaborator to query symbol kind.
+    if kind in ("IdentifierSelectName", "ElementSelectExpression", "ScopedName"):
+        # Unwrap nested selectors uniformly. pyslang nests these as
+        # ElementSelect{ selector = AscendingRangeSelect{ left = <expr>, right = <width> } }
+        # and we must not pass the AscendingRangeSelect wrapper itself into
+        # calculate_tree_delay (the generic binary fallback would treat it as
+        # a phantom binary op with an empty operator).
+        def _collect_dyn_sels(sel_node, depth=0):
+            if depth > 8 or not isinstance(sel_node, dict): return []
+            sk = sel_node.get("kind", "")
+            if sk in ("BitSelect", "ElementSelect"):
+                inner = sel_node.get("expr") or sel_node.get("selector") or {}
+                return _collect_dyn_sels(inner, depth + 1)
+            if sk in ("AscendingRangeSelect", "DescendingRangeSelect"):
+                # `start +: width` / `end -: width` -- start is the dynamic part.
+                l = sel_node.get("left", {})
+                return [l] if isinstance(l, dict) else []
+            if sk in ("SimpleRangeSelect", "RangeSelect"):
+                # [MSB:LSB] -- treat as static slice (0-delay wiring).
+                return []
+            return [sel_node]
+
+        sel_exprs = []
+        if kind == "IdentifierSelectName":
+            for s in node.get("selectors", []) or []:
+                sel_exprs.extend(_collect_dyn_sels(s))
+        elif kind == "ScopedName":
+            # ETA C2 (adjudicated 2026-07-05): member-access-wrapped element
+            # select. `q_arr[i2].a.f` parses as ScopedName(ScopedName(
+            # IdentifierSelectName(q_arr, [i2]), a), f) -- the element select
+            # sits on the HEAD segment of the dotted chain, so the plain
+            # ElementSelectExpression path above never sees it. Descend to
+            # the head; only a head-side select is the struct-array read
+            # idiom (instance selects are compile-time constant by LRM).
+            # Mid-chain selects (s.arr[i].f) stay on the name-lookup path.
+            # Billing below is the UNCHANGED DynSel formula (no
+            # position-count change).
+            head = node
+            for _ in range(8):
+                if not (isinstance(head, dict) and head.get("kind") == "ScopedName"):
+                    break
+                head = head.get("left", {})
+            if isinstance(head, dict) and head.get("kind") == "IdentifierSelectName":
+                for s in head.get("selectors", []) or []:
+                    sel_exprs.extend(_collect_dyn_sels(s))
+        else:
+            sel_exprs.extend(_collect_dyn_sels(node.get("selector", {})))
+
+        def _selector_is_runtime(expr):
+            """Conservative runtime-selector check. Returns True only if the
+            selector references a top-level Port (or a Variable that we can
+            find at the same module body -- i.e. NOT inside a generate/loop
+            scope). Genvar / Parameter / iteration variables / unfindable names
+            are all treated as static, so accessing arr[loop_var] inside a
+            generate doesn't fire a dynamic-MUX path."""
+            if not isinstance(expr, dict): return False
+            if _eval_const_int(expr) is not None: return False
+            # If this selector is itself a parameter/genvar/literal subtree,
+            # treat it as static (compile-time known).
+            if isinstance(expr, dict):
+                nm0 = extract_single_name(expr)
+                if nm0 and _is_parameter_name(nm0, elaborator_inst_map):
+                    return False
+                if nm0 and '[' in nm0 and _is_parameter_name(nm0.split('[')[0], elaborator_inst_map):
+                    return False
+
+            for nm in extract_signals(expr):
+                cleaned = nm
+                while '[' in cleaned:
+                    nxt = _BRACKET_RE.sub('', cleaned, count=1)
+                    if nxt == cleaned: break
+                    cleaned = nxt
+                parts = cleaned.split(".")
+                if len(parts) < 2: continue
+                sig = parts[-1]; inst_path = ".".join(parts[:-1])
+                if inst_path not in elaborator_inst_map: continue
+                try:
+                    sym = elaborator_inst_map[inst_path].find(sig)
+                    if sym is None: continue  # not at this scope -> probably loop iter
+                    sk_str = str(getattr(sym, "kind", ""))
+                    # Whitelist: only top-level Port/Net/Variable count as runtime.
+                    # Genvar/Parameter/EnumValue/Iterator/Subroutine/etc. are static.
+                    if any(k in sk_str for k in ("Port", "Net", "Variable")):
+                        return True
+                    continue
+                except Exception as _e:
+                    # m7 (log + count): probe failure -> selector treated as
+                    # STATIC (a real runtime select would lose its DynSel mux
+                    # = under-count). Counted; total reported at end of run.
+                    fo4_state._DYNSEL_PROBE_EXC[0] += 1
+                    logging.getLogger(__name__).debug(
+                        "[DynSel] selector probe raised (%r) -- treated as static", _e)
+                    continue
+            return False
+
+        dynamic_sels = [s for s in sel_exprs if _selector_is_runtime(s)]
+        if dynamic_sels:
+            if _M2_ON:
+                _M2_STACK[-1][2] = 2
+            # W22 A1 (log-only instrument): every dynamic-select read
+            # re-walks its base + selector cones in full (Q2-c, never
+            # memoized before W24-B; the base walk itself now goes through
+            # _w4_walk_signal's wmemo, and the whole composite is memoized
+            # under full_name below -- the SELECTOR expression walk further
+            # down is left unmemoized, ledger 46.1b item 2).
+            fo4_state._W22["dynsel_rewalks"] += 1
+            full_name = extract_single_name(node)
+            _dynsel_hit = (_memo_lookup(memo, full_name, current_path, _depth)
+                           if full_name else None)
+            if _dynsel_hit is not None:
+                if _W30_BOOKL[0]: _w30x_hit(full_name, _depth)
+                if _W31_DSM_ON: _w31_dsm_hit(node, _dynsel_hit[1])
+                return _dynsel_hit
+            base_name = full_name.split('[')[0] if full_name and '[' in full_name else full_name
+            if base_name and full_name not in global_signal_map:
+                # W6a-C1: a dynamic select over registered storage is a
+                # flop-Q read -- classify the base stop accordingly (exact
+                # whole-vector _dpin key, or the per-element _DPIN_ARRAY_BASES
+                # set the enum machinery already maintains).
+                if (base_name + "_dpin") in global_signal_map:
+                    _bstop = {"cls": "QPIN", "flop_key": base_name + "_dpin",
+                              "raw": base_name}
+                elif base_name in fo4_state._DPIN_ARRAY_BASES:
+                    _bstop = {"cls": "QPIN", "flop_key": base_name + "[*]_dpin",
+                              "raw": base_name}
+                else:
+                    _bstop = {"cls": "TRUNCATION", "raw": base_name}
+                base_d, base_st = 0.0, [_make_stage(0.0, "Startpoint", signal=base_name,
+                                                    stop=_bstop)]
+                if _M3_ON: _m3w = None; _m3s = None; _m3ix = []
+                if _M23_ON and base_name in global_signal_map:
+                    _m23_reroute_test(1)
+                if base_name in global_signal_map and base_name not in current_path:
+                    current_path.add(base_name)
+                    try:
+                        base_d, base_st = _w4_walk_signal(base_name, global_signal_map[base_name], ctx, _depth + 1)
+                        if _M3_ON: _m3w = _m3_kid(); _m3ix.append(_m3w)
+                        base_st = _with_signal(base_st, base_name)
+                    finally:
+                        current_path.discard(base_name)
+                else:
+                    # W28-M1 reroute site S1 (ledger 49.2; 2274 at 8979260): a
+                    # REGISTERED base that is ON the stack lands here and walks
+                    # base[i] -- a different, typically larger cone. The dict
+                    # test reads the signal map, never current_path (a DepSet
+                    # test would record into TESTED and change the memo).
+                    if _W27_AGREE_ON and base_name in global_signal_map:
+                        fo4_state._W27_REROUTE[0] += 1
+                        if _M3_ON:
+                            _m3_fire()
+                    # Base not registered (Bug 3a effect). Fall back to worst
+                    # enumerated entry so the data delay is still accounted for.
+                    # Exclude _dpin (those are FF inputs, not data outputs).
+                    prefix = base_name + "["
+                    indexed = fo4_state._ARRAY_BASE_INDEX.get(prefix, ())
+                    if _M2_ON and indexed:
+                        _m2_site(2)
+                    enum_keys = [k for k in indexed if k not in current_path]
+                    if _W31B and enum_keys and prefix in _W31B:
+                        enum_keys = _w31b_unmarked(enum_keys, current_path)
+                    if enum_keys:
+                        if len(enum_keys) > 32 and not _w31_uncap(len(indexed)):
+                            # P-1 (ledger 50.36), dynamic-select kind.
+                            _pc = fo4_state._DIAG_PORTCAP32
+                            if "dynsel:" + base_name not in _pc:
+                                _pc["dynsel:" + base_name] = len(enum_keys)
+                        # W31(a): every element, unless the structural guard
+                        # keeps today's cap (keyed on the map, len(indexed)).
+                        worst_d, worst_st, _m3w = _w31_dynsel_walk(
+                            base_name, indexed, enum_keys, ctx, _depth,
+                            _m3ix if _M3_ON else None, _m3w if _M3_ON else None)
+                        if worst_st:
+                            base_d, base_st = max(0.0, worst_d), worst_st
+                total_w = get_bit_width_from_elaborator(elaborator_inst_map, base_name)
+                elem_w  = get_bit_width_from_elaborator(elaborator_inst_map, base_name + "[0]")
+                if total_w >= 1 and elem_w >= 1 and total_w >= elem_w:
+                    base_width = total_w // elem_w
+                else:
+                    base_width = total_w if total_w > 1 else 2
+                sel_max_d, sel_max_st = 0.0, []
+                for s in dynamic_sels:
+                    d, st = calculate_tree_delay(s, ctx, _depth + 1)
+                    if _M3_ON: _m3ix.append(_m3_kid())
+                    if d > sel_max_d:
+                        sel_max_d, sel_max_st = d, st
+                        if _M3_ON: _m3s = _m3_kid()
+                mux_levels = max(1, _log2_ceil(base_width))
+                mux_delay = mux_levels * fo4_state.MUX_DELAY
+                # Pick the worst predecessor cone (data or address) as the path
+                if sel_max_d > base_d and sel_max_st:
+                    chosen = list(sel_max_st)
+                    if _M3_ON: _m3_keep(_m3s); _m3_keepB_from(_m3ix, _m3s)
+                else:
+                    chosen = list(base_st)
+                    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                chosen.append(_make_stage(mux_delay, f"DynSel {base_width}:1", signal=full_name, bit_width=base_width))
+                _dynsel_result = (max(base_d, sel_max_d) + mux_delay, chosen)
+                if full_name:
+                    _memo_store_x(memo, full_name, _dynsel_result, current_path, _depth)
+                    if _W31_DSM_ON: _w31_dsm_store(node, chosen)
+                return _dynsel_result
+
+    if kind in ["IdentifierName", "IdentifierSelectName", "MemberAccessExpression", "ElementSelectExpression", "ScopedName"]:
+        if _M2_ON:
+            _M2_STACK[-1][2] = 1
+        name = extract_single_name(node)
+        # Normalised form: signal_map / register_assignment keys carry
+        # UNPREFIXED bracket content (e.g. `pend_cnt_nx[g_id]`), but
+        # prefix_identifiers walks the RHS so identifier references see
+        # PREFIXED bracket content (`pend_cnt_nx[mod.g_id]`). Without this,
+        # the lookup at line `name in global_signal_map` misses, the walker
+        # falls into enum-fallback under sibling-blocking, returns a default
+        # Startpoint, and that wrong result gets cached in memo under the
+        # prefixed key -- corrupting every subsequent reader of the signal.
+        norm_name = _normalize_brackets(name) if name and '[' in name else name
+
+        # M1 (W2-C3, ruled), SUBSUMED W24-B (ledger 46.1b): a chain that
+        # billed an en-pin mux used to be a hard memo-write VOID (an en-pin
+        # firing anywhere inside this evaluation's window skipped every
+        # memo write for this name outright, because the en?d:q zero-
+        # billing keys off THIS root's current_path -- see the detector
+        # below, `(_xn + "_dpin") in ctx.current_path`). That test IS one
+        # of the DFS-stack membership tests DepSet records into TESTED, so
+        # a firing now simply puts `_xn + "_dpin"` into E for this entry --
+        # a hit is valid ONLY when that name is back on the stack, which
+        # (current_path is seeded with the root endpoint, cli.py) holds
+        # exactly for THIS root's own register. The dependency memo is
+        # therefore a strictly more precise replacement for the old void:
+        # entries that never touched an en-pin are unaffected, and entries
+        # that did are correctly reused under the same root instead of
+        # being unconditionally denied everywhere (including under the
+        # SAME root, where the old void was overly conservative).
+        # fo4_state._DIAG_M1_SKIP / _W22["enpin_memo_skips"] are kept at a
+        # permanent 0 (field-signature comparability) since nothing voids
+        # a write this way anymore.
+        #
+        # All writes for this identifier now go through the shared
+        # _memo_store helper (module scope): it reads TESTED/taint off the
+        # CURRENT _TAINT_STACK frame, which by construction (every push
+        # made while computing this key's value has already been merged up
+        # from child frames, or discarded from current_path by the call
+        # site before storing) holds exactly what this key's own
+        # evaluation touched -- see fo4_state.py's _TAINT_STACK docstring.
+        if name:
+            rhs_dependencies.add(name)
+            if '[' in name: rhs_dependencies.add(name.split('[')[0])
+
+            # FEAT-AB --from A: A is the LAUNCH point of the constrained
+            # query. Its stage is a zero-delay Startpoint (the report shows
+            # arrival 0, as ruled) but the returned arrival is a large
+            # POSITIVE constant, so every path THROUGH A dominates every
+            # path that misses it and the ordinary max-plus recursion
+            # reconstructs the worst A->B path with no other change. cli
+            # subtracts the constant back out and fails LOUD if no path
+            # carried it (= A is not in B's cone).
+            #   Why not the dual (negative sentinel on every other leaf):
+            #   the walk has 12 `worst_d = -1.0` accumulator seeds, 14
+            #   max(0.0, d) clamps and 6 label-gated const folds that each
+            #   rewrite a negative back to 0.0 -- it is unsound here.
+            # Placed BEFORE the LoopBreak/memo checks so A cuts even when it
+            # is on the current path or already cached.
+            _ab_from = fo4_state._FEATAB_FROM[0]
+            if _ab_from and (name == _ab_from or norm_name == _ab_from):
+                fo4_state._DIAG_FEATAB["launch_hits"] += 1
+                return (fo4_state._FEATAB_K,
+                        [_make_stage(0.0, "Startpoint", signal=name)])
+
+            if name in current_path or norm_name in current_path:
+                fo4_state._DIAG_LOOPBRK_MADE[0] += 1
+                return (0.0, [_make_stage(0.0, "LoopBreak", signal=name,
+                                          stop={"cls": "LOOPBRK", "raw": name,
+                                                "line": "identifier-revisit"})])
+            # W24-B (ledger 46.1b): _memo_lookup is the validity-checked
+            # replacement for the old unconditional `name in memo` hit (a
+            # hit used to be served regardless of whether the writer's
+            # stack context still applies -- see the design note on
+            # fo4_state._TAINT_STACK). It restores taint (_CAPPED_TAINT +
+            # the current frame) and merges E/N into the current frame's
+            # TESTED slot internally; a rejected/absent entry counts
+            # fo4_state._W22["o1_invalid_hits"] and falls through to a
+            # fresh walk below, exactly like a cold miss.
+            _hit = _memo_lookup(memo, name, current_path, _depth)
+            if _hit is not None:
+                if _W30_BOOKL[0]: _w30x_hit(name, _depth)
+                if _W31_DSM_REC: _w31_dsm_ident(node, _hit[1])
+                if "@hits" in memo: memo["@hits"] += 1
+                return _hit
+            if norm_name != name:
+                _hit = _memo_lookup(memo, norm_name, current_path, _depth)
+                if _hit is not None:
+                    if _W30_BOOKL[0]: _w30x_hit(norm_name, _depth)
+                    if _W31_DSM_REC: _w31_dsm_ident(node, _hit[1])
+                    if "@hits" in memo: memo["@hits"] += 1
+                    # Re-tag the last stage with the caller's original name
+                    # form so the report shows the reader's bracket spelling.
+                    return (_hit[0], _with_signal(_hit[1], name))
+            if "@misses" in memo: memo["@misses"] += 1
+
+        lookup_name = name if name in global_signal_map else norm_name
+        # Lazy-splice hook: a miss on a name underneath a deferred generate-
+        # nested site composes that site NOW (same build_hybrid_hierarchy call
+        # eager composition would have made), then the lookup is retried. This
+        # fires on the FIRST touch of any key under the site -- before any memo
+        # write for that key below -- so no stale Startpoint can be cached.
+        if (lookup_name not in global_signal_map and fo4_state._LAZY_SITES
+                and name and not fo4_state._LAZY_FROZEN[0]):
+            _spliced = _lazy_splice_for(name)
+            if not _spliced and norm_name != name:
+                _spliced = _lazy_splice_for(norm_name)
+            if _spliced:
+                lookup_name = name if name in global_signal_map else norm_name
+        if lookup_name in global_signal_map:
+            # Whole-vector read folded to the always_comb init placeholder
+            # (Bug-2): the key exists only as `'0` / `'{default:'0}`, but the
+            # real writes live under name[*]. Resolving to the init would fold
+            # the read to Const. Aggregate the per-element max instead (same
+            # helper as the Bug-1 partial-slice fix), overriding the init.
+            # Gated hard, both required: (1) entry IS a const init, AND (2)
+            # deeper name[*] entries exist with delay > 0 (a scalar const-init
+            # signal has no deeper entries -> not aggregated). MUTUALLY
+            # EXCLUSIVE with the Bug-1 block: this runs only when the name IS a
+            # map key and carries no `[`; Bug-1 runs only when it is NOT a key
+            # and carries a `[`. No single signal takes both paths.
+            if '[' not in name and _is_const_init_entry(global_signal_map[lookup_name]):
+                agg = _aggregate_elem_max(name, ctx, _depth)
+                if agg is not None and agg[0] > 0.0:
+                    result = (agg[0], _with_signal(agg[1], name))
+                    _w31_store(memo, name, result, current_path, _depth)
+                    if norm_name != name: _w31_store(memo, norm_name, result, current_path, _depth)
+                    return result
+            current_path.add(name); current_path.add(norm_name)
+            sub_d, sub_st = _w4_walk_signal(lookup_name, global_signal_map[lookup_name], ctx, _depth + 1)
+            # W28-M3: A keeps the walk kid; B weighs it against every kid of
+            # this frame (a failed Bug-2 aggregate's kids included).
+            if _M3_ON: _m3_keep(_m3_kid()); _m3_keepB_from(range(_m3_kid() + 1), _m3_kid())
+            current_path.discard(name); current_path.discard(norm_name)
+            result = (sub_d, _with_signal(sub_st, name))
+            _memo_store_x(memo, name, result, current_path, _depth)
+            if norm_name != name: _memo_store_x(memo, norm_name, result, current_path, _depth)
+            return result
+
+        # Parameter / Localparam / EnumValue / Genvar -> compile-time constant, 0 delay.
+        # Also catch slices/bit-selects of params/genvars (e.g. i[ADDR_W-1:0]) by
+        # stripping brackets when the full name fails to resolve.
+        if name:
+            check_names = [name]
+            if '[' in name:
+                check_names.append(name.split('[')[0])
+            for cn in check_names:
+                if _is_parameter_name(cn, elaborator_inst_map):
+                    result = (0.0, [_make_stage(0.0, "Const/Param", signal=name)])
+                    _memo_store_x(memo, name, result, current_path, _depth)
+                    return result
+
+        if name:
+            parts = name.split('.')
+            for i in range(len(parts)-1, 0, -1):
+                prefix = '.'.join(parts[:i])
+                if prefix in global_signal_map:
+                    # W22 A1 (log-only instrument), FIXED W24-B
+                    # (ledger 46.1b item 1): the memo write used to sit at
+                    # `if name not in current_path: _memo_put(name, result)`
+                    # INSIDE the try, i.e. BEFORE the finally's discard --
+                    # `name` is always still on current_path at that point,
+                    # so the guard was always false and this route never
+                    # memoized (pre-existing, documented finding); every
+                    # prefix-resolved field read re-walked the prefix's
+                    # whole RHS on every visit. The write now happens AFTER
+                    # the finally (current_path back to the caller's own
+                    # stack), unconditionally, through _memo_store -- so a
+                    # REPEAT read of this exact field spelling hits at the
+                    # `name in memo` check above and never reaches this
+                    # branch at all (prefix_rewalks stops growing for it).
+                    fo4_state._W22["prefix_rewalks"] += 1
+                    suffix = '.'.join(parts[i:])
+                    target_node = global_signal_map[prefix]
+                    base_name = ""
+                    if target_node.get("kind") == "PortCrossing":
+                        base_name = extract_single_name(target_node.get("expr", {}))
+                    elif target_node.get("kind") in ["IdentifierName", "IdentifierSelectName", "MemberAccessExpression", "ElementSelectExpression", "ScopedName"]:
+                        base_name = extract_single_name(target_node)
+
+                    # Track BOTH the original name and the resolution prefix in current_path
+                    # so fallback resolution can detect cycles too.
+                    current_path.add(name); current_path.add(prefix)
+                    try:
+                        if base_name:
+                            new_name = f"{base_name}.{suffix}"
+                            new_node = {"kind": "IdentifierName", "identifier": {"text": new_name}}
+                            d, st = calculate_tree_delay(new_node, ctx, _depth + 1)
+                        else:
+                            d, st = _w4_walk_signal(prefix, target_node, ctx, _depth + 1)
+                    finally:
+                        current_path.discard(name); current_path.discard(prefix)
+                    result = (d, _with_signal(st, name))
+                    _memo_store_x(memo, name, result, current_path, _depth)
+                    return result
+
+        # Partial-slice read of a per-element-written array. Pattern:
+        #   for (i) for (j)  sig[i][j] = <chain>;     // per-bit indexed writes
+        #   for (i)          x = sig[i];               // packed-slice read
+        # The slice read `sig[i]` is not itself a map key (only `sig[i][j]`
+        # are), and the full-strip fallback below would resolve it to the array
+        # base `sig` -- which is typically the always_comb init (`'0` -> Const),
+        # silently dropping the real write chain (the P0 hazard-propagation
+        # bug). When deeper per-element entries `sig[i][...]` exist, aggregate
+        # their WORST (max) delay instead: a slice is a wiring fan-in, so no mux
+        # delay is added, and this overrides the init const. struct/hier paths
+        # are preserved -- we only match deeper ARRAY-index entries (`name[`).
+        if name and '[' in name and name not in global_signal_map:
+            agg = _aggregate_elem_max(name, ctx, _depth)
+            if agg is not None:
+                result = (agg[0], _with_signal(agg[1], name))
+                if name not in current_path: _w31_store(memo, name, result, current_path, _depth)
+                return result
+
+        # Genvar / Array Slice Stripping Fallback
+        if name and '[' in name:
+            base_arr_name = name.split('[')[0]
+            if base_arr_name in global_signal_map:
+                if base_arr_name in current_path:
+                    fo4_state._DIAG_LOOPBRK_MADE[0] += 1
+                    return (0.0, [_make_stage(0.0, "LoopBreak", signal=base_arr_name,
+                                              stop={"cls": "LOOPBRK",
+                                                    "raw": base_arr_name,
+                                                    "line": "array-base-revisit"})])
+                target_node = global_signal_map[base_arr_name]
+                # W24-B (ledger 46.1b item 1 analogue): the store used to
+                # sit INSIDE this try, i.e. while `name` (and base_arr_name)
+                # were still on current_path -- since `name` is always in
+                # its OWN TESTED set (the identifier-revisit self-check
+                # above), that made `name` a spurious member of E, so the
+                # entry was (soundly, but needlessly) reusable almost never.
+                # Moved after the finally, like the prefix-route fix.
+                current_path.add(name); current_path.add(base_arr_name)
+                try:
+                    d, st = _w4_walk_signal(base_arr_name, target_node, ctx, _depth + 1)
+                finally:
+                    current_path.discard(name); current_path.discard(base_arr_name)
+                result = (d, _with_signal(st, name))
+                if _W31_PS_ON:      # W31 item (4): a port slice read
+                    result = _w31_ps_slice(name, base_arr_name, node, result, ctx, _depth)
+                _memo_store_x(memo, name, result, current_path, _depth)
+                return result
+
+        # W31(c) D-SLICEKEY2D: a read of an eligible 2-D base resolved to
+        # its covering writes (_w31b_rung / _w31b_resolve).
+        if _W31B and name:
+            result = _w31b_rung(node, name, norm_name, ctx, _depth)
+            if result is not None:
+                return result
+
+        # Bug 3b: enumerated-entry fallback. After Bug 3a, base names of
+        # generate-for/per-element fanouts are NOT in global_signal_map; only
+        # `name[0]`, `name[1]`, ... live there. When a reader references the
+        # base (whole-array) or an indexed form we can't resolve directly, fall
+        # back to the worst enumerated entry's delay. EXCLUDE `_dpin` entries
+        # -- those are FF inputs, not data outputs (mem_q[i]_dpin has the
+        # combinational chain that drives the FF, which we shouldn't traverse
+        # when reading the FF's Q output).
+        if name:
+            search_base = name.split('[')[0] if '[' in name else name
+            prefix = search_base + "["
+            # O(1) precomputed lookup. The list stored in fo4_state._ARRAY_BASE_INDEX
+            # already excludes `_dpin` entries; we filter cycle members per call.
+            indexed = fo4_state._ARRAY_BASE_INDEX.get(prefix, ())
+            if indexed:
+                if _M23_ON:
+                    _m23_reroute_test(6)
+                enum_keys = [k for k in indexed if k not in current_path]
+                if _W31B and enum_keys and prefix in _W31B:
+                    enum_keys = _w31b_unmarked(enum_keys, current_path)
+                # W28-M1 reroute site S6 (ledger 49.2; 2569 at 8979260): the
+                # stack emptied the sibling filter, so this read falls through
+                # to the later resolution rungs -- different keys.
+                if _W27_AGREE_ON and not enum_keys:
+                    fo4_state._W27_REROUTE[0] += 1
+                    if _M3_ON:
+                        _m3_fire()
+            else:
+                enum_keys = []
+            if enum_keys:
+                worst_d, worst_st = -1.0, []
+                # W15 sizing instrument (LOG-ONLY, off unless LDE_AGG_DIAG):
+                # which sibling actually WINS this aggregate, and is it one
+                # the read can touch? Zero cost when unarmed.
+                _agg_on = fo4_state._AGG_DIAG is not None
+                _agg_win, _agg_best_in, _agg_inside = None, -1.0, False
+                if _M3_ON: _m3w = None; _m3ix = []
+                if _agg_on:
+                    _agg_selftest()
+                if len(enum_keys) > 32 and not _w31_uncap(len(indexed)):
+                    # P-1 (ledger 50.36): the cap below drops elements --
+                    # counted per signal for the [PORT-CAP32] summary.
+                    _pc = fo4_state._DIAG_PORTCAP32
+                    if "port-agg:" + search_base not in _pc:
+                        _pc["port-agg:" + search_base] = len(enum_keys)
+                # Block other array siblings (and the originally-requested
+                # name) while walking each element's RHS. When
+                # `pend_cnt_nx[g_id]` (symbolic) and `pend_cnt_nx[0]`
+                # (literal) both exist in the signal map, walking one's RHS
+                # can re-enter via an identifier reference to the other,
+                # producing a duplicate Compound+Mux layer per accumulator
+                # level. Treating those cross-references as in-path collapses
+                # them to LoopBreak. W31(a) hoist (ledger 50.41, byte-
+                # identical): the blocked set -- every element off the
+                # caller's stack, plus the read name -- is the same for every
+                # element walked, so it is pushed ONCE per visit, not once
+                # per element (O(N) instead of O(N^2) pushes; the same names
+                # tested, so TESTED and the memo are unchanged). W31(a):
+                # every element, unless the structural guard keeps today's
+                # cap (keyed on the map, len(indexed)); a select read walks
+                # today's 32 plus the elements its range can touch.
+                extra_blocks = [s for s in indexed if s not in current_path]
+                if name not in current_path:
+                    extra_blocks.append(name)
+                (worst_d, worst_st, _m3w, _agg_win, _agg_best_in,
+                 _agg_inside) = _w31_portagg_walk(
+                    name, search_base, indexed, enum_keys, extra_blocks, ctx,
+                    _depth, _m3ix if _M3_ON else None, _agg_on, _agg_win,
+                    _agg_best_in, _agg_inside, node)
+                if worst_st:
+                    if _agg_on and _agg_win is not None:
+                        _agg_note("bug3b", name, _agg_win, max(0.0, worst_d),
+                                  max(0.0, _agg_best_in),
+                                  _agg_relation(name, _agg_win), _agg_inside)
+                    result = (max(0.0, worst_d), _with_signal(worst_st, name))
+                    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                    _w31_store(memo, name, result, current_path, _depth)
+                    return result
+
+        # M4-P1b (kappa follow-up): whole-struct read of a struct whose MEMBER
+        # is an array. Its children are `X.member[i]` (dotted+indexed), which
+        # the `X[` enum-fallback above base-mismatches, so the whole read of X
+        # would truncate to Startpoint (ldst_rsp_pkt residue: UNDER-count).
+        # Resolve X to worst(child cones) -- a whole packed-struct read is a
+        # pure wiring fan-in (no added delay), conservative. Miss-path only:
+        # this never mutates the map, so readers that resolve X's children
+        # through real logic (e.g. an or-tree) are untouched -- only a genuine
+        # whole-X read that had nothing else to resolve reaches here.
+        if name and not (name.endswith("_dpin")):
+            _smc = (fo4_state._STRUCT_MEMBER_CHILDREN.get(name)
+                    or (fo4_state._STRUCT_MEMBER_CHILDREN.get(norm_name)
+                        if norm_name != name else None))
+            if _smc:
+                _worst_d, _worst_st = -1.0, []
+                if _M3_ON: _m3w = None; _m3ix = []
+                _blocks = [c for c in _smc if c not in current_path]
+                # W31(a): every child, unless the structural guard keeps
+                # today's cap (keyed on the map, len(_smc)), the blocked set
+                # pushed once per visit, not once per child (the hoist); the
+                # S11 reroute-site hook and its DepSet test run in the helper.
+                _worst_d, _worst_st, _m3w = _w31_smc_walk(
+                    name, _smc, _blocks, ctx, _depth, _m3ix if _M3_ON else None)
+                if _worst_st:
+                    fo4_state._DIAG_STRUCT_MEMBER_HITS[0] += 1
+                    result = (max(0.0, _worst_d), _with_signal(_worst_st, name))
+                    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                    _w31_store(memo, name, result, current_path, _depth)
+                    if norm_name != name:
+                        _w31_store(memo, norm_name, result, current_path, _depth)
+                    return result
+                # W28-M1 reroute site S11 (ledger 49.2; 2636 at 8979260): every
+                # child skipped at `if _c in current_path` (the stack is back
+                # to its pre-loop state here), so this read falls through to
+                # the later rungs -- different keys. set.__contains__, never
+                # the DepSet test, so TESTED is untouched.
+                if _W27_AGREE_ON and all(set.__contains__(current_path, _c)
+                                         for _c in _smc[:32]):
+                    fo4_state._W27_REROUTE[0] += 1
+                    if _M3_ON:
+                        _m3_fire()
+
+        # FF Q-output recovery. A signal whose only registered driver lives at
+        # `name + "_dpin"` (recorded by always_ff non-blocking assigns) is the
+        # Q output of a flip-flop -- a real runtime signal, not a constant.
+        # Recognise it here so the const fallback below doesn't silently fold
+        # internally-named flops (e.g. `flopped_sdb_fi_q`) to Const/Param just
+        # because no segment of their hierarchical path happens to be a port.
+        if name:
+            # W6a-C1: the walk's OWN two name forms (raw + bracket-normalized,
+            # both already used for the map lookup above). The billing ladder's
+            # extra rungs (field-strip, _DPIN_ARRAY_BASES sibling) are NOT
+            # adopted here -- deferred, ruled numeric item.
+            _fk = None
+            if (name + "_dpin") in global_signal_map:
+                _fk = name + "_dpin"
+            elif norm_name != name and (norm_name + "_dpin") in global_signal_map:
+                _fk = norm_name + "_dpin"
+            elif '[' in name and (name.split('[')[0] + "_dpin") in global_signal_map:
+                # bracket-base form: a slice/element read of a whole-registered
+                # flop (cmd_cnt_de1[7:1] over cmd_cnt_de1_dpin). Walk-native --
+                # the array fallbacks above use the same split('[') base.
+                _fk = name.split('[')[0] + "_dpin"
+            elif name.split('[')[0] in fo4_state._DPIN_ARRAY_BASES:
+                # whole/element read of a PER-ELEMENT registered flop array
+                # (mem_q over mem_q[e]_dpin keys). Walk-native: the enum
+                # fallback above already special-cases exactly these bases
+                # (dpin-excluded index) -- such a read IS a flop-array Q read.
+                # The ONLY still-deferred legacy-ladder rung is field-strip.
+                _fk = name.split('[')[0] + "[*]_dpin"
+            if _fk:
+                _diag_record_miss("QPIN", name, name, global_signal_map)  # flop Q read (benign)
+                # ITEM-2 (a): the LEGITIMATE sequential boundary -- a real
+                # <name>_dpin key exists, so stopping the comb walk here is
+                # correct and cli bills the 2.0 FF launch. Kept separate
+                # from the truncation class forever.
+                _diag_record_outcome("qpin-boundary", name)
+                _diag_record_migration("QPIN", "QPIN")  # raw probe: old==new by definition
+                result = (0.0, [_make_stage(0.0, "Startpoint", signal=name,
+                                            stop={"cls": "QPIN", "flop_key": _fk,
+                                                  "raw": name})])
+                _memo_store_x(memo, name, result, current_path, _depth)
+                return result
+
+        # Genvar / unreachable-localparam fallback. By this point the name is:
+        #   - NOT in global_signal_map (no combinational driver wrote to it),
+        #   - NOT recognized by _is_parameter_name (no Parameter symbol found),
+        #   - NOT an FF Q output (handled above),
+        #   - NOT resolvable via any registered prefix.
+        # If NONE of the path segments match a port name anywhere in the design
+        # AND the leaf is actually present in the global param-leaf set, this is
+        # very likely an escaped genvar / localparam / enum value (e.g. genvar
+        # inside a GenerateBlockArray scope that _find_in_elab_recursive failed
+        # to traverse). The leaf-set guard is critical: without it, internal
+        # signals like flopped FF outputs whose path has no port-named segment
+        # got mis-folded to Const/Param.
+        if name and fo4_state._GLOBAL_PARAM_LEAVES_BUILT[0]:
+            _bracket_idx = name.find('[')
+            _name_no_idx = name[:_bracket_idx] if _bracket_idx >= 0 else name
+            leaf = _name_no_idx.rsplit('.', 1)[-1]
+            if leaf in fo4_state._GLOBAL_PARAM_LEAVES:
+                _parts = _name_no_idx.split('.')
+                if _parts and not any(p in fo4_state._KNOWN_PORTS for p in _parts):
+                    result = (0.0, [_make_stage(0.0, "Const/Param", signal=name)])
+                    _memo_store_x(memo, name, result, current_path, _depth)
+                    return result
+
+        # W12 (ruled): two DECIDABLE truncation families, rescued here --
+        # after every existing resolution has failed, so this rung can only
+        # ADD cone (direction UP by construction) and can never change a
+        # site that already resolved. W13 ITEM-1 adds the NAME-FORM rung in
+        # front of them (same placement, same UP-only property).
+        _foldst = ""
+        if name:
+            # ITEM-1 (ruled 2026-08-11): NAME-FORM misses on COMPOSED
+            # instances. u_sdb_req_clken_aligner IS elaborated (RTL
+            # unconditional; prune_instance_substrings is [] without a
+            # --config) -- only the SPELLING failed to match: the design
+            # registers `tgt_sel[0][0]`, the reader's text is
+            # `tgt_sel[0][1-1:0]`. Fold the all-literal arithmetic, collapse
+            # the single-bit part-select, and accept ONLY an exact hit.
+            _nfk, _foldst = _miss_rescue_nameform(name, global_signal_map)
+            if _M2_ON and _nfk:
+                _m2_site(12)
+            if _nfk and _nfk not in current_path:
+                _note_rescue("nameform_fold", name, _nfk,
+                             global_signal_map)
+                current_path.add(name)
+                try:
+                    _fd, _fst = _w4_walk_signal(
+                        _nfk, global_signal_map[_nfk], ctx, _depth + 1)
+                finally:
+                    current_path.discard(name)
+                result = (_fd, _with_signal(_fst, name))
+                _memo_store_x(memo, name, result, current_path, _depth)
+                return result
+            if _nfk:
+                # The folded key is already ON the walk path. MEASURED (sec
+                # 34): this is the branch the real family actually takes --
+                # the Bug-3b enum fallback blocks every sibling of the array
+                # while it aggregates them, so the folded key is in
+                # current_path and the correct verdict is the SAME loop cut
+                # the registered spelling already gets at the identifier
+                # guard (fixture w13_nameform vs w13_nameform_ctl). 0.0
+                # either way: the gain is that the site stops being booked
+                # as an unresolved truncation. Counted SEPARATELY from the
+                # cone-adding branch so attribution stays exact.
+                _note_rescue("nameform_loopbrk", name, _nfk,
+                             global_signal_map)
+                fo4_state._DIAG_LOOPBRK_MADE[0] += 1
+                return (0.0, [_make_stage(
+                    0.0, "LoopBreak", signal=name,
+                    stop={"cls": "LOOPBRK", "raw": name,
+                          "line": "nameform-fold-loop"})])
+            if _foldst in ("arrayrow", "nohit", "ambiguous"):
+                fo4_state._DIAG_FOLD_RESIDUAL[_foldst] = \
+                    fo4_state._DIAG_FOLD_RESIDUAL.get(_foldst, 0) + 1
+            # B (precise): a struct flop's Q side has no key of its own,
+            # only <base>_nx.<field>. That key EXISTING proves this is a
+            # flop-Q boundary, so stop correctly and let cli bill the FF
+            # launch -- exactly what the `_dpin` rung does with its suffix.
+            _nxk = (_miss_rescue_nx(name, global_signal_map)
+                    or (_miss_rescue_nx(norm_name, global_signal_map)
+                        if norm_name and norm_name != name else None))
+            if _nxk:
+                _note_rescue("nx_qpin", name, _nxk, global_signal_map)
+                _diag_record_outcome("qpin-boundary", name)
+                result = (0.0, [_make_stage(0.0, "Startpoint", signal=name,
+                                            stop={"cls": "QPIN",
+                                                  "flop_key": _nxk,
+                                                  "raw": name})])
+                _memo_store_x(memo, name, result, current_path, _depth)
+                return result
+            # A (conservative): a loop body reads x[n-1] while the array's
+            # registration carries the UNDECREMENTED SYMBOLIC x[n]. Strip
+            # the arithmetic to the leading identifier and accept ONLY an
+            # exact existing key; then WALK it, so the loop-carried cone is
+            # billed instead of cut.
+            _symk = _miss_rescue_symbolic(norm_name if norm_name else name,
+                                          global_signal_map)
+            if _symk:
+                if _M2_ON:
+                    _m2_site(13)
+                if _symk in current_path:
+                    # The symbolic key IS the signal being walked: this is
+                    # a LOOP-CARRIED self-reference (`acc[w] = acc[w-1] +
+                    # ...`), which is a loop cut, not an unresolved name.
+                    # Same 0.0 billing as the truncation it replaces -- the
+                    # gain is that it stops being counted as a suspect
+                    # unresolved site and reads as what it is.
+                    _note_rescue("symbolic_loopbrk", name, _symk,
+                                 global_signal_map)
+                    fo4_state._DIAG_LOOPBRK_MADE[0] += 1
+                    return (0.0, [_make_stage(
+                        0.0, "LoopBreak", signal=name,
+                        stop={"cls": "LOOPBRK", "raw": name,
+                              "line": "symbolic-index-loop"})])
+                _note_rescue("symbolic_index", name, _symk,
+                             global_signal_map)
+                current_path.add(name)
+                try:
+                    _sd, _sst = _w4_walk_signal(
+                        _symk, global_signal_map[_symk], ctx, _depth + 1)
+                finally:
+                    current_path.discard(name)
+                result = (_sd, _with_signal(_sst, name))
+                _memo_store_x(memo, name, result, current_path, _depth)
+                return result
+
+        # [DIAG] EPSILON refined lookup-miss classifier (A3; log-only -- the
+        # Startpoint truncation below is unchanged). Raw QPIN was handled above;
+        # here the refined probes classify bracket/struct-field flop-Q reads as
+        # QPIN and input reads as STARTPOINT ahead of NAMEFORM (fixture ground
+        # truth: tests/rtl/f1_nameform_q.sv). The delta-baseline class is kept
+        # per-miss in the migration table for real-design comparability.
+        _cls = None
+        if name:
+            try:
+                _old = _classify_miss_old(name)
+                _cls = _classify_miss_new(name, global_signal_map)
+                _diag_record_migration(_old, _cls)
+                _diag_record_miss(_cls, name, name, global_signal_map)
+            except Exception as _e:  # diagnostics must never kill the run
+                fo4_state._DIAG_EMIT_ERRORS[0] += 1
+                if not fo4_state._DIAG_EMIT_ERR_FIRST:
+                    fo4_state._DIAG_EMIT_ERR_FIRST.append(
+                        f"classify({name!r}): {_e!r}")
+
+        safe_name = name if name else "[unnamed]"
+        # W6a-C1 stop_class: STARTPOINT-classified misses are TOP INPUT reads
+        # (setup-only, correct today); everything else is a TRUNCATION. The
+        # refined ladder verdict rides along as ladder_cls for DIAG exposure
+        # (a ladder_cls of QPIN here = the deferred :QPIN-ladder numeric item).
+        _sc = "INPUT_PORT" if _cls == "STARTPOINT" else "TRUNCATION"
+        # ITEM-2 (a)/(b): record what the walk DID, not what the ladder
+        # guessed. TRUNCATION cuts the cone above this leaf, so the
+        # endpoint's total is UNDER-reported -- that class gets a named
+        # roster (full name / scope / endpoint) and a LOUD line.
+        _diag_record_outcome(
+            "input-port" if _sc == "INPUT_PORT" else "truncation",
+            safe_name, _cls, global_signal_map, _foldst)
+        result = (0.0, [_make_stage(0.0, "Startpoint", signal=safe_name,
+                                    stop={"cls": _sc, "raw": safe_name,
+                                          "ladder_cls": _cls})])
+        if name: _memo_store_x(memo, name, result, current_path, _depth)
+        return result
+
+    if kind == "ConditionalExpression":
+        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1)
+        _m3l = _m3_kid() if _M3_ON else None
+        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1)
+        _m3r = _m3_kid() if _M3_ON else None
+        if _M3_ON: _m3w = None; _m3ix = [_m3l, _m3r]
+
+        cond_d, cond_st = -1.0, []
+        for k, v in node.items():
+            if k in ("left", "right", "kind", "operator", "operatorToken"): continue
+            if isinstance(v, dict):
+                d, st = calculate_tree_delay(v, ctx, _depth + 1)
+                if _M3_ON: _m3ix.append(_m3_kid())
+                if d > cond_d:
+                    cond_d, cond_st = d, st
+                    if _M3_ON: _m3w = _m3_kid()
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        d, st = calculate_tree_delay(item, ctx, _depth + 1)
+                        if _M3_ON: _m3ix.append(_m3_kid())
+                        if d > cond_d:
+                            cond_d, cond_st = d, st
+                            if _M3_ON: _m3w = _m3_kid()
+
+        cond_d = max(0.0, cond_d)
+        # All-const ternary -> compile-time constant.
+        if _is_const_only(cond_st) and _is_const_only(l_st) and _is_const_only(r_st):
+            return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-?:]")])
+        op_delay = fo4_state.MUX_DELAY
+        _mux_label = "Mux2:1"
+        # C1 (step-10): EN-pin canonical. A recirculating ENABLE mux
+        # `en ? d : q` / `en ? q : d` whose non-selected arm is the register's
+        # OWN Q is a flop enable (synth -> FF enable pin, 0 combinational mux
+        # delay), NOT a data mux -- same as an `if(en) q<=d` skeleton. Detect:
+        # an arm reads name X and X's `_dpin` is the endpoint being computed.
+        # current_path is SEEDED with the root endpoint (cli sets it to
+        # {signal_name}) and a Q read never descends into a `_dpin` (the FF
+        # boundary stops at a Startpoint), so `X_dpin in current_path` holds
+        # IFF X is THIS root's own register -> zero false-positive on genuine
+        # data muxes (arm != self) and cross-flop muxes (a DIFFERENT flop's Q,
+        # whose _dpin is not in current_path). Billing a genuine data mux 0
+        # would UNDER-count (dangerous), so the gate is deliberately strict.
+        # W24-B (ledger 46.1b): the `in ctx.current_path` test below is
+        # itself one of the DFS-stack membership tests DepSet records into
+        # TESTED, so it now doubles as the dependency memo's own M1 guard
+        # (see the identifier branch's docstring) -- _ENPIN_EVENT is kept
+        # as a diagnostic counter only (fo4_state._DIAG_M1_SKIP no longer
+        # gates any memo write on it).
+        for _arm in (node.get("left"), node.get("right")):
+            _an = _arm
+            for _ in range(6):
+                if isinstance(_an, dict) and _an.get("kind") == "ParenthesizedExpression":
+                    _an = _an.get("expression") or _an.get("expr") or {}
+                else:
+                    break
+            if isinstance(_an, dict) and _an.get("kind") in (
+                    "IdentifierName", "IdentifierSelectName",
+                    "MemberAccessExpression", "ScopedName"):
+                _xn = extract_single_name(_an)
+                if _M2_ON and _xn:
+                    _m2_site(14)
+                if _xn and (_xn + "_dpin") in ctx.current_path:
+                    op_delay = 0.0
+                    _mux_label = "Mux2:1 (en-pin)"
+                    fo4_state._ENPIN_EVENT[0] += 1   # M1: context-dependent billing fired
+                    break
+        candidates = [(cond_d, cond_st), (l_d, l_st), (r_d, r_st)]
+        max_d, max_st = max(candidates, key=lambda x: x[0])
+        if _M3_ON: _m3_mark_ternary(candidates, (_m3w, _m3l, _m3r), _m3ix)
+        # Predicate/branch snippet, deferred (C1a): _sig_ternary locates the
+        # predicate via the standard 'predicate' field and unwraps a
+        # ConditionalPredicate to its first expr, exactly as this site used to.
+        sig = LazySignal(_sig_ternary, node)
+        out = list(max_st)
+        out.append(_make_stage(op_delay, _mux_label, signal=sig))
+        return (max_d + op_delay, out)
+
+    if kind == "ArtificialPopcount":
+        # Synth from walker for accumulator-style for-loop popcount patterns.
+        # Delay = ceil(log2(N)) * add_delay(W) where W is the accumulator's
+        # bit-width (resolved at calc time via the elaborator).
+        # W23-LOOPFORM round-3: "module:var" site id if a capped popcount
+        # unroll fed this node (ast_extract's popcount unroller stamps
+        # `__capped` on this exact synthetic dict, same convention as
+        # ArtificialMux's __capped, V2a) -- tagged onto the minted Popcount
+        # Tree stage below so the printed row carries ` [UNROLL-CAP]` even
+        # though there is no ArtificialMux container to stamp.
+        _capped_site = node.get("__capped")
+        ops = node.get("operands", []) or []
+        n = len(ops)
+        lhs_ref = node.get("lhs_ref", {})
+        lhs_name = extract_single_name(lhs_ref) if isinstance(lhs_ref, dict) else ""
+        width = get_bit_width_from_elaborator(elaborator_inst_map, lhs_name) if lhs_name else 1
+        if width <= 1:
+            # W-2 (ruled): the accumulator's DECLARED width via the R3
+            # fallback (funnel site "acc") -- for(i) sum += x[i] performs
+            # every add at sum's declared width. The count-capacity floor
+            # is kept inside a max() so the wave stays UP-only even where
+            # a declaration is NARROWER than the capacity bound.
+            cap = max(1, _log2_ceil(n + 1) or 1)
+            _fbw = None
+            if lhs_name:
+                _fbw, _fbk = _r3_width_fallback(lhs_name, "acc")
+            if _fbw:
+                width = max(_fbw, cap)
+                _r3d = fo4_state._DIAG_R3
+                _r3d["acc_fixed"] += 1
+                if _fbk == "bare-unique":
+                    _r3d["bare_fixed"] += 1
+                elif _fbk == "member-unique":
+                    _r3d["member_fixed"] += 1
+                if len(_r3d["samples"]) < 8:
+                    _r3d["samples"].append(("popcount-acc", lhs_name, width))
+            else:
+                # Fallback: at least enough bits to count up to N.
+                width = cap
+        worst_d, worst_st = -1.0, []
+        if _M3_ON: _m3w = None; _m3ix = []
+        for op in ops:
+            d, st = calculate_tree_delay(op, ctx, _depth + 1)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > worst_d:
+                worst_d, worst_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        worst_d = max(0.0, worst_d)
+        if not worst_st:
+            worst_st = [_make_stage(0.0, "Empty", signal="[empty popcount]")]
+        layers = max(1, _log2_ceil(n)) if n >= 2 else 1
+        # W8 (f)+B (ruled): the accumulate remodel routes ALL tree-form
+        # accumulates through THIS handler (ONE model -- ruling B reuse).
+        # acc_op defaults to "+" so every existing popcount site is
+        # byte-identical; "-" shares the adder tree, "*" is a product tree.
+        acc_op = node.get("acc_op", "+")
+        per_layer = op_fo4(acc_op, width)
+        layer_delay = layers * per_layer
+        if acc_op == "+":
+            _pl = f"Popcount Tree {n}-op"
+            _ps = f"popcount({lhs_name})"
+        elif acc_op == "-":
+            _pl = f"Accum Tree {n}-op (-)"
+            _ps = f"accum({lhs_name})"
+        else:
+            _pl = f"Product Tree {n}-op"
+            _ps = f"accum({lhs_name})"
+        out = list(worst_st)
+        out.append(_make_stage(layer_delay, _pl,
+                               bit_width=width, signal=_ps, capped=_capped_site))
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+        return (worst_d + layer_delay, out)
+
+    if kind == "ArtificialMux":
+        branches = node.get("branches")
+        selects = node.get("selects", [])
+        if branches is None:
+            branches = node.get("operands", [])
+            selects = []
+        # W23-LOOPFORM: "module:var" site id if a capped unroll loop fed this
+        # container's branches (ast_extract.register_assignment stamps
+        # `__capped` on the ArtificialMux at the cap-hit site); None
+        # otherwise. Consumed at the priority/decoded/case label sites below
+        # (stamped onto the STAGE as an underscore key, never into the
+        # `operator` label string itself).
+        _capped_site = node.get("__capped")
+
+        # W8 LDE_MUX_TRACE (opt-in, env-gated; zero effect when unset):
+        # complete per-emission record, uncapped, undeduped. Matches on the
+        # registration-stamped key/module or on ANY branch identifier; every
+        # exit of this dispatcher reports its verdict through _mt().
+        _mt = None
+        if fo4_state._MUX_TRACE:
+            _pat = fo4_state._MUX_TRACE
+            _tkey = node.get("__trace_key") or ""
+            _tmod = node.get("__trace_mod") or ""
+            _bidents = [mux_trace_idents(_b) for _b in branches]
+            if (_pat in _tkey or _pat in _tmod
+                    or any(_pat in _i for _bi in _bidents for _i in _bi)):
+                import sys as _ts
+                _torig = node.get("branch_origins") or []
+
+                def _mt(verdict, levels=None, layer_delay=None):
+                    print("[MUX-TRACE][EMIT] module=%r key=%r psig=%s "
+                          "branches=%d selects=%d select_kinds=%r "
+                          "compound_op=%r is_case=%s case_q=%r verdict=%s "
+                          "levels=%s layer_delay=%s"
+                          % (_tmod, _tkey, node.get("__trace_psig"),
+                             len(branches), len(selects),
+                             [(_sl.get("kind") if isinstance(_sl, dict)
+                               else "?") for _sl in selects],
+                             node.get("compound_op"),
+                             bool(node.get("is_case")),
+                             node.get("case_qualifier"), verdict,
+                             levels, layer_delay), file=_ts.stderr)
+                    for _bi2, _b2 in enumerate(branches):
+                        print("[MUX-TRACE][EMIT]   br[%d] origin=%s kind=%s "
+                              "idents=%s"
+                              % (_bi2,
+                                 (_torig[_bi2] if _bi2 < len(_torig)
+                                  else "?"),
+                                 (_b2.get("kind") if isinstance(_b2, dict)
+                                  else "?"),
+                                 _bidents[_bi2]), file=_ts.stderr)
+
+        # Fix B: identical-branch collapse. If every branch resolves to the
+        # same driver, there is no real multiplexing -- it is one source
+        # showing up N times due to generate-for unrolling. Return the single
+        # branch's delay with no mux overhead.
+        # Uniqueness key: (kind, name | const_value | snippet) -- pure name
+        # alone is too coarse for literal branches, where every literal has
+        # empty name. We add the const value (or operand snippet) so '1'b0
+        # and '1'b1 don't collapse together.
+        def _branch_key(b):
+            if not isinstance(b, dict): return ("", str(b))
+            k = b.get("kind", "")
+            nm = extract_single_name(b)
+            # Structural key (was the first-leaf `nm`): N accumulator branches
+            # `prev | (mask & data[i])` all share first leaf `prev` and were
+            # wrongly collapsed; their _canonical_ast differs in `data[i]` so
+            # they no longer collapse, while genuinely identical generate-unroll
+            # branches still serialize identically and still collapse. Literal
+            # branches (nm == "") keep their existing const / _keying paths
+            # untouched.
+            if nm: return (k, _canonical_ast(b))
+            cv = _eval_const_int(b)
+            if cv is not None: return (k, f"#{cv}")
+            # _keying=True: skip compound rendering so this uniqueness key (which
+            # drives the identical-branch mux collapse) is provably unaffected by
+            # the display-only compound-snippet change.
+            return (k, _operand_snippet(b, _keying=True))
+        if len(branches) > 1:
+            uniq = {_branch_key(b) for b in branches}
+            if len(uniq) == 1:
+                if _mt: _mt("identical-branch-collapse")
+                _cd, _cst = calculate_tree_delay(branches[0], ctx, _depth + 1)
+                # W23-LOOPFORM verifier fix V2a: a capped loop whose minted
+                # arms are STRUCTURALLY identical (e.g. `x = c ? a : x` with
+                # no lane index inside the ternary) collapses here with NO
+                # mux stage at all -- the `_capped` tag normally carried by
+                # the priority/decoded stage (below) never gets a chance to
+                # fire, so the in-report scan (cli.py) would silently miss
+                # it. Stamp the FIRST stage of the collapsed chain instead;
+                # an empty chain (nothing to tag) is fine -- V2b's name-
+                # based fallback in cli.py still reaches the site.
+                if _capped_site and _cst:
+                    _cst = [dict(_cst[0], _capped=_capped_site)] + list(_cst[1:])
+                return (_cd, _cst)
+
+        all_chains = []  # [(d, st), ...] across branches+selects
+        worst_d, worst_st = -1.0, []
+        if _M3_ON: _m3w = None; _m3ix = []
+        for op in list(branches) + list(selects):
+            d, st = calculate_tree_delay(op, ctx, _depth + 1)
+            all_chains.append((d, st))
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > worst_d:
+                worst_d, worst_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        worst_d = max(0.0, worst_d)
+        if not worst_st:
+            worst_st = [_make_stage(0.0, "Empty", signal="[empty mux]")]
+
+        # All-constant mux folds to a constant (no mux logic at runtime).
+        if all_chains and all(_is_const_only(st) for _, st in all_chains):
+            if _mt: _mt("all-const-fold")
+            return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-mux]")])
+
+        # P0.2: a 1-branch (or 0-branch) ArtificialMux has no actual mux structure.
+        if len(branches) <= 1:
+            if _mt: _mt("single-branch")
+            if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+            return (worst_d, list(worst_st))
+
+        # OR-reduction: all branches are constants of two values, minority count == 1.
+        if len(branches) >= 3:
+            consts = [_eval_const_int(b) for b in branches]
+            if all(c is not None for c in consts):
+                counts = {}
+                for c in consts: counts[c] = counts.get(c, 0) + 1
+                if len(counts) == 2:
+                    ordered = sorted(counts.items(), key=lambda x: x[1])
+                    if ordered[0][1] == 1 and ordered[1][1] >= 2 and len(selects) >= 2:
+                        n_inputs = len(selects)
+                        layers = max(1, _log2_ceil(n_inputs))
+                        layer_delay = layers * 1.5
+                        out = list(worst_st)
+                        out.append(_make_stage(layer_delay, f"OR-reduce {n_inputs}in"))
+                        if _mt: _mt("or-reduce", layers, layer_delay)
+                        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                        return (worst_d + layer_delay, out)
+
+        # The snippet describing what the mux selects on (so the report's
+        # signal column isn't blank for intermediate Mux stages) is rendered
+        # by the module-level `_mux_signal`; stage sites park it in a
+        # LazySignal, the samplers and the census call it directly.
+
+        # Mux structure dispatch:
+        #   * `priority case` keyword       -> N-level priority chain.
+        #   * `unique` / `unique0` case     -> decoded log2(N) parallel mux.
+        #   * plain `case`                  -> decoded (one-hot-encoded by synth).
+        #   * for-loop one-hot pattern      -> decoded (selects are sel[0..N-1]
+        #                                      AND every non-init branch was
+        #                                      registered from inside a for-loop
+        #                                      body -- distinguishes synth'd
+        #                                      one-hot from a hand-written
+        #                                      if/else-if chain whose conditions
+        #                                      happen to share the same shape).
+        #   * generate-for fanout decoded chain (sels = base[k] literal,
+        #                                       all branches loop-origin) -> decoded.
+        # Anything else (plain if/else-if chain) stays priority.
+        case_q = node.get("case_qualifier")  # 'unique' | 'priority' | None
+        origins = node.get("branch_origins", []) or []
+        loop_branches = (
+            len(branches) >= 2
+            and len(origins) == len(branches)
+            # Skip the init branch (origin == "stmt"); every remaining
+            # branch must come from a loop iteration. A single "stmt"
+            # branch past the init (= a hand-written if-else step) flips
+            # the whole structure to priority.
+            and all(o == "loop" for o in origins[1:])
+        )
+
+        # AOI / parallel OR-tree: `for (i) lhs |= mask_i & data_i` (or
+        # the AND-tree dual via `&=`). Synth implements as N parallel
+        # AND gates feeding a balanced log2(N) OR/AND tree, NOT a
+        # priority chain. The compound-assign rewrite tags each branch's
+        # synthetic RHS with __compound_op which register_assignment
+        # promotes to ArtificialMux.compound_op. Route here BEFORE the
+        # decoded/priority dispatch since the AOI structure dominates.
+        compound_op = node.get("compound_op")  # '|' / '&' / '^' (or None)
+        # Explicit self-ref accumulate `lhs = lhs OP term` (slang doesn't tag it
+        # like `|=`/`&=`) -> infer the OP so it takes the SAME AOI path. Gated on
+        # loop_branches (>=2 loop-origin); the `|=` path already has compound_op
+        # set, so `is None` keeps that path byte-identical.
+        if compound_op is None and loop_branches:
+            compound_op = _selfref_accumulate_op(branches)
+        if compound_op in ("|", "&", "^") and len(branches) >= 2:
+            # W5-C2 (ruled, sec 7.4): '^' joins the whitelist -- a parity fold
+            # (`out ^= in[i]` / `out = out ^ in[i]`) is a balanced XOR tree,
+            # ceil(log2 N) levels x 1.6 (the op_fo4 XOR2 per-level cost;
+            # NumIn=6: 3 x 1.6 = 4.8 -- was Xor 1.6 + priority 8.5 = 11.8).
+            # '^' has no AOI/opposite-polarity analog: terms are walked as
+            # leaves and the AOI fallback below stays |/&-only.
+            # Each non-init branch is the synthetic `lhs OP term_i` from
+            # the compound-assign rewrite (kind=BinaryExpression with
+            # operatorToken.text == compound_op). Pyslang real-RTL `&`
+            # appears as BinaryAndExpression / BinaryOrExpression, so
+            # we normalise via operator text rather than node kind.
+            #   * every term contains no opposite-polarity binop
+            #     -> pure REDUCTION: N+1-input balanced tree.
+            #     delay = ceil(log2(N_terms)) * 1.0 FO4
+            #     (constant-identity init is excluded from the count).
+            #   * some term contains an opposite-polarity binop
+            #     (e.g. `sel & data` inside an `|=` chain)
+            #     -> AOI parallel: per-input gate + log2(N) tree.
+            def _binop_op_text(n):
+                if not isinstance(n, dict): return ""
+                k = n.get("kind", "")
+                if k == "BinaryAndExpression": return "&"
+                if k == "BinaryOrExpression":  return "|"
+                if k == "BinaryXorExpression": return "^"
+                if k == "BinaryExpression":
+                    tok = n.get("operatorToken", {})
+                    return tok.get("text", "") if isinstance(tok, dict) else ""
+                return ""
+
+            opp_text = ("" if compound_op == "^"
+                        else ("|" if compound_op == "&" else "&"))
+
+            def _has_opposite_binop(n):
+                if not opp_text: return False   # '^': no opposite polarity
+                if not isinstance(n, dict): return False
+                if _binop_op_text(n) == opp_text: return True
+                for v in n.values():
+                    if isinstance(v, dict) and _has_opposite_binop(v): return True
+                    if isinstance(v, list):
+                        for it in v:
+                            if isinstance(it, dict) and _has_opposite_binop(it): return True
+                return False
+
+            terms = []
+            reduction_ok = True
+            for b in branches[1:]:
+                if not isinstance(b, dict):
+                    reduction_ok = False; break
+                if _binop_op_text(b) != compound_op:
+                    reduction_ok = False; break
+                term = b.get("right", {})
+                if _has_opposite_binop(term):
+                    reduction_ok = False; break
+                terms.append(term)
+
+            if reduction_ok and terms:
+                # Identity-element init (1'b1 for AND, 1'b0 for OR) is the
+                # OP identity -- synth drops it from the input count.
+                identity = 1 if compound_op == "&" else 0
+                init_const = _eval_const_int(branches[0]) if branches else None
+                if init_const is None or init_const != identity:
+                    terms = [branches[0]] + terms
+
+                n_inputs = len(terms)
+                if n_inputs <= 1:
+                    # Single real term -- no tree, no per-input gate.
+                    # The term's own chain stands in.
+                    d, st = calculate_tree_delay(terms[0], ctx, _depth + 1)
+                    if _M3_ON: _m3_keep(_m3_kid()); _m3_keepB_from(_m3ix + [_m3_kid()], _m3_kid())
+                    return (max(0.0, d), st or list(worst_st))
+
+                # Recompute worst chain over the LEAVES only -- worst_d
+                # above includes the per-branch `lhs OP term` walk which
+                # double-counts the tree's own AND/OR layer.
+                red_worst_d, red_worst_st = -1.0, []
+                if _M3_ON: _m3w = None
+                for t in terms:
+                    d, st = calculate_tree_delay(t, ctx, _depth + 1)
+                    if _M3_ON: _m3ix.append(_m3_kid())
+                    if d > red_worst_d:
+                        red_worst_d, red_worst_st = d, st
+                        if _M3_ON: _m3w = _m3_kid()
+                red_worst_d = max(0.0, red_worst_d)
+                if not red_worst_st:
+                    red_worst_st = [_make_stage(0.0, "Empty", signal="[empty reduction]")]
+
+                layers = _log2_ceil(n_inputs)
+                layer_delay = layers * (1.6 if compound_op == "^" else 1.0)
+                label_op = {"&": "And", "|": "Or", "^": "Xor"}[compound_op]
+                label = f"Tree {label_op} {n_inputs}-op"
+                if compound_op == "^":
+                    # W5-C2 DIAG [XORTREE]: every reclassified parity fold.
+                    fo4_state._DIAG_XORTREE["count"] += 1
+                    if len(fo4_state._DIAG_XORTREE["samples"]) < 8:
+                        fo4_state._DIAG_XORTREE["samples"].append(
+                            (_snippet_cap(_mux_signal([], terms, label)),
+                             n_inputs, round(layer_delay, 2)))
+                out = list(red_worst_st)
+                out.append(_make_stage(layer_delay, label, bit_width=1,
+                                       signal=LazySignal(_mux_signal, [], terms, label)))
+                if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                return (red_worst_d + layer_delay, out)
+
+            # AOI parallel: at least one term carries an opposite-polarity
+            # inner binop, so each iteration contributes a per-input gate
+            # on top of the OR/AND tree. Requires loop-origin branches
+            # (a hand-written `if/else-if` chain with the same shape
+            # would not synthesise as parallel structure).
+            if loop_branches and compound_op in ("|", "&"):
+                # `init OP rhs_1 OP rhs_2 OP ... OP rhs_N`. Per-input gate:
+                # 1.0 FO4 (AND/OR). Tree depth on N inputs: log2(N) * 1.0.
+                n_inputs = len(branches) - 1   # exclude init
+                if n_inputs <= 1:
+                    # Degenerate: single AND/OR-ed term -- worst chain
+                    # already covers it. Emitting a 1:1 stage would
+                    # double-count.
+                    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                    return (worst_d, list(worst_st))
+                gate_delay  = 1.0
+                tree_layers = _log2_ceil(n_inputs)
+                tree_delay  = tree_layers * 1.0
+                layer_delay = gate_delay + tree_delay
+                out = list(worst_st)
+                label_op = "OR" if compound_op == "|" else "AND"
+                label = f"AOI Mux {n_inputs}:1 ({label_op}-tree)"
+                out.append(_make_stage(layer_delay, label, bit_width=1,
+                                       signal=LazySignal(_mux_signal, selects, branches, label)))
+                if _mt: _mt("aoi-tree:" + label, None, layer_delay)
+                if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                return (worst_d + layer_delay, out)
+
+        # W8-(f) SYSTEMIC INVARIANT (ruled): an ArtificialMux with NO
+        # selectors is not a mux at all -- nothing selects between the
+        # branches. Emitting `Mux N:1 (priority)` for one is how the
+        # popcount accumulator came to cost 61.20 (docs/WIDTH_PROVENANCE_
+        # DIAG.md sec 13). The invariant is enforced as LOUD accounting
+        # first: hard-failing today would reject legitimate corpus RTL,
+        # because the census shows the selector-free shape covers THREE
+        # distinct defects (accumulate / last-write-wins / multi-driver)
+        # and only the first has an agreed model. Promotion to a hard
+        # failure happens when those land -- same staging the W-1
+        # exit-status decision used.
+        if not selects and len(branches) >= 2:
+            _ns = fo4_state._DIAG_NOSEL_MUX
+            if compound_op:
+                _nscls = "accumulate"
+            elif origins and all(o == "stmt" for o in origins):
+                _nscls = "last_write"
+            else:
+                _nscls = "multi_driver"
+            _ns[{"accumulate": "accumulate", "last_write": "last_write",
+                 "multi_driver": "multi_driver"}[_nscls]] += 1
+            if len(_ns["samples"]) < 5:
+                _ns["samples"].append(
+                    (_nscls, len(branches), compound_op,
+                     _mux_signal(selects, branches, "nosel")[:60]))
+            # W8-M(a1): per-class site naming. Deliberately a LOCAL walk --
+            # _mux_signal/_operand_snippet sit under the hotspot six-label
+            # pin and extra calls would move the pinned counts.
+            _ck = _ns["class_keys"][_nscls]
+            if len(_ck) < 8:
+                _idents, _stk3 = [], [branches[0]]
+                while _stk3 and len(_idents) < 2:
+                    _n3 = _stk3.pop()
+                    if isinstance(_n3, dict):
+                        _id3 = _n3.get("identifier")
+                        if isinstance(_id3, dict) and _id3.get("text"):
+                            _idents.append(_id3["text"][:40])
+                        for _v3 in _n3.values():
+                            if isinstance(_v3, (dict, list)):
+                                _stk3.append(_v3)
+                    elif isinstance(_n3, list):
+                        _stk3.extend(_x for _x in _n3
+                                     if isinstance(_x, (dict, list)))
+                _row = (len(branches),
+                        tuple((origins or [])[:3]), tuple(_idents))
+                # dedup: without this, one revisited site's emissions fill
+                # the cap and the OTHER sites stay invisible -- the same
+                # crowding defect the per-class split exists to fix.
+                if _row not in _ck:
+                    _ck.append(_row)
+            else:
+                _row = None
+
+            # W8-M MERGE RULE (ruled 2026-07-30, trace-settled): a
+            # selector-free, non-accumulate, non-self-referential mux is a
+            # PER-BIT MERGE, not a mux -- priority among unconditional
+            # writes is resolved at COMPILE TIME (statement order /
+            # disjoint slots), so the site costs max-of-branches with ZERO
+            # mux levels. Keyed on the EMISSION record only (branches /
+            # select_kinds / self-reference), never on registration module.
+            # Exclusions (stay at the current conservative OVER cost):
+            #   compound tag  -- any non-whitelist compound accumulate
+            #                    ('+','-','*','<<',... ; the |&^ whitelist
+            #                    already returned via the AOI tree above);
+            #   LoopBreak     -- a branch chain containing a LoopBreak cut
+            #                    means the RHS references its own LHS (the
+            #                    explicit `x = x + t` accumulate the
+            #                    compound tag misses -- dec's 37-branch
+            #                    popcount); ruling B on its model is HELD;
+            #   is_case       -- defensive: a case construct with an empty
+            #                    select list is not a verified member of
+            #                    the merge population.
+            # Direction safety: for every verified member class the true
+            # cost is one branch's cone (multi-driver: its slot's driver;
+            # last-write: the LAST branch; dead arm: the SELECTED arm), and
+            # max-of-branches >= each of those -- OVER-safe everywhere.
+            _mg = fo4_state._DIAG_MERGE
+            _own = node.get("__key") or ""
+            while "[" in _own:
+                _lb = _own.find("["); _rb = _own.find("]", _lb)
+                if _rb < 0: break
+                _own = _own[:_lb] + _own[_rb + 1:]
+            _excl = None                    # which exclusion fired (if any)
+            if _nscls == "accumulate":
+                _mg["excluded_compound"] += 1
+                _excl = "compound"
+            elif node.get("is_case"):
+                _mg["excluded_case"] += 1
+            else:
+                # STRUCTURAL self-reference: any branch identifier whose
+                # bracket-stripped base equals the site's own key base.
+                # Catches the stmt-origin `x = x | t1; x = x | t2` form
+                # that produces NO LoopBreak (the selfref_notloop gate);
+                # conservative on same-vector sibling reads (stays OVER).
+                _is_selfref = False
+                if _own:
+                    for _b3 in branches:
+                        for _idt in mux_trace_idents(_b3):
+                            _ib = _idt
+                            while "[" in _ib:
+                                _lb = _ib.find("["); _rb = _ib.find("]", _lb)
+                                if _rb < 0: break
+                                _ib = _ib[:_lb] + _ib[_rb + 1:]
+                            # Namespace-tolerant match: the stamp is the
+                            # REGISTRATION-time name (often unprefixed)
+                            # while walked identifiers are composed/
+                            # prefixed. Dot-boundary suffix match, both
+                            # directions; a false positive only widens the
+                            # exclusion (stays OVER -- safe direction).
+                            if (_ib == _own
+                                    or _ib.endswith("." + _own)
+                                    or _own.endswith("." + _ib)):
+                                _is_selfref = True
+                                break
+                        if _is_selfref: break
+                _has_lb = any(
+                    isinstance(_s0, dict) and _s0.get("operator") == "LoopBreak"
+                    for _d0, _st0 in all_chains for _s0 in _st0)
+                if _is_selfref:
+                    _mg["excluded_selfref"] += 1
+                    _excl = "selfref"
+                    if _row is not None and _row not in _mg["excluded_sites"]                             and len(_mg["excluded_sites"]) < 10:
+                        _mg["excluded_sites"].append(_row)
+                elif _has_lb:
+                    _mg["excluded_loopbrk"] += 1
+                    _excl = "loopbrk"
+                    if _row is not None and _row not in _mg["excluded_sites"]                             and len(_mg["excluded_sites"]) < 10:
+                        _mg["excluded_sites"].append(_row)
+                else:
+                    _mg["fired"] += 1
+                    if _row is not None and _row not in _mg["fired_sites"]                             and len(_mg["fired_sites"]) < 10:
+                        _mg["fired_sites"].append(_row)
+                    label = f"Merge {len(branches)}-write"
+                    out = list(worst_st)
+                    out.append(_make_stage(
+                        0.0, label,
+                        signal=LazySignal(_mux_signal, selects, branches, label)))
+                    if _mt: _mt("merge:" + label, 0, 0.0)
+                    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w, union=True)
+                    return (worst_d, out)
+
+            # W8 (f)+B ACCUMULATE REMODEL (ruled release): the merge rule's
+            # EXCLUDED population -- compound-tagged and self-referential
+            # (structural/LoopBreak) accumulates -- is remodelled as the
+            # tree the hardware builds, by ROUTING through the existing
+            # ArtificialPopcount handler (ruling B: ONE model, no new
+            # constant). Detection above is untouched; the remodel hangs
+            # off its outcome. Scope (each branch `X op term` with X = the
+            # site's own key, at most one init branch):
+            #   op '+','-'  -> adder tree  ceil(log2 N) x op_fo4(op, W)
+            #   op '*'      -> product tree ceil(log2 N) x op_fo4('*', W)
+            #   op '|&^'    -> NOT here: the compound/loop-origin forms
+            #                  already take the AOI tree above; the
+            #                  stmt-origin form stays priority (the
+            #                  selfref_notloop guard pins that).
+            #   shifts      -> held for W-4 (fold, not tree); '/','%'
+            #                  unruled. Both stay at the conservative
+            #                  priority cost, counted as unmodeled.
+            if _excl is not None:
+                _acc_op = compound_op if _excl == "compound" else None
+                _terms, _shape_ok, _inits = [], True, 0
+                for _b4 in branches:
+                    if not isinstance(_b4, dict) or (
+                            _b4.get("left") is None or _b4.get("right") is None):
+                        _inits += 1
+                        continue
+                    _bop = ((_b4.get("operatorToken") or {}).get("text", "")
+                            or _b4.get("operator", "") or "").strip()
+                    if _acc_op is None:
+                        _acc_op = _bop
+                    if _bop != _acc_op:
+                        _shape_ok = False
+                        break
+                    # exactly one side must be the bare self reference
+                    _side_term = None
+                    for _sd, _ot in (("left", "right"), ("right", "left")):
+                        _sn = _b4.get(_sd)
+                        _ids = mux_trace_idents(_sn) if isinstance(_sn, dict) else []
+                        if len(_ids) == 1:
+                            _ib4 = _ids[0]
+                            while "[" in _ib4:
+                                _lb = _ib4.find("["); _rb = _ib4.find("]", _lb)
+                                if _rb < 0: break
+                                _ib4 = _ib4[:_lb] + _ib4[_rb + 1:]
+                            if _own and (_ib4 == _own
+                                         or _ib4.endswith("." + _own)
+                                         or _own.endswith("." + _ib4)):
+                                _side_term = _b4.get(_ot)
+                                break
+                    if _side_term is None:
+                        _inits += 1
+                        continue
+                    _terms.append(_side_term)
+                if (_shape_ok and _acc_op in ("+", "-", "*")
+                        and len(_terms) >= 2 and _inits <= 1):
+                    _mg["remodeled"] += 1
+                    if _row is not None and _row not in _mg["remodel_sites"]                             and len(_mg["remodel_sites"]) < 10:
+                        _mg["remodel_sites"].append(_row)
+                    _synth = {"kind": "ArtificialPopcount",
+                              "operands": _terms,
+                              "acc_op": _acc_op,
+                              "lhs_ref": {"kind": "IdentifierName",
+                                          "identifier": {"text": _own}}}
+                    if _mt: _mt("accum-tree:" + _acc_op, None, None)
+                    if _M3_ON:
+                        return _m3_new_kid_union(calculate_tree_delay(_synth, ctx, _depth + 1))
+                    return calculate_tree_delay(_synth, ctx, _depth + 1)
+                _mg["unmodeled"] += 1
+        # W8-M(a) [ARMRES] probe (numeric-neutral): an arm condition built
+        # only from parameters, genvars and constants is settled at
+        # ELABORATION -- it is not a selector, and the losing arms should not
+        # exist. Before moving any number, measure how many sites could
+        # actually be resolved: a condition is CONFIDENTLY evaluable only if
+        # _eval_const_int returns a value AND no name in it came from the M4
+        # collision default. Sites that are const-shaped but unevaluable
+        # (parameter ARRAY elements are the known case: _GLOBAL_PARAM_VALUES
+        # holds scalars only) are counted separately -- they are exactly the
+        # population a resolution fix would have to reach.
+        if selects:
+            _ar = fo4_state._DIAG_ARMRES
+            _cls_site = "evaluable"
+            for _sel in selects:
+                if not isinstance(_sel, dict):
+                    _cls_site = "runtime"
+                    break
+                # NB: deliberately NOT extract_signals -- that helper is one
+                # of the six pinned hotspot labels and a probe must not
+                # perturb the pin (the hotspot gate caught exactly that).
+                _tainted = False
+                _stk = [_sel]
+                while _stk and not _tainted:
+                    _n0 = _stk.pop()
+                    if isinstance(_n0, dict):
+                        _id = _n0.get("identifier")
+                        if isinstance(_id, dict):
+                            _t = _id.get("text", "")
+                            if _t and (_t in fo4_state._PARAM_COLLISION_DEFAULTED
+                                       or _t.rsplit(".", 1)[-1]
+                                       in fo4_state._PARAM_COLLISION_DEFAULTED):
+                                _tainted = True
+                        for _v0 in _n0.values():
+                            if isinstance(_v0, (dict, list)): _stk.append(_v0)
+                    elif isinstance(_n0, list):
+                        _stk.extend(_x for _x in _n0 if isinstance(_x, (dict, list)))
+                if _tainted:
+                    _cls_site = "collision_tainted"
+                    break
+                if _eval_const_int(_sel, fo4_state._GLOBAL_PARAM_VALUES) is not None:
+                    continue
+                # const-SHAPE test without touching a pinned hotspot helper:
+                # every identifier leaf must be a known parameter/genvar/enum
+                # leaf (the same positive set _is_parameter_name consults).
+                _shape_const, _stk2 = True, [_sel]
+                while _stk2 and _shape_const:
+                    _n1 = _stk2.pop()
+                    if isinstance(_n1, dict):
+                        _id1 = _n1.get("identifier")
+                        if isinstance(_id1, dict):
+                            _t1 = (_id1.get("text", "") or "").split("[")[0]
+                            _leaf1 = _t1.rsplit(".", 1)[-1]
+                            if _leaf1 and _leaf1 not in fo4_state._GLOBAL_PARAM_LEAVES:
+                                _shape_const = False
+                        for _v1 in _n1.values():
+                            if isinstance(_v1, (dict, list)): _stk2.append(_v1)
+                    elif isinstance(_n1, list):
+                        _stk2.extend(_x for _x in _n1 if isinstance(_x, (dict, list)))
+                _cls_site = "const_unevaluable" if _shape_const else "runtime"
+                break
+            _ar[_cls_site] += 1
+            if _cls_site not in ("runtime",) and len(_ar["samples"]) < 6:
+                _ar["samples"].append(
+                    (_cls_site, len(branches), len(selects),
+                     (selects[0].get("kind") if isinstance(selects[0], dict) else "?")))
+
+        decoded = (
+            (node.get("is_case") and case_q != "priority")
+            or (loop_branches and _is_decoded_select_chain(selects))
+        )
+
+        # [MUX-DIAG] capture the FIRST 5 muxes where the dispatcher chose
+        # `priority` AND the branches came from a for-loop body. These are
+        # the candidates for Pattern 2 / Pattern-1-with-missed-detection.
+        # Log fields name WHY decoded didn't fire so the operator can
+        # tell at a glance if it's missing branch_origins / failing the
+        # select-chain shape / etc.
+        if not decoded and loop_branches and fo4_state._MUX_DIAG["hits"] < 5:
+            sel_kinds = [s.get("kind") if isinstance(s, dict) else "?"
+                         for s in selects[:3]]
+            sel_shape = []
+            for s in selects[:3]:
+                if isinstance(s, dict):
+                    inner = s.get("selectors") or []
+                    if inner and isinstance(inner[0], dict):
+                        sel_shape.append({
+                            "wrap": inner[0].get("kind"),
+                            "inner": (inner[0].get("selector") or {}).get("kind")
+                                     if isinstance(inner[0].get("selector"), dict) else None,
+                        })
+            fo4_state._MUX_DIAG["samples"].append({
+                "branches": len(branches),
+                "origins": origins[:4],
+                "select_kinds": sel_kinds,
+                "select_shape": sel_shape,
+                "decoded_chain_matched": _is_decoded_select_chain(selects),
+                "case_qualifier": case_q,
+                "is_case": bool(node.get("is_case")),
+            })
+            fo4_state._MUX_DIAG["hits"] += 1
+
+        if decoded:
+            levels = max(1, _log2_ceil(len(branches)))
+            layer_delay = levels * fo4_state.MUX_DELAY
+            out = list(worst_st)
+            if node.get("is_case"):
+                # Surface the qualifier in the label so the report
+                # distinguishes `unique case` from a plain case.
+                qual = f" ({case_q})" if case_q else ""
+                label = f"Case Mux {len(branches)}-way{qual}"
+            else:
+                label = f"Mux {len(branches)}:1 (decoded)"
+            _sig = LazySignal(_mux_signal, selects, branches, label)
+            out.append(_make_stage(layer_delay, label, signal=_sig, capped=_capped_site))
+            _big_mux_census(node, branches, label, _capped_site, _sig)
+            if _mt: _mt("decoded:" + label, levels, layer_delay)
+            if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w, union=(not selects and len(branches) >= 2))
+            return (worst_d + layer_delay, out)
+
+        levels = len(branches) - 1
+        layer_delay = levels * fo4_state.MUX_DELAY
+        out = list(worst_st)
+        # `priority case` keeps the priority structure but advertises the
+        # qualifier; bare if/else chains stay on the plain priority label.
+        if node.get("is_case") and case_q == "priority":
+            label = f"Case Mux {len(branches)}-way (priority)"
+        else:
+            label = f"Mux {len(branches)}:1 (priority)"
+        _sig = LazySignal(_mux_signal, selects, branches, label)
+        out.append(_make_stage(layer_delay, label, signal=_sig, capped=_capped_site))
+        _big_mux_census(node, branches, label, _capped_site, _sig)
+        if _mt: _mt("priority:" + label, levels, layer_delay)
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w, union=(not selects and len(branches) >= 2))
+        return (worst_d + layer_delay, out)
+
+    if node.get("left") and node.get("right"):
+        op_tok = node.get("operatorToken", {})
+        op = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or text)
+        # W30-PREFIX (ledger 50.35): the RHS root of a 1-bit literal-index
+        # prefix chain element B[k] = B[k-1] OP x[k] is billed as a log-depth
+        # tree when that beats the ripple; None = today's code, unchanged.
+        # Inline pre-checks, cheapest first, each necessary for a non-None
+        # result: `node` is the RHS root itself or the inner node the
+        # Parenthesized handler marked for a parenthesised root (_W30_PI;
+        # the exact parentheses-off identity is re-checked before the call),
+        # and the LHS can match _W30_KEY_RE (`$` also matches before "\n").
+        if _W30_RR[0] is node or _W30_PI[0] is node:
+            if (op in ("&", "|", "^") and not _W30_OFF
+                    and _W30_LHS[0].endswith(("]", "]\n"))
+                    and _w30_unparen(_W30_RR[0]) is node):
+                _w30 = _w30_prefix(node, op, ctx, _depth)
+                if _w30 is not None:
+                    return _w30
+
+        if op in ("&&", "||", "&", "|", "+", "-"):
+            def flatten_same(n, opt):
+                if not isinstance(n, dict): return [n]
+                c_op = get_text_safe(n.get("operatorToken", {})) or n.get("operator", "")
+                if c_op == opt: return flatten_same(n.get("left"), opt) + flatten_same(n.get("right"), opt)
+                return [n]
+
+            def flatten_add_sub(n):
+                if not isinstance(n, dict): return [n]
+                c_op = get_text_safe(n.get("operatorToken", {})) or n.get("operator", "")
+                if c_op in ("+", "-") and n.get("left") and n.get("right"):
+                    return flatten_add_sub(n.get("left")) + flatten_add_sub(n.get("right"))
+                return [n]
+
+            if op in ("&&", "||", "&", "|"):
+                # Same-operator chain (`a & b & c`, `x | y | z`, or the logical
+                # `&&`/`||` duals). Flatten so a deep nested BinaryAnd/Or tree
+                # collapses to ONE balanced log2(N) layer -- synth builds a
+                # balanced tree, not the serial chain pyslang's left/right
+                # nesting implies. Only same-operator nodes flatten:
+                # `a & (b | c)` keeps the inner `|` as a single operand.
+                operands = flatten_same(node, op)
+                # Idempotent collapse: |, ||, &, && satisfy x OP x == x, so a
+                # repeated operand adds NO logic in synthesis. Dedup
+                # STRUCTURALLY-identical operands (x|x->x, a||b||a->a||b) via
+                # _ast_equal (strict, name-agnostic -- never collapses different
+                # bits/slices/instances). `^`/`+`/`-` never reach here (not
+                # idempotent). If all operands dedup to one, the op vanishes ->
+                # return that operand's chain with no added delay.
+                if len(operands) > 1:
+                    deduped = []
+                    for _o in operands:
+                        if not any(_ast_equal(_o, _d) for _d in deduped):
+                            deduped.append(_o)
+                    operands = deduped
+                    if len(operands) == 1:
+                        return calculate_tree_delay(operands[0], ctx, _depth + 1)
+                # 1-bit complementary-== tautology: `(sig==0) || (sig==1)` over a
+                # 1-bit `sig` covers BOTH values -> always 1 -> synth folds to
+                # const (0 delay). For OR, any such pair makes the whole OR
+                # const 1. STRICT gate (all required): same-source sig
+                # (_ast_equal), sig width == 1, and the two consts == {0,1}.
+                # IRON RULE: fold to CONST, never to `sig` (a||!a is 1, not a;
+                # collapsing to sig would be under-count AND wrong logic).
+                if op in ("||", "|") and len(operands) >= 2:
+                    eqs = [_eq_const_operand(o) for o in operands]
+                    found = False
+                    for _i in range(len(operands)):
+                        if eqs[_i] is None: continue
+                        for _j in range(_i + 1, len(operands)):
+                            if eqs[_j] is None: continue
+                            si, ci = eqs[_i]; sj, cj = eqs[_j]
+                            if {ci, cj} == {0, 1} and _ast_equal(si, sj) \
+                               and _node_width(si, global_signal_map, elaborator_inst_map) == 1:
+                                found = True; break
+                        if found: break
+                    if found:
+                        return (0.0, [_make_stage(0.0, "Const/Param",
+                                signal="[1b ==-tautology -> 1]")])
+            else:
+                # Compound +/- adder: flatten across BOTH ops so that
+                # `(cnt + incr) - decr` becomes one N-input adder, not a
+                # serial Add->Sub chain. Synthesis turns this into one
+                # compound adder; treating it as a single layer matches that.
+                operands = flatten_add_sub(node)
+                operands = [o for o in operands if _eval_const_int(o) not in (0,)]
+                if not operands: operands = [node.get("left"), node.get("right")]
+
+            op_chains = []
+            worst_d, worst_st = -1.0, []
+            if _M3_ON: _m3w = None; _m3ix = []
+            for o in operands:
+                d, st = calculate_tree_delay(o, ctx, _depth + 1)
+                op_chains.append((d, st))
+                if _M3_ON: _m3ix.append(_m3_kid())
+                if d > worst_d:
+                    worst_d, worst_st = d, st
+                    if _M3_ON: _m3w = _m3_kid()
+
+            # Diagnostic: log per-operand const status so a failing all-const
+            # collapse on a real design can be pinned to a specific operand.
+            # Tag is `[CFOLD]` (greppable, not confused with `||` etc.).
+            # For non-const operands we dump the FULL stage chain so the user
+            # can identify exactly which sub-expression broke the fold.
+            _dbg = logging.getLogger(__name__)
+            if _dbg.isEnabledFor(logging.DEBUG):
+                for i, (d, st) in enumerate(op_chains):
+                    # C1a: this log quotes the stage text, so it is an EAGER
+                    # consumer -- materialise the chains it is about to dump.
+                    _materialize_stages(st)
+                    is_c = _is_const_only(st)
+                    last_op = st[-1].get("operator") if st else "(none)"
+                    last_sig = st[-1].get("signal") if st else "(none)"
+                    snip = _operand_snippet(operands[i]) if i < len(operands) else "?"
+                    _dbg.debug("[CFOLD] op=%r operand[%d]: d=%.2f, const=%s, "
+                               "last_stage=(op=%r, sig=%r), snippet=%r",
+                               op, i, d, is_c, last_op, last_sig, snip)
+                    if not is_c:
+                        for j, _stg in enumerate(st):
+                            _dbg.debug("[CFOLD]   stage[%d]: op=%r delay=%.2f sig=%r",
+                                       j, _stg.get("operator"),
+                                       float(_stg.get("delay", 0.0)),
+                                       _stg.get("signal", ""))
+
+            if op_chains and all(_is_const_only(st) for _, st in op_chains):
+                return (0.0, [_make_stage(0.0, "Const/Param", signal=f"[const-{op}-tree]")])
+
+            # Drop const operands from && / || trees so a genvar/parameter
+            # operand (e.g. `expr && g_uop`) doesn't show up in the snippet
+            # as a runtime input and doesn't inflate the layer count. The
+            # synthesised AND/OR collapses around the constant value:
+            # `expr && const_truthy -> expr`, `expr && 0 -> 0` -- in both
+            # cases the runtime delay contribution comes only from `expr`.
+            # Compound +/- stays as-is so adder width / fanin estimates are
+            # not affected.
+            if op in ("&&", "||"):
+                real_pairs = [(o, ch) for o, ch in zip(operands, op_chains) if not _is_const_only(ch[1])]
+                if real_pairs and len(real_pairs) < len(operands):
+                    if _M3_ON: _m3w = _m3_first_max_real(_m3ix, op_chains)
+                    operands = [o for o, _ in real_pairs]
+                    op_chains = [ch for _, ch in real_pairs]
+                    worst_d, worst_st = -1.0, []
+                    for d, st in op_chains:
+                        if d > worst_d: worst_d, worst_st = d, st
+                    # Single surviving operand collapses to its own chain;
+                    # no AND/OR gate remains after const folding.
+                    if len(operands) == 1:
+                        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                        return (max(0.0, worst_d), list(worst_st))
+
+            worst_d = max(0.0, worst_d)
+            if op in ("&&", "||"):
+                layers = max(1, _log2_ceil(len(operands)))
+                # All-1-bit operand optimisation. `a && b` and `a || b` on
+                # 1-bit signals collapse to a single AND/OR gate in synth
+                # (no reduction-OR-per-operand step needed since each side
+                # is already a single bit). Drop from the pessimistic 1.5
+                # FO4/layer logical model to the bitwise 1.0 FO4/layer and
+                # relabel as `Tree And/Or N-op (1b)` so the report makes
+                # the bitwise mapping obvious. Mixed-width / wide operands
+                # stay on the logical model since `&&` of an N-bit signal
+                # implies an OR-reduction first.
+                op_widths = [
+                    _node_width(o, global_signal_map, elaborator_inst_map)
+                    for o in operands
+                ]
+                # 2-operand && / || is just one gate -- no tree structure --
+                # so drop the "Tree" prefix and "N-op" suffix to match the
+                # plain binary AND/OR labels (`And (1b)`, `LogAnd`). The
+                # tree label only adds clarity once we're amortising
+                # multiple operands across log2(N) layers.
+                _is_tree = len(operands) > 2
+                if op_widths and all(w == 1 for w in op_widths):
+                    bw_op = "&" if op == "&&" else "|"
+                    per_layer = op_fo4(bw_op, 1)
+                    width = 1
+                    label = (
+                        f"Tree {_op_label(bw_op)} {len(operands)}-op"
+                        if _is_tree else _op_label(bw_op)
+                    )
+                else:
+                    per_layer = 1.5
+                    width = None
+                    label = (
+                        f"Tree {_op_label(op)} {len(operands)}-op"
+                        if _is_tree else _op_label(op)
+                    )
+            elif op in ("&", "|"):
+                # Bitwise AND/OR over N flattened operands. Synth balances the
+                # operands into a log2(N)-deep tree of 1.0-FO4 gates rather than
+                # the (N-1)-deep serial chain pyslang's nested BinaryAnd/Or
+                # implies. 2 operands == one plain gate (`And (Nb)` / `Or (Nb)`);
+                # 3+ amortise across the tree (`Tree And N-op (Nb)`). Width is
+                # the result width (for the label); per-layer delay is 1.0
+                # regardless of width.
+                layers = max(1, _log2_ceil(len(operands)))
+                width = _node_width(node, global_signal_map, elaborator_inst_map)
+                per_layer = op_fo4(op, width)  # 1.0 for bitwise &/|
+                _is_tree = len(operands) > 2
+                label = (
+                    f"Tree {_op_label(op)} {len(operands)}-op"
+                    if _is_tree else _op_label(op)
+                )
+            else:
+                # Compound adder = ONE layer regardless of operand count.
+                # Width is the result width, probed off the top binary node.
+                layers = 1
+                width = _node_width(node, global_signal_map, elaborator_inst_map)
+                per_layer = op_fo4("+", width)
+                label = f"Compound +/- {len(operands)}-op"
+            layer_delay = layers * per_layer
+            sig = LazySignal(_sig_tree, operands, op)
+            out = list(worst_st) if worst_st else [_make_stage(0.0, "Empty", signal="[empty tree]")]
+            out.append(_make_stage(layer_delay, label, bit_width=width, signal=sig))
+            if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+            return (worst_d + layer_delay, out)
+
+        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1)
+        _m3l = _m3_kid() if _M3_ON else None
+        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1)
+        _m3r = _m3_kid() if _M3_ON else None
+
+        sig = LazySignal(_sig_binary, node.get("left"), node.get("right"), op)
+
+        # All-const binary op -> compile-time constant.
+        if _is_const_only(l_st) and _is_const_only(r_st):
+            return (0.0, [_make_stage(0.0, "Const/Param", signal=sig)])
+
+        # Constant-by shift = wire reroute (0 delay): propagate left side.
+        # Trigger on either a literal right operand OR a right-operand chain
+        # that resolved entirely to Const/Param (e.g. shifting by a parameter
+        # like NEnt or a genvar -- still compile-time).
+        if op in ("<<", ">>", "<<<", ">>>") and (
+            _eval_const_int(node.get("right")) is not None or _is_const_only(r_st)
+        ):
+            out = list(l_st)
+            out.append(_make_stage(0.0, f"{_op_label(op)} (const)", signal=sig))
+            if _M3_ON: _m3_keep(_m3l); _m3_keepB_from([_m3l, _m3r], _m3l)
+            return (l_d, out)
+
+        # P0.4: prefer the non-const operand's width. SV widens unsized `int`
+        # parameters to 32b, which inflates delay; the synthesised logic only
+        # needs the signal operand's width.
+        # W19 item 3: scoped/imported enum members classify as const here
+        # too (the bare form already did, via the param-leaf index).
+        l_const = _is_const_only(l_st) or _w19_is_enum_const(node.get("left"))
+        r_const = _is_const_only(r_st) or _w19_is_enum_const(node.get("right"))
+        l_w = _node_width(node.get("left"), global_signal_map, elaborator_inst_map) if not l_const else 0
+        # W-4: capture the LEFT probe's defaulted flag BEFORE the right
+        # call overwrites it (a defaulted 1 is not a measurement).
+        _l_wdef = (fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]
+                   if not l_const else False)
+        r_w = _node_width(node.get("right"), global_signal_map, elaborator_inst_map) if not r_const else 0
+        if l_w > 0 and r_w > 0:
+            width = max(l_w, r_w)
+        elif l_w > 0:
+            width = l_w
+        elif r_w > 0:
+            width = r_w
+        else:
+            width = _node_width(node, global_signal_map, elaborator_inst_map)
+        # W-4 (T4, ruled): a LIVE shift bills at the DATA operand's
+        # width -- the generic max(l,r) let the AMOUNT's width feed the
+        # barrel model (`33'd1 << idx` billed at the promoted amount
+        # width). UNRESOLVED keeps the pre-W-4 `width` verbatim, counted.
+        if op in ("<<", ">>", "<<<", ">>>"):
+            _dw, _dk = _w4_shift_data_width(node, l_w, l_const, _l_wdef)
+            _w4 = fo4_state._DIAG_W4
+            if _dw is not None and _dk == "data_const_literal" \
+                    and _dw < width:
+                # Review finding 1: a lexically NARROW literal (1'd1 in a
+                # 33b context) must never LOWER the billing -- context
+                # widening makes the lexical size a lower bound only.
+                _dw, _dk = None, "literal-not-above-old"
+            if _dw is not None and _dk == "data_lhs_context" \
+                    and _dw <= width:
+                # W-4b: same UP-only discipline for the context rung --
+                # a narrower assignment target does not LOWER a live
+                # shift in this wave (that direction is a separate
+                # ruling; the reason is named, not silent).
+                _dw, _dk = None, "lhs-not-above-old"
+            if _dw is not None:
+                _w4[_dk] += 1
+                if _dw != width and len(_w4["samples"]) < 8:
+                    # C1a: EAGER consumer (sample list capped at 8).
+                    _w4["samples"].append((op, sig.render()[:60], width, _dw))
+                width = _dw
+            else:
+                _w4["unresolved"] += 1
+                _rk = _dk or "no-rung"
+                _w4["reasons"][_rk] = _w4["reasons"].get(_rk, 0) + 1
+                if len(_w4["samples"]) < 8:
+                    # C1a: EAGER consumer (sample list capped at 8).
+                    _w4["samples"].append((op, sig.render()[:60], width, None))
+        # W8-W1 [WIDTH-UNRESOLVED]: a width-SENSITIVE operator that ended up
+        # at 1 while at least one operand name's probe DEFAULTED is a
+        # candidate under-charge (docs/WIDTH_PROVENANCE_DIAG.md M1/M2). Pure
+        # accounting -- `width` is not modified here.
+        if width <= 1 and op in _WIDTH_SENSITIVE_OPS:
+            _wu_names = []
+            for _side in ("left", "right"):
+                _sn = node.get(_side)
+                if isinstance(_sn, dict):
+                    for _nm in extract_signals(_sn):
+                        _wu_names.append(_nm)
+                        break
+            if (any(_n in fo4_state._WIDTH_DEFAULTED_NAMES for _n in _wu_names)
+                    or fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]):
+                _wu = fo4_state._DIAG_WIDTH_UNRES
+                _wu["sensitive"] += 1
+                if len(_wu["samples"]) < 5:
+                    _wu["samples"].append((op, [_n[:44] for _n in _wu_names]))
+                # W8-W R3 (NUMERIC): declaration-width fallback over the
+                # defaulted operand names; first resolvable width bills.
+                # W-4 (review finding 4): SHIFTS are excluded -- this
+                # loop iterates BOTH operand names including the AMOUNT,
+                # and W-4 owns shift width (its UNRESOLVED verdict must
+                # not be overridden by an amount-side declaration).
+                for _n in (_wu_names
+                           if op not in ("<<", ">>", "<<<", ">>>")
+                           else ()):
+                    _fbw, _fbk = _r3_width_fallback(_n, "op")
+                    if _fbw:
+                        width = _fbw
+                        _r3d = fo4_state._DIAG_R3
+                        _r3d["op_fixed"] += 1
+                        if _fbk == "bare-unique":
+                            _r3d["bare_fixed"] += 1
+                        elif _fbk == "member-unique":
+                            _r3d["member_fixed"] += 1
+                        if len(_r3d["samples"]) < 8:
+                            _r3d["samples"].append((op, _n, _fbw))
+                        break
+                # W-2 (ruled): sized-literal backstop -- fires ONLY after
+                # every declaration route failed (the W-3 roster with a
+                # sized literal on the other side of the operator).
+                # W-4 (review finding 4): shifts excluded here too -- a
+                # sized AMOUNT literal (x << 3'd4) must not set the width.
+                if width <= 1 and op not in ("<<", ">>", "<<<", ">>>"):
+                    _lw = _w2_sized_literal_width(node)
+                    if _lw:
+                        width = _lw
+                        _r3d = fo4_state._DIAG_R3
+                        _r3d["lit_fixed"] += 1
+                        _kd = _r3d["kinds"]
+                        _kd["sized-literal"] = _kd.get("sized-literal",
+                                                       0) + 1
+                        if len(_r3d["samples"]) < 8:
+                            _r3d["samples"].append(
+                                (op, "<sized-literal>", _lw))
+                # W19 item 3 (ruled): enum-const width floor -- the W-2
+                # analogue. Fires only after every declaration route AND
+                # the sized-literal backstop failed; direction UP from
+                # the width-1 default, exact per SV max-of-operands
+                # (an enum member's self-determined width is its enum's
+                # base width). Heals scoped enum constants
+                # directly and Eq comparisons against them via crossover-max
+                # (the Eq gets a healthy side even while the variable
+                # side stays defaulted).
+                if width <= 1 and op not in ("<<", ">>", "<<<", ">>>"):
+                    _ew = max(
+                        _w19_enum_const_width(node.get("left")) or 0,
+                        _w19_enum_const_width(node.get("right")) or 0)
+                    if _ew > 1:
+                        width = _ew
+                        _r3d = fo4_state._DIAG_R3
+                        _kd = _r3d["kinds"]
+                        _kd["enum-const"] = _kd.get("enum-const", 0) + 1
+                        if len(_r3d["samples"]) < 8:
+                            _r3d["samples"].append(
+                                (op, "<enum-const>", _ew))
+                # W8-W R2 dump (opt-in; reuses _wu_names -- NO extra call
+                # into any pinned helper). op_fo4 is not a pinned label.
+                if fo4_state._WIDTH_DUMP is not None:
+                    _dn = [_n for _n in _wu_names
+                           if _n in fo4_state._WIDTH_DEFAULTED_NAMES] or _wu_names
+                    for _n in _dn:
+                        _nn, _nb, _ns2 = _r2_norm_operand(_n)
+                        fo4_state._WDUMP_RECORDS.append({
+                            # W18c legibility rule (ruled 2026-08-24): the
+                            # class is stamped when THIS OPERAND's probe
+                            # defaulted, but billed_width is the op's FINAL
+                            # width after the other operand / R3 / W-2
+                            # rescues. Reading "defaulted" off a record
+                            # whose op billed >1 is the two-ways trap --
+                            # split the class so each name means one thing.
+                            "class": ("width-sensitive-defaulted"
+                                      if int(width) <= 1
+                                      else "probe-defaulted-op-resolved"),
+                            "op": op,
+                            "operand": _nn,
+                            "operand_base": _nb,
+                            "select": _ns2,
+                            "scope": _nb.rsplit(".", 1)[0] if "." in _nb else "",
+                            "leaf": _nb.rsplit(".", 1)[-1],
+                            "lhs": fo4_state._WDUMP_ENDPOINT[0],
+                            "endpoint": fo4_state._WDUMP_ENDPOINT[0],
+                            "billed_width": int(width),
+                            "billed_cost": round(op_fo4(op, width), 4),
+                            "via": ("node-width-default"
+                                    if fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]
+                                    and _n not in fo4_state._WIDTH_DEFAULTED_NAMES
+                                    else "probe-default"),
+                        })
+        # [WIDTH-DIAG] capture the FIRST 5 binary-op widths > 64b. These
+        # are candidates for a struct-level escape -- get_bit_width_from_
+        # elaborator returning the whole struct width when only a small
+        # field should have been measured. Dump the operand kinds and
+        # the extracted signal names so the operator can pinpoint the
+        # AST shape that escapes the field drill.
+        if width > 64 and fo4_state._WIDTH_DIAG["hits"] < 5:
+            def _probe_shape(n):
+                if not isinstance(n, dict): return None
+                names = extract_signals(n) if 'extract_signals' in globals() else []
+                return {
+                    "kind": n.get("kind"),
+                    "left_kind": (n.get("left") or {}).get("kind") if isinstance(n.get("left"), dict) else None,
+                    "right_kind": (n.get("right") or {}).get("kind") if isinstance(n.get("right"), dict) else None,
+                    "names": names[:2],
+                }
+            fo4_state._WIDTH_DIAG["samples"].append({
+                "op": op,
+                "width": width,
+                "l_w": l_w, "r_w": r_w,
+                "left":  _probe_shape(node.get("left")),
+                "right": _probe_shape(node.get("right")),
+                # C1a: EAGER consumer (capped at 5 hits, width > 64 only).
+                "sig": sig.render()[:80],
+            })
+            fo4_state._WIDTH_DIAG["hits"] += 1
+        op_delay = op_fo4(op, width)
+        if l_d >= r_d:
+            out = list(l_st)
+            if _M3_ON: _m3_keep(_m3l); _m3_keepB_from([_m3l, _m3r], _m3l)
+        else:
+            out = list(r_st)
+            if _M3_ON: _m3_keep(_m3r); _m3_keepB_from([_m3l, _m3r], _m3r)
+        out.append(_make_stage(op_delay, _op_label(op), bit_width=width, signal=sig))
+        return (max(l_d, r_d) + op_delay, out)
+
+    if node.get("operand"):
+        op_tok = node.get("operatorToken", {})
+        op = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or text)
+        operand_expr = node.get("operand", {})
+        operand_name = extract_single_name(operand_expr)
+
+        if op in ("|", "&", "^", "~|", "~&", "~^"):
+            width = get_bit_width_from_elaborator(elaborator_inst_map, operand_name)
+            _wu_defaulted = fo4_state._LAST_WIDTH_DEFAULTED[0]
+            if width <= 1:
+                width = _node_width(operand_expr, global_signal_map, elaborator_inst_map)
+                # W18 Family-D collateral (measured on w8r3_probe_prn): when
+                # the slice bounds are SYMBOLIC, _node_width falls back to
+                # the whole-base conservative upper bound, which used to
+                # PREEMPT the R3 funnel's exact per-scope select arithmetic
+                # -- red_o billed base 10 (6.0) where [WPrnId-1:5] = 5b
+                # (4.5) is the R3b-validated truth. The exact leg died with
+                # the D fix because substituted operands stopped carrying
+                # the FunctionPort formal name the leg was keyed on. Give
+                # the funnel its chance first; the conservative bound
+                # stands only where the funnel also dies (never-guess
+                # skips stay skips). NAMED LATENT RISK (review leg 1,
+                # 2026-08-22, unproven-unreachable through this gate):
+                # _r3_apply's trailing-RANGE rule returns the range's
+                # ELEMENT COUNT, ignoring inner packed dims; reaching it
+                # here needs the direct probe to default on a base whose
+                # element width > 1, which the reviewer could not
+                # construct. Guard candidate queued (docs sec 42.9).
+                if (width > 1 and isinstance(operand_expr, dict)
+                        and _part_select_width(operand_expr) == 0
+                        and _has_part_select(operand_expr)):
+                    _fbw, _fbk = _r3_width_fallback(operand_name, "red")
+                    if _fbw:
+                        width = _fbw
+                        _r3d = fo4_state._DIAG_R3
+                        _r3d["red_fixed"] += 1
+                        if len(_r3d["samples"]) < 8:
+                            _r3d["samples"].append(
+                                ("reduction-slice", operand_name, _fbw))
+            # W8-W R3 (NUMERIC): the declaration-width fallback fires only
+            # where both existing lookups defaulted -- exactly the
+            # SUSPECT/UNVERIFIED wire population W-1/W-1b marked. Direction
+            # UP by construction (a wire 0.0 becomes a real reduction).
+            if width <= 1:
+                _fbw, _fbk = _r3_width_fallback(operand_name, "red")
+                if _fbw:
+                    width = _fbw
+                    _r3d = fo4_state._DIAG_R3
+                    _r3d["red_fixed"] += 1
+                    if _fbk == "bare-unique":
+                        _r3d["bare_fixed"] += 1
+                    elif _fbk == "member-unique":
+                        _r3d["member_fixed"] += 1
+                    if len(_r3d["samples"]) < 8:
+                        _r3d["samples"].append(
+                            ("reduction", operand_name, _fbw))
+            # 1-bit operand: `|x[0]`, `&x[0]`, `^x[0]` all degenerate to
+            # `x[0]` itself (or its negation for the ~variants). Synth
+            # tools peephole this to a wire / inverter, so the reduction
+            # gate vanishes. Don't apply the `max(1, ...)`-style floor
+            # that used to charge one full 1.5 FO4 level on 1-bit input.
+            if width <= 1:
+                # (W2-C2 m4/m5 note: the ruled 1-bit floor was NOT applied to
+                # reductions -- |x[0] IS a wire, adjudicated at ETA and pinned
+                # by the eta_y_* / f1nf_* gates. The DIAG counter sizes the
+                # exposure on the real run instead.)
+                fo4_state._DIAG_M4M5["reduction_1b_wire"] += 1
+                # W8-W1 [WIDTH-UNRESOLVED] (W0, ruled blocking question):
+                # reduction cost IS width-dependent, so a DEFAULTED probe
+                # here charges 0.0 where log2(w)*1.5 is correct. Classify
+                # every wire event by WHY it is 1-bit so a defaulted one
+                # cannot hide among the legitimately-1-bit ones. Accounting
+                # only -- the ETA-adjudicated wire value is unchanged.
+                _psw = _part_select_width(operand_expr) if isinstance(operand_expr, dict) else 0
+                _obare = bool(operand_name) and ("." not in operand_name.split("[")[0])
+                # W8-R1 (ruled): classify by the EVIDENCE that the operand
+                # is 1 bit, not by name shape. Before R1 an indexed name was
+                # certified "indexed-element" merely for having a bracket,
+                # while its width had actually come from _node_width's
+                # unflagged default -- a classifier resting on the machinery
+                # under suspicion. Only a resolved part-select range or a
+                # measured type width now counts as evidence.
+                _nw_defaulted = fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]
+                if _psw == 1:
+                    _rcls = "measured-partsel-1b"
+                elif _obare:
+                    _rcls = "SUSPECT-bare-name"
+                elif _wu_defaulted:
+                    _rcls = "SUSPECT-probe-defaulted"
+                elif _nw_defaulted:
+                    _rcls = "UNVERIFIED-nodewidth-default"
+                elif "[" in (operand_name or ""):
+                    _rcls = "measured-indexed-element"
+                else:
+                    _rcls = "measured-declared-1b"
+                _wu = fo4_state._DIAG_WIDTH_UNRES
+                _wu["red_classes"][_rcls] = _wu["red_classes"].get(_rcls, 0) + 1
+                # W8-W R2 dump (opt-in): every defaulted-class reduction
+                # event, uncapped, using the ALREADY-computed operand_name.
+                if (fo4_state._WIDTH_DUMP is not None
+                        and _rcls.startswith(("SUSPECT", "UNVERIFIED"))):
+                    _rn = operand_name or ""
+                    _rnn, _rnb, _rns = _r2_norm_operand(_rn)
+                    fo4_state._WDUMP_RECORDS.append({
+                        "class": _rcls,
+                        "op": op,
+                        "operand": _rnn,
+                        "operand_base": _rnb,
+                        "select": _rns,
+                        "scope": _rnb.rsplit(".", 1)[0] if "." in _rnb else "",
+                        "leaf": _rnb.rsplit(".", 1)[-1],
+                        "lhs": fo4_state._WDUMP_ENDPOINT[0],
+                        "endpoint": fo4_state._WDUMP_ENDPOINT[0],
+                        "billed_width": 1,
+                        "billed_cost": 0.0,
+                        "via": "reduction-wire",
+                    })
+                if (_rcls.startswith(("SUSPECT", "UNVERIFIED"))
+                        and len(_wu["red_samples"]) < 8):
+                    _wu["red_samples"].append((_rcls, op, (operand_name or "")[:90]))
+                op_delay = 0.0
+                label = "Wire"
+                width = 1
+            else:
+                layers = _log2_ceil(width)
+                op_delay = layers * 1.5
+                label = f"Reduction {_op_label(op)}"
+        elif op == "!":
+            # M2 (W2-C2, ruled): !wide is ~(|wide) -- bill the OR-reduction
+            # tree (the final inversion folds into the last NOR row). Only
+            # w>1 triggers; 1-bit ! keeps its old costing.
+            width = get_bit_width_from_elaborator(elaborator_inst_map, operand_name)
+            if width <= 1:
+                width = _node_width(operand_expr, global_signal_map, elaborator_inst_map)
+            if width > 1:
+                fo4_state._DIAG_M2[0] += 1
+                layers = _log2_ceil(width)
+                op_delay = layers * 1.5
+                label = f"Reduction {_op_label(op)}"
+            else:
+                op_delay = op_fo4(op, 1)
+                width = None
+                label = f"Unary {_op_label(op)}"
+        else:
+            op_delay = op_fo4(op, 1)
+            width = None
+            label = f"Unary {_op_label(op)}"
+
+        d, st = calculate_tree_delay(operand_expr, ctx, _depth + 1)
+        sig = LazySignal(_sig_unary, op, operand_expr)
+        if _is_const_only(st):
+            return (0.0, [_make_stage(0.0, "Const/Param", signal=sig)])
+        out = list(st)
+        out.append(_make_stage(op_delay, label, bit_width=width, signal=sig))
+        return (d + op_delay, out)
+
+    _gk = node.get("kind", "")
+    if isinstance(_gk, str) and _gk.endswith("Expression"):
+        # m8 (log-once per kind): an *Expression kind reached the GENERIC
+        # children-walk -- its OWN logic (e.g. `inside`, streaming concat) is
+        # billed 0.0 while only its operands are walked (under-count risk).
+        if _gk not in fo4_state._GENERIC_EXPR_KINDS_SEEN:
+            fo4_state._GENERIC_EXPR_KINDS_SEEN.add(_gk)
+            logging.getLogger(__name__).warning(
+                "[GENERIC-WALK] unhandled expression kind %r bills 0.0 for its "
+                "own logic (operands still walked)", _gk)
+
+    worst_d, worst_st = -1.0, []
+    # Keys that hold delimiter / punctuation tokens. Walking them
+    # produces a Passthrough fallback whose `signal` shows the bare
+    # `{`, `(`, `,`, `;`, etc. -- which then wins the worst_st slot
+    # against real-operand Startpoints (also delay=0), polluting the
+    # path display with garbage. Skip them; they carry no semantic
+    # information for the delay model.
+    _SKIP_TOKEN_KEYS = (
+        "left", "right", "operand", "kind", "operator", "operatorToken",
+        "openBrace", "closeBrace", "openParen", "closeParen",
+        "openBracket", "closeBracket", "semicolon", "comma", "colon",
+        "endcase", "endmodule", "endfunction", "keyword", "caseKeyword",
+        "endCaseKeyword", "uniqueOrPriority", "attributes", "trivia",
+    )
+    if _M3_ON: _m3w = None; _m3ix = []
+    for key, val in node.items():
+        if key in _SKIP_TOKEN_KEYS: continue
+        if isinstance(val, dict):
+            d, st = calculate_tree_delay(val, ctx, _depth + 1)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > worst_d:
+                worst_d, worst_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict) and item.get("kind") not in ("Comma", "Token"):
+                    d, st = calculate_tree_delay(item, ctx, _depth + 1)
+                    if _M3_ON: _m3ix.append(_m3_kid())
+                    if d > worst_d:
+                        worst_d, worst_st = d, st
+                        if _M3_ON: _m3w = _m3_kid()
+    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+
+    if not worst_st:
+        # Defensive: a Passthrough whose signal text looks like a real
+        # hierarchical name (`mod.sig` or similar) almost certainly means
+        # the walker bottomed out on an unrecognised but identifier-like
+        # node. Render as a Startpoint so the path remains semantically
+        # interpretable; the bare-token text path is gone now that the
+        # token-skip list above catches the common offenders.
+        signal_text = text or "[unwalked]"
+        op_label = "Startpoint" if signal_text and not any(
+            c in signal_text for c in "{}(),:;") else "Passthrough"
+        worst_st = [_make_stage(0.0, op_label, signal=signal_text)]
+    return (max(0.0, worst_d), worst_st)
+
+# ---------------------------------------------------------------------------
+# Lazy-splice composition (P2 walk-only-selected, lazy variant).
+#
+# Generate-nested instance sites are NOT composed at hierarchy-build time.
+# Composing them eagerly registers every such site's module internals into
+# global_signal_map -- on a real design that multiplies utility-module
+# internals across tens of thousands of sites (observed 7071 -> 84316 signals)
+# and turns child-internal signals into report endpoints. Instead:
+#   - build_hybrid_hierarchy registers the site's PortCrossings as usual but
+#     DEFERS the recursive composition, parking the exact recursion args in
+#     fo4_state._LAZY_SITES keyed by the child instance path;
+#   - when calculate_tree_delay first touches a signal underneath a deferred
+#     site (identifier lookup miss), _lazy_splice_for composes that one site
+#     by invoking the SAME build_hybrid_hierarchy call that eager composition
+#     would have made -- so spliced values are identical to eager values --
+#     then the lookup is retried;
+#   - sites whose every elaborated occurrence is an UninstantiatedDef
+#     (globally-unselected generate branch, per fo4_state._SITE_OCC) are parked as None:
+#     never composed, the port stays a leaf/startpoint exactly as in the
+#     pre-descent baseline. This also stops the unselected-branch cone from
+#     leaking into real wires through the output PortCrossing + mux merge.
+# Because the delay loop's `roots` snapshot is taken before tracing, spliced
+# child-internal keys never become report endpoints.
+fo4_state._LAZY_SITES = {}   # child instance path -> build_hybrid_hierarchy args, or None (blocked)
+fo4_state._SITE_OCC = {}     # (parent def name, child inst name) -> [n_concrete, n_uninstantiated]
+# Defs reachable WITHOUT generate descent (the pre-descent baseline rule).
+# Lazy deferral applies ONLY to types outside this set -- i.e. exactly the
+# defs that generate descent newly admits. Sites of plain-reachable types
+# keep the baseline's eager composition (including its endpoint set: e.g. a
+# flop _dpin inside a generate-nested instance of a plain-reachable module
+# was a report root at baseline and must stay one). This makes lazy-splice
+# strictly additive over the baseline universe.
+fo4_state._PLAIN_REACHABLE = set()
+
+
+
+def _node_width(node, global_signal_map, elaborator_inst_map):
+    """Best-effort width of an expression node by probing operand signal names.
+
+    Cached by id(node): the result is a pure function of the AST subtree shape
+    and the (per-run-constant) elaborator state, so memoising by id is safe
+    for the lifetime of a delay-calc pass."""
+    nid = id(node)
+    cached = fo4_state._NODE_WIDTH_CACHE.get(nid)
+    if cached is not None: return cached
+    # W22 A1 (log-only instrument): a real (first-visit) width probe.
+    fo4_state._W22["width_probes"] += 1
+
+    # Expression kinds whose RESULT is intrinsically 1-bit, regardless of
+    # operand width. Without this short-circuit, an operand like `(x == y)`
+    # inside an `&& / ||` tree reported its OPERAND width (8 for an 8-bit
+    # comparison), which silently disabled the all-1-bit bitwise fast
+    # path and billed the entire tree at the logical 1.5 FO4/layer rate.
+    _ONE_BIT_RESULT_KINDS = frozenset((
+        "EqualityExpression", "InequalityExpression",
+        "CaseEqualityExpression", "CaseInequalityExpression",
+        "WildcardEqualityExpression", "WildcardInequalityExpression",
+        "LessThanExpression", "GreaterThanExpression",
+        "LessThanEqualExpression", "GreaterThanEqualExpression",
+        "LogicalAndExpression", "LogicalOrExpression",
+        "LogicalImplicationExpression", "LogicalEquivalenceExpression",
+        "UnaryLogicalNotExpression",
+        "UnaryBitwiseAndExpression", "UnaryBitwiseOrExpression",
+        "UnaryBitwiseXorExpression", "UnaryBitwiseNandExpression",
+        "UnaryBitwiseNorExpression", "UnaryBitwiseXnorExpression",
+    ))
+    _ONE_BIT_BINARY_OPS = frozenset(("==", "!=", "===", "!==",
+                                      "<", ">", "<=", ">=", "&&", "||",
+                                      "->", "<->"))
+    _ONE_BIT_UNARY_OPS = frozenset(("!", "|", "&", "^", "~|", "~&", "~^", "^~"))
+
+    def probe(n):
+        if not isinstance(n, dict): return 0
+        kind = n.get("kind", "")
+        # Unwrap parens / casts before kind-matching so `(x == y)` or
+        # `1'(x == y)` still register as 1-bit-result expressions.
+        if kind == "ParenthesizedExpression":
+            inner = n.get("expression") or n.get("expr") or {}
+            return probe(inner) if isinstance(inner, dict) else 0
+        if kind == "CastExpression":
+            inner = n.get("expression") or n.get("expr") or n.get("right") or {}
+            return probe(inner) if isinstance(inner, dict) else 0
+        # 1-bit-result short-circuit: comparisons, logical ops, and unary
+        # reductions all produce a single-bit result no matter how wide
+        # their operands are. Use AST kind first, then fall back to the
+        # operator token so kinds slang renames in future versions still
+        # match.
+        if kind in _ONE_BIT_RESULT_KINDS:
+            return 1
+        op_tok = n.get("operatorToken", {})
+        op_text = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
+        if op_text:
+            if n.get("left") is not None and n.get("right") is not None:
+                if op_text in _ONE_BIT_BINARY_OPS:
+                    return 1
+            elif n.get("operand") is not None:
+                if op_text in _ONE_BIT_UNARY_OPS:
+                    return 1
+        # ConcatenationExpression: sum widths of inner expressions
+        if kind == "ConcatenationExpression":
+            total = 0
+            for k, v in n.items():
+                if k in ("kind", "operator", "operatorToken", "type", "attributes",
+                         "openBrace", "closeBrace", "comma"): continue
+                items = v if isinstance(v, list) else [v] if isinstance(v, dict) else []
+                for it in items:
+                    if isinstance(it, dict):
+                        total += probe(it)
+            return total
+        # Sized integer literal: extract bit-width from "3'b0", "4'd4"
+        if kind == "IntegerLiteralExpression":
+            lit = n.get("literal", {})
+            text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
+            if "'" in text:
+                try: return int(text.split("'")[0])
+                except Exception: return 0
+            return 0
+        if kind == "IntegerVectorExpression":
+            sz = n.get("size", {})
+            sz_text = (sz.get("text", "") if isinstance(sz, dict) else "").strip()
+            try: return int(sz_text)
+            except Exception: return 0
+        # ScopedName(LEFT, RIGHT) and MemberAccessExpression are
+        # semantically `LEFT.RIGHT` -- the WIDTH is the RIGHT member's
+        # field width, NOT LEFT's struct/array width. Probe the full
+        # hierarchical name first; if the elaborator can't drill (e.g.
+        # the array's enclosing instance isn't in elaborator_inst_map),
+        # try the RIGHT identifier on its own (works when RIGHT is a
+        # uniquely-named signal). DON'T fall through to the generic
+        # n.items() walker -- that probes LEFT (the struct/array) on
+        # its own and gets the parent's full width (102b / 232b
+        # depending on the struct), which is the exact mis-report the
+        # WIDTH-DIAG flagged on real design.
+        if kind in ("ScopedName", "MemberAccessExpression"):
+            full_name = ""
+            for nm in extract_signals(n):
+                full_name = nm
+                break
+            if full_name:
+                w = get_bit_width_from_elaborator(elaborator_inst_map, full_name)
+                if w > 1: return w
+            right = n.get("right") or n.get("name") or n.get("member")
+            if isinstance(right, dict):
+                right_name = extract_single_name(right)
+                if right_name:
+                    w = get_bit_width_from_elaborator(elaborator_inst_map, right_name)
+                    if w > 1: return w
+            # Drill failed entirely. Return 0 -> _node_width caller
+            # treats as 1, a safer pessimistic value than the LEFT's
+            # struct-level width. Bit-level under-charge is preferable
+            # to charging an N-bit struct compare delay on a 7-bit
+            # field.
+            return 0
+
+        # IdentifierSelectName / ElementSelectExpression: probe the base via
+        # extract_signals (which already handles array-element width unwrap).
+        # Do NOT recurse into selector children -- those are index expressions,
+        # not the data path, and walking them mis-reports the operand width
+        # (e.g. i[ADDR_W-1:0] would inherit ADDR_W's int-32 type).
+        if kind in ("IdentifierSelectName", "ElementSelectExpression"):
+            # Part-select range: arr[hi:lo] -> width = abs(hi-lo)+1. Must run
+            # before the elaborator drill, which would strip the [hi:lo] group
+            # as if it were a single-element select.
+            ps_w = _part_select_width(n)
+            if ps_w > 0: return ps_w
+            # Bounds couldn't resolve (e.g. genvar-driven `arr[N:N-g_rdy]`):
+            # fall back to the parent base signal's width as a conservative
+            # upper bound, so reduction operators are sized to the slice's
+            # maximum possible width rather than 1b.
+            if _has_part_select(n):
+                for nm in extract_signals(n):
+                    base = nm.split('[')[0] if '[' in nm else nm
+                    w = get_bit_width_from_elaborator(elaborator_inst_map, base)
+                    if w > 1: return w
+            for nm in extract_signals(n):
+                w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                if w > 1: return w
+            return 0
+        for nm in extract_signals(n):
+            w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
+            if w > 1: return w
+        for k, v in n.items():
+            if k in ("kind", "operator", "operatorToken", "type", "attributes"): continue
+            if isinstance(v, dict):
+                w = probe(v)
+                if w > 1: return w
+            elif isinstance(v, list):
+                for it in v:
+                    if isinstance(it, dict):
+                        w = probe(it)
+                        if w > 1: return w
+        return 0
+    w = probe(node)
+    result = w if w > 0 else 1
+    # W8-R1: this tail is the SECOND default-to-1 in the width chain and was
+    # invisible to W-1's accounting (which only saw the elaborator probe).
+    # A reduction/operator whose width lands here has NO evidence of being
+    # 1 bit -- it is unresolved. Flag it so the classifier can say
+    # "unverified" instead of certifying it as declared-1b.
+    fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = (w <= 0)
+    if w <= 0:
+        fo4_state._DIAG_WIDTH_UNRES["nodewidth_default"] += 1
+    fo4_state._NODE_WIDTH_CACHE[nid] = result
+    return result
+
+fo4_state._OP_LABELS = {
+    "+": "Add", "-": "Sub", "*": "Mul", "/": "Div", "%": "Mod",
+    "&": "And", "|": "Or", "^": "Xor", "~^": "Xnor", "^~": "Xnor", "~": "Not",
+    "&&": "LogAnd", "||": "LogOr", "!": "LogNot",
+    "<": "Lt", ">": "Gt", "<=": "Le", ">=": "Ge", "==": "Eq", "!=": "Ne",
+    "<<": "Shl", ">>": "Shr", "<<<": "Sla", ">>>": "Sra",
+    "?": "Mux2:1",
+}
+
+
+def _inst_overlay_pm_for_node(node):
+    """W23-C (ledger 45.0 part C): module-default parameter table layered
+    UNDER the ELABORATED parameters of `node`'s OWN instance (derived from
+    its absolute operand name -- the instance path is everything before
+    the last dot). None when node carries no instance-path prefix, the
+    hierarchy _inst_params service was never injected, fo4_state._R3_ELABMAP
+    was never set (e.g. a unit test driving _part_select_width directly,
+    outside a real cli run), or the instance has no elaborated parameters
+    at all -- callers keep today's _GLOBAL_PARAM_VALUES-only behavior
+    UNCHANGED on None. Never mutates fo4_state._GLOBAL_PARAM_VALUES."""
+    if _inst_params_svc is None or fo4_state._R3_ELABMAP[0] is None:
+        return None
+    names = extract_signals(node)
+    if not names:
+        return None
+    base = names[0].split("[", 1)[0]
+    if "." not in base:
+        return None
+    inst_path = base.rsplit(".", 1)[0]
+    ov = _inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
+    if not ov:
+        return None
+    pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
+    pm.update(ov)
+    return pm
+
+
+def _dump_inst_overlay_slice(node, width):
+    """W23-C: [WIDTH-DUMP] record for a slice _part_select_width resolved
+    via the instance-scoped parameter overlay -- opt-in (LDE_WIDTH_DUMP),
+    same 'slice-from-instance-params' provenance class hierarchy.py's
+    get_bit_width_from_elaborator exit stamps, so a joiner sees ONE class
+    name regardless of which of the two plug points actually fired."""
+    if fo4_state._WIDTH_DUMP is None:
+        return
+    names = extract_signals(node)
+    nm = names[0] if names else ""
+    base = nm.split("[", 1)[0] if nm else ""
+    scope = base.rsplit(".", 1)[0] if "." in base else ""
+    fo4_state._WDUMP_RECORDS.append({
+        "class": "slice-from-instance-params",
+        "op": "",
+        "operand": nm,
+        "operand_base": base,
+        "select": nm[len(base):] if "[" in nm else "",
+        "scope": scope,
+        "leaf": base.rsplit(".", 1)[-1] if base else "",
+        "lhs": fo4_state._WDUMP_ENDPOINT[0],
+        "endpoint": fo4_state._WDUMP_ENDPOINT[0],
+        "billed_width": int(width),
+        "billed_cost": 0.0,
+        "via": "inst-param-overlay",
+    })
+
+
+def _inst_path_and_overlay_for_node(node):
+    """W24-C (hygiene C.i): census-only sibling of _inst_overlay_pm_for_node
+    -- same instance-path derivation, but returns (inst_path, RAW overlay
+    dict) instead of the merged param table, so the census-marking calls
+    below can tell which names came from the overlay itself (never the
+    module-default table _inst_overlay_pm_for_node also layers in).
+    Duplicated rather than threaded through that helper's return value so
+    the existing width-resolution path stays byte-for-byte unchanged.
+    (None, None) on any of the same no-overlay conditions it checks."""
+    if _inst_params_svc is None or fo4_state._R3_ELABMAP[0] is None:
+        return None, None
+    names = extract_signals(node)
+    if not names:
+        return None, None
+    base = names[0].split("[", 1)[0]
+    if "." not in base:
+        return None, None
+    inst_path = base.rsplit(".", 1)[0]
+    ov = _inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
+    return (inst_path, ov) if ov else (None, None)
+
+
+def _ids_in_node(node):
+    """W24-C (hygiene C.i): every bare identifier TEXT referenced inside a
+    const-fold expression node, module-prefix stripped exactly like
+    _eval_const_int's own IdentifierName branch -- used only to attribute a
+    successful instance-overlay lookup to the specific names it resolved
+    (never consulted for billing)."""
+    out = []
+    def _walk(n):
+        if isinstance(n, dict):
+            if n.get("kind") == "IdentifierName":
+                ident = n.get("identifier", {})
+                nm = ident.get("text", "") if isinstance(ident, dict) else ""
+                if nm:
+                    out.append(nm.rsplit(".", 1)[-1] if "." in nm else nm)
+                return
+            for v in n.values(): _walk(v)
+        elif isinstance(n, list):
+            for it in n: _walk(it)
+    _walk(node)
+    return out
+
+
+def _census_mod_for_node(node):
+    """W25-C (ledger 47.2 part C): census-only sibling of
+    _inst_path_and_overlay_for_node -- returns the DEFINING module name
+    for `node`'s instance path via fo4_state._INST_PARAMS_MOD, regardless
+    of whether the instance has a non-empty overlay (a reference is
+    attributed to the module even when there is nothing to look up
+    against, unlike _inst_path_and_overlay_for_node which is a billing
+    helper and returns (None, None) on an empty overlay). None on any
+    failure -- never a guess."""
+    names = extract_signals(node)
+    if not names:
+        return None
+    base = names[0].split("[", 1)[0]
+    if "." not in base:
+        return None
+    return fo4_state._INST_PARAMS_MOD.get(base.rsplit(".", 1)[0])
+
+
+def _part_select_width(node):
+    """If `node`'s outermost selector is a part-select (`arr[hi:lo]`,
+    `arr[base+:w]`, `arr[base-:w]`) AND the range bounds are statically
+    resolvable, return the part-select's bit-width. Returns 0 when the
+    node isn't a part-select or the bounds can't be evaluated.
+
+    Required because get_bit_width_from_elaborator strips every `[...]`
+    group as a single-element select, which on `arr[hi:lo]` collapses to
+    the element width (1b for a packed vector) and then reduction OR /
+    width-driven delay calc under-charges the resulting stage."""
+    if not isinstance(node, dict): return 0
+    sels = []
+    k = node.get("kind", "")
+    if k == "IdentifierSelectName":
+        sels = node.get("selectors", []) or []
+    elif k in ("ElementSelectExpression", "ElementSelect"):
+        s = node.get("select") or node.get("selector")
+        if isinstance(s, dict): sels = [s]
+    if not sels: return 0
+    last = sels[-1]
+    if not isinstance(last, dict): return 0
+    inner = last.get("selector", last) if last.get("kind") == "ElementSelect" else last
+    if not isinstance(inner, dict): return 0
+    ik = inner.get("kind", "")
+    if ik in ("SimpleRangeSelect", "RangeSelect"):
+        l = _eval_const_int(inner.get("left"), fo4_state._GLOBAL_PARAM_VALUES)
+        r = _eval_const_int(inner.get("right"), fo4_state._GLOBAL_PARAM_VALUES)
+        if l is not None and r is not None:
+            # W25-C (ledger 47.2 part C): NOT recorded here on purpose --
+            # fo4_state._GLOBAL_PARAM_VALUES is populated (hierarchy.py's
+            # _collect_param_leaves_from_json) ONLY from initializers
+            # whose OWN _eval_const_int fold already succeeded, so a name
+            # that resolves through this default-table branch can never
+            # be a fo4_state._PARAM_UNRESOLVED survivor in the first
+            # place -- recording here would cost an extract_signals()
+            # call (refactor_gate.py hotspot's own six-label fingerprint)
+            # on 96% of the corpus's ranged selects (audit measurement)
+            # for zero classification benefit.
+            return abs(l - r) + 1
+        # W23-C: the module-default table alone couldn't resolve the
+        # bound(s) -- retry with the operand's OWN instance-scoped
+        # parameter overlay before giving up. Never a guess: None on any
+        # failure keeps the existing 0 fallback exactly as before.
+        _pm = _inst_overlay_pm_for_node(node)
+        _w25_ok = False
+        _w = None
+        if _pm is not None:
+            l = _eval_const_int(inner.get("left"), _pm)
+            r = _eval_const_int(inner.get("right"), _pm)
+            if l is not None and r is not None:
+                _w25_ok = True
+                _w = abs(l - r) + 1
+                # W24-C (hygiene C.i): census-mark by name, only the
+                # identifiers THIS successful eval actually consumed FROM
+                # the overlay.
+                _ip, _ov = _inst_path_and_overlay_for_node(node)
+                fo4_state._census_mark_overlay(
+                    _ov, _ip,
+                    _ids_in_node(inner.get("left")) + _ids_in_node(inner.get("right")))
+                _dump_inst_overlay_slice(node, _w)
+        # W25-C: one recording per site VISIT, reflecting the SITE's
+        # overall outcome (default table OR overlay retry) -- a fold
+        # that succeeds via the overlay retry is a referenced-and-folded
+        # site, never a defect.
+        _w25_mod = _census_mod_for_node(node)
+        if _w25_mod:
+            fo4_state._census_record_ref_node(
+                fo4_state._PARAM_REF_WIDTH, "part-select", _w25_mod,
+                inner.get("left"), not _w25_ok)
+            fo4_state._census_record_ref_node(
+                fo4_state._PARAM_REF_WIDTH, "part-select", _w25_mod,
+                inner.get("right"), not _w25_ok)
+        elif not _w25_ok:
+            # W25 fresh-context verification round, item 7 (V3 minor): a
+            # GENUINE FAILING width reference at this plug point used to
+            # be dropped SILENTLY whenever _census_mod_for_node returned
+            # None -- the common cause being an instance whose module has
+            # ZERO int parameters, so hierarchy._inst_params never stamps
+            # fo4_state._INST_PARAMS_MOD for it (the MEASURED PRECONDITION
+            # this whole census depends on -- see tests/rtl/w25_census.sv's
+            # own comment). There is no MODULE to key a (module, name)
+            # _PARAM_REF_WIDTH pair by, so counted and named separately
+            # instead of silently vanishing.
+            fo4_state._census_bump_unattributable(
+                "part-select", _ids_in_node(inner.get("left"))
+                + _ids_in_node(inner.get("right")))
+        if _w25_ok:
+            return _w
+    elif ik in ("AscendingRangeSelect", "DescendingRangeSelect"):
+        # base +: width  /  base -: width  -> width is the `right` operand.
+        w = _eval_const_int(inner.get("right"), fo4_state._GLOBAL_PARAM_VALUES)
+        if w is not None and w > 0:
+            # W25-C: not recorded here -- see the SimpleRangeSelect/
+            # RangeSelect branch above for why a default-table success
+            # can never be a genuine survivor reference.
+            return w
+        _pm = _inst_overlay_pm_for_node(node)
+        _w25_ok = False
+        if _pm is not None:
+            w = _eval_const_int(inner.get("right"), _pm)
+            if w is not None and w > 0:
+                _w25_ok = True
+                _ip, _ov = _inst_path_and_overlay_for_node(node)
+                fo4_state._census_mark_overlay(_ov, _ip, _ids_in_node(inner.get("right")))
+                _dump_inst_overlay_slice(node, w)
+        _w25_mod = _census_mod_for_node(node)
+        if _w25_mod:
+            fo4_state._census_record_ref_node(
+                fo4_state._PARAM_REF_WIDTH, "part-select", _w25_mod,
+                inner.get("right"), not _w25_ok)
+        elif not _w25_ok:
+            # W25 fresh-context verification round, item 7: see the
+            # SimpleRangeSelect/RangeSelect branch above for why this
+            # cannot feed _PARAM_REF_WIDTH and is counted separately.
+            fo4_state._census_bump_unattributable(
+                "part-select", _ids_in_node(inner.get("right")))
+        if _w25_ok:
+            return w
+    return 0
+
+
+fo4_state._NODE_WIDTH_CACHE = {}  # id(node) -> width; cleared per run.
+
+# Bounded diagnostics for the two real-design correctness gaps the
+# user asked to investigate WITHOUT speculative fixes:
+#   fo4_state._MUX_DIAG   -> first 5 ArtificialMux dispatch decisions whose route
+#                  ends up "priority" but came from a for-loop body
+#                  (Pattern 2 candidates).
+#   fo4_state._WIDTH_DIAG -> first 5 binary-op-operand width probes that returned
+#                  > 64b (struct-level escape candidates).
+# Both are flushed once per main() at the end of the calc phase. Caps
+# are hard-coded so a real design with 500+ candidates can't blow the
+# log size.
+fo4_state._MUX_DIAG   = {"hits": 0, "samples": []}
+fo4_state._WIDTH_DIAG = {"hits": 0, "samples": []}
+
+
+def _has_part_select(node):
+    """Return True if `node`'s outermost selector is a range/part-select.
+    Used to decide whether to fall back to the parent signal's width when
+    the bounds aren't statically evaluable (e.g. genvar-driven slice)."""
+    if not isinstance(node, dict): return False
+    sels = []
+    k = node.get("kind", "")
+    if k == "IdentifierSelectName":
+        sels = node.get("selectors", []) or []
+    elif k in ("ElementSelectExpression", "ElementSelect"):
+        s = node.get("select") or node.get("selector")
+        if isinstance(s, dict): sels = [s]
+    if not sels: return False
+    last = sels[-1]
+    if not isinstance(last, dict): return False
+    inner = last.get("selector", last) if last.get("kind") == "ElementSelect" else last
+    if not isinstance(inner, dict): return False
+    return inner.get("kind", "") in (
+        "SimpleRangeSelect", "RangeSelect",
+        "AscendingRangeSelect", "DescendingRangeSelect",
+    )
+
+
+
+def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
+    """Syntactic compile-time-const check. Returns True iff this AST subtree
+    evaluates to a compile-time constant: literals, parameters, genvars,
+    enum values, and binary/unary ops over the same. Used as a defensive
+    fast path for universal const-binop folding -- avoids the cost of full
+    delay recursion when we can statically prove constness.
+
+    Bounded recursion (12) keeps pathological trees safe."""
+    if _depth > 12 or not isinstance(node, dict): return False
+
+    # id()-keyed memoisation. Pure syntactic check -- no current_path / signal_map
+    # dependency, so the answer for a given subtree is invariant across callers.
+    nid = id(node)
+    cached = fo4_state._NODE_CONST_CACHE.get(nid)
+    if cached is not None: return cached
+
+    kind = node.get("kind", "")
+
+    if kind in ("IntegerLiteralExpression", "IntegerVectorExpression",
+                "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
+                "TimeLiteralExpression", "StringLiteralExpression"):
+        fo4_state._NODE_CONST_CACHE[nid] = True
+        return True
+
+    if kind == "ParenthesizedExpression" or kind == "CastExpression":
+        inner = node.get("expression") or node.get("expr") or node.get("right") or {}
+        rv = _node_is_const_subtree(inner, elaborator_inst_map, _depth + 1)
+        fo4_state._NODE_CONST_CACHE[nid] = rv
+        return rv
+
+    if kind in ("IdentifierName", "ScopedName", "MemberAccessExpression"):
+        nm = extract_single_name(node) or ""
+        if not nm:
+            fo4_state._NODE_CONST_CACHE[nid] = False
+            return False
+        if not fo4_state._CONST_NAME_RE.match(nm):
+            fo4_state._NODE_CONST_CACHE[nid] = False
+            return False
+        rv = _is_parameter_name(nm, elaborator_inst_map)
+        fo4_state._NODE_CONST_CACHE[nid] = rv
+        return rv
+
+    left = node.get("left"); right = node.get("right"); operand = node.get("operand")
+    if isinstance(left, dict) and isinstance(right, dict):
+        op_tok = node.get("operatorToken", {})
+        op_text = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or "")
+        if op_text in fo4_state._BINOP_TEXTS:
+            rv = (_node_is_const_subtree(left, elaborator_inst_map, _depth + 1)
+                  and _node_is_const_subtree(right, elaborator_inst_map, _depth + 1))
+            fo4_state._NODE_CONST_CACHE[nid] = rv
+            return rv
+        fo4_state._NODE_CONST_CACHE[nid] = False
+        return False
+
+    if isinstance(operand, dict):
+        op_tok = node.get("operatorToken", {})
+        op_text = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or "")
+        unary_ops = ("+", "-", "~", "!", "|", "&", "^", "~|", "~&", "~^")
+        if op_text in unary_ops:
+            rv = _node_is_const_subtree(operand, elaborator_inst_map, _depth + 1)
+            fo4_state._NODE_CONST_CACHE[nid] = rv
+            return rv
+        fo4_state._NODE_CONST_CACHE[nid] = False
+        return False
+
+    fo4_state._NODE_CONST_CACHE[nid] = False
+    return False
+
+
+def _eval_const_int(node, const_map=None):
+    """Best-effort constant-int evaluator for loop bounds and substituted indices.
+    `const_map` lets IdentifierName references resolve via known module parameters."""
+    if not isinstance(node, dict): return None
+    k = node.get("kind", "")
+    if k == "IdentifierName":
+        if const_map:
+            ident = node.get("identifier", {})
+            nm = ident.get("text", "") if isinstance(ident, dict) else ""
+            if nm in const_map: return const_map[nm]
+            # prefix_identifiers prepends the module name into the identifier
+            # text itself ("bug2_partsel.NEnt"), so a raw lookup misses; fall
+            # back to the leaf so part-select bound evaluation still resolves
+            # the underlying parameter.
+            if '.' in nm:
+                leaf = nm.rsplit('.', 1)[-1]
+                if leaf in const_map: return const_map[leaf]
+        return None
+    if k == "ParenthesizedExpression":
+        inner = node.get("expression") or node.get("expr") or {}
+        return _eval_const_int(inner, const_map)
+    if k == "CastExpression":
+        # W'(1'b1), $bits(...), etc. -- if the inner is a known constant the
+        # whole cast is a constant. Match the same field layout that
+        # calculate_tree_delay uses for unwrap.
+        inner = node.get("expression") or node.get("expr") or node.get("right") or {}
+        return _eval_const_int(inner, const_map)
+    if k == "UnbasedUnsizedLiteralExpression":
+        lit = node.get("literal", {})
+        text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
+        if text == "'0": return 0
+        if text == "'1": return 1
+        return None
+    if k == "IntegerVectorExpression":
+        val_node = node.get("value", {})
+        base_node = node.get("base", {})
+        base_text = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip()
+        digits = (val_node.get("text", "") if isinstance(val_node, dict) else "").strip()
+        base = base_text[-1].lower() if base_text else 'd'
+        try:
+            if base == 'd': return int(digits)
+            if base == 'h': return int(digits, 16)
+            if base == 'b': return int(digits, 2)
+            if base == 'o': return int(digits, 8)
+        except Exception:
+            return None
+        return None
+    if k == "IntegerLiteralExpression":
+        lit = node.get("literal", {})
+        text = lit.get("text", "") if isinstance(lit, dict) else str(lit)
+        text = text.strip()
+        if "'" in text:
+            try:
+                _, val = text.split("'", 1)
+                base = val[0].lower() if val else 'd'
+                digits = val[1:]
+                if base == 'd': return int(digits)
+                if base == 'h': return int(digits, 16)
+                if base == 'b': return int(digits, 2)
+                if base == 'o': return int(digits, 8)
+            except Exception:
+                return None
+        try: return int(text)
+        except Exception: return None
+    # Simple integer binary ops over constant operands -- needed for part-select
+    # bounds like `NEnt-G_RDY` or `WIDTH*2`. Anything else stays unevaluable.
+    left = node.get("left"); right = node.get("right")
+    if isinstance(left, dict) and isinstance(right, dict):
+        op_tok = node.get("operatorToken", {})
+        op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
+        lv = _eval_const_int(left, const_map)
+        rv = _eval_const_int(right, const_map)
+        if lv is None or rv is None: return None
+        if op_text == "+": return lv + rv
+        if op_text == "-": return lv - rv
+        if op_text == "*": return lv * rv
+        if op_text == "/" and rv != 0: return lv // rv
+        if op_text == "%" and rv != 0: return lv % rv
+        if op_text == "<<": return lv << rv
+        if op_text == ">>": return lv >> rv
+        return None
+    return None
+
+
+def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
+    """Short, readable string for an operand. Strips the module prefix while
+    keeping enough leaf context that bare leaves like `g_num` aren't mistaken
+    for genvars when they're actually struct fields, generate-block scope
+    members, or simply have a confusing name. When `_qualified` is True, keeps
+    one extra leading segment so callers can disambiguate sibling operands
+    whose stripped forms collide (e.g. `req_a.op_type` vs `req_b.op_type`).
+    COMPOUND operands (ternary/binary) render structurally so two different
+    expressions that share a first leaf don't both collapse to that leaf; pass
+    `_keying=True` to suppress this (for the few callers that use the result as
+    a decision key, so their behaviour is provably unchanged by the display)."""
+    if not isinstance(node, dict): return "..."
+    k = node.get("kind", "")
+    if k == "ParenthesizedExpression":
+        return _operand_snippet(node.get("expression") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
+    if k == "CastExpression":
+        return _operand_snippet(node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
+    if k in ("ConcatenationExpression", "MultipleConcatenation"):
+        # Render `{a, b, c}` with each operand leaf-stripped via the
+        # standard snippet, so the path display reads `{a, b, c}` instead
+        # of the bare `{` token text that the generic walker used to emit.
+        operand_lists = []
+        if "expressions" in node:
+            operand_lists.append(node.get("expressions") or [])
+        inner = node.get("concatenation")
+        if isinstance(inner, dict) and "expressions" in inner:
+            operand_lists.append(inner.get("expressions") or [])
+        snips = []
+        for lst in operand_lists:
+            for it in lst:
+                if isinstance(it, dict) and it.get("kind") not in ("Comma", "Token"):
+                    snips.append(_operand_snippet(it, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth))
+        if not snips: return "{}"
+        # Cap at 4 entries so a 32-bit concat doesn't blow the column.
+        if len(snips) > 4:
+            snips = snips[:4] + ["..."]
+        return "{" + ",".join(snips) + "}"
+    # Compound (ternary / binary): render structurally so distinct expressions
+    # that share a first leaf don't both collapse to that bare leaf. Suppressed
+    # under _keying so decision-key callers (_branch_key) are unaffected.
+    if not _keying:
+        comp = _compound_snippet(node, k, _qualified, _cdepth)
+        if comp is not None:
+            return comp
+    name = extract_single_name(node)
+    if name:
+        # Dots inside `[...]` belong to prefixed index expressions (the genvar
+        # in `arr[t.g]`), not to the base hierarchical path -- depth-track so
+        # we only consider true top-level separators.
+        depth = 0
+        top_dots = []
+        for i, ch in enumerate(name):
+            if ch == '[': depth += 1
+            elif ch == ']':
+                if depth > 0: depth -= 1
+            elif ch == '.' and depth == 0:
+                top_dots.append(i)
+        if not top_dots:
+            return name
+        # Don't strip at a dot whose immediate predecessor is `]` -- that dot
+        # separates an indexed expression from a field name
+        # (`g_blk[i].reg_val[WCnt-1:0]`). Stripping it drops the array index
+        # and yields a leaf that hides which instance produced the value.
+        idx = len(top_dots) - 1
+        while idx >= 0 and name[top_dots[idx] - 1] == ']':
+            idx -= 1
+        if idx < 0:
+            return name
+        # Keep two trailing segments by default (leaf + parent). Without the
+        # parent, common leaves like `g_num`, `op_type`, `valid` look like
+        # genvars or context-free locals when they're actually scoped fields
+        # (`num.g_num`, `req_a.op_type`). Single-segment names (idx == 0)
+        # fall back to leaf-only since there's no parent to keep.
+        # `_qualified` bumps this to three for explicit disambiguation.
+        keep = 2 if not _qualified else 3
+        target = idx - (keep - 1)
+        if target < 0:
+            return name if idx > 0 else name[top_dots[idx] + 1:]
+        return name[top_dots[target] + 1:]
+    if k == "IntegerLiteralExpression":
+        lit = node.get("literal", {})
+        return (lit.get("text", "") if isinstance(lit, dict) else "").strip() or "..."
+    if k == "IntegerVectorExpression":
+        sz = node.get("size", {}); base = node.get("base", {}); val = node.get("value", {})
+        sz_t = sz.get("text", "") if isinstance(sz, dict) else ""
+        base_t = base.get("text", "") if isinstance(base, dict) else ""
+        val_t = val.get("text", "") if isinstance(val, dict) else ""
+        s = f"{sz_t}{base_t}{val_t}".strip()
+        return s or "..."
+    if k == "UnbasedUnsizedLiteralExpression":
+        lit = node.get("literal", {})
+        return (lit.get("text", "") if isinstance(lit, dict) else "").strip() or "..."
+    return "..."
+
+
+def _compound_snippet(node, k, _qualified, _cdepth):
+    """Structural one-liner for a COMPOUND operand (ternary / binary op) so that
+    distinct expressions sharing a first leaf -- e.g. `qual_a` and `qual_b`,
+    whose first leaf is both `pkt.op_type` -- render differently instead
+    of collapsing to the bare leaf `op_type`. DISPLAY ONLY: never consulted by
+    any delay/structural decision (callers that key off snippets pass _keying).
+    Returns None for non-compound nodes so the caller falls back to the original
+    leaf/literal rendering unchanged."""
+    if k == "ConditionalExpression":
+        if _cdepth >= fo4_state._SNIPPET_MAX_CDEPTH:
+            return "(... ? ... : ...)"
+        pred = node.get("predicate")
+        if isinstance(pred, dict) and pred.get("kind") == "ConditionalPredicate":
+            conds = pred.get("conditions", []) or []
+            pred = conds[0].get("expr", pred) if (conds and isinstance(conds[0], dict)) else pred
+        ps = _operand_snippet(pred, _qualified=_qualified, _cdepth=_cdepth + 1)
+        ls = _operand_snippet(node.get("left"), _qualified=_qualified, _cdepth=_cdepth + 1)
+        rs = _operand_snippet(node.get("right"), _qualified=_qualified, _cdepth=_cdepth + 1)
+        return _snippet_cap(f"({ps} ? {ls} : {rs})")
+    if k not in fo4_state._LEAF_NAME_KINDS:
+        ot = node.get("operatorToken")
+        op = get_text_safe(ot) if isinstance(ot, dict) else ""
+        l, r = node.get("left"), node.get("right")
+        if op in fo4_state._BINOP_TEXTS and isinstance(l, dict) and isinstance(r, dict):
+            if _cdepth >= fo4_state._SNIPPET_MAX_CDEPTH:
+                return f"(... {op} ...)"
+            ls = _operand_snippet(l, _qualified=_qualified, _cdepth=_cdepth + 1)
+            rs = _operand_snippet(r, _qualified=_qualified, _cdepth=_cdepth + 1)
+            return _snippet_cap(f"({ls} {op} {rs})")
+    return None
+
+
+
+def _snippet_cap(s):
+    """Length-cap a compound render so a 4-way OR doesn't blow the trace column."""
+    if len(s) <= fo4_state._SNIPPET_MAX_LEN:
+        return s
+    return s[:fo4_state._SNIPPET_MAX_LEN - 4] + "...)"
+
+
+# ---------------------------------------------------------------------------
+# C1a (ledger 49.7): the stage `signal` RENDERERS. Each is a pure function of
+# the frozen AST node dict(s) it is handed -- no ctx, no elaborator state --
+# so it produces the same text whenever it runs. calculate_tree_delay parks
+# `LazySignal(renderer, *args)` in the stage instead of calling these, and
+# utils._materialize_stages runs them at the temp_delays write for the
+# winning chain only. The eager consumers (the _branch_key collapse KEY,
+# _big_mux_census, the _DIAG_XORTREE / _DIAG_NOSEL_MUX / _WIDTH_DIAG / [W-4]
+# samplers and the [CFOLD] DEBUG log) call these directly or force .render(),
+# so their text is unchanged. `_operand_snippet` is looked up as a module
+# global at call time, so the --hotspot wrapper cli.py installs over it still
+# applies.
+# ---------------------------------------------------------------------------
+
+def _sig_operand(node):
+    """Bare operand snippet (Const/Param literals, concat Wire stages)."""
+    return _operand_snippet(node)
+
+
+def _sig_ternary(node):
+    """`(pred ? left : right)` for a ConditionalExpression mux stage."""
+    pred_node = node.get("predicate")
+    if isinstance(pred_node, dict):
+        pred_inner = pred_node
+        # ConditionalPredicate wraps a list of ConditionalPattern; pick the first expr.
+        if pred_node.get("kind") == "ConditionalPredicate":
+            conds = pred_node.get("conditions", []) or []
+            if conds and isinstance(conds[0], dict):
+                pred_inner = conds[0].get("expr", pred_node)
+        pred_snip = _operand_snippet(pred_inner)
+    else:
+        pred_snip = "..."
+    l_snip = _operand_snippet(node.get("left"))
+    r_snip = _operand_snippet(node.get("right"))
+    return f"({pred_snip} ? {l_snip} : {r_snip})"
+
+
+def _mux_signal(sels, brs, label):
+    """Describe what a mux selects on, so the report's signal column isn't
+    blank for intermediate Mux stages. Prefer the select expression(s); fall
+    back to a branch summary."""
+    if sels:
+        snips = [_operand_snippet(s) for s in sels[:3] if isinstance(s, dict)]
+        snips = [s for s in snips if s and s != "..."]
+        if snips:
+            suffix = " ..." if len(sels) > 3 else ""
+            return f"[{label}: {', '.join(snips)}{suffix}]"
+    if brs:
+        snips = [_operand_snippet(b) for b in brs[:2] if isinstance(b, dict)]
+        snips = [s for s in snips if s and s != "..."]
+        if snips:
+            suffix = " ..." if len(brs) > 2 else ""
+            return f"[{label}: {', '.join(snips)}{suffix}]"
+    return f"[{label}]"
+
+
+def _sig_tree(operands, op):
+    """`(a op b op c)` for a flattened same-operator tree / compound adder."""
+    sig_op = " " + op + " "
+    snips = [_operand_snippet(o) for o in operands]
+    # If stripping module prefixes collapsed two distinct operands to
+    # the same leaf (`ut_a.x || ut_b.x` -> both "x"), re-render with
+    # one extra qualifier segment so the report stays readable.
+    if len(set(snips)) < len(snips):
+        snips = [_operand_snippet(o, _qualified=True) for o in operands]
+    return "(" + sig_op.join(snips) + ")"
+
+
+def _sig_binary(left, right, op):
+    """`(l op r)` for a plain two-operand binary stage."""
+    l_snip = _operand_snippet(left)
+    r_snip = _operand_snippet(right)
+    if l_snip == r_snip and l_snip not in ("...",):
+        l_snip = _operand_snippet(left, _qualified=True)
+        r_snip = _operand_snippet(right, _qualified=True)
+    return f"({l_snip} {op} {r_snip})"
+
+
+def _sig_unary(op, operand_expr):
+    """`(~x)` / `(|x)` for a unary or reduction stage."""
+    return f"({op}{_operand_snippet(operand_expr)})"
+
+
+
+def _op_label(op):
+    """Human-readable operator label for report stages: maps the raw operator
+    token via fo4_state._OP_LABELS ('<<' -> 'Shl', '<<<' -> 'Sla', ...); an
+    unmapped token renders as itself ('?' when empty)."""
+    return fo4_state._OP_LABELS.get(op, op or "?")
+
+# Leaf kinds that carry a name extract_single_name resolves directly. Compound
+# rendering must NOT touch these -- their display stays byte-identical.
+fo4_state._LEAF_NAME_KINDS = frozenset((
+    "IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
+    "ElementSelectExpression", "ElementSelect", "ScopedName",
+))
+fo4_state._SNIPPET_MAX_CDEPTH = 2     # binary/ternary nesting beyond this -> "(...)"
+fo4_state._SNIPPET_MAX_LEN = 64       # hard cap on a compound render; longer -> truncated
+
+
+
+def _with_signal(stages, signal):
+    """Return a new stages list with the last stage's signal field set."""
+    if not stages: return stages
+    out = list(stages)
+    out[-1] = {**out[-1], "signal": signal}
+    return out
+
+fo4_state._DELAY_MAX_DEPTH = 500
+fo4_state._CONST_OPS = ("Const/Param", "Empty")
+
+# Cooperative timeout state. Set by main(); read inside calculate_tree_delay
+# via a counter-throttled check (every fo4_state._ABORT_CHECK_PERIOD recursive entries).
+# Using lists so module-level mutation is cheap and doesn't need `global`.
+
+def _hotspot_wrap(label, fn):
+    """Return a wrapped version of fn that logs [HOTSPOT] for any call whose
+    wall-clock cost exceeds fo4_state._HOTSPOT_THRESHOLD[0]. Threshold=0 -> pass through."""
+    _log = logging.getLogger(__name__)
+    def _wrapped(*args, **kwargs):
+        thr = fo4_state._HOTSPOT_THRESHOLD[0]
+        if thr <= 0.0:
+            return fn(*args, **kwargs)
+        t0 = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            elapsed = time.perf_counter() - t0
+            if elapsed >= thr:
+                ctx = ""
+                if args:
+                    a0 = args[0]
+                    if isinstance(a0, dict):
+                        ctx = f" kind={a0.get('kind', '?')!r}"
+                    elif isinstance(a0, str):
+                        ctx = f" arg0={a0[:80]!r}"
+                if not ctx and len(args) >= 2 and isinstance(args[1], str):
+                    ctx = f" path={args[1][:80]!r}"
+                _log.warning(f"[HOTSPOT] {label}: {elapsed:.3f}s{ctx}")
+    return _wrapped
+
+
+def _is_const_only(stages):
+    """A chain represents a compile-time constant if every stage is a const/empty leaf."""
+    if not stages: return True
+    return all(st.get("operator", "") in fo4_state._CONST_OPS for st in stages)
+
+fo4_state._BINOP_TEXTS = (
+    "+", "-", "*", "/", "%",
+    "<<", ">>", "<<<", ">>>",
+    "&", "|", "^", "~^", "^~",
+    "&&", "||",
+    "==", "!=", "===", "!==", "==?", "!=?",
+    "<", "<=", ">", ">=",
+    "**",
+)
+
+fo4_state._CONST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$")
+
+# Cache for _node_is_const_subtree. Keyed by id(node) -- AST dicts are persistent
+# in-memory references for the lifetime of the calc pass, so id() is stable.
+# Without this cache the universal const-binop short-circuit at the top of
+# calculate_tree_delay caused O(N^2) AST traversal: every recursive entry
+# re-walked the same subtree to recompute the same answer.
+fo4_state._NODE_CONST_CACHE = {}
+
+
+def _node_binop_text(n):
+    """Binary operator spelling of a node, normalising slang's typed binop
+    kinds (BinaryOrExpression/BinaryAndExpression) and the generic
+    BinaryExpression(operatorToken). '' if not a binary op. Mirrors the local
+    _binop_op_text used in the AOI dispatch."""
+    if not isinstance(n, dict): return ""
+    k = n.get("kind", "")
+    if k == "BinaryOrExpression":  return "|"
+    if k == "BinaryAndExpression": return "&"
+    if k == "BinaryXorExpression": return "^"
+    if k == "BinaryExpression":
+        tok = n.get("operatorToken", {})
+        return tok.get("text", "") if isinstance(tok, dict) else ""
+    return ""
+
+
+def _selfref_accumulate_op(branches):
+    """OP in ('|','&','^') when the branches are an explicit self-referential
+    accumulate `lhs = lhs OP term` per loop iteration (the idiom slang does NOT
+    tag with __compound_op, unlike `|=`/`&=`); else None. Lets such a mux take
+    the SAME AOI/parallel-OR-tree path the `|=` masked-AOI already uses (the
+    fixed Bug-X shape), instead of falling through to priority.
+
+    Caller must FIRST confirm `loop_branches` (>=2 branches, every non-init
+    branch loop-origin). GATE here (all required, else None):
+      * every non-init branch is `X OP term` with OP in ('|','&','^');
+      * OP is uniform across all non-init branches;
+      * all those `X` (branch.left) share ONE _canonical_ast == the self-ref
+        LHS (so it is a genuine accumulate, not `a|b`,`c|d` from distinct srcs).
+    The init branch (branches[0]) is not inspected (handled by the AOI path)."""
+    op_seen = None
+    left_sig = None
+    for b in branches[1:]:
+        if not isinstance(b, dict):
+            return None
+        op = _node_binop_text(b)
+        if op not in ("|", "&", "^"):
+            return None
+        if op_seen is None:
+            op_seen = op
+        elif op != op_seen:
+            return None
+        left = b.get("left")
+        if not isinstance(left, dict):
+            return None
+        sig = _canonical_ast(left)
+        if left_sig is None:
+            left_sig = sig
+        elif sig != left_sig:
+            return None
+    return op_seen
+
+
+def _is_decoded_select_chain(selects):
+    """True if every operand in `selects` describes a parallel/decoded
+    one-hot selector fanout. Two shapes count:
+
+    (a) `BASE[<const>]` on the same BASE with distinct constant indices
+        (>= 2). e.g. `wr_ptr[0]`, `wr_ptr[1]`, ... from a generate-for
+        loop or `for (i) if (sel[i]) ...` after behavioural unroll.
+
+    (b) Address-decoder: `signal == const0`, `signal == const1`, ...
+        (>= 2) -- all on the same LHS signal, RHS are distinct compile-
+        time constants. Real-design hit: `for (i) if (addr == BASE+i)
+        rd = mem[i]` (spr_decode / register-file decoders). Synthesis
+        always implements this as a one-hot parallel comparator + mux,
+        NOT a priority chain.
+    """
+    if len(selects) < 2: return False
+    # ---- shape (a): BASE[...][<const>] one-hot fanout ----------------
+    # Generalised to multi-dimensional selects. The TRAILING index is the
+    # one-hot decoder (a distinct compile-time const per branch -- e.g. i_ent
+    # unrolled to 0..N-1). Any LEADING indices must be LOOP-INVARIANT: identical
+    # across every branch (e.g. the outer i_rd of `rd_ptr[i_rd][i_ent]`, the
+    # same for all N branches that write the one LHS `head_entry[i_rd]`).
+    # That is a one-hot decoder over the trailing dimension, NOT a priority chain.
+    #
+    # Stays PRIORITY (not decoded) when ANY holds: trailing index isn't a
+    # distinct const; a LEADING index VARIES across branches (a genuine 2D
+    # selection, not a single-dim one-hot fanout); or mixed base. (This branch
+    # is only reached for loop-origin branches -- a hand-written 2D priority
+    # if/else chain is `stmt`-origin -> loop_branches=False -> never here.)
+    def _sel_key(sel):
+        # Stable identity (const value or signal name) of one selector's index,
+        # used to verify the LEADING indices are loop-invariant.
+        if not isinstance(sel, dict): return None
+        inner = sel.get("selector", sel) if sel.get("kind") == "ElementSelect" else sel
+        for _ in range(4):
+            if not isinstance(inner, dict): break
+            if inner.get("kind") in ("BitSelect", "ElementSelect"):
+                nxt = inner.get("expr") or inner.get("selector")
+                if nxt is None: break
+                inner = nxt; continue
+            break
+        cv = _eval_const_int(inner)
+        if cv is not None: return ("c", cv)
+        nm = extract_single_name(inner)
+        return ("n", nm) if nm else None
+
+    base_seen = None
+    lead_seen = None          # signature of the loop-invariant leading indices
+    indices = set()           # trailing one-hot const indices (must be distinct)
+    shape_a_ok = True
+    for s in selects:
+        if not isinstance(s, dict) or s.get("kind") != "IdentifierSelectName":
+            shape_a_ok = False; break
+        sels = s.get("selectors", []) or []
+        if len(sels) < 1:
+            shape_a_ok = False; break
+        # trailing selector -> the one-hot decoder index (distinct const)
+        sel = sels[-1]
+        if not isinstance(sel, dict) or sel.get("kind") not in ("BitSelect", "ElementSelect"):
+            shape_a_ok = False; break
+        e = sel.get("selector") if sel.get("kind") == "ElementSelect" else sel
+        for _ in range(4):
+            if not isinstance(e, dict): break
+            ek = e.get("kind", "")
+            if ek in ("BitSelect", "ElementSelect"):
+                inner = e.get("expr") or e.get("selector")
+                if inner is None: break
+                e = inner
+                continue
+            break
+        idx = _eval_const_int(e)
+        if idx is None: shape_a_ok = False; break
+        # leading selectors (all but the trailing one) must be loop-invariant
+        # -- identical across every branch. Empty for the 1D case (unchanged).
+        lead_sig = tuple(_sel_key(x) for x in sels[:-1])
+        if any(k is None for k in lead_sig):
+            shape_a_ok = False; break
+        if lead_seen is None: lead_seen = lead_sig
+        elif lead_sig != lead_seen: shape_a_ok = False; break
+        ident = s.get("identifier", {})
+        base = ident.get("text", "") if isinstance(ident, dict) else ""
+        if not base: shape_a_ok = False; break
+        if base_seen is None: base_seen = base
+        elif base != base_seen: shape_a_ok = False; break
+        if idx in indices: shape_a_ok = False; break
+        indices.add(idx)
+    if shape_a_ok:
+        return True
+
+    # ---- shape (b): address-decoder `addr == const_i` ----------------
+    # Allowed AST kinds for the comparison node. slang uses
+    # EqualityExpression (==) most often; we also accept Case(*) flavours
+    # so `case (1'b1)` lowering through this code path stays consistent.
+    _EQ_KINDS = ("EqualityExpression", "CaseEqualityExpression",
+                 "WildcardEqualityExpression")
+    addr_seen = None
+    rhs_consts: set = set()
+    for s in selects:
+        if not isinstance(s, dict): return False
+        if s.get("kind") not in _EQ_KINDS: return False
+        left = s.get("left"); right = s.get("right")
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            return False
+        # Identify which side is the runtime signal (the "address") and
+        # which is the const. Try LHS=signal first; swap on failure
+        # (synth-style writes sometimes flip operand order). Allowing
+        # the const side to be unresolvable is intentional -- patterns
+        # like `addr == j[ADDR_W-1:0]` keep `j[ADDR_W-1:0]` as an
+        # IdentifierSelectName after unroll (because the outer
+        # IdentifierName text stays "j" even when j is substituted to a
+        # literal). The loop unroll still guarantees each iteration
+        # produces a structurally distinct RHS sub-tree, so a same-LHS
+        # chain of comparisons remains a one-hot decoder by construction.
+        sig_name = None
+        const_val = None
+        for cand_sig, cand_const in ((left, right), (right, left)):
+            nm = extract_single_name(cand_sig)
+            if not nm: continue
+            sig_name = nm
+            const_val = _eval_const_int(cand_const, fo4_state._GLOBAL_PARAM_VALUES)
+            break
+        if sig_name is None:
+            return False
+        if addr_seen is None:
+            addr_seen = sig_name
+        elif sig_name != addr_seen:
+            return False
+        if const_val is not None:
+            if const_val in rhs_consts:
+                return False
+            rhs_consts.add(const_val)
+    # If we resolved every RHS, the distinct-set check above already
+    # passed. If some RHSes were unresolvable, accept only when the
+    # caller has already proven the chain came from a loop body (the
+    # dispatcher gates shape (b) on `loop_branches`). Same-LHS plus
+    # loop-origin is enough to call this a decoder; the unresolved
+    # RHSes are necessarily distinct because each loop iteration
+    # produces its own subtree via deep-copy substitution.
+    return True
+
+
+def _is_const_init_entry(node):
+    """True if `node` is an all-zero init placeholder (`'0` / `'{default:'0}` /
+    sized 0) -- the always_comb top-of-block reset that a whole-vector read
+    folds to. Used (with the deeper-entries gate) to decide whether to override
+    the init with the per-element max-delay aggregation. A scalar const-init
+    signal has no deeper entries, so the aggregation gate rejects it anyway."""
+    if not isinstance(node, dict):
+        return False
+    k = node.get("kind", "")
+    if k == "UnbasedUnsizedLiteralExpression":      # '0
+        return True
+    if "AssignmentPattern" in k:                    # '{default:'0}, '{0,0,...}
+        return True
+    if k in ("IntegerLiteralExpression", "IntegerVectorExpression"):
+        return _eval_const_int(node) == 0
+    return False
+
+
+
+def _aggregate_elem_max(base, ctx, _depth):
+    """Worst (max) delay over the per-element entries `base[...]` of an array.
+    Shared by the partial-slice read (`sig[i]`, Bug-1) and the whole-vector
+    read (`sig`, Bug-2) overrides. A slice / whole-vector fan-in is wiring, so
+    NO mux delay is added. Returns (delay, stages) or None when no deeper
+    per-element entries exist (-> caller keeps its normal resolution)."""
+    global_signal_map = ctx.signal_map
+    current_path = ctx.current_path
+    deeper_prefix = base + "["
+    cand = fo4_state._ARRAY_BASE_INDEX.get(base.split('[')[0] + "[", ())
+    if _M23_ON and any(k.startswith(deeper_prefix) for k in cand):
+        _m23_reroute_test(15)
+    deeper = [k for k in cand
+              if k.startswith(deeper_prefix) and k not in current_path]
+    if not deeper:
+        # W28-M1 reroute site S15 (ledger 49.2; 5368 at 8979260): deeper
+        # entries exist but the stack emptied the filter, so the caller
+        # falls back to its normal resolution -- different keys. No DepSet
+        # test here (startswith only), so TESTED is untouched.
+        if _W27_AGREE_ON and any(k.startswith(deeper_prefix) for k in cand):
+            fo4_state._W27_REROUTE[0] += 1
+            if _M3_ON:
+                _m3_fire()
+        return None
+    worst_d, worst_st = -1.0, []
+    # W15 sizing instrument, SECOND SITE. Counted separately from bug3b and
+    # never summed with it: sizing only the other resolver could close
+    # residual (a) on a false negative while the bulk sat here.
+    _agg_on = fo4_state._AGG_DIAG is not None
+    _agg_win, _agg_best_in, _agg_inside = None, -1.0, False
+    if _agg_on:
+        _agg_selftest()
+    if _M3_ON: _m3w = None; _m3ix = []
+    # W31(a): every element, unless the structural guard keeps today's cap
+    # (keyed on the map: the elements under `base[` before stack filtering).
+    (worst_d, worst_st, _m3w, _agg_win, _agg_best_in,
+     _agg_inside) = _w31_agg_walk(base, deeper_prefix, cand, deeper, ctx, _depth,
+                                  _m3ix if _M3_ON else None, _agg_on, _agg_win,
+                                  _agg_best_in, _agg_inside)
+    if not worst_st:
+        return None
+    if _agg_on and _agg_win is not None:
+        _agg_note("aggmax", base, _agg_win, max(0.0, worst_d),
+                  max(0.0, _agg_best_in), _agg_relation(base, _agg_win),
+                  _agg_inside)
+    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+    return (max(0.0, worst_d), worst_st)
+
+
+
+_AEQ_TRIVIA = frozenset(("trivia",))   # PERF-3 item AEQ (_ast_equal below)
+
+
+def _ast_equal(a, b):
+    """Structural AST equality for idempotent-operand dedup (x|x -> x).
+    Recursively compares kind / identifier text / selectors, skipping `trivia`
+    (whitespace/formatting) at every level. Deliberately STRICT and
+    name-agnostic: it never normalises names, so different bits, slices, or
+    instances (`v[1]` vs `v[2]`, `a.x` vs `b.x`) are NOT equal -- guarding
+    against an under-count collapse. (Do NOT use extract_single_name here: it
+    renders both `v[1]` and `v[2]` as `v[?]`.)"""
+    # PERF-3 item AEQ: exact-type fast paths, same verdict and same recursion
+    # (one all(genexpr) frame per dict level over a's keys minus "trivia", in
+    # a's order, first mismatch stops). Two exact str leaves are compared by
+    # the `a == b` the tests below would reach (a str is never a dict/list).
+    # Two exact dicts have equal trivia-less key sets iff their key views are
+    # equal or equal once "trivia" is removed -- the ka/kb lists and sets are
+    # not built. Subclasses and every other type take the original tests.
+    # Gate: scripts/perf_3_tests.py.
+    _ta = type(a)
+    if _ta is str:
+        if type(b) is str:
+            return a == b
+    elif _ta is dict and type(b) is dict:
+        if (a.keys() != b.keys()
+                and a.keys() - _AEQ_TRIVIA != b.keys() - _AEQ_TRIVIA):
+            return False
+        return all(_ast_equal(a[k], b[k]) for k in a if k != "trivia")
+    if isinstance(a, dict) and isinstance(b, dict):
+        ka = [k for k in a if k != "trivia"]
+        kb = [k for k in b if k != "trivia"]
+        if len(ka) != len(kb) or set(ka) != set(kb):
+            return False
+        return all(_ast_equal(a[k], b[k]) for k in ka)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_ast_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+        return False
+    return a == b
+
+
+
+def _eq_const_operand(node):
+    """If `node` is `sig == CONST` (or `CONST == sig`), return (sig_node, const_int);
+    else None. Used to recognise the 1-bit complementary-`==` tautology
+    `(sig==0) || (sig==1)` -> const 1. CONST resolves via _eval_const_int
+    (covers literals, params, genvars, and enum members)."""
+    # Unwrap parens/casts: `is_svd = (sig == const)` and enum casts wrap the
+    # comparison, so the OR operand is a ParenthesizedExpression, not the `==`.
+    for _ in range(6):
+        if isinstance(node, dict) and node.get("kind") in ("ParenthesizedExpression", "CastExpression"):
+            node = node.get("expression") or node.get("expr") or node.get("right") or {}
+        else:
+            break
+    if not isinstance(node, dict):
+        return None
+    k = node.get("kind", "")
+    op_tok = node.get("operatorToken", {})
+    op_txt = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
+    is_eq = op_txt == "==" or ("EqualityExpression" == k)
+    if not is_eq:
+        return None
+    l, r = node.get("left"), node.get("right")
+    if not isinstance(l, dict) or not isinstance(r, dict):
+        return None
+    lc = _eval_const_int(l, fo4_state._GLOBAL_PARAM_VALUES)
+    rc = _eval_const_int(r, fo4_state._GLOBAL_PARAM_VALUES)
+    if rc is not None and lc is None:
+        return (l, rc)            # sig == const
+    if lc is not None and rc is None:
+        return (r, lc)            # const == sig
+    return None
+
+
+# ---------------------------------------------------------------------------
+# W30-PREFIX (ledger docs/WIDTH_PROVENANCE_DIAG.md 50.35). A 1-bit literal-
+# index prefix chain B[k] = B[k-1] OP x[k] (OP in & | ^) is walked as written
+# -- one 2-operand gate per element, through each element's own assign -- so
+# a W-element chain bills W-1 gates where synthesis builds a log-depth
+# network. At the RHS root of an element (the hook in the binary-op block of
+# _calculate_tree_delay_impl) the chain below it is recognised and billed in
+# ONE bottom-up pass over its elements j, from the seed up to this root:
+#   best[j] = min(tree[j], step[j])
+#   tree[j] = max leaf arrival over the seed..x[j] + ceil(log2 N[j]) x
+#             per-level (1.0 for & |, 1.6 for ^: the existing Tree rule and
+#             the scalar accumulator's), only for N[j] >= 3 and a 1-bit
+#             element; a constant identity seed (0 for | ^, 1 for &, the
+#             accumulator's rule) is dropped from N and from the max;
+#   step[j] = today's 2-operand gate for element j applied to best[j-1] and
+#             x[j], built EXACTLY as today's walk builds it (the & | flatten
+#             path / the ^ generic path: operand order, worst-operand rule,
+#             width, label, signal, the all-const fold, the retag of the
+#             element read and every `__capped` stamp of its nodes).
+# The tree wins only when strictly cheaper (R2); best[j] is never above the
+# ripple (today's value), and a chain where no element picks the tree is
+# billed with today's stages byte for byte. This is the per-root
+# composition (each root takes its own min over the root below it) without
+# re-entering today's route: after the walking starts the hook always
+# returns a result; only pass 1 / the first element may return None, and
+# then before anything is walked.
+# Pass 1 is structural only -- no current_path test, no hotspot-wrapped
+# helper before the cheap identifier-text / literal-index check -- and
+# cached per map key. Pass 2 reproduces the identifier route's bookkeeping
+# for every chain element it passes: the FEAT-AB --from launch, `in
+# current_path` through the DepSet, push/pop in today's order, today's
+# recursion depth EXACTLY (2 levels per element plus 1 per parenthesis
+# layer on its RHS; a cut where today's identifier or RHS would hit the
+# depth guard is left to today's route, as is an element today's universal
+# const-subtree fold would bill), the `__capped` taint of every bypassed
+# node, and a TESTED/taint frame per element. It walks the seed, then each
+# element's leaf bottom-up, so every leaf sees today's stack and depth.
+# Each element passed as an intermediate stores its aggregate (leaf count,
+# worst leaf, best[j], capped site) in fo4_state._W30_AGG_MEMOS with the
+# E/N/span/taint validity rule of ctx.memo (_w30_agg_get/_w30_agg_put, a
+# private copy of _memo_lookup/_memo_store's knob-off rule that feeds no
+# W22/W27/M2/M3 counter), so a chain read by every bit costs O(W); it is on
+# in every mode (knob-off, armed, LDE_O1_MEMO=0). LDE_W30_AGG_OFF=1 (debug,
+# read once) disables it -- every root then does its own full descent, the
+# ground truth the gate holds the memo to. Like ctx.memo's, the rule does not
+# carry a hit's depth span into the enclosing frame (D-DEPTHMEMO, ledger
+# 50.36), so near the depth guard a hit -- an aggregate's, or a ctx.memo hit
+# on an entry whose span W30's different store stream left lower -- can
+# serve logic a fresh walk would truncate, on any later terminal. Ledger
+# 50.36 condition 1 is kept by construction, never by guessing the
+# mechanism: pass 2 sets the run-level flag fo4_state._W30_ACTIVE, every
+# memo hit raises the terminal's high-water mark to the hit depth plus the
+# served value's extent bound (aggregates keep their own; ctx.memo / wmemo
+# keys keep theirs in _W30_XSPAN_CACHE, through _memo_store_x / _w30x_hit),
+# and cli.py names every terminal walked once W30 is active whose walk
+# touched the guard (a DEPTH_LIMIT truncation, or a hit whose bound crosses
+# it), whether or not its own cone has a chain: census healed=, the ERROR
+# [W30-HEALED] line, the report-header flag. A superset, billed never
+# hidden. One known interaction of that class: the ascent walks every
+# element's leaf bottom-up, while today's walk visits a leaf-first link's
+# (x[k] OP B[k-1]) leaves top-down, so the ctx.memo store order differs and
+# can move values on endpoints truncated on BOTH sides (all named; walking
+# those leaves in today's order is a possible later refinement, which moves
+# such values toward LDE_W30_OFF=1's). LDE_W30_OFF=1 (read once) restores
+# today's billing byte for byte. Census: [DIAG] [W30-PREFIX] (cli).
+# Gate: scripts/w30_prefix_tests.py.
+# ---------------------------------------------------------------------------
+_W30_OFF = _env_flag01("LDE_W30_OFF", "W30-PREFIX", "W30 on")
+_W30_AGG_OFF = _env_flag01("LDE_W30_AGG_OFF", "W30-PREFIX", "aggregate memo on")
+_W30_KEY_RE = re.compile(r'^(.*)\[(\d+)\]$')
+# op -> (label, per-level LD = op_fo4(op, 1), identity element)
+_W30_OPS = {"|": ("Or", 1.0, 0), "&": ("And", 1.0, 1), "^": ("Xor", 1.6, 0)}
+_W30_MISS = object()
+# The hook's inline pre-check reads fo4_state's two W-4b slots through
+# these bindings (both lists are only ever mutated in place); _W30_PI holds
+# the inner node the Parenthesized handler last reached from the RHS root
+# (possibly stale -- the hook re-checks the exact identity before calling).
+_W30_RR = fo4_state._W4_RHS_ROOT
+_W30_LHS = fo4_state._W4_LHS
+_W30_PI = [None]
+
+
+def _w30_bail(reason):
+    fo4_state._DIAG_W30["bails"][reason] += 1
+    return None
+
+
+def _w30_unparen(n):
+    """Pure parentheses off (the W-4b RHS-root identity precedent)."""
+    for _ in range(8):
+        if (isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression"
+                and isinstance(n.get("expression"), dict)):
+            n = n["expression"]
+        else:
+            break
+    return n
+
+
+def _w30_unparen_n(n):
+    """_w30_unparen, plus the layers stripped (each one is a recursion
+    level today's Parenthesized handler spends) and the `__capped` sites of
+    the nodes walked through, innermost first (the order today's wrappers
+    stamp the result)."""
+    p, tags = 0, []
+    for _ in range(9):
+        if isinstance(n, dict):
+            if n.get("__capped"):
+                tags.append(n["__capped"])
+            if (p < 8 and n.get("kind") == "ParenthesizedExpression"
+                    and isinstance(n.get("expression"), dict)):
+                n = n["expression"]
+                p += 1
+                continue
+        break
+    tags.reverse()
+    return n, p, tuple(tags)
+
+
+def _w30_opof(n):
+    """The binary operator token of `n` ('' if `n` is not binary)."""
+    if not isinstance(n, dict) or not n.get("left") or not n.get("right"):
+        return ""
+    return get_text_safe(n.get("operatorToken", {})) or n.get("operator", "")
+
+
+def _w30_is_self(o, base, kp):
+    """`o` is literally base[kp]: one bit-select by a decimal literal (plain
+    dict reads -- no hotspot-wrapped helper)."""
+    if not isinstance(o, dict) or o.get("kind") != "IdentifierSelectName":
+        return False
+    idt = o.get("identifier")
+    if not isinstance(idt, dict) or idt.get("text") != base:
+        return False
+    sels = o.get("selectors")
+    if not isinstance(sels, list) or len(sels) != 1:
+        return False
+    s0 = sels[0]
+    if not isinstance(s0, dict) or s0.get("kind") != "ElementSelect":
+        return False
+    bs = s0.get("selector")
+    if not isinstance(bs, dict) or bs.get("kind") != "BitSelect":
+        return False
+    ex = bs.get("expr")
+    if not isinstance(ex, dict) or ex.get("kind") != "IntegerLiteralExpression":
+        return False
+    lit = ex.get("literal")
+    return isinstance(lit, dict) and lit.get("text") == kp
+
+
+def _w30_mentions(n, leaf):
+    """Any identifier in `n` whose last dotted component is `leaf` (a local
+    walk, like utils.mux_trace_idents: no pinned helper)."""
+    stack = [n]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            idt = x.get("identifier")
+            if isinstance(idt, dict):
+                t = idt.get("text", "")
+                if isinstance(t, str) and t.rsplit(".", 1)[-1] == leaf:
+                    return True
+            stack.extend(v for v in x.values() if isinstance(v, (dict, list)))
+        elif isinstance(x, list):
+            stack.extend(v for v in x if isinstance(v, (dict, list)))
+    return False
+
+
+def _w30_link(node, op, base, k):
+    """Pass 1, one element: `node` (parentheses off) as base[k-1] OP x with
+    exactly the two operands today's walk bills (the & | flatten sees no
+    third; ^ is never flattened) and a leaf x that does not read the base.
+    Returns [self_node, leaf_node, next_key, leaf_canon, names, parens,
+    rhs_tags, self_tag, inner_node] for a link (parens / rhs_tags filled by
+    _w30_link_at), 'shape' for a root that reads base[k-1] in any other
+    shape, None when no operand is base[k-1] (not a candidate)."""
+    if _w30_opof(node) != op:
+        return None
+    l, r = node.get("left"), node.get("right")
+    kp = str(k - 1)
+    ls, rs = _w30_is_self(l, base, kp), _w30_is_self(r, base, kp)
+    if ls == rs:
+        return "shape" if ls else None
+    sn, lf = (l, r) if ls else (r, l)
+    if op != "^" and isinstance(lf, dict) and (
+            get_text_safe(lf.get("operatorToken", {}))
+            or lf.get("operator", "")) == op:
+        return "shape"
+    if _w30_mentions(lf, base.rsplit(".", 1)[-1]):
+        return "shape"
+    return [sn, lf, "%s[%s]" % (base, kp), _canonical_ast(lf), None, 0, (),
+            sn.get("__capped"), node]
+
+
+def _w30_link_at(key, op, gmap):
+    """Cached pass-1 link of map key `key` under `op` (None off the map)."""
+    if key not in gmap:
+        return None
+    ck = (key, op)
+    lk = fo4_state._W30_LINK_CACHE.get(ck, _W30_MISS)
+    if lk is _W30_MISS:
+        lk = None
+        m = _W30_KEY_RE.match(key)
+        if m:
+            inner, parens, tags = _w30_unparen_n(gmap[key])
+            lk = _w30_link(inner, op, m.group(1), int(m.group(2)))
+            if isinstance(lk, list):
+                lk[5], lk[6] = parens, tags
+        fo4_state._W30_LINK_CACHE[ck] = lk
+    return lk
+
+
+def _w30_summary(key, op, gmap):
+    """Pass-1 chain summary of link key `key`: (links down to the natural
+    seed, every leaf pairwise distinct (canonical AST), the natural seed is
+    the op's constant identity, {leaf canon: lowest index}). Built bottom-up
+    once per key; a chain whose bottom key is not (yet) on the map while
+    lazy sites can still splice is summarised but not cached."""
+    cache = fo4_state._W30_CHAIN_CACHE
+    path = []
+    cur = key
+    below = None
+    provisional = False
+    while True:
+        below = cache.get((cur, op))
+        if below is not None:
+            break
+        lk = _w30_link_at(cur, op, gmap)
+        if not isinstance(lk, list):
+            if (cur not in gmap and fo4_state._LAZY_SITES
+                    and not fo4_state._LAZY_FROZEN[0]):
+                provisional = True
+            break
+        path.append((cur, lk))
+        cur = lk[2]
+    if below is None:
+        ident = (cur in gmap and _eval_const_int(_w30_unparen(gmap[cur]))
+                 == _W30_OPS[op][2])
+        below = (0, True, ident, {})
+    nl, dupfree, ident, canons = below
+    top = int(_W30_KEY_RE.match(key).group(2))
+    out = below
+    for i in range(len(path) - 1, -1, -1):
+        ck, lk = path[i]
+        idx = top - i
+        nl += 1
+        first = canons.get(lk[3])
+        if first is None:
+            canons[lk[3]] = idx
+        elif first < idx:
+            dupfree = False
+        out = (nl, dupfree, ident, canons)
+        if not provisional:
+            cache[(ck, op)] = out
+    return out
+
+
+def _w30_names(lk):
+    """(name, norm) of the element read by link `lk`, exactly as the
+    identifier route spells them (cached in the link)."""
+    nm = lk[4]
+    if nm is None:
+        name = extract_single_name(lk[0])
+        norm = _normalize_brackets(name) if name and '[' in name else name
+        nm = lk[4] = (name, norm)
+    return nm
+
+
+def _w30_pop(frame):
+    """Pop a pass-2 element frame and merge it into the caller's, as the
+    calculate_tree_delay wrapper does (a copy, never an alias)."""
+    stack = fo4_state._TAINT_STACK
+    if not stack or stack[-1] is not frame:
+        return
+    stack.pop()
+    if stack:
+        p = stack[-1]
+        p[0] |= frame[0]
+        p[1] |= frame[1]
+        p[2] = p[2] or frame[2]
+        p[3] = max(p[3], frame[3])
+
+
+def _w30_agg_get(key, cp, depth):
+    """(aggregate, E, N) stored for chain element `key`, or None: _memo_lookup's
+    knob-off rule verbatim (E <= S, S disjoint from N, the depth-span
+    refusal, taint restored, E and N merged into the current frame's TESTED)
+    on fo4_state._W30_AGG_MEMOS, counting nothing. A hit also does the guard
+    bookkeeping with the entry's own extent bound (as _w30x_hit does with a
+    key's)."""
+    entries = fo4_state._W30_AGG_MEMOS.get(key)
+    if not entries:
+        return None
+    maxd = fo4_state._DELAY_MAX_DEPTH
+    stack = fo4_state._TAINT_STACK
+    for value, e_set, n_set, taint, span, xspan in entries:
+        if e_set <= cp and cp.isdisjoint(n_set):
+            if depth + span > maxd:
+                continue
+            if taint:
+                fo4_state._CAPPED_TAINT |= taint
+            if _W31_E_ON:
+                _w31_tag(_W30_MARK)
+            if stack:
+                f = stack[-1]
+                if taint:
+                    f[0] |= taint
+                f[1] |= e_set
+                f[1] |= n_set
+            b = depth + xspan
+            if b > maxd:
+                fo4_state._W30_GUARD[0] = True
+            if b > _W30_HW[0]:
+                _W30_HW[0] = b
+            return value, e_set, n_set
+    return None
+
+
+def _w30_agg_put(key, value, cp, depth, frame, own=None):
+    """_memo_store's knob-off rule verbatim for one aggregate (refused on a
+    depth truncation or an oversized TESTED, E/N by C-level set algebra,
+    span from the frame, FIFO per-key cap), counting nothing. `own` = the
+    root's own key, still on the stack when the hook stores its root (the
+    identifier route stores after its discard): recorded as tested and
+    kept in N, exactly as that route's entry has it. The entry also keeps
+    an extent bound, as _memo_store_x records one: the terminal's
+    high-water mark (raised to the frame's max_depth_seen) minus `depth`."""
+    _taint, _tested, _trunc, _maxd = frame
+    if own is not None:
+        _tested = set(_tested)
+        _tested.add(own)
+    if _trunc or len(_tested) > _O1_TESTED_CAP:
+        return
+    ft = frozenset(_tested)
+    e_set = ft.intersection(cp)
+    if own is not None:
+        e_set = e_set.difference((own,))
+    hw = _W30_HW[0]
+    if _maxd > hw:
+        hw = _W30_HW[0] = _maxd
+    entry = (value, e_set, ft.difference(e_set), frozenset(_taint),
+             _maxd - depth, hw - depth)
+    lst = fo4_state._W30_AGG_MEMOS.get(key)
+    if lst is None:
+        fo4_state._W30_AGG_MEMOS[key] = [entry]
+    else:
+        lst.append(entry)
+        if len(lst) > _O1_MEMO_CAP:
+            del lst[0]
+
+
+def _w30_stamp(st, tag):
+    """A wrapper's `__capped` stamp: the first stage, unless stamped."""
+    if tag and st and not st[0].get("_capped"):
+        return [dict(st[0], _capped=tag)] + list(st[1:])
+    return st
+
+
+def _w30_opnd(st, name, tag):
+    """An element's RHS result as the element above reads it: the
+    identifier route's retag to the read spelling, then the read node's own
+    wrapper stamp."""
+    return _w30_stamp(_with_signal(st, name), tag)
+
+
+def _w30_width_diag(op, width, l_w, r_w, node, sig):
+    """The generic binary path's [WIDTH-DIAG] capture (first 5 binary-op
+    widths > 64), as today's walk runs it for one element."""
+    def _probe_shape(n):
+        if not isinstance(n, dict): return None
+        names = extract_signals(n) if 'extract_signals' in globals() else []
+        return {
+            "kind": n.get("kind"),
+            "left_kind": (n.get("left") or {}).get("kind") if isinstance(n.get("left"), dict) else None,
+            "right_kind": (n.get("right") or {}).get("kind") if isinstance(n.get("right"), dict) else None,
+            "names": names[:2],
+        }
+    fo4_state._WIDTH_DIAG["samples"].append({
+        "op": op,
+        "width": width,
+        "l_w": l_w, "r_w": r_w,
+        "left":  _probe_shape(node.get("left")),
+        "right": _probe_shape(node.get("right")),
+        "sig": sig.render()[:80],
+    })
+    fo4_state._WIDTH_DIAG["hits"] += 1
+
+
+def _w30_step(op, node, sn, o, x, gmap, inst_map):
+    """Today's 2-operand gate for one chain element `node` (parentheses
+    off; `sn` its operand reading the element below), applied to the
+    operand chains o = (delay, stages, const-only) of the element below and
+    x = (delay, stages) of its leaf. Built exactly as today's walk builds
+    it -- for & | the flatten path (operands in order, the all-const fold,
+    the first strict worst, max(0, .), op_fo4 at _node_width(node), a plain
+    label, _sig_tree), for ^ the generic path (the all-const fold, the
+    operand-width ladder, [WIDTH-DIAG], `l_d >= r_d`, _sig_binary). Returns
+    (delay, stages, const-only, width or None)."""
+    left, right = node.get("left"), node.get("right")
+    xc = _is_const_only(x[1])
+    if left is sn:
+        l, r, lc, rc = o, x, o[2], xc
+    else:
+        l, r, lc, rc = x, o, xc, o[2]
+    if op != "^":
+        if lc and rc:
+            return (0.0, [_make_stage(0.0, "Const/Param",
+                                      signal=f"[const-{op}-tree]")], True, None)
+        worst_d, worst_st = -1.0, []
+        for d, st in ((l[0], l[1]), (r[0], r[1])):
+            if d > worst_d:
+                worst_d, worst_st = d, st
+        worst_d = max(0.0, worst_d)
+        width = _node_width(node, gmap, inst_map)
+        layer_delay = max(1, _log2_ceil(2)) * op_fo4(op, width)
+        out = list(worst_st) if worst_st else [_make_stage(0.0, "Empty", signal="[empty tree]")]
+        out.append(_make_stage(layer_delay, _op_label(op), bit_width=width,
+                               signal=LazySignal(_sig_tree, [left, right], op)))
+        return (worst_d + layer_delay, out, False, width)
+    sig = LazySignal(_sig_binary, left, right, op)
+    if lc and rc:
+        return (0.0, [_make_stage(0.0, "Const/Param", signal=sig)], True, None)
+    l_const = lc or _w19_is_enum_const(left)
+    r_const = rc or _w19_is_enum_const(right)
+    l_w = _node_width(left, gmap, inst_map) if not l_const else 0
+    r_w = _node_width(right, gmap, inst_map) if not r_const else 0
+    if l_w > 0 and r_w > 0:
+        width = max(l_w, r_w)
+    elif l_w > 0:
+        width = l_w
+    elif r_w > 0:
+        width = r_w
+    else:
+        width = _node_width(node, gmap, inst_map)
+    if width > 64 and fo4_state._WIDTH_DIAG["hits"] < 5:
+        _w30_width_diag(op, width, l_w, r_w, node, sig)
+    op_delay = op_fo4(op, width)
+    out = list(l[1]) if l[0] >= r[0] else list(r[1])
+    out.append(_make_stage(op_delay, _op_label(op), bit_width=width, signal=sig))
+    return (max(l[0], r[0]) + op_delay, out, False, width)
+
+
+def _w30_sig(cons, op):
+    """`(seed op x1 op ... op xk)`: the Prefix stage's leaves, bottom-up."""
+    ops = []
+    while cons is not None:
+        ops.append(cons[0])
+        cons = cons[1]
+    ops.reverse()
+    return _sig_tree(ops, op)
+
+
+def _w30_prefix(node, op, ctx, _depth):
+    """The W30-PREFIX hook (see the block comment above; the caller has
+    checked that `node` is the RHS root with parentheses off and that the
+    LHS ends in "]"). Returns (delay, stages) for this root, or None -- only
+    from pass 1 or the first element, before anything is walked -- and the
+    caller then bills `node` with today's code."""
+    key = _W30_LHS[0]
+    m = _W30_KEY_RE.match(key)
+    if m is None:
+        return None
+    gmap = ctx.signal_map
+    if _w30_unparen(gmap.get(key)) is not node:
+        return None
+    top = _w30_link_at(key, op, gmap)
+    if top is None:
+        return None
+    if not isinstance(top, list):
+        return _w30_bail(top)
+    nl, dupfree, ident, _cn = _w30_summary(key, op, gmap)
+    label, per, _idn = _W30_OPS[op]
+    if nl < 2 or nl + (0 if ident else 1) < 3:
+        return _w30_bail("short")
+    if not dupfree:
+        return _w30_bail("dup")
+    inst_map = ctx.inst_map
+    if _node_width(node, gmap, inst_map) != 1:
+        return _w30_bail("width")
+    # ---- pass 2 ----------------------------------------------------------
+    cp = ctx.current_path
+    ab = fo4_state._FEATAB_FROM[0]
+    maxd = fo4_state._DELAY_MAX_DEPTH
+    agg_on = not _W30_AGG_OFF
+    lhs0, root0 = _W30_LHS[0], _W30_RR[0]
+    levels = []     # elements passed: [key, link, name, norm, depth, frame]
+    pend = None     # the descent's frame while not yet in `levels`
+    _m3ix, _m3w = [], None
+    lk, d = top, _depth + 1
+    _w30in = False
+    try:
+        # Descend: lk reads element jkey, whose identifier today's walk
+        # enters at depth d. Stop where today's route would not recurse
+        # through jkey's own assign at this depth: the identifier or its
+        # RHS cut by the depth guard, --from launch, LoopBreak, a name the
+        # route would resolve elsewhere, the natural seed, an element the
+        # universal const-subtree fold bills -- each left to today's route
+        # by walking the operand -- or a valid aggregate. Nothing is walked
+        # here; a stop at the first element returns None.
+        while True:
+            jkey, sn = lk[2], lk[0]
+            pend = [set(), set(), False, d]
+            fo4_state._TAINT_STACK.append(pend)
+            got = None
+            natural = False
+            walk = d > maxd
+            if not walk:
+                name, norm = _w30_names(lk)
+                if ab and (name == ab or norm == ab):
+                    walk = True
+                elif name in cp or norm in cp:
+                    walk = True
+                elif (name if name in gmap else norm) != jkey:
+                    walk = True
+                else:
+                    jl = _w30_link_at(jkey, op, gmap)
+                    if not isinstance(jl, list):
+                        walk = natural = True
+                    elif d + 1 + jl[5] > maxd:
+                        walk = True
+                    else:
+                        if lk[7] is not None:
+                            fo4_state._CAPPED_TAINT.add(lk[7])
+                            pend[0].add(lk[7])
+                        if agg_on:
+                            got = _w30_agg_get(jkey, cp, d)
+                        if got is None and _node_is_const_subtree(jl[8], inst_map):
+                            walk = True
+            if walk or got is not None:
+                if not levels and got is None:
+                    # A stop at the first element: today's route re-runs
+                    # exactly these tests in its own frame, so this frame is
+                    # dropped, not merged (the caller's frame stays as today
+                    # leaves it, incl. its PERF-2b alias decision).
+                    fo4_state._TAINT_STACK.pop()
+                    pend = None
+                    return _w30_bail("stop")
+                _w30_pop(pend)
+                pend = None
+                break
+            cp.add(name)
+            cp.add(norm)
+            for _t in jl[6]:
+                fo4_state._CAPPED_TAINT.add(_t)
+                pend[0].add(_t)
+            levels.append([jkey, jl, name, norm, d, pend])
+            pend = None
+            lk, d = jl, d + 2 + jl[5]
+        # W30 walks from here on: the run-level census predicate (ledger
+        # 50.36 condition 1) cli.py reads.
+        fo4_state._W30_ACTIVE[0] = True
+        if _W31_LP_KEYS and (key in _W31_LP_KEYS
+                             or any(lv[0] in _W31_LP_KEYS for lv in levels)):
+            _w31_lp_read(key)
+        if _W31_E_ON:
+            # W31 (e): provenance from here on (see _W30_MARK).
+            _w31_tag(_W30_MARK)
+            _W30_IN[0] += 1
+            _w30in = True
+            if not _W30_BOOKL[0]:
+                _w30_book_late()
+        # The base: the operand read by lk -- an aggregate (an element's RHS
+        # result, then the read's retag and stamp) or today's route.
+        if got is not None:
+            n, m_d, m_st, cons, b_d, b_st, b_c, csite, anytree = got[0]
+            o = (b_d, _w30_opnd(b_st, name, lk[7]), b_c)
+            if _M3_ON and _M3_STACK:
+                # The hit's shadow pseudo-kid, as _m3_hit's no-signature
+                # branch builds it for a ctx.memo hit.
+                _M3_STACK[-1][1].append((got[1] | got[2], got[1] | got[2],
+                                         m_d, False))
+                _m3ix.append(_m3_kid())
+                if n:
+                    _m3w = _m3_kid()
+        else:
+            if levels:
+                fo4_state._W4_LHS[0] = levels[-1][0]
+                fo4_state._W4_RHS_ROOT[0] = gmap[levels[-1][0]]
+            s_d, s_st = calculate_tree_delay(sn, ctx, d)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            o = (s_d, s_st, _is_const_only(s_st))
+            csite, anytree = None, False
+            if natural and ident:
+                n, m_d, m_st, cons = 0, -1.0, [], None
+            else:
+                n, m_d, m_st, cons = 1, s_d, s_st, (sn, None)
+                if _M3_ON: _m3w = _m3_kid()
+        # Ascend: each element's leaf with that element on the stack (the
+        # one below already popped); best = min(tree, today's step); an
+        # intermediate's aggregate is stored, its frame popped, and its
+        # result handed up as the element above reads it.
+        while True:
+            if levels:
+                lv = levels[-1]
+                elk = lv[1]
+                fo4_state._W4_LHS[0] = lv[0]
+                fo4_state._W4_RHS_ROOT[0] = gmap[lv[0]]
+                enode, leaf, ld = elk[8], elk[1], lv[4] + 2 + elk[5]
+            else:
+                elk = top
+                fo4_state._W4_LHS[0] = lhs0
+                fo4_state._W4_RHS_ROOT[0] = root0
+                enode, leaf, ld = node, top[1], _depth + 1
+            x_d, x_st = calculate_tree_delay(leaf, ctx, ld)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            n += 1
+            if x_d > m_d:
+                m_d, m_st = x_d, x_st
+                if _M3_ON: _m3w = _m3_kid()
+            cons = (leaf, cons)
+            if csite is None:
+                csite = elk[7] or (elk[6][0] if elk[6] else None)
+            b_d, b_st, b_c, s_w = _w30_step(op, enode, elk[0], o, (x_d, x_st),
+                                            gmap, inst_map)
+            if levels:
+                for _t in elk[6]:
+                    b_st = _w30_stamp(b_st, _t)
+            tree = False
+            if n >= 3 and s_w == 1:
+                layer = _log2_ceil(n) * per
+                t_d = max(0.0, m_d) + layer
+                # R2: strictly cheaper. The two sides sum the same per-level
+                # costs in different orders (1.6 is inexact in binary), so a
+                # mathematical tie can differ by a few ulps; it keeps today's
+                # gate.
+                if t_d < b_d - 1e-9:
+                    tree = anytree = True
+                    b_st = list(m_st) if m_st else [_make_stage(0.0, "Empty", signal="[empty tree]")]
+                    b_st = _w30_stamp(b_st, csite)
+                    b_st.append(_make_stage(layer, "Prefix %s %d-op" % (label, n),
+                                            bit_width=1,
+                                            signal=LazySignal(_w30_sig, cons, op)))
+                    b_d, b_c = t_d, False
+            if not levels:
+                break
+            cp.discard(lv[2])
+            cp.discard(lv[3])
+            if agg_on:
+                _w30_agg_put(lv[0], (n, m_d, m_st, cons, b_d, b_st, b_c, csite,
+                                     anytree),
+                             cp, lv[4], lv[5])
+            _w30_pop(lv[5])
+            levels.pop()
+            upper = levels[-1][1] if levels else top
+            o = (b_d, _w30_opnd(b_st, lv[2], upper[7]), b_c)
+    finally:
+        if _w30in:
+            _W30_IN[0] -= 1
+        if pend is not None:
+            _w30_pop(pend)
+        for lv in reversed(levels):
+            cp.discard(lv[2])
+            cp.discard(lv[3])
+            _w30_pop(lv[5])
+        fo4_state._W4_LHS[0] = lhs0
+        fo4_state._W4_RHS_ROOT[0] = root0
+    _dg = fo4_state._DIAG_W30
+    if tree:
+        _dg["fired"] += 1
+        _dg["n_seen"].add(n)
+    elif anytree:
+        _dg["composed"] += 1
+    else:
+        _dg["ripple"] += 1
+    if agg_on and not (fo4_state._CUR_ROOT[0] == key and _depth == top[5]):
+        # The root's own aggregate, where today's identifier route stores
+        # this element in ctx.memo (every walk but cli's root walk): the
+        # current frame holds this RHS evaluation's TESTED/taint/depth;
+        # span from the identifier's depth, the RHS nodes' capped sites in
+        # the taint (their wrapper frames are outer ones).
+        _fr = fo4_state._TAINT_STACK[-1]
+        _did = _depth - 1 - top[5]
+        _w30_agg_put(key, (n, m_d, m_st, cons, b_d, b_st, b_c, csite, anytree),
+                     cp, _did, [_fr[0].union(top[6]), _fr[1], _fr[2], _fr[3]],
+                     own=key)
+    if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+    return (b_d, b_st)

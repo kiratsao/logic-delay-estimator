@@ -1,0 +1,2 @@
+# Strictly pinned: AST kind strings and delay estimates depend on pyslang 11.0.0.
+pyslang==11.0.0

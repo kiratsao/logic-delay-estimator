@@ -1,0 +1,3356 @@
+import re
+import logging
+import copy
+import fo4_state
+
+_BASE_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_SIMPLE_INDEX_RE1 = re.compile(r'^[A-Za-z_][A-Za-z0-9_.]*$')
+_SIMPLE_INDEX_RE2 = re.compile(r"^\d+'?[bdhoBDHO]?[0-9a-fA-F_]*$")
+_SIMPLE_INDEX_RE3 = re.compile(r'^[A-Za-z0-9_.]+\s*:\s*[A-Za-z0-9_.]+$')
+_DOL_IDENT_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+from utils import (_psig_warn_once, _syntax_text, extract_signals, mux_trace_idents,
+                   extract_single_name, get_base_name, get_text_safe)
+from delay_calc import _eval_const_int, _W31_B_ON, _w31_ceval
+
+__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
+
+
+def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=None, const_map=None):
+    """Main AST-JSON dispatcher: walk a module body and register every
+    assignment into `local_map` (signal -> RHS expression tree). Handles
+    continuous/procedural/compound assigns, if/case condition contexts
+    (`active_conds` accumulates predicates for mux modeling), for-loop and
+    generate-for unrolling (bounds + signed step from `const_map`; shared
+    fo4_state._UNROLL_CAP iteration cap, per-site [UNROLL-CAP] warning +
+    fo4_state._CAPPED_LOOPS registration on every hit -- W23-LOOPFORM), an
+    unrecognised step/comparison form falls back to the symbolic walk
+    (warn-once, never a silent default), loop-local frames (skip-from-mux),
+    function inlining via `func_map`, and the popcount/accumulator
+    rewrites. Mutates local_map; returns None."""
+    if active_conds is None: active_conds = []
+    if func_map is None: func_map = {}
+    if const_map is None: const_map = {}
+
+    if not isinstance(json_node, dict):
+        if isinstance(json_node, list):
+            for item in json_node: walk_json_for_assignments(item, local_map, active_conds, func_map, const_map)
+        return
+
+    kind = json_node.get("kind", "")
+    # Skip function decl bodies -- they're inlined on demand at call sites.
+    if kind == "FunctionDeclaration": return
+
+    # Conditional: predicate is fanin of THEN body's mux. ELSE body inherits
+    # parent active_conds *without* the predicate (the implicit !pred is
+    # captured by register_assignment merging). We therefore split walks per
+    # branch and skip the generic child walk.
+    # CaseStatement: model as a single decoded MUX (log2(N) layers) rather than
+    # decomposing into nested priority chains. Inner if-else inside a branch
+    # contributes its assignments as additional branches, but no nested mux
+    # levels -- case branches are mutually exclusive in synthesis.
+    if kind == "CaseStatement":
+        case_expr = json_node.get("expr") or json_node.get("expression") or {}
+        items = json_node.get("items", []) or []
+        # Capture the `unique` / `unique0` / `priority` qualifier so the
+        # delay model can pick the right structure:
+        #   unique[0] -> decoded log2(N) mux (parallel one-hot)
+        #   priority  -> N-level priority encoder
+        #   plain     -> decoded (matches synthesis for a full case)
+        # Slang exposes the qualifier on `uniqueOrPriority.text`.
+        uop = json_node.get("uniqueOrPriority", {})
+        uop_text = (uop.get("text", "") if isinstance(uop, dict) else "").strip().lower()
+        case_qualifier = (
+            "priority" if uop_text == "priority"
+            else "unique"  if uop_text in ("unique", "unique0")
+            else None
+        )
+
+        lvalue_branches = {}  # lvalue -> [rhs, ...]
+        extra_select_signals = []
+
+        def _collect_case_assigns(clause):
+            if isinstance(clause, list):
+                for it in clause: _collect_case_assigns(it)
+                return
+            if not isinstance(clause, dict): return
+            ck = clause.get("kind", "")
+            if ck == "ConditionalStatement":
+                pred = clause.get("predicate", {})
+                if isinstance(pred, dict):
+                    for c in pred.get("conditions", []) or []:
+                        e = c.get("expr") if isinstance(c, dict) else None
+                        if isinstance(e, dict): extra_select_signals.append(e)
+                if "statement" in clause:  _collect_case_assigns(clause["statement"])
+                if "elseClause" in clause: _collect_case_assigns(clause["elseClause"])
+                return
+            if ck == "ExpressionStatement":
+                expr = clause.get("expr", {})
+                if isinstance(expr, dict) and expr.get("kind") in ("AssignmentExpression", "NonblockingAssignmentExpression"):
+                    rhs = inline_calls_in_tree(expr.get("right", {}), func_map)
+                    for lhs_name in extract_signals(expr.get("left", {})):
+                        lvalue_branches.setdefault(lhs_name, []).append(rhs)
+                return
+            if ck in ("AssignmentExpression", "NonblockingAssignmentExpression"):
+                rhs = inline_calls_in_tree(clause.get("right", {}), func_map)
+                for lhs_name in extract_signals(clause.get("left", {})):
+                    lvalue_branches.setdefault(lhs_name, []).append(rhs)
+                return
+            if ck == "CaseStatement":
+                # Nested case -- recurse normally so its own branch builds.
+                walk_json_for_assignments(clause, local_map, active_conds, func_map, const_map)
+                return
+            for kk, vv in clause.items():
+                if kk in ("kind", "operator", "operatorToken", "type", "attributes"): continue
+                if isinstance(vv, (dict, list)): _collect_case_assigns(vv)
+
+        for item in items:
+            if not isinstance(item, dict): continue
+            clause = item.get("clause") or item.get("statement") or item.get("body")
+            if isinstance(clause, dict): _collect_case_assigns(clause)
+
+        for lv, rhses in lvalue_branches.items():
+            selects = []
+            if isinstance(case_expr, dict): selects.append(case_expr)
+            selects.extend(extra_select_signals)
+            case_mux = {"kind": "ArtificialMux", "branches": rhses,
+                        "selects": selects, "is_case": True,
+                        "case_qualifier": case_qualifier}
+            register_assignment(lv, case_mux, local_map, active_conds)
+        return
+
+    # Behavioral for-loop (inside always_*) -- unroll if bounds are statically known.
+    # Generate-for is a different node (LoopGenerate) and untouched here.
+    if kind == "ForLoopStatement":
+        loop_var, init_val, bound, cmp_op, step, _lf_reason = _extract_for_bounds(json_node, const_map)
+        # W23-LOOPFORM: bounds resolved but the comparison or step form is
+        # unrecognised (or the step's sign/divisibility can never reach the
+        # bound) -- never a silent '<'/+1 default. PER-SITE, no dedup (V1b);
+        # empty-step (V1c) is loud too but keeps the legacy +1 (step stays
+        # usable, so the unroll below still fires).
+        if (loop_var is not None and init_val is not None and bound is not None
+                and _lf_reason is not None):
+            _warn_loopform_unrecognised("behavioral-for", loop_var, json_node, _lf_reason)
+        if (loop_var is not None and init_val is not None and bound is not None
+                and cmp_op is not None and step is not None):
+            # Popcount accumulator pattern: rewrite "acc = '0; for(i) if(cond[i])
+            # acc = acc + const" as a flat sum of the cond[i] terms. Iteration-
+            # by-iteration unroll of this pattern would write acc = acc + 1 N
+            # times where each rhs references acc -- a self-loop that the
+            # cycle-detector breaks with LoopBreak (delay 0), then the priority
+            # mux on top inflates the path. Direct rewrite avoids both.
+            popcount_info = _detect_popcount_for(json_node)
+            if popcount_info is not None:
+                acc = popcount_info["acc_name"]
+                pred = popcount_info["pred_template"]
+                terms = []
+                i = init_val; n = 0
+                _pop_site = None
+                while n < fo4_state._UNROLL_CAP and _loop_continues(i, bound, cmp_op):
+                    terms.append(_substitute_idents(pred, {loop_var: _int_literal_node(i)}))
+                    i += step; n += 1
+                if n >= fo4_state._UNROLL_CAP and _loop_continues(i, bound, cmp_op):
+                    # m3: cap hit -> terms beyond it are DROPPED (under-count)
+                    _pop_site = _report_unroll_cap("popcount", loop_var, init_val,
+                                       json_node.get("stopExpr", {}).get("right"),
+                                       bound, cmp_op, step, n, [acc])
+                    _psig_warn_once(("unroll-cap", "popcount", loop_var),
+                                    "popcount unroll hit the %d cap -- terms "
+                                    "beyond the cap DROPPED (under-count)"
+                                    % fo4_state._UNROLL_CAP)
+                if terms:
+                    # Synthetic ArtificialPopcount kind. Calc-side handler
+                    # looks up the accumulator's bit-width via the elaborator
+                    # (we cannot reach it from here) and applies the popcount
+                    # tree model: ceil(log2(N)) layers * per-add(W).
+                    # `lhs_ref` exists so prefix_identifiers prefixes the
+                    # accumulator name during hierarchy build. `__capped`
+                    # (round-3 V1 fix) is the SAME "module:var" site-id stamp
+                    # ArtificialMux carries (V2a) -- delay_calc's popcount
+                    # handler both tags its own minted stage with it AND
+                    # calculate_tree_delay's entry taints the walk when it
+                    # sees this key on ANY node, so a capped popcount is
+                    # caught even where it feeds into another local (no
+                    # ArtificialMux container to stamp; the old V2b name
+                    # fallback this replaces could not reach this site).
+                    synth = {
+                        "kind": "ArtificialPopcount",
+                        "lhs_ref": {"kind": "IdentifierName",
+                                    "identifier": {"text": acc}},
+                        "operands": terms,
+                    }
+                    if _pop_site:
+                        synth["__capped"] = _pop_site
+                    local_map[acc] = synth
+                    return
+
+            body = json_node.get("statement", {})
+            # Names declared inside the body are per-iteration locals. Push a
+            # frame so register_assignment registers writes to them as plain
+            # last-write assignments (skip-from-mux) rather than merging them
+            # across iterations into a phantom ArtificialMux. Decl set is the
+            # same shape every iteration -- compute once. Nested for-loops
+            # push their own frame; locals shadow correctly via the stack.
+            loop_locals = _loop_body_decl_names(body)
+            fo4_state._LOOP_LOCAL_FRAMES.append(loop_locals)
+            try:
+                i = init_val
+                max_iter = fo4_state._UNROLL_CAP
+                n = 0
+                _dbg = logging.getLogger(__name__)
+                while n < max_iter and _loop_continues(i, bound, cmp_op):
+                    substituted = _substitute_idents(body, {loop_var: _int_literal_node(i)})
+                    if _dbg.isEnabledFor(logging.DEBUG):
+                        # Surface a sample of the post-substitution lhs strings
+                        # so callers can verify literal-index resolution per
+                        # iteration.
+                        sample_lhs = []
+                        def _collect_lhs(n_):
+                            if not isinstance(n_, dict): return
+                            if n_.get("kind") in ("AssignmentExpression", "NonblockingAssignmentExpression",
+                                                  "ContinuousAssign"):
+                                for nm in extract_signals(n_.get("left", {})):
+                                    sample_lhs.append(nm)
+                            for v in n_.values():
+                                if isinstance(v, dict): _collect_lhs(v)
+                                elif isinstance(v, list):
+                                    for it in v:
+                                        if isinstance(it, dict): _collect_lhs(it)
+                        _collect_lhs(substituted)
+                        _dbg.debug("BEHAVIORAL FOR: %s=%d, lhs after subst: %s",
+                                   loop_var, i, sample_lhs[:4])
+                    # Tag every assignment registered during this iteration as
+                    # coming from a for-loop body. The mux dispatcher uses this
+                    # to distinguish a for-loop one-hot fanout (decoded) from
+                    # a hand-written if / else-if chain whose conditions
+                    # happen to share the same `sel[k]` shape.
+                    fo4_state._FOR_LOOP_DEPTH[0] += 1
+                    try:
+                        walk_json_for_assignments(substituted, local_map, active_conds, func_map, const_map)
+                    finally:
+                        fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                    i += step
+                    n += 1
+                if n >= max_iter and _loop_continues(i, bound, cmp_op):
+                    # m3: cap hit -> iterations beyond it are DROPPED (under-count)
+                    _lhs_names = _loop_body_lhs_names(body)
+                    _site = _report_unroll_cap("behavioral-for", loop_var, init_val,
+                                               json_node.get("stopExpr", {}).get("right"),
+                                               bound, cmp_op, step, n, _lhs_names)
+                    # W23-LOOPFORM round-4 fix 2 (MAJOR): `_lhs_names` is
+                    # PRE-substitution ("y[i]"), but local_map is keyed
+                    # POST-substitution ("y[0]", "y[1]", ...) -- a direct
+                    # `local_map.get(_nm)` always misses for an indexed LHS,
+                    # so nothing got stamped. Strip each name to its base
+                    # (text before the first `[`) and stamp __capped on
+                    # EVERY local_map entry whose key shares that base --
+                    # every unrolled index AND any whole-vector key -- not
+                    # just ArtificialMux nodes (a single-index write is a
+                    # plain node, never a mux).
+                    _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
+                    for _mk, _mv in local_map.items():
+                        if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            _mv["__capped"] = _site
+                    _psig_warn_once(("unroll-cap", "behavioral-for", loop_var),
+                                    "behavioral for-loop unroll hit the %d cap "
+                                    "-- iterations beyond the cap DROPPED (under-count)"
+                                    % fo4_state._UNROLL_CAP)
+            finally:
+                fo4_state._LOOP_LOCAL_FRAMES.pop()
+            return
+        # Fall through: bounds not statically resolvable, or the step/
+        # comparison form is unrecognised -> walk children generically (no
+        # unroll). Route B (Bug-4): still push a loop-local frame for the
+        # body decls, so a plain-'=' loop-local scalar declared in a
+        # NON-unrolling loop is skip-from-mux protected. When an OUTER
+        # unrolled loop walks this non-unrolling body N times, its locals
+        # must NOT cross-iteration merge into a phantom ArtificialMux. The
+        # frame is popped in the `finally` below, immediately after this
+        # loop's child walk and before control returns to any sibling
+        # statement.
+        fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(json_node.get("statement", {})))
+        try:
+            for k, v in json_node.items():
+                if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                    walk_json_for_assignments(v, local_map, active_conds, func_map, const_map)
+        finally:
+            fo4_state._LOOP_LOCAL_FRAMES.pop()
+        return
+
+    # Generate-for (LoopGenerate): unroll the SAME way as a behavioral
+    # for-loop, substituting the genvar with each literal iteration value, so
+    # the block's indexed assignments register/read under literal keys
+    # (sig[0], sig[1], ...) that match behavioral-unroll writes -- instead of a
+    # symbolic genvar index that resolves to the always_comb init '0 (Bug-3).
+    # Reuses _substitute_idents (the behavioral branch is untouched).
+    # L1: bare param-conditional IfGenerate. ONLY active during a per-psig
+    # walk (fo4_state._PSIG_CTX set); the plain per-def walk falls through to the
+    # generic descent below -- byte-identical to the pre-L1 behavior.
+    if kind == "IfGenerate" and fo4_state._PSIG_CTX[0] is not None:
+        if _walk_ifgen_psig(json_node, local_map, active_conds, func_map, const_map):
+            return
+
+    # W31(b): a non-loop generate scope (an if-generate arm, a plain named
+    # block) evaluates its own localparams and substitutes them into its
+    # members (a loop body's are evaluated per iteration below; a body
+    # walked symbolically is left as today).
+    if (kind == "GenerateBlock" and _W31_B_ON
+            and id(json_node) not in _W31_SYM_BODIES):
+        _w31m = json_node.get("members")
+        _w31l = _w31_scope_lps(_w31m)
+        if _w31l and _w31_needs_lps(_w31m, _w31l, _w31_scope_cm(_w31l, const_map)):
+            _w31v, _w31u = _w31_eval_lps(_w31l, _w31_scope_cm(_w31l, const_map))
+            if _w31v:
+                _w31b4 = dict(local_map)
+                _w31um = _w31_lp_walk(_w31m, _w31v, {}, local_map, active_conds,
+                                      func_map, const_map)
+                _w31_stamp(_w31b4, local_map, "%s:%s" % (
+                    _cur_module_name(), _genblock_label(json_node) or "-"),
+                    _w31um)
+                return
+
+    if kind == "LoopGenerate":
+        gv, init_val, bound, cmp_op, step, _lf_reason = _extract_genvar_bounds(json_node, const_map)
+        block = json_node.get("block", {})
+        members = block.get("members", []) if isinstance(block, dict) else []
+        _dbg = logging.getLogger(__name__)
+        # W23-LOOPFORM: bounds resolved but the comparison/step form is
+        # unrecognised -- never a silent '<'/+1 default. PER-SITE, no dedup.
+        if (gv is not None and init_val is not None and bound is not None
+                and _lf_reason is not None):
+            _warn_loopform_unrecognised("loop-generate", gv, json_node, _lf_reason,
+                                        step_field="iterationExpr")
+        # Generate-scope LOCAL signals would need block-scope prefixing
+        # (gen_blk[i].sig) to avoid cross-iteration collision -- out of scope
+        # this round. If any DIRECT member declares a local, skip the unroll
+        # and fall back to the generic (symbolic) walk; flag it.
+        has_local_decl = any(
+            isinstance(m, dict) and m.get("kind") in ("DataDeclaration", "NetDeclaration")
+            for m in (members if isinstance(members, list) else [])
+        )
+        unrollable = (gv is not None and init_val is not None and bound is not None
+                      and cmp_op is not None and step is not None and not has_local_decl)
+        if (unrollable and isinstance(block, dict)
+                and block.get("kind") not in ("GenerateBlock", "HierarchyInstantiation")):
+            # P-2 (ledger 50.36): a body that is a single statement without
+            # begin/end has no `members`, so the unroll below walks nothing.
+            _gen_noblock_warn(gv)
+        if unrollable:
+            i = init_val
+            n = 0
+            max_iter = fo4_state._UNROLL_CAP
+            # W31(b): the body's own localparams, evaluated per iteration
+            # with the genvar's value (the keys written are stamped).
+            _w31l = _w31_scope_lps(members) if _W31_B_ON else ()
+            if _w31l and not _w31_needs_lps(members, _w31l,
+                                            _w31_scope_cm(_w31l, const_map)):
+                _w31l = ()      # no nested bound needs them: today's walk
+            _w31b4 = dict(local_map) if _w31l else None
+            _w31any = False
+            _w31um = set()
+            # L1/C3: an IfGenerate inside this loop body is (potentially)
+            # genvar-conditional; the per-(def,psig) selection table cannot
+            # represent per-slot arms -- the psig handler declines while the
+            # flag is up and the generic all-arms behavior is preserved.
+            fo4_state._PSIG_IN_LOOP[0] += 1
+            try:
+                while n < max_iter and _loop_continues(i, bound, cmp_op):
+                    subst = {gv: _int_literal_node(i)}
+                    _w31v = None
+                    if _w31l:
+                        _w31cm = dict(_w31_scope_cm(_w31l, const_map) or {})
+                        _w31cm[gv] = i
+                        _w31v, _w31u = _w31_eval_lps(_w31l, _w31cm)
+                    if _w31v:
+                        _w31any = True
+                        _w31um |= _w31_lp_walk(members, _w31v, subst, local_map,
+                                               active_conds, func_map, const_map,
+                                               skip_inst=True)
+                    else:
+                        for m in (members if isinstance(members, list) else []):
+                            if not isinstance(m, dict): continue
+                            # Instances stay symbolic for the existing elaborator path;
+                            # don't unroll them (avoids double-registering instance signals).
+                            if m.get("kind") == "HierarchyInstantiation": continue
+                            walk_json_for_assignments(_substitute_idents(m, subst),
+                                                      local_map, active_conds, func_map, const_map)
+                    i += step
+                    n += 1
+                if _w31any:
+                    _w31_stamp(_w31b4, local_map, "%s:%s" % (_cur_module_name(), gv),
+                               _w31um)
+                if n >= max_iter and _loop_continues(i, bound, cmp_op):
+                    # m3: cap hit -> generate slots beyond it are DROPPED (under-count)
+                    _lhs_names = _loop_body_lhs_names(members)
+                    _site = _report_unroll_cap("loop-generate", gv, init_val,
+                                               json_node.get("stopExpr", {}).get("right"),
+                                               bound, cmp_op, step, n, _lhs_names)
+                    # W23-LOOPFORM round-4 fix 2 (MAJOR, same as the
+                    # behavioral-for site above): stamp by BASE NAME across
+                    # ALL of local_map, not a direct (pre-substitution) key
+                    # lookup restricted to ArtificialMux.
+                    _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
+                    for _mk, _mv in local_map.items():
+                        if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            _mv["__capped"] = _site
+                    _psig_warn_once(("unroll-cap", "loop-generate", gv),
+                                    "generate-for unroll hit the %d cap -- "
+                                    "slots beyond the cap DROPPED (under-count)"
+                                    % fo4_state._UNROLL_CAP)
+            finally:
+                fo4_state._PSIG_IN_LOOP[0] -= 1
+            return
+        # Not unrollable -> keep today's behavior (generic, symbolic walk).
+        # The generate-scope-local skip decision above (has_local_decl ->
+        # fallback) is UNCHANGED. Route B: push a loop-local frame symmetrically
+        # with the behavioral path so a plain-'=' loop-local scalar is
+        # skip-from-mux protected here too. This does not alter the
+        # generate-scope-local behavior: the body is walked once (symbolically),
+        # so a single registration sees no cross-iteration merge with or without
+        # the frame. Popped in the `finally`, before any sibling statement.
+        if _dbg.isEnabledFor(logging.DEBUG):
+            why = ("generate-scope local not unrolled (Bug-3 limitation)"
+                   if has_local_decl else "genvar bound unresolved -> skip unroll")
+            _dbg.debug("LOOPGENERATE skip: %s (genvar=%r init=%r bound=%r)",
+                       why, gv, init_val, bound)
+        # W31(b): a bound that still does not resolve is LOUD (consumed
+        # sites, printed by cli.py); the body stays a symbolic walk.
+        if (_W31_B_ON and not has_local_decl and gv is not None
+                and (init_val is None or bound is None)):
+            _w31_bound_unresolved(json_node, gv)
+        fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(block))
+        fo4_state._PSIG_IN_LOOP[0] += 1   # L1/C3: see the unrolled branch above
+        _w31sb = id(block) if (_W31_B_ON and isinstance(block, dict)) else None
+        if _w31sb is not None:
+            _W31_SYM_BODIES.add(_w31sb)
+        try:
+            for k, v in json_node.items():
+                if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                    walk_json_for_assignments(v, local_map, active_conds, func_map, const_map)
+        finally:
+            if _w31sb is not None:
+                _W31_SYM_BODIES.discard(_w31sb)
+            fo4_state._PSIG_IN_LOOP[0] -= 1
+            fo4_state._LOOP_LOCAL_FRAMES.pop()
+        return
+
+    if kind == "ConditionalStatement":
+        pred_conds = list(active_conds)
+        pred = json_node.get("predicate", {})
+        if isinstance(pred, dict):
+            for cond in pred.get("conditions", []):
+                if isinstance(cond, dict):
+                    expr = cond.get("expr", {})
+                    if expr: pred_conds.append(expr)
+        if isinstance(pred, dict):
+            walk_json_for_assignments(pred, local_map, active_conds, func_map, const_map)
+        if "statement" in json_node:
+            walk_json_for_assignments(json_node["statement"], local_map, pred_conds, func_map, const_map)
+        if "elseClause" in json_node:
+            walk_json_for_assignments(json_node["elseClause"], local_map, active_conds, func_map, const_map)
+        return
+
+    if kind == "ContinuousAssign":
+        for assign in json_node.get("assignments", []):
+            if isinstance(assign, dict):
+                rhs = inline_calls_in_tree(assign.get("right", {}), func_map)
+                for lhs_name in extract_signals(assign.get("left", {})):
+                    _register_assignment_expand(lhs_name, rhs, local_map, active_conds)
+        return
+
+    # Compound assignments (`|=`, `&=`, `+=`, ...) have their own AST kind
+    # in slang -- `OrAssignmentExpression`, `AndAssignmentExpression`, etc.
+    # Without this mapping the walker silently dropped every `|=` in a
+    # behavioral for-loop body, leaving the lhs stuck at its init value.
+    # Rewrite `lhs op= rhs` to `lhs = lhs op rhs` so the rest of the
+    # assignment flow (function inlining, register_assignment, mux merge)
+    # handles them as plain blocking assigns.
+    if kind in fo4_state._COMPOUND_ASSIGN_OPS:
+        bin_op = fo4_state._COMPOUND_ASSIGN_OPS[kind]
+        lhs_node = json_node.get("left", {})
+        synth_rhs = {
+            "kind": "BinaryExpression",
+            "left": copy.deepcopy(lhs_node),
+            "operatorToken": {"kind": "Punct", "text": bin_op},
+            "right": json_node.get("right", {}),
+            # Marker -- register_assignment promotes this onto the
+            # ArtificialMux so the dispatcher can route a loop-origin
+            # `|=` chain to the AOI / parallel-OR delay model instead
+            # of the priority chain. `&=` follows the same pattern.
+            "__compound_op": bin_op,
+        }
+        rhs = inline_calls_in_tree(synth_rhs, func_map)
+        for lhs_name in extract_signals(lhs_node):
+            register_assignment(lhs_name, rhs, local_map, active_conds)
+        return
+
+    if kind in ("AssignmentExpression", "NonblockingAssignmentExpression"):
+        op = json_node.get("operator", "")
+        op_tok = json_node.get("operatorToken", {})
+        if isinstance(op_tok, dict):
+            op_text = op_tok.get("text", "")
+            if op_text: op = op_text
+
+        is_ff = (op == "<=" or "Nonblocking" in op or "Nonblocking" in kind)
+        rhs = inline_calls_in_tree(json_node.get("right", {}), func_map)
+
+        for lhs_name in extract_signals(json_node.get("left", {})):
+            _register_assignment_expand(lhs_name, rhs, local_map, active_conds, is_ff=is_ff)
+        return
+
+    if kind == "VariableDeclarator":
+        name_node = json_node.get("name", {})
+        lhs_name = get_text_safe(name_node)
+        init = json_node.get("initializer")
+        if init and isinstance(init, dict):
+            if init.get("kind") == "EqualsValueClause":
+                init = init.get("expr", {})
+            if lhs_name and isinstance(init, dict):
+                register_assignment(lhs_name, inline_calls_in_tree(init, func_map), local_map, active_conds)
+        return
+
+    for k, v in json_node.items():
+        if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+            walk_json_for_assignments(v, local_map, active_conds, func_map, const_map)
+
+
+def extract_function_decls(mod_json):
+    """Walk a ModuleDeclaration JSON and collect FunctionDeclaration nodes."""
+    funcs = {}
+    def walk(n):
+        if isinstance(n, dict):
+            if n.get("kind") == "FunctionDeclaration":
+                proto = n.get("prototype", {}) or {}
+                # Function name is in proto.name (an IdentifierName)
+                name_node = proto.get("name", {})
+                fname = ""
+                if isinstance(name_node, dict):
+                    ident = name_node.get("identifier", {})
+                    if isinstance(ident, dict):
+                        fname = ident.get("text", "")
+                    elif name_node.get("text"):
+                        fname = name_node.get("text", "")
+                if not fname:
+                    fname = get_text_safe(name_node)
+                # Formal arg names from portList (+ their DECLARATION
+                # DEFAULTS -- W19 review fix: an omitted defaulted formal
+                # must bind to its default expression, never dangle as a
+                # phantom signal billed at declared width)
+                formals = []
+                defaults = {}
+                ports = proto.get("portList", {}) or {}
+                for p in ports.get("ports", []) if isinstance(ports, dict) else []:
+                    if isinstance(p, dict):
+                        decl = p.get("declarator", {})
+                        if isinstance(decl, dict):
+                            nm = get_text_safe(decl.get("name"))
+                            if nm:
+                                formals.append(nm)
+                                _ini = decl.get("initializer")
+                                if isinstance(_ini, dict) and _ini.get("kind") == "EqualsValueClause":
+                                    _ini = _ini.get("expr", {})
+                                if isinstance(_ini, dict) and _ini.get("kind"):
+                                    defaults[nm] = _ini
+                # Body items + return expression. The return may be wrapped in
+                # a begin...end block, or use the implicit `fname = expr;`
+                # idiom -- pass fname so _find_func_return can recover both.
+                items = n.get("items", [])
+                ret = _find_func_return(items, fname)
+                if fname and not fname.startswith("$"):
+                    funcs[fname] = {"formals": formals, "items": items, "return_expr": ret, "defaults": defaults}
+                return  # do not recurse into the function body for further func_decls
+            for v in n.values(): walk(v)
+        elif isinstance(n, list):
+            for i in n: walk(i)
+    walk(mod_json)
+    return funcs
+
+
+def _param_unresolved_reason(init):
+    """W23-C (ledger 45.0 part C): short, greppable classifier for WHY
+    _eval_const_int could not fold a parameter initializer -- feeds the
+    end-of-run [PARAM-UNRESOLVED-CENSUS] survivor lines. Best-effort text
+    classification only; never influences billing or resolution."""
+    txt = _syntax_text(init)
+    m = re.search(r'\$[A-Za-z_]\w*', txt)
+    if m:
+        return f"sysfunc:{m.group(0)}"
+    if "::" in txt:
+        return "package-scoped-ref"
+    if isinstance(init, dict) and init.get("kind") == "InvocationExpression":
+        return "function-call"
+    return "unresolvable-expression"
+
+
+def extract_param_values(mod_json):
+    """Walk a ModuleDeclaration and capture {param_name: int_value} for parameters
+    whose default is a statically evaluable integer. Useful for unrolling loops
+    whose bounds reference parameters."""
+    params = {}
+    def walk(n):
+        if isinstance(n, dict):
+            kind = n.get("kind", "")
+            if "Parameter" in kind and "Declaration" in kind:
+                for d in n.get("declarators", []) or []:
+                    if isinstance(d, dict):
+                        nm = get_text_safe(d.get("name"))
+                        init = d.get("initializer")
+                        if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
+                            init = init.get("expr", {})
+                        if nm and isinstance(init, dict):
+                            val = _eval_const_int(init, params)
+                            if val is not None:
+                                params[nm] = val
+                            else:
+                                # m2 (one-shot): unresolvable parameter -> any
+                                # loop bounded by it will not unroll (the
+                                # slli_* known-fail family). Never silent.
+                                _psig_warn_once(("param-unresolved", nm),
+                                                f"parameter {nm!r} initializer is not "
+                                                f"const-resolvable -> loops bounded by "
+                                                f"it will NOT unroll")
+                                # W23-C, keying REVISED W24-C (hygiene C.i):
+                                # recorded UNCONDITIONALLY, independent of
+                                # _psig_warn_once's name-only dedup above --
+                                # keyed (module, name) so the census can name
+                                # every module a same-named unresolvable
+                                # parameter recurs in, not just the first;
+                                # `events` counts every VISIT of that SAME
+                                # pair (first init/reason text kept -- the
+                                # declarator's text does not change between
+                                # visits of the same pair).
+                                _pu_key = (fo4_state._CUR_MODULE[0] or "?", nm)
+                                _pu_rec = fo4_state._PARAM_UNRESOLVED.get(_pu_key)
+                                if _pu_rec is None:
+                                    fo4_state._PARAM_UNRESOLVED[_pu_key] = {
+                                        "events": 1,
+                                        "init": _syntax_text(init),
+                                        "reason": _param_unresolved_reason(init),
+                                        # W25-C: this walker only ever
+                                        # reaches the module-HEADER
+                                        # #(parameter ...) list -- see
+                                        # _census_scan_wrapper_params below
+                                        # for the body/package sibling.
+                                        "kind": "header",
+                                    }
+                                else:
+                                    _pu_rec["events"] += 1
+                return
+            for v in n.values(): walk(v)
+        elif isinstance(n, list):
+            for i in n: walk(i)
+    walk(mod_json)
+    return params
+
+
+def _census_scan_wrapper_params(mod_json, kind, header_pmap):
+    """W25-C (ledger 47.2 part C): CENSUS-ONLY sibling of
+    extract_param_values. That walker matches the ParameterDeclaration
+    module-HEADER wrapper only: a module BODY `parameter`/`localparam`
+    (or ANY package-level `parameter`/`localparam`) sits one level down,
+    under a ParameterDeclarationStatement wrapper that carries no
+    declarators of its own -- extract_param_values' `return` at the
+    "Parameter" + "Declaration" substring match kills recursion into it,
+    so those declarators can never become a census pair. This function
+    descends the SAME wrapper node and records the same shape into
+    fo4_state._PARAM_UNRESOLVED for declarators whose initializer the
+    text fold ALSO cannot evaluate.
+
+    DIAGNOSTIC ONLY, by construction: it builds its own throwaway `local`
+    dict (seeded read-only from `header_pmap` -- the module/package's
+    already-resolved header parameters -- so a body localparam that only
+    depends on a header parameter is not reported as a false survivor),
+    and that dict is never returned, never merged into the caller's
+    pmap, never passed to loop-bound folding, and never written into
+    fo4_state._R3_PARAMS or fo4_state._GLOBAL_PARAM_VALUES -- this
+    function has no reference to any of those three, so it cannot feed
+    them even by accident. `kind` is "body" when `mod_json` is a module
+    tree (fo4_state._CUR_MODULE[0] names the module) or "package" when
+    it is a package tree (fo4_state._CUR_MODULE[0] names the package --
+    W25 fresh-context verification round item 4a: previously the shared
+    reserved literal "<packages>" for every package, which merged two
+    different packages' same-named unresolvable localparams into one
+    census pair; cli.py now stamps the package's own name instead)."""
+    local = dict(header_pmap or {})
+
+    def scan_wrapper(wrapper):
+        def walk(n):
+            if isinstance(n, dict):
+                if n.get("kind") == "ParameterDeclaration":
+                    for d in n.get("declarators", []) or []:
+                        if isinstance(d, dict):
+                            nm = get_text_safe(d.get("name"))
+                            init = d.get("initializer")
+                            if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
+                                init = init.get("expr", {})
+                            if nm and isinstance(init, dict):
+                                val = _eval_const_int(init, local)
+                                if val is not None:
+                                    local[nm] = val
+                                else:
+                                    _pu_key = (fo4_state._CUR_MODULE[0] or "?", nm)
+                                    _pu_rec = fo4_state._PARAM_UNRESOLVED.get(_pu_key)
+                                    if _pu_rec is None:
+                                        fo4_state._PARAM_UNRESOLVED[_pu_key] = {
+                                            "events": 1,
+                                            "init": _syntax_text(init),
+                                            "reason": _param_unresolved_reason(init),
+                                            "kind": kind,
+                                        }
+                                    else:
+                                        _pu_rec["events"] += 1
+                    return
+                for v in n.values(): walk(v)
+            elif isinstance(n, list):
+                for i in n: walk(i)
+        walk(wrapper)
+
+    def find_wrappers(n):
+        if isinstance(n, dict):
+            if n.get("kind") == "ParameterDeclarationStatement":
+                scan_wrapper(n)
+                return
+            for v in n.values(): find_wrappers(v)
+        elif isinstance(n, list):
+            for i in n: find_wrappers(i)
+    find_wrappers(mod_json)
+
+
+def _last_assign_rhs_to(items, target):
+    """RHS of the LAST assignment whose lvalue is `target`, scanning the whole
+    body (descending into block wrappers). Used to recover the return value of
+    a function that uses the SystemVerilog implicit-return idiom
+    (`funcname = expr;`) instead of a `return` statement. Returns None if the
+    name is never assigned."""
+    result = [None]
+    def walk(node):
+        if isinstance(node, dict):
+            k = node.get("kind", "")
+            if k == "FunctionDeclaration":
+                return  # don't cross into a nested function's body
+            expr = node.get("expr") if k == "ExpressionStatement" else (
+                node if k == "AssignmentExpression" else None)
+            if isinstance(expr, dict) and expr.get("kind") == "AssignmentExpression":
+                if extract_single_name(expr.get("left", {})) == target:
+                    result[0] = expr.get("right")  # keep the last one in body order
+            for v in node.values(): walk(v)
+        elif isinstance(node, list):
+            for it in node: walk(it)
+    walk(items)
+    return result[0]
+
+
+
+def _find_func_return(items, fname=None):
+    """Return value for a function body. First scans `items` in order for a
+    `return` statement, descending into plain block wrappers (begin...end /
+    fork...join) -- real RTL frequently wraps the body in a block, and a
+    top-level-only scan would miss the return, leaving return_expr=None so the
+    call never inlines. Does NOT descend into conditionals / loops, preserving
+    the original "first top-level return" semantics for early-return functions.
+
+    Fallback: if there is no `return` statement and `fname` is given, use the
+    RHS of the last `fname = expr;` assignment -- the SystemVerilog
+    implicit-return idiom. The body inliner resolves the local-variable chain
+    that RHS depends on via local_vars before the final substitution."""
+    def _scan(items):
+        if not isinstance(items, list):
+            items = [items] if isinstance(items, dict) else []
+        for it in items:
+            if not isinstance(it, dict): continue
+            k = it.get("kind", "")
+            if k == "ReturnStatement":
+                return it.get("returnValue")
+            if k in ("SequentialBlockStatement", "ParallelBlockStatement"):
+                r = _scan(it.get("items", []) or [])
+                if r is not None:
+                    return r
+        return None
+    ret = _scan(items)
+    if ret is not None:
+        return ret
+    if fname:
+        return _last_assign_rhs_to(items, fname)
+    return None
+
+
+
+def _member_position_guard(node, var_map):
+    """W19 item 1 (ruled): a MEMBER-NAME position (the RIGHT leg of a
+    ScopedName, the `name` of a MemberAccessExpression) names a field of
+    the LEFT's type -- it is NEVER a reference to a function local or
+    formal, so it must NEVER be substituted. The pre-W19 generic tail
+    recursed into these positions and replaced any leaf whose name
+    collided with a local: an uninitialized local's placeholder
+    (IntegerLiteral "0") minted `pkt_entry.0` (a minted-dotted artefact),
+    an initialized one minted `pkt_entry.rr`. SELECTOR INDICES inside the member position stay
+    substitutable (`s.arr[i]` -- i is a real loop-var reference)."""
+    if not isinstance(node, dict): return node
+    k = node.get("kind", "")
+    if k == "IdentifierName":
+        return copy.deepcopy(node)                      # member leaf: keep
+    if k == "IdentifierSelectName":
+        out = copy.deepcopy(node)                       # keep the identifier
+        out["selectors"] = [_substitute_idents(sel, var_map)
+                            for sel in node.get("selectors", [])]
+        return out
+    # Anything else (nested ScopedName etc.): normal walk -- its own
+    # member positions are protected by the ScopedName/MemberAccess
+    # branches below.
+    return _substitute_idents(node, var_map)
+
+
+def _substitute_idents(node, var_map):
+    """Deep-copy node with identifiers replaced when their text matches var_map.
+    Handles IdentifierName as well as IdentifierSelectName (replaces base name, recurses into selectors).
+    W19: member-name positions are NEVER substituted (_member_position_guard)."""
+    if not isinstance(node, dict): return node
+    kind = node.get("kind", "")
+    if kind == "ScopedName":
+        out = {}
+        for k, v in node.items():
+            if k == "right":
+                out[k] = _member_position_guard(v, var_map) if isinstance(v, dict) else v
+            elif isinstance(v, dict):
+                out[k] = _substitute_idents(v, var_map)
+            elif isinstance(v, list):
+                out[k] = [_substitute_idents(i, var_map) if isinstance(i, dict) else i for i in v]
+            else:
+                out[k] = v
+        return out
+    if kind == "MemberAccessExpression":
+        out = {}
+        for k, v in node.items():
+            if k == "name":
+                out[k] = copy.deepcopy(v)               # member position
+            elif isinstance(v, dict):
+                out[k] = _substitute_idents(v, var_map)
+            elif isinstance(v, list):
+                out[k] = [_substitute_idents(i, var_map) if isinstance(i, dict) else i for i in v]
+            else:
+                out[k] = v
+        return out
+    if kind == "IdentifierName":
+        ident = node.get("identifier", {})
+        nm = ident.get("text", "") if isinstance(ident, dict) else ""
+        if nm in var_map:
+            return copy.deepcopy(var_map[nm])
+    elif kind == "IdentifierSelectName":
+        ident = node.get("identifier", {})
+        nm = ident.get("text", "") if isinstance(ident, dict) else ""
+        if nm in var_map:
+            actual = var_map[nm]
+            # If actual is a simple IdentifierName, swap the base name and keep our selectors
+            # (after recursively substituting indices inside them).
+            if isinstance(actual, dict) and actual.get("kind") == "IdentifierName":
+                actual_ident = actual.get("identifier", {})
+                actual_name = actual_ident.get("text", "") if isinstance(actual_ident, dict) else ""
+                if actual_name:
+                    new_node = copy.deepcopy(node)
+                    new_node["identifier"] = {"kind": "Identifier", "text": actual_name}
+                    new_node["selectors"] = [_substitute_idents(s, var_map) for s in new_node.get("selectors", [])]
+                    # W23-LOOPFORM round-4 fix 3: `new_node` is a deepcopy of
+                    # the ORIGINAL select node (`node`), never of `actual` --
+                    # any `__`-prefixed marker stamped on `actual` (e.g. the
+                    # fn-inline unroller's `__capped=<site>`) was silently
+                    # dropped here. Copy every dunder-prefixed key from
+                    # `actual` onto the rebuilt node so a capped return value
+                    # selected with `t[3:0]` keeps carrying its stamp.
+                    for _dk, _dv in actual.items():
+                        if _dk.startswith("__"):
+                            new_node[_dk] = _dv
+                    return new_node
+    out = {}
+    for k, v in node.items():
+        if isinstance(v, dict): out[k] = _substitute_idents(v, var_map)
+        elif isinstance(v, list): out[k] = [_substitute_idents(i, var_map) if isinstance(i, dict) else i for i in v]
+        else: out[k] = v
+    # W24-A-i: constant index-arithmetic fold. The substitution above swaps
+    # only the genvar/loop-var IDENTIFIER leaf -- an index expression like
+    # `2*k` or `k+1` is left as an unfolded arithmetic node (`2*0`, `0+1`)
+    # after substitution, and is rendered VERBATIM by utils.get_node_name /
+    # _selector_idx_text. That spelling fails the simple-index regexes on a
+    # write (register_assignment's non-simple-index base-merge promotes the
+    # base key to an ArtificialMux) and misses the per-slot key on a read
+    # (falls through to the miss ladder's base rung). Fold HERE, before any
+    # name is ever rendered, so both the write key and the read spelling
+    # land on the SAME literal (`flatten_grp_or[6]`) -- but ONLY when every
+    # operand already resolved to a literal: _eval_const_int is called with
+    # NO const_map, so a surviving symbolic identifier (anything var_map
+    # left untouched) makes the fold fail closed instead of guessing.
+    if isinstance(out.get("left"), dict) and isinstance(out.get("right"), dict):
+        _folded = _eval_const_int(out)
+        if _folded is not None:
+            _lit = _int_literal_node(_folded)
+            for _dk, _dv in out.items():          # preserve dunder stamps
+                if _dk.startswith("__"):
+                    _lit[_dk] = _dv
+            return _lit
+    return out
+
+
+def _extract_step_value(step_node, loop_var, const_map=None):
+    """W23-LOOPFORM: read ONE for-loop step expression's signed per-iteration
+    delta for `loop_var`. Live pyslang JSON kinds (probed on `lane--`,
+    `k -= 2`, `j++`, `m += 3`, `p = p - 1`, `q = q + 2`; report has the raw
+    dumps): PostincrementExpression / UnaryPreincrementExpression -> +1;
+    PostdecrementExpression / UnaryPredecrementExpression -> -1;
+    AddAssignmentExpression (`+= k`) -> +k; SubtractAssignmentExpression
+    (`-= k`) -> -k (k via _eval_const_int); a plain AssignmentExpression
+    whose rhs is `loop_var + k` / `loop_var - k` -> +/-k. Returns None for
+    anything else (unrecognised kind, operand isn't `loop_var`, or k doesn't
+    resolve) -- the caller must NOT unroll on a None.
+    Uses get_base_name (a plain bare-IdentifierName reader), NOT
+    extract_single_name/extract_signals: a for-loop induction variable is
+    always a scalar identifier in the recognised forms, and extract_signals
+    is one of refactor_gate.py's HOTSPOT_PIN call-count labels -- an
+    indexed/struct step target (unsupported; falls through to None below,
+    same as any other unrecognised form) must not silently inflate that
+    pinned count."""
+    if not isinstance(step_node, dict):
+        return None
+    sk = step_node.get("kind", "")
+    if sk in ("PostincrementExpression", "UnaryPreincrementExpression"):
+        return 1 if get_base_name(step_node.get("operand", {})) == loop_var else None
+    if sk in ("PostdecrementExpression", "UnaryPredecrementExpression"):
+        return -1 if get_base_name(step_node.get("operand", {})) == loop_var else None
+    if sk in ("AddAssignmentExpression", "SubtractAssignmentExpression"):
+        if get_base_name(step_node.get("left", {})) != loop_var:
+            return None
+        k = _eval_const_int(step_node.get("right"), const_map)
+        if k is None: return None
+        return k if sk == "AddAssignmentExpression" else -k
+    if sk == "AssignmentExpression":
+        if get_base_name(step_node.get("left", {})) != loop_var:
+            return None
+        rhs = step_node.get("right", {})
+        if not isinstance(rhs, dict): return None
+        rk = rhs.get("kind", "")
+        if rk not in ("AddExpression", "SubtractExpression"): return None
+        if get_base_name(rhs.get("left", {})) != loop_var: return None
+        k = _eval_const_int(rhs.get("right"), const_map)
+        if k is None: return None
+        return k if rk == "AddExpression" else -k
+    return None
+
+
+def _extract_loop_step(steps_field, loop_var, const_map=None):
+    """W23-LOOPFORM: resolve the per-iteration step for `loop_var` from a
+    ForLoopStatement's `steps` LIST or a LoopGenerate's `iterationExpr`
+    SINGLE node (both shapes accepted -- probed: ForLoopStatement carries a
+    list because C-style for allows comma-separated steps; LoopGenerate
+    allows only one genvar, so it is a bare node). Returns (step, note):
+      steps_field absent/empty (`for(;cond;)`) -> (1, "empty-step"): the
+        LEGACY hard-coded `i += 1` is kept EXACTLY as before (V1c, no golden
+        may change) -- "empty-step" is a LOUD marker, not a decline.
+      a resolved step of exactly 0 (e.g. `i += 0`) -> (0, "step-zero").
+      no entry resolves a step for `loop_var` -> (None, "unrecognised-step").
+      otherwise -> (step, None)."""
+    if not steps_field:
+        return 1, "empty-step"
+    items = steps_field if isinstance(steps_field, list) else [steps_field]
+    for it in items:
+        if isinstance(it, dict):
+            v = _extract_step_value(it, loop_var, const_map)
+            if v is not None:
+                return (v, None) if v != 0 else (0, "step-zero")
+    return None, "unrecognised-step"
+
+
+def _step_reaches_bound(step, init_val, bound, cmp_op):
+    """W23-LOOPFORM (V1a fix): validity of a RESOLVED, NONZERO `step` against
+    `cmp_op`/`init_val`/`bound`. Returns None when reachable (safe to
+    unroll), else a decline reason: 'wrong-direction' (the step's SIGN
+    cannot move `init_val` toward `bound` -- the silent-ascending-default
+    bug: a `>=`/`>` loop advanced with a hard-coded +1 runs to the cap
+    instead of the true descending trip count) or 'unreachable-bound'
+    (only for `!=`: the right DIRECTION but `(bound - init_val) % step`
+    is nonzero, so `i` steps past `bound` and never equals it --
+    `for (int i=1; i!=4; i+=2)` is 1,3,5,7,...: never 4). A zero-trip loop
+    (`init_val == bound`, ANY comparison) is always reachable -- 0 minted
+    arms, the pre-loop value stands, exactly like `for(i=4;i<4;i++)`
+    already does for the ordinary comparisons. Defensive only: callers
+    filter step is None/0 and cmp_op is None via _extract_loop_step's
+    `note` / the cmp_op resolution before ever reaching here.
+
+    Round-3 fix: a header FALSE AT ENTRY (`i=3; i<=0; i--` or
+    `i=0; i>3; i++`) is ALSO always reachable -- 0 iterations -- regardless
+    of the step's sign. The old code only special-cased `init_val==bound`
+    and otherwise ran the direction check unconditionally, so a step whose
+    sign happened to disagree with the comparison operator (but which would
+    never actually execute the body, because the header is false the very
+    first time it is evaluated) was wrongly declined as 'wrong-direction'
+    and billed a phantom Mux2:1. `_loop_continues` is the SAME predicate
+    the four unrollers already use to decide whether to mint another
+    iteration -- reusing it here keeps the accept/decline call and the
+    unroll loop's own termination test byte-for-byte consistent."""
+    if step is None or step == 0:
+        return "step-zero"
+    if cmp_op is None:
+        return "unrecognised-cmp"
+    if init_val == bound or not _loop_continues(init_val, bound, cmp_op):
+        return None                    # zero-trip / header false at entry
+    if cmp_op in ("<", "<="):
+        return None if step > 0 else "wrong-direction"
+    if cmp_op in (">", ">="):
+        return None if step < 0 else "wrong-direction"
+    if cmp_op == "!=":
+        if step > 0:
+            if bound < init_val: return "wrong-direction"
+        else:
+            if bound > init_val: return "wrong-direction"
+        return None if (bound - init_val) % step == 0 else "unreachable-bound"
+    return "wrong-direction"
+
+
+def _cur_module_name():
+    """W23-LOOPFORM: best-effort current-module name for cap/warning
+    diagnostics -- the active per-psig walk's own module if one is running
+    (_PSIG_CTX carries (module, psig)), else the unconditional per-module
+    stamp the cli.py extraction loop sets for every module (fo4_state.
+    _CUR_MODULE)."""
+    _ctx = fo4_state._PSIG_CTX[0]
+    if _ctx is not None and _ctx[0]:
+        return _ctx[0]
+    return fo4_state._CUR_MODULE[0] or "?"
+
+
+def _loop_body_lhs_names(body_json, limit=256):
+    """W23-LOOPFORM: LHS names assigned anywhere in a (pre-substitution)
+    for-loop/generate body, in first-appearance order, capped at `limit`
+    (a generous ceiling, not the 6-name DISPLAY cap -- every name here gets
+    the `__capped` ArtificialMux stamp, so truncating this list would leave
+    later signals' report rows untagged even though they came from the same
+    capped loop). Diagnostic only -- never consulted for billing.
+    `_report_unroll_cap` truncates to 6 names for the printed [UNROLL-CAP]
+    line, per the field-log format; the caller stamps/registers the FULL
+    list this function returns."""
+    out = []
+    seen = set()
+    def walk(n):
+        if len(out) >= limit: return
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k in ("AssignmentExpression", "NonblockingAssignmentExpression"):
+                for nm in extract_signals(n.get("left", {})):
+                    if nm not in seen:
+                        seen.add(nm); out.append(nm)
+                        if len(out) >= limit: return
+            for v in n.values():
+                if len(out) >= limit: return
+                walk(v)
+        elif isinstance(n, list):
+            for it in n:
+                if len(out) >= limit: return
+                walk(it)
+    walk(body_json)
+    return out
+
+
+# P-2 (ledger 50.36): cli hands the run's syntax trees here before the
+# module walks; the AST JSON carries no source locations, so a dropped
+# generate-for body is located on the syntax tree, only when one occurs.
+_GEN_NOBLOCK_TREES = [()]
+_GEN_NOBLOCK_QUIET = [False]
+
+
+def _gen_noblock_sites(module, gv):
+    """file:line of every generate-for over `gv` in module `module` whose
+    body is not a begin/end block (the syntax trees, one visit each)."""
+    try:
+        from pyslang.syntax import SyntaxKind
+    except Exception:
+        return []
+    out = []
+    for tree in _GEN_NOBLOCK_TREES[0]:
+        sm = tree.sourceManager
+
+        def _on_lg(n):
+            try:
+                if (n.identifier.valueText != gv
+                        or n.block.kind in (SyntaxKind.GenerateBlock,
+                                            SyntaxKind.HierarchyInstantiation)):
+                    return
+                p = n.parent
+                while p is not None and p.kind != SyntaxKind.ModuleDeclaration:
+                    p = p.parent
+                if p is not None and p.header.name.valueText == module:
+                    loc = n.sourceRange.start
+                    out.append("%s:%d" % (sm.getFullPath(loc.buffer),
+                                          sm.getLineNumber(loc)))
+            except Exception:
+                return
+        tree.root.visit(lookup_table={SyntaxKind.LoopGenerate: _on_lg})
+    return out
+
+
+def _gen_noblock_warn(gv):
+    """One ERROR line per dropped site (the module's walks are deduped; a
+    --shard-out worker records the site but leaves the line to the merge)."""
+    mod = _cur_module_name()
+    if (mod, gv) in fo4_state._GEN_NOBLOCK_SEEN:
+        return
+    fo4_state._GEN_NOBLOCK_SEEN.add((mod, gv))
+    for loc in _gen_noblock_sites(mod, gv) or ["<location unknown>"]:
+        fo4_state._DIAG_GEN_NOBLOCK.append((mod, gv, loc))
+        if _GEN_NOBLOCK_QUIET[0]:
+            continue
+        logging.getLogger(__name__).error(
+            "[GEN-NOBLOCK] module=%s loop=%s %s -- generate-for body without "
+            "begin/end is NOT extracted (bills 0; ledger 50.36 P-2)", mod, gv, loc)
+
+
+# W31-UNDER item (b), D-LOOPLOCALPARAM (ledger 50.40 (b)): a generate-for
+# whose bound is a localparam declared in an enclosing generate scope never
+# resolved -- the module walks substitute only the genvar, and no walk ever
+# evaluated a generate-scope localparam -- so the loop was walked ONCE,
+# symbolically. Now each generate scope's own localparams are evaluated in
+# declaration order (per iteration inside a generate-for, with the genvar's
+# value) by a separate constant evaluator ($clog2, **, SV truncating
+# division -- _eval_const_int is deliberately left untouched: it feeds the
+# mux classifier) and substituted as literals into the scope's members, a
+# nested scope that redeclares a name keeping its own (the shadow guard).
+# The keys such a walk registers are stamped `__w31lp` (the walk tags their
+# readers "<W31-LOOPLP>"). A bound that STILL does not resolve is recorded
+# for the LOUD [GEN-BOUND-UNRESOLVED] line (cli.py, consumed sites only).
+_W31_SYM_BODIES = set()     # ids of loop bodies walked symbolically now
+def _w31_scope_lps(members):
+    """[(name, initializer expr), ...] of the localparams a generate scope
+    declares DIRECTLY (a `parameter` there is a localparam), in order."""
+    out = []
+    for m in members if isinstance(members, list) else ():
+        if not isinstance(m, dict) or m.get("kind") != "ParameterDeclarationStatement":
+            continue
+        pd = m.get("parameter")
+        if not isinstance(pd, dict) or pd.get("kind") != "ParameterDeclaration":
+            continue
+        for d in pd.get("declarators", []) or []:
+            if not isinstance(d, dict):
+                continue
+            nm = get_text_safe(d.get("name"))
+            init = d.get("initializer")
+            if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
+                init = init.get("expr", {})
+            if nm and isinstance(init, dict):
+                out.append((nm, init))
+    return out
+
+
+def _w31_eval_lps(lps, cm):
+    """Evaluate a scope's localparams in order over `cm` (each resolved one
+    visible to the next) -> ({name: int}, [unresolved names])."""
+    cm = dict(cm or {})
+    vals, unres = {}, []
+    for nm, init in lps:
+        v = _w31_ceval(_syntax_text(init), cm)
+        if v is None:
+            unres.append(nm)
+            cm.pop(nm, None)
+            continue
+        vals[nm] = v
+        cm[nm] = v
+    return vals, unres
+
+
+def _w31_shadows(node, names):
+    """True iff a generate scope inside `node` redeclares one of `names`."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            if n.get("kind") == "GenerateBlock" and any(
+                    nm in names for nm, _i in _w31_scope_lps(n.get("members"))):
+                return True
+            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+        elif isinstance(n, list):
+            stack.extend(v for v in n if isinstance(v, (dict, list)))
+    return False
+
+
+def _w31_subst(node, subst, lpn):
+    """_substitute_idents with the shadow guard: inside a nested generate
+    scope that redeclares a substituted localparam (a name of `lpn`), that
+    name keeps the scope's own declaration."""
+    if isinstance(node, list):
+        return [_w31_subst(i, subst, lpn) if isinstance(i, (dict, list)) else i
+                for i in node]
+    if not lpn or not _w31_shadows(node, lpn):
+        return _substitute_idents(node, subst)
+    if node.get("kind") == "GenerateBlock":
+        own = {nm for nm, _i in _w31_scope_lps(node.get("members"))} & lpn
+        if own:
+            subst = {k: v for k, v in subst.items() if k not in own}
+            lpn = lpn - own
+    out = {}
+    for k, v in node.items():
+        out[k] = _w31_subst(v, subst, lpn) if isinstance(v, (dict, list)) else v
+    return out
+
+
+def _w31_needs_lps(members, lps, const_map):
+    """Item (b)'s scope rule (ledger 50.43: loop bounds, not every member of
+    every generate scope): a generate scope acts only when a generate-for
+    nested in its members has a bound (or initial value) that does NOT
+    resolve today and names one of the scope's localparams -- the charter's
+    defect A. A bound that resolves today (even through a shadowed outer
+    name) is left exactly as today."""
+    names = {nm for nm, _i in lps}
+    stack = [members]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            if n.get("kind") == "LoopGenerate":
+                stop = n.get("stopExpr")
+                right = stop.get("right") if isinstance(stop, dict) else None
+                for e in (right, n.get("initialExpr")):
+                    if (isinstance(e, dict) and _eval_const_int(e, const_map) is None
+                            and set(_W31_IDENT_TXT.findall(_syntax_text(e))) & names):
+                        return True
+            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+        elif isinstance(n, list):
+            stack.extend(v for v in n if isinstance(v, (dict, list)))
+    return False
+
+
+_W31_IDENT_TXT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def _w31_merge_base(lhs_name):
+    """The base register_assignment would merge for `lhs_name` (a write
+    whose first select is not 'simple'), else None -- its own rule."""
+    if '[' not in lhs_name:
+        return None
+    b_open = lhs_name.index('[')
+    depth, b_close = 0, -1
+    for i in range(b_open, len(lhs_name)):
+        if lhs_name[i] == '[':
+            depth += 1
+        elif lhs_name[i] == ']':
+            depth -= 1
+            if depth == 0:
+                b_close = i
+                break
+    if b_close >= 0:
+        base = lhs_name[:b_open] + lhs_name[b_close + 1:]
+        content = lhs_name[b_open + 1:b_close].strip()
+    else:
+        base, content = lhs_name[:b_open], lhs_name[b_open + 1:].strip()
+    simple = (not content or bool(_SIMPLE_INDEX_RE1.match(content))
+              or bool(_SIMPLE_INDEX_RE2.match(content))
+              or bool(_SIMPLE_INDEX_RE3.match(content)))
+    return None if simple else base
+
+
+def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
+                 cm, skip_inst=False):
+    """Walk an acting scope's members with its evaluated localparams
+    substituted as literals (plus `subst`, e.g. the genvar's) over `cm`
+    extended by them, the shadow guard applied. Returns the bases today's
+    walk (genvar substituted only) would have BASE-MERGED that this walk
+    does not -- reads of them lose today's merged driver (the P-4 class)."""
+    sub = dict(subst)
+    for nm, v in lps_vals.items():
+        sub[nm] = _int_literal_node(v)
+    icm = dict(cm or {})
+    icm.update(lps_vals)
+    lpn = frozenset(lps_vals)
+    merged = set()
+    _W31_INJECTED.append(lpn)
+    try:
+        for m in members if isinstance(members, list) else ():
+            if not isinstance(m, dict):
+                continue
+            if skip_inst and m.get("kind") == "HierarchyInstantiation":
+                continue
+            for lhs in _loop_body_lhs_names(_substitute_idents(m, subst)):
+                b = _w31_merge_base(lhs)
+                if b:
+                    merged.add(b)
+            walk_json_for_assignments(_w31_subst(m, sub, lpn), local_map,
+                                      active_conds, func_map, icm)
+    finally:
+        _W31_INJECTED.pop()
+    return {b for b in merged if b not in local_map}
+
+
+# The localparam names an enclosing acting walk put into the const map (one
+# frozenset per _w31_lp_walk on the stack): a nested scope that redeclares
+# one must not see the outer value -- through the const map, a bound that
+# names it would resolve to the OUTER scope's localparam (the shadow guard
+# keeps it out of the substituted text; this keeps it out of the map).
+_W31_INJECTED = []
+
+
+def _w31_scope_cm(lps, const_map):
+    """`const_map` for a generate scope declaring `lps`: without the names it
+    redeclares that an enclosing acting walk injected (today's module-scope
+    names are left exactly as today)."""
+    if not _W31_INJECTED or not const_map:
+        return const_map
+    inj = frozenset().union(*_W31_INJECTED)
+    shadow = {nm for nm, _i in lps if nm in inj}
+    if not shadow:
+        return const_map
+    return {k: v for k, v in const_map.items() if k not in shadow}
+
+
+def _w31_stamp(before, local_map, site, unmerged=()):
+    """Stamp `__w31lp` on every key an acting walk wrote (new, or a new
+    value object), `__w31um` on those of an un-merged base, and count the
+    site for [W31-LOOPLP]."""
+    stamped = 0
+    for k, v in local_map.items():
+        if before.get(k) is not v and isinstance(v, dict):
+            v["__w31lp"] = True
+            if unmerged and k.split('[', 1)[0] in unmerged:
+                v["__w31um"] = True
+            stamped += 1
+    s = fo4_state._DIAG_W31["looplp_sites"]
+    s[site] = max(s.get(site, 0), stamped)
+
+
+def _w31_bound_unresolved(json_node, gv):
+    """Item (b)'s LOUD line, recorded: a generate-for bound that still does
+    not resolve (module, genvar, the bound's text, the walk -- per-psig or
+    per-def -- and file:line; cli.py prints the consumed ones)."""
+    mod = _cur_module_name()
+    stop = json_node.get("stopExpr", {}) if isinstance(json_node, dict) else {}
+    btxt = _syntax_text(stop.get("right") if isinstance(stop, dict) else None)
+    key = (mod, gv or "?", btxt)
+    rec = fo4_state._DIAG_GEN_BOUND.get(key)
+    if rec is None:
+        rec = fo4_state._DIAG_GEN_BOUND[key] = {
+            "modes": set(), "locs": _w31_bound_sites(mod, gv, btxt)}
+    rec["modes"].add("per-psig" if fo4_state._PSIG_CTX[0] is not None
+                     else "per-def")
+
+
+def _w31_bound_sites(module, gv, btxt):
+    """file:line of the generate-fors over `gv` in `module` whose bound text
+    is `btxt` (whitespace-blind), on the run's syntax trees."""
+    try:
+        from pyslang.syntax import SyntaxKind
+    except Exception:
+        return []
+    want = "".join(btxt.split())
+    out = []
+    for tree in _GEN_NOBLOCK_TREES[0]:
+        sm = tree.sourceManager
+
+        def _on_lg(n):
+            try:
+                if n.identifier.valueText != gv:
+                    return
+                rt = "".join(str(n.stopExpr.right).split())
+                if rt != want:
+                    return
+                q = n.parent
+                while q is not None and q.kind != SyntaxKind.ModuleDeclaration:
+                    q = q.parent
+                if q is not None and q.header.name.valueText == module:
+                    loc = n.sourceRange.start
+                    out.append("%s:%d" % (sm.getFullPath(loc.buffer),
+                                          sm.getLineNumber(loc)))
+            except Exception:
+                return
+        tree.root.visit(lookup_table={SyntaxKind.LoopGenerate: _on_lg})
+    return out
+
+
+def _warn_loopform_unrecognised(kind_name, loop_var, stmt, reason, step_field="steps"):
+    """W23-LOOPFORM section A + verifier fix V1b/V1c: PER-SITE, NO DEDUP
+    (the exact dedup-by-(kind,var) defect B fixed for the cap -- a second
+    module reusing the same induction-variable name must not swallow its
+    own warning). `reason` is one of: unrecognised-step, unrecognised-cmp,
+    step-zero, wrong-direction, unreachable-bound, empty-step. Every hit is
+    both logged AND registered into fo4_state._LOOPFORM_DECLINED (consumed
+    by the end-of-run [LOOPFORM-CENSUS] line). `step_field` is "steps" for
+    a ForLoopStatement (list) or "iterationExpr" for a LoopGenerate (single
+    node). empty-step is NOT a decline (the legacy +1 is kept, V1c) -- the
+    tail wording reflects that; every other reason means the caller falls
+    back to the generic symbolic walk EXCEPT for kind_name="fn-inline-for",
+    where there is no symbolic walk to fall back to -- the inliner simply
+    stops descending into the loop body, so every local the loop would
+    have written keeps its PRE-LOOP value (round-3 fix: the tail wording
+    says so explicitly instead of the generic, and here inaccurate,
+    'symbolic walk')."""
+    mod = _cur_module_name()
+    stop = stmt.get("stopExpr", {}) if isinstance(stmt, dict) else {}
+    cmp_kind = stop.get("kind", "?") if isinstance(stop, dict) else "?"
+    raw_steps = stmt.get(step_field) if isinstance(stmt, dict) else None
+    if isinstance(raw_steps, list):
+        step_kind = ",".join(s.get("kind", "?") for s in raw_steps if isinstance(s, dict)) or "-"
+    elif isinstance(raw_steps, dict):
+        step_kind = raw_steps.get("kind", "?")
+    else:
+        step_kind = "-"
+    fo4_state._LOOPFORM_DECLINED.append(
+        {"module": mod, "kind": kind_name, "var": loop_var, "reason": reason})
+    if reason == "empty-step":
+        tail = "legacy +1 kept (never a silent default, V1c)"
+    elif kind_name == "fn-inline-for":
+        tail = "loop body DROPPED by the inliner (UNDER-count)"
+    else:
+        tail = "NOT unrolled (symbolic walk)"
+    logging.getLogger(__name__).warning(
+        "[LOOPFORM] kind=%s module=%s var=%s reason=%s cmp-kind=%s "
+        "step-kind=%s -- %s",
+        kind_name, mod, loop_var, reason, cmp_kind, step_kind, tail)
+
+
+def _report_unroll_cap(kind, loop_var, init_val, bound_node, bound, cmp_op, step,
+                       minted, lhs_names):
+    """W23-LOOPFORM section B: fire once per SITE HIT (no dedup) at every
+    unroll-cap trip across all four unrollers. Logs the full-field
+    [UNROLL-CAP] line at WARNING (lhs= truncated to the first 6 names, the
+    field-log format) and registers the site in fo4_state._CAPPED_LOOPS
+    (module/kind/var/bound/init/step/lhs, lhs UNTRUNCATED) for the
+    end-of-run census + reported-path attribution. Returns the site id
+    ("module:var") for stamping onto any ArtificialMux the loop fed --
+    callers must stamp using their OWN full `lhs_names`, not this
+    function's truncated log display. Callers additionally keep their OWN
+    legacy deduped [PSIG] ('unroll-cap', kind, var) line unchanged (the
+    runner's `unroll_cap` health-field grep)."""
+    mod = _cur_module_name()
+    site_id = "%s:%s" % (mod, loop_var)
+    bound_text = _syntax_text(bound_node) or "?"
+    lhs_names = list(lhs_names)
+    fo4_state._CAPPED_LOOPS.append({
+        "module": mod, "kind": kind, "var": loop_var, "bound_text": bound_text,
+        "resolved": bound, "init": init_val, "step": step, "lhs": lhs_names,
+        "minted": minted,
+    })
+    logging.getLogger(__name__).warning(
+        "[UNROLL-CAP] kind=%s module=%s var=%s init=%s bound=%s resolved=%s "
+        "cmp=%s step=%+d minted=%d cap=%d lhs=%s -- iterations beyond the "
+        "cap DROPPED (under-count)",
+        kind, mod, loop_var,
+        init_val if init_val is not None else "UNRESOLVED", bound_text,
+        bound if bound is not None else "UNRESOLVED", cmp_op, step, minted,
+        fo4_state._UNROLL_CAP,
+        (",".join(str(x) for x in lhs_names[:6])
+         + (",..." if len(lhs_names) > 6 else "")) or "-")
+    return site_id
+
+
+def _resolve_step_and_reason(steps_field, loop_var, const_map, init_val, bound, cmp_op):
+    """W23-LOOPFORM verifier fixes V1a/V1b/V1c: shared step/reason resolver
+    used by both _extract_for_bounds and _extract_genvar_bounds. Returns
+    (step, reason): `step` is the value the unroller should use (None means
+    'do not unroll'), `reason` is None (fully valid, no warning) or one of
+    unrecognised-step / step-zero / unrecognised-cmp / wrong-direction /
+    unreachable-bound / empty-step (the last one keeps step usable -- V1c,
+    the legacy +1 is NOT a decline). Never called with init_val/bound
+    unresolved by the caller (that path stays the pre-existing SILENT
+    fallback, unrelated to this reason system)."""
+    step, note = _extract_loop_step(steps_field, loop_var, const_map)
+    if note == "empty-step":
+        return step, "empty-step"          # legacy +1, ungated (V1c: no golden may change)
+    if note is not None:                   # "unrecognised-step" or "step-zero"
+        return None, note
+    if cmp_op is None:
+        return None, "unrecognised-cmp"
+    if init_val is None or bound is None:
+        return step, None                  # bound unresolved: pre-existing silent path
+    _dr = _step_reaches_bound(step, init_val, bound, cmp_op)
+    if _dr is not None:
+        return None, _dr
+    return step, None
+
+
+def _extract_for_bounds(stmt, const_map=None):
+    """Extract (loop_var_name, init_int, bound_int, cmp_op, step, reason)
+    from a ForLoopStatement. cmp_op is one of '<','<=','>','>=','!=' or None
+    when the comparison kind is unrecognised (NEVER a silent '<' default --
+    W23-LOOPFORM); step is the signed per-iteration delta (see
+    _extract_loop_step/_extract_step_value) or None when the step is
+    unrecognised, zero, or its sign/divisibility cannot reach `bound` under
+    `cmp_op` (_resolve_step_and_reason/_step_reaches_bound). `reason` names
+    WHY (see _resolve_step_and_reason) or is None when fully valid; a
+    resolved-but-empty step clause (`for(;cond;)`) reports reason=
+    "empty-step" while KEEPING step=1 (legacy, V1c -- not a decline).
+    Returns (None, None, None, None, None, None) when the init/bound are
+    not statically resolvable. `const_map` resolves IdentifierName
+    references (typically module parameters)."""
+    loop_var, init_val = None, None
+    for ini in stmt.get("initializers", []) or []:
+        if not isinstance(ini, dict): continue
+        ik = ini.get("kind", "")
+        if ik == "ForVariableDeclaration":
+            decl = ini.get("declarator") or ini.get("declarators")
+            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, dict) else []
+            for d in decls:
+                if isinstance(d, dict):
+                    loop_var = get_text_safe(d.get("name"))
+                    ival = d.get("initializer")
+                    if isinstance(ival, dict) and ival.get("kind") == "EqualsValueClause":
+                        ival = ival.get("expr", {})
+                    init_val = _eval_const_int(ival, const_map)
+                    if loop_var: break
+        elif ik == "AssignmentExpression":
+            loop_var = extract_single_name(ini.get("left", {}))
+            init_val = _eval_const_int(ini.get("right"), const_map)
+        if loop_var: break
+    stop = stmt.get("stopExpr", {})
+    bound = None
+    cmp_op = None
+    if isinstance(stop, dict):
+        sk = stop.get("kind", "")
+        if "LessThanEqual" in sk: cmp_op = "<="
+        elif "Less" in sk: cmp_op = "<"
+        elif "GreaterThanEqual" in sk: cmp_op = ">="
+        elif "Greater" in sk: cmp_op = ">"
+        elif "Inequality" in sk: cmp_op = "!="
+        bound = _eval_const_int(stop.get("right"), const_map)
+        # W25-C (ledger 47.2 part C): record the loop-bound reference --
+        # this site has no compensating layer downstream (unlike the
+        # decl-dim width site), so a genuine census survivor referenced
+        # here always also fails the fold here.
+        fo4_state._census_record_ref(
+            fo4_state._PARAM_REF_LOOP, "loop-bound", _cur_module_name(),
+            _syntax_text(stop.get("right")), bound is None)
+    step, reason = None, None
+    if loop_var:
+        step, reason = _resolve_step_and_reason(
+            stmt.get("steps"), loop_var, const_map, init_val, bound, cmp_op)
+    # W21b: record the induction NAME even when bounds are unresolvable --
+    # the symbolic-walk fallback is exactly the path that leaks the index
+    # into composed RHS trees (the field top-of-ranking pollution).
+    if loop_var:
+        fo4_state._LOOPVAR_LEAVES.add(loop_var)
+    return loop_var, init_val, bound, cmp_op, step, reason
+
+
+def _extract_genvar_bounds(node, const_map=None):
+    """(genvar_name, init_int, bound_int, cmp_op, step, reason) from a
+    LoopGenerate header `for (genvar g = INIT; g <cmp> BOUND; ITER)`.
+    Mirrors _extract_for_bounds but reads the flat genvar header
+    (identifier + initialExpr) instead of a ForVariableDeclaration list,
+    and the single `iterationExpr` node instead of a `steps` list; the
+    stopExpr/step resolution rules (incl. `reason`) are identical -- see
+    _extract_for_bounds / _resolve_step_and_reason. Returns
+    (None, None, None, None, None, None) when the bounds are not
+    statically resolvable, so the caller can fall back to the generic
+    (symbolic) walk."""
+    gv = get_text_safe(node.get("identifier")) or None
+    init_val = _eval_const_int(node.get("initialExpr"), const_map)
+    stop = node.get("stopExpr", {})
+    bound = None
+    cmp_op = None
+    if isinstance(stop, dict):
+        sk = stop.get("kind", "")
+        if "LessThanEqual" in sk: cmp_op = "<="
+        elif "Less" in sk: cmp_op = "<"
+        elif "GreaterThanEqual" in sk: cmp_op = ">="
+        elif "Greater" in sk: cmp_op = ">"
+        elif "Inequality" in sk: cmp_op = "!="
+        bound = _eval_const_int(stop.get("right"), const_map)
+        # W25-C (ledger 47.2 part C): see _extract_for_bounds -- same
+        # loop-bound reference recording, no compensating layer.
+        fo4_state._census_record_ref(
+            fo4_state._PARAM_REF_LOOP, "loop-bound", _cur_module_name(),
+            _syntax_text(stop.get("right")), bound is None)
+    step, reason = None, None
+    if gv:
+        step, reason = _resolve_step_and_reason(
+            node.get("iterationExpr"), gv, const_map, init_val, bound, cmp_op)
+    if gv:
+        fo4_state._LOOPVAR_LEAVES.add(gv)   # W21b: see _extract_for_bounds
+    return gv, init_val, bound, cmp_op, step, reason
+
+
+def _loop_continues(i, bound, cmp_op):
+    if cmp_op == "<":  return i < bound
+    if cmp_op == "<=": return i <= bound
+    if cmp_op == ">":  return i > bound
+    if cmp_op == ">=": return i >= bound
+    if cmp_op == "!=": return i != bound
+    return False
+
+
+def _int_literal_node(i):
+    return {"kind": "IntegerLiteralExpression",
+            "literal": {"kind": "IntegerLiteral", "text": str(i)}}
+
+
+
+def _loop_body_decl_names(body_json):
+    # Names declared (DataDeclaration / Declarator) directly inside a
+    # behavioural for-loop body. Each unrolled iteration re-assigns these
+    # per-iteration temporaries. register_assignment treats them as plain
+    # last-write-wins assignments instead of merging successive writes into
+    # an ArtificialMux: a loop-local temp is not a real N-way mux, and
+    # merging fabricates a priority chain synth never builds. Keeping a
+    # single (last-iteration) signal-map entry under the original name also
+    # lets a downstream `|=` AOI accumulation that references the temp trace
+    # through it instead of hitting a lookup miss.
+    #
+    # Nested ForLoopStatement subtrees are skipped: the inner loop's own
+    # unroll frame collects its locals.
+    out = set()
+    def walk(n):
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k == "ForLoopStatement":
+                return  # inner loop's unroll frame handles its own locals
+            if k in ("Declarator", "VariableDeclarator"):
+                nm = get_text_safe(n.get("name", {}))
+                if nm:
+                    out.add(nm)
+            for v in n.values(): walk(v)
+        elif isinstance(n, list):
+            for it in n: walk(it)
+    walk(body_json)
+    return out
+
+
+
+def _detect_popcount_for(stmt):
+    """Recognise the popcount-accumulator pattern in a behavioural for-loop:
+        for (int i = LO; i < HI; i++) begin
+            if (cond_expr_using_i)
+                ACC = ACC + CONST;
+        end
+    Returns dict {acc_name, pred_template, const_val} or None.
+    The body may be wrapped in SequentialBlockStatement / ExpressionStatement;
+    we strip those. Pattern is matched on a SINGLE conditional inside the loop."""
+    body = stmt.get("statement", {})
+    if not isinstance(body, dict): return None
+    # unwrap SequentialBlockStatement with one statement
+    if body.get("kind") == "SequentialBlockStatement":
+        items = [it for it in body.get("items", []) or [] if isinstance(it, dict)]
+        if len(items) != 1: return None
+        body = items[0]
+    if body.get("kind") != "ConditionalStatement": return None
+
+    pred = body.get("predicate", {})
+    pred_expr = None
+    if isinstance(pred, dict):
+        if pred.get("kind") == "ConditionalPredicate":
+            conds = pred.get("conditions", []) or []
+            if not conds or not isinstance(conds[0], dict): return None
+            pred_expr = conds[0].get("expr")
+        else:
+            pred_expr = pred
+    if not isinstance(pred_expr, dict): return None
+
+    then_stmt = body.get("statement", {})
+    if not isinstance(then_stmt, dict): return None
+    if then_stmt.get("kind") == "SequentialBlockStatement":
+        items = [it for it in then_stmt.get("items", []) or [] if isinstance(it, dict)]
+        if len(items) != 1: return None
+        then_stmt = items[0]
+    if then_stmt.get("kind") == "ExpressionStatement":
+        then_stmt = then_stmt.get("expr", {})
+    if not isinstance(then_stmt, dict): return None
+    if then_stmt.get("kind") != "AssignmentExpression": return None
+
+    lhs = then_stmt.get("left", {})
+    rhs = then_stmt.get("right", {})
+    lhs_name = extract_single_name(lhs)
+    if not lhs_name: return None
+    if not isinstance(rhs, dict) or rhs.get("kind") != "AddExpression": return None
+
+    rhs_l = rhs.get("left", {}); rhs_r = rhs.get("right", {})
+    l_name = extract_single_name(rhs_l)
+    r_name = extract_single_name(rhs_r)
+    l_c = _eval_const_int(rhs_l)
+    r_c = _eval_const_int(rhs_r)
+    if l_name == lhs_name and r_c is not None:
+        const_val = r_c
+    elif r_name == lhs_name and l_c is not None:
+        const_val = l_c
+    else:
+        return None
+
+    # also reject elseClause -- pattern requires a bare 'if' (no else)
+    if isinstance(body.get("elseClause"), dict):
+        return None
+
+    return {"acc_name": lhs_name, "pred_template": pred_expr, "const_val": const_val}
+
+
+def _extract_predicate_expr(pred):
+    """Return the bare predicate expression from a ConditionalStatement's
+    `predicate` field. Slang wraps it in a `ConditionalPredicate` whose
+    `conditions[0].expr` carries the actual test; bare expressions are
+    returned untouched. Returns None when neither shape matches."""
+    if not isinstance(pred, dict): return None
+    if pred.get("kind") == "ConditionalPredicate":
+        conds = pred.get("conditions", []) or []
+        if conds and isinstance(conds[0], dict):
+            inner = conds[0].get("expr") or conds[0]
+            return inner if isinstance(inner, dict) else None
+        return None
+    return pred
+
+
+
+def _process_stmt_inline(stmt, local_vars, func_map, depth=0):
+    if depth > 32: return
+    if not isinstance(stmt, dict): return
+    k = stmt.get("kind", "")
+    if k == "DataDeclaration":
+        for d in stmt.get("declarators", []):
+            if isinstance(d, dict):
+                name = get_text_safe(d.get("name"))
+                init = d.get("initializer")
+                if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
+                    init = init.get("expr", {})
+                if name:
+                    if isinstance(init, dict):
+                        local_vars[name] = inline_calls_in_tree(_substitute_idents(init, local_vars), func_map)
+                    else:
+                        local_vars[name] = {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}}
+    elif k == "ExpressionStatement":
+        expr = stmt.get("expr", {})
+        if isinstance(expr, dict) and expr.get("kind") == "AssignmentExpression":
+            lhs = expr.get("left", {})
+            rhs = expr.get("right", {})
+            lhs_name = extract_single_name(lhs)
+            if lhs_name:
+                new_rhs = inline_calls_in_tree(_substitute_idents(rhs, local_vars), func_map)
+                local_vars[lhs_name] = new_rhs
+    elif k == "SequentialBlockStatement":
+        for it in stmt.get("items", []):
+            _process_stmt_inline(it, local_vars, func_map, depth + 1)
+    elif k == "ForLoopStatement":
+        # W20 (parked, left alone this wave): no const_map is passed here, so
+        # a parameter-bounded loop inside a function never unrolls.
+        loop_var, init_val, bound, cmp_op, step, _lf_reason = _extract_for_bounds(stmt)
+        if loop_var is None or init_val is None or bound is None: return
+        if _lf_reason is not None:
+            # W23-LOOPFORM: resolved bounds but an unrecognised comparison/
+            # step form (or empty-step, V1c) -- never a silent '<'/+1
+            # default. PER-SITE, no dedup.
+            _warn_loopform_unrecognised("fn-inline-for", loop_var, stmt, _lf_reason)
+        if cmp_op is None or step is None:
+            return   # empty-step keeps step usable (legacy +1) -- proceeds below
+        i = init_val
+        max_iter = fo4_state._UNROLL_CAP
+        n = 0
+        while n < max_iter and _loop_continues(i, bound, cmp_op):
+            local_vars[loop_var] = _int_literal_node(i)
+            _process_stmt_inline(stmt.get("statement", {}), local_vars, func_map, depth + 1)
+            i += step
+            n += 1
+        if n >= max_iter and _loop_continues(i, bound, cmp_op):
+            # m3: cap hit -> iterations beyond it are DROPPED (under-count)
+            _lhs_names = _loop_body_lhs_names(stmt.get("statement", {}))
+            _site = _report_unroll_cap("fn-inline", loop_var, init_val,
+                               stmt.get("stopExpr", {}).get("right"),
+                               bound, cmp_op, step, n, _lhs_names)
+            # Round-3 V1 fix (taint propagation): stamp `__capped` directly
+            # on the root dict `local_vars` holds for every lhs the loop
+            # body touched -- there is no ArtificialMux container here (the
+            # inliner just leaves each local at whatever value the LAST
+            # completed iteration wrote), and no case-mux row either, so
+            # this is the only node calculate_tree_delay will ever walk
+            # that can carry the site id forward once `_substitute_idents`
+            # splices it (via copy.deepcopy, which preserves the extra key)
+            # into the caller's return-expression tree.
+            for _nm in _lhs_names:
+                _cur = local_vars.get(_nm)
+                if isinstance(_cur, dict):
+                    _cur["__capped"] = _site
+            _psig_warn_once(("unroll-cap", "fn-inline-for", loop_var),
+                            "function-inline for-loop hit the %d cap -- "
+                            "iterations beyond the cap DROPPED (under-count)"
+                            % fo4_state._UNROLL_CAP)
+    elif k == "ConditionalStatement":
+        # `if (p) lhs = e1; [else lhs = e2;]` inside a function body. Without
+        # this branch the inliner used to silently drop the conditional --
+        # the local kept its initial value and the whole function call
+        # collapsed to a Const/Param. Real-world hit: hazard-detect funcs
+        # of the form `h = 0; if (cond[i]) h = 1; return h;` resolved
+        # to literal 0 and the entire combinational chain disappeared.
+        # Build a ConditionalExpression for every local that either branch
+        # touched so calculate_tree_delay walks both arms as a Mux2:1.
+        pred_expr = _extract_predicate_expr(stmt.get("predicate"))
+        if pred_expr is None: return
+        # Substitute formals -> actuals in the predicate NOW. The final
+        # _substitute_idents pass in inline_function_call only walks the
+        # return expression tree once and does NOT recurse through the
+        # bodies of values pulled out of local_vars (it deep-copies and
+        # returns), so any formal-name reference left raw here would leak
+        # out unresolved -- the walker would silently fold the comparator
+        # tree to a Startpoint chain.
+        pred_expr = inline_calls_in_tree(
+            _substitute_idents(pred_expr, local_vars), func_map,
+        )
+        then_branch = stmt.get("statement")
+        else_branch = stmt.get("elseClause")
+        prior = dict(local_vars)
+        then_vars = dict(local_vars)
+        if isinstance(then_branch, dict):
+            _process_stmt_inline(then_branch, then_vars, func_map, depth + 1)
+        else_vars = dict(local_vars)
+        if isinstance(else_branch, dict):
+            _process_stmt_inline(else_branch, else_vars, func_map, depth + 1)
+        # Find names whose value changed in either branch relative to
+        # `prior`, then mux them. `is` identity-compare is enough because
+        # _process_stmt_inline always rebinds via fresh dict entries.
+        touched: set[str] = set()
+        for nm, v in then_vars.items():
+            if prior.get(nm) is not v: touched.add(nm)
+        for nm, v in else_vars.items():
+            if prior.get(nm) is not v: touched.add(nm)
+        zero = {"kind": "IntegerLiteralExpression",
+                "literal": {"kind": "IntegerLiteral", "text": "0"}}
+        for nm in touched:
+            t_val = then_vars.get(nm, prior.get(nm, zero))
+            e_val = else_vars.get(nm, prior.get(nm, zero))
+            local_vars[nm] = {
+                "kind": "ConditionalExpression",
+                "predicate": pred_expr,
+                "left": t_val,
+                "right": e_val,
+            }
+    elif k == "CaseStatement":
+        # case (sel) v1: lhs = e1; v2: lhs = e2; default: lhs = ed;
+        # Same shape as if/else chains. Build a nested ConditionalExpression
+        # using sel==v_i as each predicate -- the walker treats nested
+        # ternaries as a priority Mux which matches synthesis behaviour.
+        sel_expr = stmt.get("expr") or stmt.get("expression")
+        if not isinstance(sel_expr, dict): return
+        sel_expr = inline_calls_in_tree(_substitute_idents(sel_expr, local_vars), func_map)
+        prior = dict(local_vars)
+        # Process the default arm first as the fallback; then iterate the
+        # explicit arms in REVERSE so each iteration wraps the previous in
+        # `sel==v_i ? arm_i : prev`. The result is `arm_0 ? : arm_1 ? : ... : default`.
+        default_vars = dict(local_vars)
+        arms: list[tuple[dict, dict]] = []  # [(sel_value_expr, post_vars), ...]
+        for it in stmt.get("items", []) or []:
+            if not isinstance(it, dict): continue
+            ik = it.get("kind", "")
+            body = it.get("clause") or it.get("statement") or it.get("body")
+            if ik == "DefaultCaseItem":
+                if isinstance(body, dict):
+                    _process_stmt_inline(body, default_vars, func_map, depth + 1)
+            else:
+                # StandardCaseItem-style: extract the first selector value
+                # for the equality test. Multi-value items get folded under
+                # the first selector (good enough for delay estimation; the
+                # walker treats it as a Mux either way).
+                sel_vals = it.get("expressions") or it.get("expressionList") or []
+                if isinstance(sel_vals, dict): sel_vals = [sel_vals]
+                first_sel = None
+                for v in sel_vals:
+                    if isinstance(v, dict):
+                        first_sel = v
+                        break
+                if first_sel is None or not isinstance(body, dict): continue
+                arm_vars = dict(local_vars)
+                _process_stmt_inline(body, arm_vars, func_map, depth + 1)
+                arms.append((first_sel, arm_vars))
+        touched = set()
+        for _, av in arms:
+            for nm, v in av.items():
+                if prior.get(nm) is not v: touched.add(nm)
+        for nm, v in default_vars.items():
+            if prior.get(nm) is not v: touched.add(nm)
+        zero = {"kind": "IntegerLiteralExpression",
+                "literal": {"kind": "IntegerLiteral", "text": "0"}}
+        for nm in touched:
+            cur = default_vars.get(nm, prior.get(nm, zero))
+            for sel_val, av in reversed(arms):
+                arm_v = av.get(nm, prior.get(nm, zero))
+                eq_pred = {
+                    "kind": "EqualityExpression",
+                    "left": sel_expr,
+                    "right": sel_val,
+                    "operatorToken": {"kind": "DoubleEquals", "text": "=="},
+                }
+                cur = {
+                    "kind": "ConditionalExpression",
+                    "predicate": eq_pred,
+                    "left": arm_v,
+                    "right": cur,
+                }
+            local_vars[nm] = cur
+    # ReturnStatement is handled at the caller level (inline_function_call
+    # breaks on the first ReturnStatement and uses its returnValue).
+
+fo4_state._INLINE_DIAG = {"name_misses": 0, "lookup_misses": 0, "samples": [], "fn_probe_hits": 0, "return_miss": 0, "funcmap_miss": 0}
+
+# SV compound-assignment operator AST kinds and the bare binary operator
+# each one expands to. Used by walk_json_for_assignments to rewrite
+# `lhs op= rhs` into `lhs = lhs op rhs` before the normal assignment
+# pipeline. Slang doesn't allow compound NB-assigns (`<<=` with NB
+# semantics), so only the blocking variants are listed.
+fo4_state._COMPOUND_ASSIGN_OPS = {
+    "OrAssignmentExpression":  "|",
+    "AndAssignmentExpression": "&",
+    "XorAssignmentExpression": "^",
+    "AddAssignmentExpression": "+",
+    "SubtractAssignmentExpression": "-",
+    "MultiplyAssignmentExpression": "*",
+    "DivideAssignmentExpression": "/",
+    "ModAssignmentExpression": "%",
+    "LogicalLeftShiftAssignmentExpression":  "<<",
+    "LogicalRightShiftAssignmentExpression": ">>",
+    "ArithmeticLeftShiftAssignmentExpression":  "<<<",
+    "ArithmeticRightShiftAssignmentExpression": ">>>",
+}
+
+
+
+def _extract_call_fname(invocation):
+    """Return the function name from an InvocationExpression's `left`.
+
+    Handles:
+      * `foo(...)`                -> IdentifierName(foo)
+      * `pkg::foo(...)`           -> ScopedName(left=pkg, right=foo)
+      * `outer::pkg::foo(...)`    -> nested ScopedName; rightmost wins
+      * `cls#(...)::foo(...)`     -> ClassScopedName (same shape as ScopedName)
+
+    The per-module func_map is keyed by bare function name only (`foo`),
+    so we always return the rightmost identifier text. Returns "" when
+    no name can be extracted -- the caller logs a bounded diagnostic.
+    """
+    if not isinstance(invocation, dict): return ""
+    left = invocation.get("left", {})
+    if not isinstance(left, dict): return ""
+
+    def _leaf(n, depth=0):
+        if not isinstance(n, dict) or depth > 6: return ""
+        k = n.get("kind", "")
+        if k == "IdentifierName":
+            ident = n.get("identifier", {})
+            return ident.get("text", "") if isinstance(ident, dict) else ""
+        if k in ("ScopedName", "ClassScopedName"):
+            # Rightmost segment is the actual function name; recurse so
+            # nested scopes (a::b::c) still resolve to `c`.
+            return _leaf(n.get("right", {}), depth + 1)
+        if k == "MemberAccessExpression":
+            # obj.method() -- method name is in `name`/`member`.
+            for key in ("name", "member"):
+                v = n.get(key)
+                if isinstance(v, dict):
+                    nm = _leaf(v, depth + 1)
+                    if nm: return nm
+                if isinstance(v, str): return v
+            return ""
+        return ""
+
+    return _leaf(left)
+
+
+
+def _body_has_return_stmt(items):
+    """Read-only: True if a ReturnStatement appears anywhere in the function
+    body (descending into block wrappers). Diagnostic helper only."""
+    found = [False]
+    def walk(n):
+        if found[0]: return
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k == "ReturnStatement": found[0] = True; return
+            if k == "FunctionDeclaration": return  # skip a nested function's return
+            for v in n.values(): walk(v)
+        elif isinstance(n, list):
+            for it in n: walk(it)
+    walk(items)
+    return found[0]
+
+
+
+def _body_assigns_func_name(items, fname):
+    """Read-only: True if the body assigns to the function name (the
+    SystemVerilog `funcname = expr;` return idiom), descending into block
+    wrappers. Diagnostic helper only."""
+    found = [False]
+    def walk(n):
+        if found[0]: return
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k == "FunctionDeclaration": return
+            expr = n.get("expr") if k == "ExpressionStatement" else (n if k == "AssignmentExpression" else None)
+            if isinstance(expr, dict) and expr.get("kind") == "AssignmentExpression":
+                if extract_single_name(expr.get("left", {})) == fname:
+                    found[0] = True; return
+            for v in n.values(): walk(v)
+        elif isinstance(n, list):
+            for it in n: walk(it)
+    walk(items)
+    return found[0]
+
+
+
+def _unwrap_prop_seq(node):
+    """W18 Family D (the M1 function-inlined bare name), inline-end fix.
+
+    slang parses call actuals through the property grammar, so every
+    OrderedArgument / NamedArgument `expr` arrives wrapped as
+    SimplePropertyExpr -> SimpleSequenceExpr -> <expr> (measured: every
+    actual in the corpus carries exactly this two-layer chain).
+    inline_function_call used to store the wrapper itself in local_vars;
+    every downstream namer then saw an unknown kind, and utils
+    get_node_name's ScopedName tail (`return l_name or r_name`) degraded
+    the substituted `<formal>.<member>` to the BARE member name instead
+    of failing loud. That bare name is the inline-end source of the M1
+    family: unique/sized-literal rescues masked it in most fixtures, the
+    conflicting-name class stayed at width 1 (fn_implicit_conflict).
+
+    Unwrap the two layers at extraction so local_vars holds the real
+    expression node. Only the plain single-expr forms unwrap: a
+    SimpleSequenceExpr carrying a repetition is a real sequence, not an
+    expression -- left alone (it cannot be a function actual anyway).
+    """
+    for _ in range(2):
+        if not isinstance(node, dict):
+            return node
+        k = node.get("kind")
+        if k == "SimplePropertyExpr":
+            inner = node.get("expr")
+            if isinstance(inner, dict):
+                node = inner
+                continue
+        elif k == "SimpleSequenceExpr" and not node.get("repetition"):
+            inner = node.get("expr")
+            if isinstance(inner, dict):
+                node = inner
+                continue
+        break
+    return node
+
+
+def inline_function_call(invocation, func_map, depth=0):
+    if depth > 8: return None
+    if not isinstance(invocation, dict): return None
+    fname = _extract_call_fname(invocation)
+    if not fname:
+        # SV system functions ($clog2, $bits, $signed, $cast, ...) appear
+        # as SystemName / SystemSubroutineName. They aren't in the user
+        # function map by design, so suppress them from the diag counter
+        # -- otherwise they swamp it on any sizeable RTL.
+        left = invocation.get("left", {}) if isinstance(invocation, dict) else {}
+        left_kind = left.get("kind") if isinstance(left, dict) else None
+        if left_kind in ("SystemName", "SystemSubroutineName"):
+            return None
+        # Bounded diagnostic: capture the first 5 misses so the operator
+        # can grep [INLINE-DIAG] in logs to see what shapes are slipping
+        # through. Cap is hard-coded -- 500+ calls on a real design would
+        # otherwise blow the log size.
+        if fo4_state._INLINE_DIAG["name_misses"] < 5:
+            left = invocation.get("left", {}) if isinstance(invocation, dict) else {}
+            left_kind = left.get("kind") if isinstance(left, dict) else None
+            fo4_state._INLINE_DIAG["samples"].append({
+                "stage": "name_extract",
+                "call_kind": invocation.get("kind"),
+                "left_kind": left_kind,
+                "left_keys": list(left.keys())[:6] if isinstance(left, dict) else [],
+            })
+        fo4_state._INLINE_DIAG["name_misses"] += 1
+        return None
+    if fname not in func_map:
+        if fo4_state._INLINE_DIAG["lookup_misses"] < 5:
+            fo4_state._INLINE_DIAG["samples"].append({
+                "stage": "func_map_lookup",
+                "fname": fname,
+                "known_funcs_sample": list(func_map.keys())[:6],
+            })
+        # Bounded INFO diagnostic (max 10): a call name was extracted but the
+        # function isn't in func_map -- e.g. defined in a package/scope that
+        # wasn't collected. Surfaces fname + a sample of known function names.
+        if fo4_state._INLINE_DIAG["funcmap_miss"] < 10:
+            fo4_state._INLINE_DIAG["funcmap_miss"] += 1
+            logging.getLogger(__name__).info(
+                "[FUNC-MAP-MISS] fname=%s known_funcs=%s",
+                fname, list(func_map.keys())[:5])
+        fo4_state._INLINE_DIAG["lookup_misses"] += 1
+        return None
+    func = func_map[fname]
+    formals = func["formals"]
+    return_expr = func["return_expr"]
+    if return_expr is None:
+        # Bounded diagnostic (max 20): a function reached inlining but no return
+        # expression was extracted. Distinguish "has a ReturnStatement we
+        # failed to read" from "uses the `funcname = expr` return idiom (no
+        # ReturnStatement at all)". Logic-free -- the bail below is unchanged.
+        if fo4_state._INLINE_DIAG["return_miss"] < 20:
+            fo4_state._INLINE_DIAG["return_miss"] += 1
+            _items = func.get("items", []) or []
+            logging.getLogger(__name__).debug(
+                "[RETURN-MISS] fname=%s body_stmts=%d has_ReturnStatement=%s "
+                "has_func_name_assign=%s",
+                fname, len(_items), _body_has_return_stmt(_items),
+                _body_assigns_func_name(_items, fname))
+        return None
+
+    # Extract actual args. slang's `ArgumentList.parameters` interleaves
+    # OrderedArgument / NamedArgument entries with `Comma` separator
+    # tokens (`[OrderedArg, Comma, OrderedArg, Comma, OrderedArg]`).
+    # Filter to argument-bearing kinds only -- otherwise the second
+    # formal binds to a Comma node, the third formal grabs what should
+    # have been the second actual, and the last actual is lost, which
+    # silently breaks every multi-arg function inline.
+    # W19 item 2 (ruled): NAMED arguments bind BY NAME -- slang carries
+    # the formal's name on every NamedArgument/NamedPortConnection node
+    # and the old flat `zip(formals, actuals)` ignored it, so
+    # `f(.b(x), .a(y))` bound a<-x / b<-y (measured mis-bind, review leg
+    # 3, 42.9.5a). Positional actuals still bind in declaration order;
+    # legal SV puts positionals before named and they never overlap.
+    positional = []
+    named = {}
+    args_node = invocation.get("arguments", {})
+    if isinstance(args_node, dict):
+        for key in ("parameters", "arguments"):
+            found_any = False
+            for p in args_node.get(key, []) or []:
+                if not isinstance(p, dict): continue
+                pk = p.get("kind", "")
+                if pk in ("NamedArgument", "NamedPortConnection"):
+                    _nm = p.get("name", {})
+                    _nm = _nm.get("text", "") if isinstance(_nm, dict) else ""
+                    _ex = _unwrap_prop_seq(p.get("expr", p))
+                    if _nm:
+                        named[_nm] = _ex
+                    else:
+                        positional.append(_ex)   # nameless: keep old order
+                    found_any = True
+                elif pk in ("OrderedArgument", "OrderedPortConnection"):
+                    positional.append(_unwrap_prop_seq(p.get("expr", p)))
+                    found_any = True
+                elif pk and pk not in ("Comma", "Token"):
+                    # Unknown wrapper -- still try to extract an expression.
+                    inner = p.get("expr")
+                    if isinstance(inner, dict):
+                        positional.append(_unwrap_prop_seq(inner))
+                        found_any = True
+            if found_any: break
+
+    local_vars = {}
+    _pos_idx = 0
+    _defaults = func.get("defaults", {}) or {}
+    for f in formals:
+        if f in named:
+            local_vars[f] = named[f]
+        elif _pos_idx < len(positional):
+            local_vars[f] = positional[_pos_idx]
+            _pos_idx += 1
+        elif f in _defaults:
+            # W19 review fix (MAJOR): an omitted defaulted formal binds
+            # to its DECLARATION DEFAULT -- SV semantics; leaving it
+            # unbound fabricated a phantom startpoint billed at the
+            # declared width (measured: +4.5 on |16'h0).
+            local_vars[f] = copy.deepcopy(_defaults[f])
+
+    for it in func["items"]:
+        if isinstance(it, dict) and it.get("kind") == "ReturnStatement": break
+        _process_stmt_inline(it, local_vars, func_map, depth + 1)
+
+    subst_return = _substitute_idents(return_expr, local_vars)
+
+    # Bounded diagnostic (max 3 hits): trace the body / local / return shape of
+    # the hazard / queue-check helpers under investigation. Logic-free -- it
+    # only observes the same `subst_return` that is returned below.
+    if (("check_queue" in fname or "check_lsq" in fname or "has_hazard" in fname)
+            and fo4_state._INLINE_DIAG["fn_probe_hits"] < 3):
+        fo4_state._INLINE_DIAG["fn_probe_hits"] += 1
+        _ret_kind = subst_return.get("kind") if isinstance(subst_return, dict) else None
+        _ret_is_const = _ret_kind in (
+            "IntegerLiteral", "IntegerLiteralExpression",
+            "UnbasedUnsizedLiteralExpression")
+        logging.getLogger(__name__).debug(
+            "[FN-PROBE] fn=%s body_stmts=%d local_vars=%d return_kind=%s "
+            "return_is_const=%s",
+            fname, len(func["items"]), len(local_vars), _ret_kind, _ret_is_const)
+
+    # (B) struct field-return idiom: `localstruct.field = X; return localstruct`
+    # (struct-patching helper shape). The field writes were stored in local_vars
+    # under dotted/bracketed keys `<base>.<suffix>` by _process_stmt_inline,
+    # but the bare-struct return doesn't carry them -- _substitute_idents finds
+    # no entry for the bare base name, so a caller's `result.field` read can't
+    # reconnect and the field value (e.g. payload_dat) vanishes. When the return
+    # value is a bare struct identifier that has field entries in local_vars,
+    # package them into an InlinedStructReturn node so the caller's field reads
+    # resolve to the field RHS (handled in register-assignment expansion +
+    # calculate_tree_delay). Extends the parked P1 RETURN-MISS fix; the
+    # implicit `funcname.field=expr` (no `return`) form is untouched -- it bails
+    # earlier with return_expr=None and stays RETURN-MISS, as before.
+    _ret_base = ""
+    if isinstance(return_expr, dict) and return_expr.get("kind") == "IdentifierName":
+        _ri = return_expr.get("identifier", {})
+        _ret_base = _ri.get("text", "") if isinstance(_ri, dict) else ""
+    if _ret_base:
+        # Collect field entries `<base>.<suffix>` regardless of whether the
+        # bare base also has a local_vars entry -- a struct var declared with
+        # no initializer registers `<base> = '0` (a placeholder) in
+        # _process_stmt_inline, which must NOT block the field reconstruction
+        # (else the return folds to that 0 and the whole struct vanishes).
+        _fields = {}
+        for _k, _v in local_vars.items():
+            if _k == _ret_base:
+                continue
+            if _k.startswith(_ret_base + ".") or _k.startswith(_ret_base + "["):
+                _suffix = _k[len(_ret_base):].lstrip(".")
+                if _suffix:
+                    _fields[_suffix] = inline_calls_in_tree(_v, func_map)
+        if _fields:
+            return {"kind": "InlinedStructReturn", "base": _ret_base, "fields": _fields}
+
+    return inline_calls_in_tree(subst_return, func_map)
+
+
+def inline_calls_in_tree(node, func_map):
+    if not func_map: return node
+    if not isinstance(node, dict): return node
+    if node.get("kind") == "InvocationExpression":
+        inlined = inline_function_call(node, func_map)
+        if inlined is not None:
+            return inline_calls_in_tree(inlined, func_map)
+        return node
+    out = {}
+    for k, v in node.items():
+        if isinstance(v, dict): out[k] = inline_calls_in_tree(v, func_map)
+        elif isinstance(v, list): out[k] = [inline_calls_in_tree(i, func_map) if isinstance(i, dict) else i for i in v]
+        else: out[k] = v
+    return out
+
+# ---------------------------------------------------------
+# Control-Flow & AST Logic Mapper
+# ---------------------------------------------------------
+fo4_state._FOR_LOOP_DEPTH = [0]  # incremented by behavioral ForLoopStatement unroll;
+# read by register_assignment to tag the origin of each branch so the
+# mux dispatcher can distinguish a for-loop one-hot fanout (decoded)
+# from a hand-written if / else-if priority chain that happens to also
+# use `sel[i]` shaped conditions.
+fo4_state._LOOP_LOCAL_FRAMES = []  # stack of name-sets, one per active behavioral
+# for-loop unroll. register_assignment consults the union to decide whether
+# an assignment target is a per-iteration loop-local temp (skip-from-mux:
+# register as a plain last-write assignment) rather than a real mux. Nested
+# loops push their own frame, so inner locals shadow correctly.
+
+
+
+def _base_ident(name):
+    # Bare leading identifier of an lhs/rhs name, stripping any index / member
+    # / suffix (`acc[3]` -> `acc`, `r.sum` -> `r`).
+    m = _BASE_IDENT_RE.match(name or "")
+    return m.group(0) if m else (name or "")
+
+
+
+def _is_loop_local_name(name):
+    # True when `name` (or its bare leading identifier) was declared inside a
+    # currently-unrolling for-loop body.
+    if not fo4_state._LOOP_LOCAL_FRAMES or not name:
+        return False
+    base = _base_ident(name)
+    for frame in fo4_state._LOOP_LOCAL_FRAMES:
+        if name in frame or base in frame:
+            return True
+    return False
+
+
+
+def _node_mentions_base(node, base):
+    # True if RHS subtree `node` references an identifier whose bare leading
+    # name equals `base`. Detects a self-referential accumulator.
+    if isinstance(node, dict):
+        if node.get("kind") in ("IdentifierName", "IdentifierSelectName"):
+            ident = node.get("identifier", {})
+            txt = ident.get("text", "") if isinstance(ident, dict) else ""
+            if _base_ident(txt) == base:
+                return True
+        for v in node.values():
+            if _node_mentions_base(v, base):
+                return True
+    elif isinstance(node, list):
+        for it in node:
+            if _node_mentions_base(it, base):
+                return True
+    return False
+
+
+
+def _assignment_is_accumulating(lhs_name, rhs_json):
+    # An accumulator depends on its own previous value, so successive iteration
+    # writes MUST merge into the ArtificialMux (AOI / reduction tree) even when
+    # the target is declared in an enclosing loop scope. Two signatures:
+    #   * compound assign (`|=`/`&=`/...) rewritten to `lhs = lhs OP rhs` and
+    #     tagged with __compound_op, and
+    #   * a hand-written `lhs = lhs OP x` whose RHS names the lhs.
+    # A plain per-iteration temp (`rd_sel = sel[i]`) matches neither, so it
+    # still skips-from-mux.
+    if not isinstance(rhs_json, dict):
+        return False
+    if rhs_json.get("__compound_op"):
+        return True
+    base = _base_ident(lhs_name)
+    return bool(base) and _node_mentions_base(rhs_json, base)
+
+
+
+def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_base_strip=False):
+    """Register one assignment lhs := rhs into `local_map`, applying the
+    merge semantics the mux/AOI models depend on: a second driver for the same
+    LHS merges into an ArtificialMux (condition-aware; over-count-safe, NEVER
+    last-wins) unless the write is loop-local (skip-from-mux frame) or an
+    accumulating self-reference (x = x | term -> AOI/compound path). Also
+    registers indexed/base variants (skip_base_strip=True when the caller
+    already resolved bus vs indexed keys). Mutates local_map; returns None."""
+    if not lhs_name or not isinstance(rhs_json, dict): return
+    active_conds = active_conds or []
+    origin = "loop" if fo4_state._FOR_LOOP_DEPTH[0] > 0 else "stmt"
+
+    # Skip-from-mux: a target declared inside the unrolling for-loop body is a
+    # per-iteration temporary, not a real N-way mux. Register it as a plain
+    # last-write-wins assignment so successive iterations don't merge into a
+    # phantom priority ArtificialMux, and so the single signal-map entry stays
+    # present for downstream readers (e.g. a `|=` AOI term referencing it).
+    # Exception: an ACCUMULATOR (compound `|=`/`&=`, or a self-referential
+    # `acc = acc | x`) declared in an *enclosing* loop scope is loop-local by
+    # name but its inner-loop writes genuinely accumulate -- those must still
+    # merge into the AOI / reduction ArtificialMux, never be skipped.
+    if _is_loop_local_name(lhs_name) and not _assignment_is_accumulating(lhs_name, rhs_json):
+        local_map[lhs_name] = rhs_json
+        return
+
+    def _add_to_map(name, node, conds):
+        # Compound-assign marker: when `|=` / `&=` was rewritten upstream
+        # to `lhs = lhs OP rhs`, the synthetic RHS carries __compound_op.
+        # Promote that onto the ArtificialMux so the dispatcher can route
+        # the mux to the AOI / parallel model rather than a priority chain.
+        compound_op = node.get("__compound_op") if isinstance(node, dict) else None
+        _trace_act = None                      # W8 LDE_MUX_TRACE
+        _stamp_key = False                     # W8-M merge rule (self-ref)
+        if name in local_map:
+            ex = local_map[name]
+            if isinstance(ex, dict) and ex.get("kind") == "ArtificialMux":
+                ex["branches"].append(node)
+                ex.setdefault("branch_origins", ["stmt"] * (len(ex["branches"]) - 1)).append(origin)
+                if conds: ex["selects"].extend(conds)
+                if compound_op and not ex.get("compound_op"):
+                    ex["compound_op"] = compound_op
+                _trace_act = "append-branch"
+                _stamp_key = True
+            else:
+                local_map[name] = {
+                    "kind": "ArtificialMux",
+                    "branches": [ex, node],
+                    "selects": list(conds),
+                    # First branch (the previously-stored value) had its own
+                    # origin, which we don't track here -- mark it "stmt" so
+                    # the for-loop-one-hot check sees only iteration-origin
+                    # branches BEYOND the implicit init.
+                    "branch_origins": ["stmt", origin],
+                    "compound_op": compound_op,
+                }
+                _trace_act = "promote-to-mux"
+                _stamp_key = True
+        else:
+            if conds:
+                local_map[name] = {
+                    "kind": "ArtificialMux",
+                    "branches": [node],
+                    "selects": list(conds),
+                    "branch_origins": [origin],
+                    "compound_op": compound_op,
+                }
+                _trace_act = "new-conditional"
+                _stamp_key = True
+            else:
+                local_map[name] = node
+                _trace_act = "plain-store"
+
+        # W8-M merge rule: every ArtificialMux container carries its own
+        # registration key. The emitter needs it for the STRUCTURAL
+        # self-reference exclusion (a branch whose identifier resolves to
+        # the site's own key is an accumulate, and the LoopBreak channel
+        # alone provably misses the stmt-origin form -- the
+        # selfref_notloop gate caught exactly that). Composition-time
+        # re-registration overwrites the stamp with the composed key, so
+        # the emitter sees the full name.
+        if _stamp_key:
+            _c = local_map.get(name)
+            if isinstance(_c, dict) and _c.get("kind") == "ArtificialMux":
+                _c["__key"] = name
+
+        # W8 LDE_MUX_TRACE (opt-in, env-gated; zero effect when unset):
+        # registration-side record so KEY FORMATION is visible, not just
+        # emission. Uncapped, undeduped -- every matching call prints. The
+        # ArtificialMux container is stamped with its key/module/psig so the
+        # emission side (which otherwise has no key) can match and report;
+        # the stamp exists ONLY under the env var, so default node shapes
+        # are untouched.
+        if fo4_state._MUX_TRACE:
+            _pat = fo4_state._MUX_TRACE
+            _cur = local_map.get(name)
+            if isinstance(_cur, dict) and _cur.get("kind") == "ArtificialMux":
+                _cur["__trace_key"] = name
+                _cur["__trace_mod"] = fo4_state._TRACE_CUR_MODULE[0] or ""
+                _cur["__trace_psig"] = repr(fo4_state._PSIG_CTX[0])[:120]
+            _idents = mux_trace_idents(node)
+            _mod = fo4_state._TRACE_CUR_MODULE[0] or ""
+            if (_pat in name or _pat in _mod
+                    or any(_pat in _i for _i in _idents)):
+                import sys as _ts
+                print("[MUX-TRACE][REG] module=%r key=%r action=%s origin=%s "
+                      "conds=%d compound_op=%r psig=%s rhs_kind=%s "
+                      "rhs_idents=%s"
+                      % (_mod, name, _trace_act, origin,
+                         len(conds or []), compound_op,
+                         repr(fo4_state._PSIG_CTX[0])[:100],
+                         node.get("kind") if isinstance(node, dict) else "?",
+                         _idents), file=_ts.stderr)
+
+    _add_to_map(lhs_name, rhs_json, active_conds)
+    if skip_base_strip:
+        return
+    if '[' in lhs_name:
+        # strip the bracket group but preserve any suffix (e.g. _dpin)
+        b_open = lhs_name.index('[')
+        depth = 0
+        b_close = -1
+        for i in range(b_open, len(lhs_name)):
+            c = lhs_name[i]
+            if c == '[': depth += 1
+            elif c == ']':
+                depth -= 1
+                if depth == 0:
+                    b_close = i
+                    break
+        if b_close >= 0:
+            base_name = lhs_name[:b_open] + lhs_name[b_close+1:]
+            bracket_content = lhs_name[b_open+1:b_close]
+        else:
+            base_name = lhs_name[:b_open]
+            bracket_content = lhs_name[b_open+1:]
+        # Bug 3: skip base-name registration when the lhs uses a "simple" index
+        # (literal number, slice like "3:0", or a single bare identifier such
+        # as a genvar). Those generate per-element fanouts rather than a true
+        # priority-mux on the base; merging them all into one base ArtificialMux
+        # produces a fake N-deep priority chain. Reader-side code falls back to
+        # enumerated-entry lookup for `signal[*]` when the base is missing.
+        # Fix A: dotted identifiers (prefix_identifiers turns g_ent into
+        # mod.g_ent; the dot is harmless but used to break this check).
+        # Pure-identifier (with optional dotted hierarchy), pure literal,
+        # or range-select-of-simple all count as "simple".
+        _stripped = bracket_content.strip()
+        is_simple_index = (
+            not _stripped or
+            bool(_SIMPLE_INDEX_RE1.match(_stripped)) or
+            bool(_SIMPLE_INDEX_RE2.match(_stripped)) or
+            bool(_SIMPLE_INDEX_RE3.match(_stripped))
+        )
+        if base_name and base_name != lhs_name and not is_simple_index:
+            # DEBUG: trace base merges so we can see which lhs patterns escape
+            # the simple-index filter on real designs. Logged at DEBUG level so
+            # `-v` exposes them; otherwise silent.
+            try:
+                logging.getLogger(__name__).debug(
+                    "BASE MERGE: lhs=%r -> base=%r, idx=%r", lhs_name, base_name, bracket_content)
+            except Exception:
+                pass
+            _add_to_map(base_name, rhs_json, active_conds)
+
+
+def _register_assignment_expand(lhs_name, rhs, local_map, active_conds=None, is_ff=False):
+    """register_assignment, but if `rhs` is an InlinedStructReturn (the inline
+    result of a struct field-return function, see inline_function_call), expand
+    it into per-field keys `lhs.suffix` so each field (e.g.
+    entry_s1[g].pkt.payload_dat) is a real, resolvable signal/endpoint. The
+    whole struct is also registered under `lhs` for whole-struct readers. For
+    a non-struct rhs this is exactly register_assignment (with the `_dpin`
+    suffix when is_ff)."""
+    if isinstance(rhs, dict) and rhs.get("kind") == "InlinedStructReturn":
+        for _suffix, _fnode in rhs.get("fields", {}).items():
+            _base = lhs_name + ("" if _suffix.startswith("[") else ".") + _suffix
+            _key = f"{_base}_dpin" if is_ff else _base
+            register_assignment(_key, _fnode, local_map, active_conds)
+        _whole = f"{lhs_name}_dpin" if is_ff else lhs_name
+        register_assignment(_whole, rhs, local_map, active_conds)
+    else:
+        _key = f"{lhs_name}_dpin" if is_ff else lhs_name
+        register_assignment(_key, rhs, local_map, active_conds)
+
+# ---------------------------------------------------------------------------
+# L1: per-parameterization arm selection for BARE parameter-conditional
+# if-generates (e.g. parameterized reduction modules). A def whose body contains an
+# IfGenerate OUTSIDE any LoopGenerate gets, per distinct parameterization
+# (psig), its own signal map walked with (a) only the elaboration-selected
+# arms (single criterion = isUninstantiated, same source as lazy-splice) and
+# (b) a const_map carrying the REAL per-psig parameter values, so loop bounds
+# (e.g. NumIn) unroll with instance truth instead of declaration defaults.
+# Defs without the construct keep the per-def single-key path byte-identical.
+# ---------------------------------------------------------------------------
+fo4_state._IFGEN_SELECTION = {}   # def -> {psig -> {'sel': set, 'unsel': set, 'params': {name: int}}}
+fo4_state._PSIG_MODULE_MAP = {}   # (def, psig) -> per-psig signal map
+fo4_state._PSIG_ACTIVE_DEFS = set()  # defs with >=1 per-psig map built (resolver gate)
+fo4_state._PSIG_CTX = [None]      # (def, psig) while a per-psig walk is active, else None
+fo4_state._PSIG_WARNED = set()    # one-shot warning keys
+fo4_state._PSIG_STATS = [0, 0, 0.0]  # [hit defs, per-psig walks, seconds] per run
+fo4_state._PSIG_SCAN_HITS = []    # defs whose SYNTAX has a bare param-conditional if-gen
+fo4_state._PSIG_SURVEY_DEFS = []  # walked defs with >=1 surveyed psig selection record
+fo4_state._PSIG_RESOLVE_STATS = {}   # def -> {attempts, hit, fb_nobody, fb_nopsig, fb_nomap, first_reason}
+fo4_state._PSIG_WALK_LOOKUPS = [0, 0]  # walk-side fo4_state._IFGEN_SELECTION lookups: [hit, miss/fallback]
+fo4_state._PSIG_CONFLICT_DROPPED = []  # (def, psig) dropped by the sel/unsel conflict guard
+fo4_state._PSIG_IN_LOOP = [0]     # >0 while walking inside a LoopGenerate body (any mode)
+
+
+
+def _psig_of_body(body):
+    """Canonical value-parameter signature of an elaborated instance body.
+    Type parameters carry no .value (TypeParameterSymbol) and are EXCLUDED --
+    two bodies differing only in a type parameter share a psig (guarded by
+    the $bits condition scan + the sel/unsel conflict check)."""
+    items = []
+    for p in (getattr(body, "parameters", None) or []):
+        v = getattr(p, "value", None)
+        if v is None:
+            continue
+        items.append((str(getattr(p, "name", "")), str(v)))
+    return tuple(sorted(items))
+
+
+
+def _reachable_visit_key(body, defname):
+    """Dedup key for the reachable scan: definition name + COMPLETE parameter
+    binding (value params by value, TYPE params by resolved type text --
+    psig alone is NOT enough here, it excludes type params and a
+    `$bits(T)`-style generate condition could select differently between
+    same-psig bodies). Two instance bodies with equal keys elaborate
+    identical generate selections, so their reachable-definition
+    contributions are identical and the subtree needs walking only once
+    (the scan's output is a pure SET of def names; recording stays
+    idempotent). Conservative by construction: any parameter exposing
+    neither a value nor a resolved type text makes the body non-dedupable
+    -> caller walks it like before."""
+    items = []
+    for p in (getattr(body, 'parameters', None) or []):
+        nm = str(getattr(p, 'name', ''))
+        v = getattr(p, 'value', None)
+        if v is not None:
+            items.append((nm, 'v', str(v)))
+            continue
+        t = getattr(getattr(p, 'targetType', None), 'type', None)
+        ts = str(t) if t is not None else ''
+        if not ts:
+            return None
+        items.append((nm, 't', ts))
+    return (defname, tuple(sorted(items)))
+
+
+
+def _int_params_of_body(body):
+    """{name: int} for value parameters whose value parses as an int --
+    feeds the per-psig const_map (loop bounds, genvar bounds).
+
+    W24-C (hygiene C.i): this used to ALSO whole-body-mark every returned
+    name into fo4_state._INST_OVERLAY_RESOLVED_SCOPED, keyed off `body`'s
+    own defining-module name -- i.e. every int-valued parameter of ANY body
+    loaded for ANY reason (a width probe OR the survey's psig-body dump)
+    counted as "overlay resolved", whether or not the name that WARNED was
+    ever looked up. That marking is REMOVED: the scoped set is now written
+    ONLY by fo4_state._census_mark_overlay, called from the three W23-C
+    plug points themselves (hierarchy.get_bit_width_from_elaborator's range
+    fallback, delay_calc._r3_sel_width, delay_calc._part_select_width) for
+    the specific identifiers a SUCCESSFUL range evaluation actually
+    consumed. hierarchy._inst_params (the caller reached from the width
+    ladder) stamps fo4_state._INST_PARAMS_MOD[inst_path] from this same
+    `body` so those plug points can recover the module name without this
+    function's help. W24-fresh-context verifier V4 correction: the
+    bare-name fo4_state._INST_OVERLAY_RESOLVED_NAMES set is still WRITTEN
+    (hierarchy.py's `_inst_params` caller still `.update()`s it) but is no
+    longer READ anywhere in the run (grepped: no lookup/membership-test
+    site remains, only the write site and the reset-global-state clear) --
+    it is retained purely as a write-only diagnostic breadcrumb, not "the
+    byte-identical fallback everything else in the run keeps using" this
+    comment used to claim."""
+    out = {}
+    for p in (getattr(body, "parameters", None) or []):
+        v = getattr(p, "value", None)
+        if v is None:
+            continue
+        try:
+            out[str(getattr(p, "name", ""))] = int(str(v), 0)
+        except (ValueError, TypeError):
+            # m2 (one-shot): non-int parameter skipped from the psig const_map.
+            _psig_warn_once(("psig-param-nonint", str(getattr(p, "name", ""))),
+                            f"non-int parameter value {v!r} skipped in psig const_map")
+            continue
+    return out
+
+
+
+def _ifgen_cond_loop_invariant(ifgen, psig):
+    """beta1: True when EVERY identifier in EVERY condition of the
+    if/else-if generate chain is a VALUE PARAMETER of the def (psig name
+    set) -- i.e. the selection cannot depend on a genvar/loop variable.
+    Post-genvar-substitution literal conditions (no identifiers) count as
+    invariant. Anything unrecognised (package refs, $functions' arguments,
+    type params) fails the subset test and keeps the conservative decline."""
+    names = {n for n, _ in psig}
+    node = ifgen
+    while isinstance(node, dict):
+        txt = fo4_state._SV_LITERAL_RE.sub(" ", _syntax_text(node.get("condition")))
+        txt = _DOL_IDENT_RE.sub(" ", txt)
+        for ident in fo4_state._IDENT_RE.findall(txt):
+            if ident not in names:
+                return False
+        ec = node.get("elseClause")
+        inner = None
+        if isinstance(ec, dict):
+            inner = ec.get("clause") if ec.get("kind") == "ElseClause" else ec
+        node = inner if (isinstance(inner, dict)
+                         and inner.get("kind") == "IfGenerate") else None
+    return True
+
+
+
+def _genblock_label(block):
+    """Begin-block label of a GenerateBlock (e.g. 'gen_or'). '' if anonymous."""
+    if not isinstance(block, dict):
+        return ""
+    bn = block.get("beginName")
+    if isinstance(bn, dict):
+        nm = bn.get("name")
+        if isinstance(nm, dict):
+            return nm.get("text", "") or ""
+    return ""
+
+
+
+def _ifgen_chain(ifgen):
+    """All (label, GenerateBlock) arms of an if-generate chain, following
+    nested IfGenerate nodes through ElseClause (if / else-if / ... / else)."""
+    out = []
+    blk = ifgen.get("block")
+    if isinstance(blk, dict):
+        out.append((_genblock_label(blk), blk))
+    ec = ifgen.get("elseClause")
+    if isinstance(ec, dict):
+        inner = ec.get("clause") if ec.get("kind") == "ElseClause" else ec
+        if isinstance(inner, dict):
+            if inner.get("kind") == "IfGenerate":
+                out.extend(_ifgen_chain(inner))
+            else:
+                if inner.get("kind") != "GenerateBlock":
+                    inner = inner.get("block", inner)
+                if isinstance(inner, dict):
+                    out.append((_genblock_label(inner), inner))
+    return out
+
+
+
+def _scan_bare_ifgen(mod_json, mod_name, quick=False):
+    """True if the module's syntax contains an IfGenerate that is NOT nested
+    inside a LoopGenerate (those go through the existing slot machinery).
+    Also fires the type-derived-condition guard: a generate condition that
+    mentions $bits/$size/$typename depends on a TYPE parameter, which the
+    value-only psig cannot distinguish -- report, don't silently share.
+    quick=True: diagnostic mode -- early-exit on first hit, no guard warns."""
+    found = [False]
+    _cond_text = _syntax_text
+
+    def walk(n, in_loop):
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k == "LoopGenerate":
+                in_loop = True
+            elif k == "IfGenerate" and not in_loop:
+                found[0] = True
+                if quick:
+                    return
+                ct = _cond_text(n.get("condition"))
+                if any(s in ct for s in ("$bits", "$size", "$typename")):
+                    _psig_warn_once(
+                        ("typecond", mod_name),
+                        f"generate condition in {mod_name!r} uses a type-derived "
+                        f"value ({ct.strip()!r}); psig keys only VALUE params -- "
+                        "selection conflicts will force per-def fallback")
+            if found[0] and quick:
+                return
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, in_loop)
+                    if found[0] and quick:
+                        return
+        elif isinstance(n, list):
+            for it in n:
+                walk(it, in_loop)
+                if found[0] and quick:
+                    return
+
+    walk(mod_json, False)
+    return found[0]
+
+
+
+def _walk_ifgen_psig(json_node, local_map, active_conds, func_map, const_map):
+    """Per-psig IfGenerate arm walk. Returns True when handled (selection
+    info complete: every arm labeled and known to elaboration); False ->
+    caller falls back to the generic all-arms descent (today's behavior).
+
+    beta1: an if-generate INSIDE a LoopGenerate body used to decline
+    unconditionally (C3 -- the per-(def,psig) table cannot represent
+    per-slot genvar-conditional selection). That mis-hit LOOP-INVARIANT
+    conditions (e.g. gen_bit: `Op == 0/1/2`, identical in every
+    slot) -> generic all-arms -> 4 writers per bit -> the real-design
+    Mux 4:1 (priority) 5.10 x483. Now: condition free-identifiers all
+    VALUE PARAMS (psig names) -> resolve through the LOOP-space selection
+    sets (loop_sel/loop_unsel, recorded per-slot by the survey; per-label
+    cross-slot conflicts dropped there as the backstop); any genvar/
+    loop-var/unknown identifier -> decline exactly as before."""
+    defn, psig = fo4_state._PSIG_CTX[0]
+    in_loop = bool(fo4_state._PSIG_IN_LOOP[0])
+    if in_loop and not _ifgen_cond_loop_invariant(json_node, psig):
+        # genvar-conditional (or unresolvable) selection: per-slot arms are
+        # unrepresentable -- decline silently, keep generic all-arms.
+        fo4_state._PSIG_WALK_LOOKUPS[1] += 1
+        return False
+    rec = (fo4_state._IFGEN_SELECTION.get(defn) or {}).get(psig)
+    if not rec:
+        fo4_state._PSIG_WALK_LOOKUPS[1] += 1
+        return False
+    arms = _ifgen_chain(json_node)
+    sel_set = rec["loop_sel"] if in_loop else rec["sel"]
+    known = sel_set | (rec["loop_unsel"] if in_loop else rec["unsel"])
+    if not arms or any((not lbl) or (lbl not in known) for lbl, _ in arms):
+        fo4_state._PSIG_WALK_LOOKUPS[1] += 1
+        if not in_loop:
+            # In-loop unknown arms stay SILENT (conflict-dropped labels are
+            # the by-design genvar-conditional fallback, warned once at
+            # survey time); module-level unknowns keep the loud warn.
+            _psig_warn_once(("arms", defn, psig),
+                            "if-generate arm unlabeled or unknown to elaboration "
+                            "-> generic all-arms fallback for this construct")
+        return False
+    fo4_state._PSIG_WALK_LOOKUPS[0] += 1
+    for lbl, blk in arms:
+        if lbl in sel_set:
+            walk_json_for_assignments(blk, local_map, active_conds, func_map, const_map)
+    return True
+
+
+
+def _psig_resolve_count(ast_mod_type, field, reason=None):
+    rec = fo4_state._PSIG_RESOLVE_STATS.setdefault(
+        ast_mod_type, {"attempts": 0, "hit": 0, "fb_nobody": 0,
+                       "fb_nopsig": 0, "fb_nomap": 0, "first_reason": ""})
+    rec["attempts"] += 1 if field == "attempts" else 0
+    if field != "attempts":
+        rec[field] += 1
+        if reason and not rec["first_reason"]:
+            rec["first_reason"] = reason
+
+
+
+def _resolve_module_signals(ast_mod_type, module_map, elaborator_body):
+    """SINGLE chokepoint for per-def vs per-psig signal-map resolution.
+    Hit defs (bare param-conditional if-generate, per-psig map built) resolve
+    through the instance's elaborated parameter signature; everything else --
+    and every fallback -- returns the per-def map exactly as before. Every
+    attempt/hit/fallback on an ACTIVE def is counted for [PSIG-RESOLVE]."""
+    if ast_mod_type in fo4_state._PSIG_ACTIVE_DEFS:
+        _psig_resolve_count(ast_mod_type, "attempts")
+        if elaborator_body is None:
+            # The silent killer (nested lazy-deferred chains): no body means
+            # no psig -- count + warn-once instead of dropping to per-def
+            # without a trace.
+            _psig_resolve_count(ast_mod_type, "fb_nobody", "no elaborator_body")
+            _psig_warn_once(("nobody", ast_mod_type),
+                            "resolve called WITHOUT elaborator_body -> per-def "
+                            "fallback (nested/deferred site?)")
+        else:
+            try:
+                psig = _psig_of_body(elaborator_body)
+            except Exception as _pe:
+                psig = None
+                _psig_resolve_count(ast_mod_type, "fb_nopsig", f"psig error {_pe!r}")
+            if psig is not None:
+                m = fo4_state._PSIG_MODULE_MAP.get((ast_mod_type, psig))
+                if m is not None:
+                    _psig_resolve_count(ast_mod_type, "hit")
+                    return m
+                _psig_resolve_count(ast_mod_type, "fb_nomap", f"no map for psig {psig!r}")
+                _psig_warn_once(("resolve", ast_mod_type, psig),
+                                "instance psig has no per-psig map -> per-def fallback")
+    return module_map.get(ast_mod_type)
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# W8-W R3: AST-declaration width tables (the four default-to-1 surfaces fix).
+# Built at extraction with the MODULE's elaborated params; consumed by
+# delay_calc's width fallback at the two instrumented consumer sites only.
+# A SEPARATE evaluator on purpose: extending _eval_const_int would feed the
+# decoded/priority mux classifier and move goldens outside R3's scope.
+
+def _r3_expr_text(node):
+    """Reconstruct source text from an expression JSON subtree (token
+    'text' fields in order, trivia skipped)."""
+    out = []
+    def walk(n):
+        if isinstance(n, dict):
+            for k, v in n.items():
+                if k == "trivia":
+                    continue
+                if k == "text" and isinstance(v, str):
+                    out.append(v)
+                elif isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(n, list):
+            for it in n:
+                walk(it)
+    walk(node)
+    return "".join(out)
+
+
+def _r3_eval(text, pmap):
+    """Compact const evaluator: ints, sized literals, param names, $clog2,
+    + - * / parens, ternary, comparisons. Returns int or None (never
+    guesses)."""
+    import re as _re
+    toks = _re.findall(
+        r"\$clog2|\d+'[sS]?[dDhHbB][0-9a-fA-F_xzXZ]+|\d+|\w+"
+        r"|==|!=|<=|>=|[()+\-*/?:<>]", text or "")
+    pos = [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def take():
+        t = peek()
+        pos[0] += 1
+        return t
+
+    def factor():
+        t = take()
+        if t is None:
+            return None
+        if t == "(":
+            v = cond()
+            if take() != ")":
+                return None
+            return v
+        if t == "-":
+            v = factor()
+            return None if v is None else -v
+        if t == "$clog2":
+            if take() != "(":
+                return None
+            v = cond()
+            if take() != ")":
+                return None
+            if v is None or v < 0:
+                return None
+            return 0 if v <= 1 else (v - 1).bit_length()
+        m = _re.fullmatch(r"(\d+)'[sS]?([dDhHbB])([0-9a-fA-F_xzXZ]+)", t)
+        if m:
+            digits = m.group(3).replace("_", "")
+            if any(c in "xzXZ" for c in digits):
+                return None
+            base = {"d": 10, "h": 16, "b": 2}[m.group(2).lower()]
+            return int(digits, base)
+        if t.isdigit():
+            return int(t)
+        if _re.fullmatch(r"\w+", t):
+            v = pmap.get(t)
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def term():
+        v = factor()
+        while v is not None and peek() in ("*", "/"):
+            o = take()
+            r = factor()
+            if r is None or (o == "/" and r == 0):
+                return None
+            v = v * r if o == "*" else v // r
+        return v
+
+    def addsub():
+        v = term()
+        while v is not None and peek() in ("+", "-"):
+            o = take()
+            r = term()
+            if r is None:
+                return None
+            v = v + r if o == "+" else v - r
+        return v
+
+    def cmp_():
+        v = addsub()
+        if v is not None and peek() in ("==", "!=", "<", ">", "<=", ">="):
+            o = take()
+            r = addsub()
+            if r is None:
+                return None
+            v = int({"==": v == r, "!=": v != r, "<": v < r, ">": v > r,
+                     "<=": v <= r, ">=": v >= r}[o])
+        return v
+
+    def cond():
+        v = cmp_()
+        if v is not None and peek() == "?":
+            take()
+            a = cond()
+            if take() != ":":
+                return None
+            b = cond()
+            if a is None or b is None:
+                return None
+            v = a if v else b
+        return v
+
+    v = cond()
+    return v if (v is not None and pos[0] == len(toks)) else None
+
+
+_R3_LITERAL_BOUND = None    # set below (compiled once)
+
+
+def _r3_dims_of(type_node, pmap, expr_flag=None, mod_name=None):
+    """Evaluated packed-dim width tuple from a type's `dimensions` list,
+    or None when any bound does not evaluate. R3-E: when `expr_flag` is a
+    one-element list it is set True if ANY bound was a non-literal
+    EXPRESSION (a parameter, arithmetic, $clog2 ...), so a resulting
+    width of 1 can be told apart from a source that literally says one
+    bit. W25-C (ledger 47.2 part C): when `mod_name` is given, record a
+    census reference (site "decl-dim") for each bound's text -- this is
+    the busiest consumption site in the estimator (742 folds on the
+    fixture corpus, zero failures, because _r3_eval supports $clog2 where
+    _eval_const_int does not) and the one plug points miss entirely."""
+    import re as _re
+    dims = []
+    for d in (type_node or {}).get("dimensions", []) or []:
+        sel = ((d.get("specifier") or {}).get("selector")) or {}
+        if sel.get("kind") not in ("SimpleRangeSelect", "RangeSelect"):
+            return None
+        lt = _r3_expr_text(sel.get("left"))
+        rt = _r3_expr_text(sel.get("right"))
+        if expr_flag is not None and not all(
+                _re.fullmatch(r"\s*\d+\s*", t or "") for t in (lt, rt)):
+            expr_flag[0] = True
+        a = _r3_eval(lt, pmap)
+        b = _r3_eval(rt, pmap)
+        if mod_name:
+            fo4_state._census_record_ref(
+                fo4_state._PARAM_REF_WIDTH, "decl-dim", mod_name, lt, a is None)
+            fo4_state._census_record_ref(
+                fo4_state._PARAM_REF_WIDTH, "decl-dim", mod_name, rt, b is None)
+        if a is None or b is None:
+            return None
+        dims.append(abs(a - b) + 1)
+    return tuple(dims)
+
+
+def _r3_type_name(type_node):
+    """LAST identifier text of a NamedType's name (handles pkg::t scoped
+    names), else None."""
+    if (type_node or {}).get("kind") != "NamedType":
+        return None
+    last = [None]
+
+    def walk(n):
+        if isinstance(n, dict):
+            if n.get("kind") == "Identifier" and n.get("text"):
+                last[0] = n["text"]
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(n, list):
+            for it in n:
+                walk(it)
+    walk(type_node.get("name"))
+    return last[0]
+
+
+# LRM-fixed integer atom widths (explicit keywords only -- a DEFAULT enum
+# base or an implicit type is deliberately NOT defaulted to int/32: synthesis
+# recodes enum encodings, so billing 32b there would be a guess).
+_R3_ATOM_DIMS = {"IntType": (32,), "IntegerType": (32,), "ByteType": (8,),
+                 "ShortIntType": (16,), "LongIntType": (64,)}
+
+
+def _w19_collect_param_leaves(mod_json):
+    """W19 review fix (BLOCKING finding): every Parameter/localparam
+    declarator NAME -- evaluable or not -- joins the enum-const
+    blocklist, so a foreign enum's base width can never be floored onto
+    a same-named parameter (the bugb collision class, second sighting).
+    Enum MEMBERS are not ParameterDeclarations, so genuine members are
+    unaffected."""
+    def walk(n):
+        if isinstance(n, dict):
+            kind = n.get("kind", "")
+            if "Parameter" in kind and "Declaration" in kind:
+                for d in n.get("declarators", []) or []:
+                    if isinstance(d, dict):
+                        nm = get_text_safe(d.get("name"))
+                        if nm:
+                            fo4_state._W19_PARAM_LEAVES.add(nm)
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+    walk(mod_json)
+
+
+def extract_decl_widths(mod_json, mod_name, pmap):
+    """Populate the R3 width tables for one module/package.
+
+    R3b (coverage fix, ruled after the ~1% real-design acceptance): the
+    first cut only saw DataDeclaration + ANSI ports and collapsed NAMED
+    types (enum/struct typedefs) to their absent packed dims -- i.e. it
+    recorded an enum-typed struct member as ONE BIT, poisoning both
+    unique-fallback tables. v2 records
+      * wires (NetDeclaration) and non-ANSI PortDeclaration,
+      * the NAMED type of every decl/member (width resolved lazily
+        through _R3_TYPES at the consumer site),
+      * every typedef (struct/union member layout, enum base dims,
+        aliases) into _R3_TYPES[scope],
+      * dims evaluated against module params + "<packages>" params (a
+        package-parameterised packed dim no longer kills the entry).
+    Never-guess: dims that do not evaluate on an UNNAMED type are
+    skipped; a same-scope re-declaration at a different shape poisons
+    the leaf to "__CONFLICT__"."""
+    _w19_collect_param_leaves(mod_json)
+    pm2 = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+    pm2.update(pmap or {})
+    # R3b: parameters whose defaults _eval_const_int could not fold
+    # ($clog2 chains and friends -- deliberately NOT extended, it feeds
+    # the mux classifier) are re-tried with the R3 evaluator, so packed
+    # dims like [WPrnId-1:0] resolve. Iterated for dependency chains.
+    _pend = []
+
+    def _collect_params(n):
+        # NOTE: matches the INNER "ParameterDeclaration" and keeps
+        # recursing -- body localparams sit under a
+        # ParameterDeclarationStatement wrapper that carries no
+        # declarators itself (extract_param_values' early-return misses
+        # them entirely; that walker feeds loop unrolling and stays
+        # untouched -- this collector is the R3 compensation layer).
+        if isinstance(n, dict):
+            if n.get("kind") == "ParameterDeclaration":
+                for d in n.get("declarators", []) or []:
+                    if not isinstance(d, dict):
+                        continue
+                    nm = ((d.get("name") or {}).get("text")) or ""
+                    init = d.get("initializer")
+                    if isinstance(init, dict) \
+                            and init.get("kind") == "EqualsValueClause":
+                        init = init.get("expr")
+                    if nm and isinstance(init, dict):
+                        _pend.append((nm, _r3_expr_text(init)))
+                return
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    _collect_params(v)
+        elif isinstance(n, list):
+            for it in n:
+                _collect_params(it)
+    _collect_params(mod_json)
+    _derived = {}
+    for _ in range(3):
+        moved = False
+        for nm, txt in _pend:
+            if nm in pm2:
+                continue
+            v = _r3_eval(txt, pm2)
+            if v is not None:
+                pm2[nm] = v
+                _derived[nm] = v
+                moved = True
+        if not moved:
+            break
+    types = fo4_state._R3_TYPES.setdefault(mod_name, {})
+
+    def record_decl(name, dims, updims, tname, expr_dims=False):
+        if not name or (dims is None and tname is None):
+            return
+        if expr_dims:
+            fo4_state._R3_EXPRDIM[(mod_name, name)] = True
+        entry = (dims, updims, tname)
+        decls = fo4_state._R3_DECL.setdefault(mod_name, {})
+        old = decls.get(name)
+        if old is not None and old != entry:
+            decls[name] = "__CONFLICT__"
+        elif old is None:
+            decls[name] = entry
+        fo4_state._R3_GLOBAL.setdefault(name, set()).add(
+            (dims, updims, tname, mod_name))
+
+    def typeref(ty, synth_hint, expr_flag=None):
+        """(dims, tname) of a member/decl type; inline struct/union types
+        are registered under a synthetic name. expr_flag (R3-E) reports
+        whether any packed-dim bound was a non-literal expression."""
+        k = (ty or {}).get("kind", "")
+        if k == "NamedType":
+            # NOTE: a None from _r3_dims_of means UNEVAL bounds and must
+            # stay None (never-guess); the common no-dims case is ().
+            return _r3_dims_of(ty, pm2, expr_flag, mod_name), _r3_type_name(ty)
+        if k in ("StructType", "UnionType"):
+            synth = "<anon:%s>" % synth_hint
+            register_type(synth, ty)
+            return _r3_dims_of(ty, pm2, expr_flag, mod_name), synth
+        if k in _R3_ATOM_DIMS:
+            return _R3_ATOM_DIMS[k], None
+        return _r3_dims_of(ty, pm2, expr_flag, mod_name), None
+
+    def register_type(name, ty, tupd=0):
+        # tupd: unpacked-dim COUNT from the typedef's own declarator
+        # (`typedef ctl_t ctl_arr_t[4]` -- the R3c S1 shape; the walk-side
+        # materializer transfers it into the consuming state).
+        if not name:
+            return
+        k = (ty or {}).get("kind", "")
+        if k in ("StructType", "UnionType"):
+            members = {}
+            for m in ty.get("members", []) or []:
+                if not (isinstance(m, dict)
+                        and m.get("kind") == "StructUnionMember"):
+                    continue
+                mdims, mtname = typeref(m.get("type"),
+                                        "%s.%s" % (mod_name, name))
+                for dcl in m.get("declarators", []) or []:
+                    nm = ((dcl.get("name") or {}).get("text")) or ""
+                    if nm:
+                        members[nm] = (mdims,
+                                       len(dcl.get("dimensions") or []),
+                                       mtname)
+            val = {"k": "struct" if k == "StructType" else "union",
+                   "members": members}
+        elif k == "EnumType":
+            base = ty.get("baseType") or {}
+            bk = base.get("kind", "")
+            if bk in _R3_ATOM_DIMS:
+                dims = _R3_ATOM_DIMS[bk]
+            elif bk in ("LogicType", "BitType", "RegType"):
+                dims = _r3_dims_of(base, pm2, mod_name=mod_name)
+            else:
+                dims = None       # default/implicit enum base: never-guess
+            val = {"k": "alias", "dims": dims, "base": None}
+            # W19 item 3 (ruled): register every enum MEMBER name -> the
+            # enum's base width, scoped AND bare. The scoped key
+            # "<scope>.<member>" is exact; the bare key follows the
+            # never-guess discipline (a bare name registered twice with
+            # DIFFERENT widths goes to conflict and never resolves).
+            # Consumers: the W-2-analogue enum-const width backstop and
+            # the const-recognition check in delay_calc (scoped enum constants in
+            # comparison expressions).
+            _ew = None
+            if dims:
+                _ew = 1
+                for _d in dims:
+                    try:
+                        _ew *= int(_d)
+                    except Exception:
+                        _ew = None
+                        break
+            if _ew and _ew >= 1:
+                # W19 review fix (leg-3 MAJOR): packages arrive here under
+                # the pseudo-scope "<packages>", so the scoped key never
+                # matched the rendered reference text ("pA.kGo") -- the
+                # scoped key was DEAD and unguarded. Use the REAL scope
+                # name from the enclosing header when the caller passed
+                # the pseudo-scope, and give the scoped key the same
+                # conflict marker discipline as the bare one.
+                _scope = mod_name
+                if _scope == "<packages>":
+                    _hn = ((mod_json.get("header") or {}).get("name")) or {}
+                    _hn = _hn.get("text") or _hn.get("valueText") or ""
+                    if _hn:
+                        _scope = _hn
+                _tab = fo4_state._ENUM_MEMBER_W
+                for _m in ty.get("members", []) or []:
+                    if not isinstance(_m, dict) or _m.get("kind") != "Declarator":
+                        continue
+                    _mn = ((_m.get("name") or {}).get("text")) or ""
+                    if not _mn:
+                        continue
+                    _sk = f"{_scope}.{_mn}"
+                    _sold = _tab.get(_sk)
+                    if _sold is None:
+                        _tab[_sk] = _ew
+                    elif _sold != _ew:
+                        _tab[_sk] = "__CONFLICT__"
+                    _old = _tab.get(_mn)
+                    if _old is None:
+                        _tab[_mn] = _ew
+                    elif _old != _ew:
+                        _tab[_mn] = "__CONFLICT__"
+        elif k == "NamedType":
+            val = {"k": "alias", "dims": _r3_dims_of(ty, pm2, mod_name=mod_name),
+                   "base": _r3_type_name(ty)}
+        elif k in _R3_ATOM_DIMS:
+            val = {"k": "alias", "dims": _R3_ATOM_DIMS[k], "base": None}
+        else:
+            val = {"k": "alias", "dims": _r3_dims_of(ty, pm2, mod_name=mod_name), "base": None}
+        if tupd:
+            val["upd"] = tupd
+        old = types.get(name)
+        if old is not None and old != val:
+            types[name] = {"k": "conflict"}       # same-scope redefinition
+        elif old is None:
+            types[name] = val
+
+    def walk(n):
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k in ("DataDeclaration", "NetDeclaration",
+                     "StructUnionMember", "PortDeclaration"):
+                ty = n.get("type")
+                if k == "PortDeclaration":
+                    ty = (n.get("header") or {}).get("dataType")
+                first = ""
+                for dcl in n.get("declarators", []) or []:
+                    nm = ((dcl.get("name") or {}).get("text")) or ""
+                    if nm:
+                        first = nm
+                        break
+                _ef = [False]
+                dims, tname = typeref(ty, "%s.%s" % (mod_name, first), _ef)
+                for dcl in n.get("declarators", []) or []:
+                    nm = ((dcl.get("name") or {}).get("text")) or ""
+                    upd = len((dcl.get("dimensions") or []))
+                    if k == "StructUnionMember":
+                        if nm and (dims is not None or tname is not None):
+                            fo4_state._R3_MEMBER.setdefault(nm, set()).add(
+                                (dims, upd, tname, mod_name))
+                            if _ef[0]:
+                                fo4_state._R3_EXPRDIM[(mod_name, nm)] = True
+                    else:
+                        record_decl(nm, dims, upd, tname, _ef[0])
+            elif k in ("ImplicitAnsiPort", "FunctionPort"):
+                # FunctionPort: a function/task FORMAL. Inlined function formals
+                # lives here -- inlined bodies read the formal by name, the
+                # elaborator has no symbol for it, and pre-R3b nothing
+                # recorded its declared type. Module-scope registration is
+                # correct for width purposes (same-name/different-shape
+                # collisions poison to __CONFLICT__, never mis-bill).
+                hdr = n.get("header") or {}
+                _ef = [False]
+                dims, tname = typeref(n.get("dataType")
+                                      or hdr.get("dataType"), mod_name, _ef)
+                dcl = n.get("declarator") or {}
+                nm = ((dcl.get("name") or {}).get("text")) or ""
+                upd = len((dcl.get("dimensions") or []))
+                record_decl(nm, dims, upd, tname, _ef[0])
+            elif k == "TypedefDeclaration":
+                register_type(((n.get("name") or {}).get("text")) or "",
+                              n.get("type"),
+                              len(n.get("dimensions") or []))
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(n, list):
+            for it in n:
+                walk(it)
+    walk(mod_json)
+    acc = fo4_state._R3_PARAMS.setdefault(mod_name, {})
+    acc.update(pmap or {})
+    acc.update(_derived)
+
+
+def parse_module_interface(mod_json, port_dict, inst_list):
+    """Extract a module's interface from its AST JSON: fills `port_dict`
+    (port name -> "input"/"output"/"inout") from the ANSI port list, and
+    appends to `inst_list` one dict per child instantiation ({name, type,
+    connections (NAMED connections only -- positional are not captured; see
+    code-review M5), in_generate flag}). PARAMETER-AGNOSTIC: instances inside
+    every generate arm are listed regardless of selection (composition-side
+    guards -- _SITE_OCC stubs, M3 recursion guard -- handle liveness).
+    Mutates its out-params; returns None."""
+    header = mod_json.get("header", {})
+    ports = header.get("ports", {})
+    if isinstance(ports, dict) and ports.get("kind") == "AnsiPortList":
+        for port in ports.get("ports", []):
+            if isinstance(port, dict) and port.get("kind") in ["ImplicitAnsiPort", "ExplicitAnsiPort", "InterfacePort"]:
+                port_header = port.get("header", {})
+                direction = get_text_safe(port_header.get("direction")) or "inout"
+                decl = port.get("declarator", {})
+                name = get_text_safe(decl.get("name"))
+                if name: port_dict[name] = direction
+
+    def walk_body(node, in_gen=False):
+        if isinstance(node, dict):
+            kind = node.get("kind", "")
+            # Track generate-construct ancestry: instances under a loop/if/case
+            # generate are composed LAZILY (deferred to first trace touch, see
+            # fo4_state._LAZY_SITES). Bare `generate ... endgenerate` regions without a
+            # conditional/loop construct stay eager (slang treats them as
+            # transparent; so did the pre-descent baseline).
+            if kind in ("LoopGenerate", "IfGenerate", "CaseGenerate"):
+                in_gen = True
+            if kind == "PortDeclaration":
+                d_tok = node.get("header", {}).get("direction", {})
+                c_dir = get_text_safe(d_tok) or "inout"
+                for decl in node.get("declarators", []):
+                    name = get_text_safe(decl.get("name"))
+                    if name: port_dict[name] = c_dir
+
+            elif kind == "HierarchyInstantiation":
+                type_node = node.get("type", {})
+                mod_type = get_base_name(type_node)
+
+                for inst in node.get("instances", []):
+                    inst_name = get_text_safe(inst.get("name"))
+                    if not inst_name: inst_name = get_text_safe(inst.get("decl", {}).get("name"))
+
+                    connections = []
+                    has_wildcard = False
+
+                    _conn_pos = 0
+                    for conn in inst.get("connections", []):
+                        if conn.get("kind") == "Comma":
+                            continue   # separator token entry, not a connection
+                        if conn.get("kind") == "WildcardPortConnection":
+                            has_wildcard = True
+                            continue
+                        port_name = get_text_safe(conn.get("name"))
+                        expr = conn.get("expr")
+                        if not expr and conn.get("kind") == "ImplicitNamedPortConnection":
+                            expr = {"kind": "IdentifierName", "identifier": {"text": port_name}}
+                        if port_name and expr:
+                            connections.append({"port": port_name, "expr": expr})
+                        elif (not port_name and expr
+                                and conn.get("kind") == "OrderedPortConnection"):
+                            # M5 (W2-C3): POSITIONAL connection -- the port
+                            # name is unknowable here (the child's declaration
+                            # isn't in this module's JSON); capture the
+                            # position so the composition side (which holds
+                            # child_ports in declaration order) aligns it by
+                            # index instead of silently dropping it.
+                            connections.append({"port": "", "pos": _conn_pos,
+                                                "expr": expr})
+                        _conn_pos += 1
+
+                    if inst_name and mod_type:
+                        inst_list.append({"name": inst_name, "type": mod_type, "connections": connections, "has_wildcard": has_wildcard, "in_generate": in_gen})
+            for v in node.values(): walk_body(v, in_gen)
+        elif isinstance(node, list):
+            for i in node: walk_body(i, in_gen)
+
+    for member in mod_json.get("members", []): walk_body(member)
+
+# ---------------------------------------------------------
+# Timing Calculation Engine
+# ---------------------------------------------------------
+fo4_state._BIT_WIDTH_CACHE = {}  # absolute_path -> bit_width; cleared per main() run.
+fo4_state._SCAN_CACHE = {}  # SCANCACHE (ledger 50.54): (body, name) -> symbol; same lifetime.
+
+# beta2 width channel: instance path -> deep-found psig body, for sites whose
+# regular elaborator_body is None (generate-nested / lazy-deferred chains).
+# Consulted ONLY by get_bit_width_from_elaborator (read-only type queries);
+# _is_parameter_name / connection mapping / elab_inst_map are untouched, so
+# the blast radius is exactly the width probe. Without it, every signal
+# under a deferred chain probes width 1 and reduction stages degenerate to
+# Wire 0 (the real-design `(|u_or.in_trans[0])` op='Wire' lines: a NumIn=100
+# reduction billed at ZERO cost).
+fo4_state._PSIG_WIDTH_BODIES = {}
+
+def _psig_of_body_memo(body):
+    """Plain pass-through -- NO memoization is implemented. A safe memo
+    would need a string key (scope path); keying on wrapper id() is the
+    documented PySlang trap (fresh wrapper per C++ node access -> zero
+    hits + unbounded growth). Kept as the single call point so a future
+    string-keyed memo lands in one place."""
+    return _psig_of_body(body)
