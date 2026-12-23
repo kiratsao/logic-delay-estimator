@@ -4200,7 +4200,8 @@ def _main_impl():
                             if _sep and _num.isdigit():
                                 _hit = next(
                                     (_j for _j, _e in enumerate(fo4_state._RUN_FAILURES)
-                                     if _e.rpartition(":")[0] == _base
+                                     if _e.rpartition(":")[1] == ":"
+                                     and _e.rpartition(":")[0] == _base
                                      and _e.rpartition(":")[2].isdigit()),
                                     None,
                                 )

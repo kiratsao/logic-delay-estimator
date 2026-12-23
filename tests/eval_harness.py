@@ -566,7 +566,7 @@ def _check_five_styles():
                     continue
                 combs[sname] = round(_max_comb(rep.get("paths") or []), 4)
             spread = round(max(combs.values()) - min(combs.values()), 4) if combs else 0.0
-            if spread > 12.0:
+            if spread > 0.5:
                 failures.append(f"5style LDE spread too wide ({tag}): {spread} {combs}")
             details[tag] = {"sim_hashes": sim_hashes, "lde_comb": combs, "spread": spread}
 
@@ -716,6 +716,20 @@ def _check_scaling_laws():
         if cam != cam_brk:
             failures.append(f"CAM rev_overwrite vs break_loop mismatch: {cam} != {cam_brk}")
         details["cam_priority_break"] = cam_brk
+
+        cam_sticky = {}
+        for n in (4, 8, 16, 32):
+            val, _ps = _measure(
+                f"cam_stk_{n}",
+                sv_generators.gen_cam_priority(n, width=8, module_name=f"cam_stk_{n}", style="sticky_flag"),
+            )
+            if val is not None:
+                cam_sticky[n] = val
+        if len(cam_sticky) == 4 and not _cam_log_scaling_ok(cam_sticky):
+            failures.append(f"CAM sticky_flag not strictly O(log N): {cam_sticky}")
+        if cam != cam_sticky:
+            failures.append(f"CAM rev_overwrite vs sticky_flag mismatch: {cam} != {cam_sticky}")
+        details["cam_priority_sticky"] = cam_sticky
 
         mux = {}
         for n in (4, 8, 16):

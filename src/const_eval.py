@@ -648,7 +648,12 @@ def _eval_const_int(node, const_map=None):
     if k == "ConditionalPredicate":
         conds = node.get("conditions") or []
         if len(conds) == 1 and isinstance(conds[0], dict):
-            return _eval_const_int(conds[0].get("expr"), const_map)
+            c0 = conds[0]
+            if c0.get("kind") not in ("", "ConditionalPattern"):
+                return None
+            if c0.get("matchesClause") is not None or not (set(c0.keys()) <= {"kind", "expr"}):
+                return None
+            return _eval_const_int(c0.get("expr"), const_map)
         return None
     if k == "UnbasedUnsizedLiteralExpression":
         lit = node.get("literal", {})

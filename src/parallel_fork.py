@@ -280,6 +280,8 @@ def cluster_and_schedule(roots, signal_map=None, n_workers=2, max_chunk_size=16,
 
 def _install_pdeathsig(saved_ppid):
     libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
     rc = libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
     if rc != 0:
         err = ctypes.get_errno()
@@ -418,8 +420,9 @@ def run_fork_workers(
     sys.stderr.flush()
 
     try:
-        run_dir = os.path.join(tempfile.gettempdir(), f"lde_fork_{host}_{saved_ppid}_{time.time_ns()}")
-        os.mkdir(run_dir, 0o700)
+        tmp_dir = os.path.join(tempfile.gettempdir(), f"lde_fork_{host}_{saved_ppid}_{time.time_ns()}")
+        os.mkdir(tmp_dir, 0o700)
+        run_dir = tmp_dir
         sb = mmap.mmap(-1, 4 * eff_workers)
         for wid in range(eff_workers):
             struct.pack_into("<I", sb, 4 * wid, len(queues[wid]))

@@ -694,6 +694,42 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     local_map[acc] = synth
                     return
 
+            _sf_vals = []
+            _sf_i = init_val
+            _sf_n = 0
+            while _sf_n < fo4_state._UNROLL_CAP and _loop_continues(_sf_i, bound, cmp_op):
+                _sf_vals.append(_sf_i)
+                _sf_i += step
+                _sf_n += 1
+            if _lf_reason is None and len(_sf_vals) >= 2 and not _loop_continues(_sf_i, bound, cmp_op):
+                sticky_info = _detect_sticky_first_hit_for(
+                    json_node, local_map, loop_var, active_conds=active_conds, const_map=const_map,
+                )
+                if sticky_info is not None:
+                    synth_if = {
+                        "kind": "ConditionalStatement",
+                        "predicate": {
+                            "kind": "ConditionalPredicate",
+                            "conditions": [{
+                                "kind": "ConditionalPattern",
+                                "expr": sticky_info["inner_pred"],
+                            }],
+                        },
+                        "statement": sticky_info["body_stmt"],
+                    }
+                    fo4_state._LOOP_LOCAL_FRAMES.append(set())
+                    try:
+                        for _sv in reversed(_sf_vals):
+                            substituted = _substitute_idents(synth_if, {loop_var: _int_literal_node(_sv)})
+                            fo4_state._FOR_LOOP_DEPTH[0] += 1
+                            try:
+                                walk_json_for_assignments(substituted, local_map, active_conds, func_map, const_map)
+                            finally:
+                                fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                    finally:
+                        fo4_state._LOOP_LOCAL_FRAMES.pop()
+                    return
+
             body = json_node.get("statement", {})
             # Names declared inside the body are per-iteration locals. Push a
             # frame so register_assignment registers writes to them as plain
@@ -2327,6 +2363,482 @@ def _detect_popcount_for(stmt):
     return {"acc_name": lhs_name, "pred_template": pred_expr, "const_val": const_val}
 
 
+def _unwrap_parens_expr(node):
+    cur = node
+    while isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+        inner = cur.get("expression") or cur.get("expr")
+        if not isinstance(inner, dict):
+            break
+        cur = inner
+    return cur
+
+
+def _is_bare_const_int(node, target_val, const_map=None):
+    if not isinstance(node, dict) or node.get("kind") == "ArtificialMux":
+        return False
+    if extract_signals(node) or _has_side_effect_expr(node):
+        return False
+    return _eval_const_int(node, const_map) == target_val
+
+
+def _strict_bare_ident(node):
+    if not isinstance(node, dict) or node.get("kind") != "IdentifierName":
+        return ""
+    return get_text_safe(node.get("identifier", ""))
+
+
+def _bare_ident_name(node):
+    cur = _unwrap_parens_expr(node)
+    if not isinstance(cur, dict) or cur.get("kind") != "IdentifierName":
+        return ""
+    return get_text_safe(cur.get("identifier", ""))
+
+
+def _extract_logical_zero_ident(node, const_map=None):
+    """Return bare identifier name iff node is `!flag` or `flag == 0` / `0 == flag`."""
+    cur = _unwrap_parens_expr(node)
+    if not isinstance(cur, dict):
+        return ""
+    ck = cur.get("kind", "")
+    op_tok = cur.get("operatorToken", {})
+    op_txt = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
+    if ck == "UnaryLogicalNotExpression" or (op_txt == "!" and cur.get("operand") is not None):
+        return _bare_ident_name(cur.get("operand"))
+    if ck == "EqualityExpression" or (op_txt == "==" and cur.get("left") is not None and cur.get("right") is not None):
+        lhs = cur.get("left")
+        rhs = cur.get("right")
+        ln = _bare_ident_name(lhs)
+        if ln and _is_bare_const_int(rhs, 0, const_map):
+            return ln
+        rn = _bare_ident_name(rhs)
+        if rn and _is_bare_const_int(lhs, 0, const_map):
+            return rn
+    return ""
+
+
+def _flatten_logical_and(node):
+    cur = _unwrap_parens_expr(node)
+    if not isinstance(cur, dict):
+        return []
+    ck = cur.get("kind", "")
+    op_tok = cur.get("operatorToken", {})
+    op_txt = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
+    if ck == "LogicalAndExpression" or (ck == "BinaryExpression" and op_txt == "&&"):
+        left = cur.get("left")
+        right = cur.get("right")
+        if isinstance(left, dict) and isinstance(right, dict):
+            return _flatten_logical_and(left) + _flatten_logical_and(right)
+    return [cur]
+
+
+def _rebuild_logical_and(parts):
+    if not parts:
+        return None
+    cur = parts[0]
+    for nxt in parts[1:]:
+        cur = {
+            "kind": "LogicalAndExpression",
+            "left": cur,
+            "right": nxt,
+            "operatorToken": {"kind": "DoubleAmpersand", "text": "&&"},
+        }
+    return cur
+
+
+def _contains_ast_kind(root, target_kinds):
+    visited = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        if isinstance(cur, dict):
+            if cur.get("kind", "") in target_kinds:
+                return True
+            for vv in cur.values():
+                if isinstance(vv, (dict, list)):
+                    stack.append(vv)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def _collect_all_idents(root):
+    """Collect every identifier/base name referenced anywhere in an AST subtree."""
+    out = set()
+    if root is None:
+        return out
+    visited = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        if isinstance(cur, dict):
+            ck = cur.get("kind", "")
+            if ck in ("IdentifierName", "IdentifierSelectName"):
+                nm = get_text_safe(cur.get("identifier", ""))
+                if nm:
+                    out.add(nm)
+            if ck == "ScopedName":
+                left_nm = _bare_ident_name(cur.get("left"))
+                if left_nm:
+                    out.add(left_nm)
+            for vv in cur.values():
+                if isinstance(vv, (dict, list)):
+                    stack.append(vv)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    for sig in extract_signals(root) if isinstance(root, dict) else ():
+        base = sig.split("[", 1)[0].split(".", 1)[0]
+        if base:
+            out.add(base)
+    return out
+
+
+def _has_side_effect_expr(root):
+    """True iff subtree contains any assignment, compound-assign, inc/dec, or call."""
+    if root is None:
+        return False
+    incdec_or_call = frozenset((
+        "InvocationExpression",
+        "PostincrementExpression",
+        "UnaryPreincrementExpression",
+        "PostdecrementExpression",
+        "UnaryPredecrementExpression",
+    ))
+    visited = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        if isinstance(cur, dict):
+            ck = cur.get("kind", "")
+            if ck in incdec_or_call or ck.endswith("AssignmentExpression"):
+                return True
+            for vv in cur.values():
+                if isinstance(vv, (dict, list)):
+                    stack.append(vv)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def _extract_single_plain_predicate(pred):
+    """Return bare expr only for a single plain ConditionalPattern (rejects &&& / matches)."""
+    if not isinstance(pred, dict):
+        return None
+    if pred.get("kind") == "ConditionalPredicate":
+        conds = pred.get("conditions") or []
+        if len(conds) != 1 or not isinstance(conds[0], dict):
+            return None
+        c0 = conds[0]
+        if c0.get("kind") != "ConditionalPattern":
+            return None
+        if c0.get("matchesClause") is not None or not (set(c0.keys()) <= {"kind", "expr"}):
+            return None
+        inner = c0.get("expr")
+        return inner if isinstance(inner, dict) else None
+    return pred
+
+
+def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, const_map=None):
+    """Strictly fail-closed detector for pure sticky-flag first-hit priority loops.
+
+    Recognises only:
+      Shape A: for (...) if (!flag && P) { flag = 1; payload = expr; ... }
+      Shape B: for (...) if (!flag) if (P) { flag = 1; payload = expr; ... }
+    (where `!flag` may also be `flag == 0` / `0 == flag`). Rejects bitwise `~`/`&`,
+    multi-init/multi-step/empty-step/foreign-stopExpr headers, `&&&` / `matches` predicates,
+    loop-varying LHS, carried payload dependencies, expression-level assignments,
+    compound assigns, inc/dec, function calls, break/continue/return/case/nested-loops,
+    and uninitialized/non-zero flags.
+    Returns {"flag_name": str, "inner_pred": dict, "body_stmt": dict} or None.
+    """
+    # KEEP-2 & NOTE-2: strictly validate for-loop header (single init, single non-empty step,
+    # and stopExpr.left == bare loop_var, with no side-effecting expressions in header).
+    inits = stmt.get("initializers")
+    if not isinstance(inits, list) or len(inits) != 1 or not isinstance(inits[0], dict):
+        return None
+    init0 = inits[0]
+    ik0 = init0.get("kind", "")
+    if ik0 == "AssignmentExpression":
+        op_tok = init0.get("operatorToken", {})
+        op_txt = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
+        if op_txt not in ("", "="):
+            return None
+        if _strict_bare_ident(init0.get("left")) != loop_var:
+            return None
+        if _has_side_effect_expr(init0.get("right")):
+            return None
+        if _eval_const_int(init0.get("right"), const_map) is None:
+            return None
+    elif ik0 == "ForVariableDeclaration":
+        if isinstance(init0.get("declarators"), list) and len(init0["declarators"]) != 1:
+            return None
+        decl0 = init0.get("declarator")
+        if decl0 is None and isinstance(init0.get("declarators"), list):
+            decl0 = init0["declarators"][0]
+        if not isinstance(decl0, dict) or get_text_safe(decl0.get("name", "")) != loop_var:
+            return None
+        ival = decl0.get("initializer")
+        if _has_side_effect_expr(ival):
+            return None
+        ival_expr = ival.get("expr") if isinstance(ival, dict) and ival.get("kind") == "EqualsValueClause" else ival
+        if _eval_const_int(ival_expr, const_map) is None:
+            return None
+    else:
+        return None
+
+    stop_expr = stmt.get("stopExpr")
+    if not isinstance(stop_expr, dict):
+        return None
+    if stop_expr.get("kind") not in (
+        "LessThanExpression",
+        "LessThanEqualExpression",
+        "GreaterThanExpression",
+        "GreaterThanEqualExpression",
+        "InequalityExpression",
+    ):
+        return None
+    if _bare_ident_name(stop_expr.get("left")) != loop_var:
+        return None
+    if _has_side_effect_expr(stop_expr):
+        return None
+    if _eval_const_int(stop_expr.get("right"), const_map) is None:
+        return None
+
+    steps = stmt.get("steps")
+    if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict):
+        return None
+    step0 = steps[0]
+    sk0 = step0.get("kind", "")
+    if sk0 in (
+        "PostincrementExpression",
+        "UnaryPreincrementExpression",
+        "PostdecrementExpression",
+        "UnaryPredecrementExpression",
+    ):
+        if _strict_bare_ident(step0.get("operand")) != loop_var:
+            return None
+    elif sk0 in ("AddAssignmentExpression", "SubtractAssignmentExpression"):
+        if _strict_bare_ident(step0.get("left")) != loop_var:
+            return None
+        if _has_side_effect_expr(step0.get("right")):
+            return None
+    elif sk0 == "AssignmentExpression":
+        op_tok = step0.get("operatorToken", {})
+        op_txt = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
+        if op_txt not in ("", "="):
+            return None
+        if _strict_bare_ident(step0.get("left")) != loop_var:
+            return None
+        rhs = step0.get("right")
+        if not isinstance(rhs, dict) or rhs.get("kind") not in ("AddExpression", "SubtractExpression"):
+            return None
+        if _strict_bare_ident(rhs.get("left")) != loop_var:
+            return None
+        if _has_side_effect_expr(rhs):
+            return None
+    else:
+        return None
+    if _extract_step_value(step0, loop_var, const_map) in (None, 0):
+        return None
+
+    body = stmt.get("statement", {})
+    if not isinstance(body, dict):
+        return None
+    forbidden_body_kinds = frozenset((
+        "BreakStatement", "ContinueStatement", "ReturnStatement",
+        "ForLoopStatement", "CaseStatement", "NonblockingAssignmentExpression",
+        "DataDeclaration", "Declarator", "VariableDeclarator",
+    ))
+    if _contains_ast_kind(body, forbidden_body_kinds):
+        return None
+
+    def _unwrap_single_stmt(node):
+        cur = node
+        while isinstance(cur, dict) and cur.get("kind") == "SequentialBlockStatement":
+            items = [it for it in (cur.get("items") or []) if isinstance(it, dict)]
+            if len(items) != 1:
+                return None
+            cur = items[0]
+        return cur if isinstance(cur, dict) else None
+
+    outer_cond = _unwrap_single_stmt(body)
+    if outer_cond is None or outer_cond.get("kind") != "ConditionalStatement":
+        return None
+    if isinstance(outer_cond.get("elseClause"), dict):
+        return None
+    outer_pred = _extract_single_plain_predicate(outer_cond.get("predicate"))
+    if not isinstance(outer_pred, dict) or _has_side_effect_expr(outer_pred):
+        return None
+
+    candidates = []
+    # Shape A: top-level logical && conjunction containing !flag / flag == 0.
+    conj = _flatten_logical_and(outer_pred)
+    if len(conj) >= 2:
+        for idx, part in enumerate(conj):
+            nm = _extract_logical_zero_ident(part, const_map)
+            if nm and nm != loop_var and _is_bare_const_int(local_map.get(nm), 0, const_map):
+                rest = conj[:idx] + conj[idx + 1:]
+                inner_p = _rebuild_logical_and(rest)
+                if inner_p is not None:
+                    candidates.append((nm, inner_p, outer_cond.get("statement")))
+
+    # Shape B: nested `if (!flag) if (P) { ... }` with no else on either if.
+    outer_flag = _extract_logical_zero_ident(outer_pred, const_map)
+    if (outer_flag and outer_flag != loop_var
+            and _is_bare_const_int(local_map.get(outer_flag), 0, const_map)):
+        inner_cond = _unwrap_single_stmt(outer_cond.get("statement"))
+        if (inner_cond is not None
+                and inner_cond.get("kind") == "ConditionalStatement"
+                and not isinstance(inner_cond.get("elseClause"), dict)):
+            inner_p = _extract_single_plain_predicate(inner_cond.get("predicate"))
+            if isinstance(inner_p, dict):
+                candidates.append((outer_flag, inner_p, inner_cond.get("statement")))
+
+    if not candidates:
+        return None
+
+    active_idents = set()
+    for ac in (active_conds or ()):
+        active_idents.update(_collect_all_idents(ac))
+
+    def _collect_assigns(bnode):
+        if not isinstance(bnode, dict):
+            return None
+        bk = bnode.get("kind", "")
+        if bk == "ExpressionStatement":
+            raw_items = [bnode]
+        elif bk == "SequentialBlockStatement":
+            raw_items = [it for it in (bnode.get("items") or []) if isinstance(it, dict)]
+        else:
+            return None
+        if not raw_items:
+            return None
+        out = []
+        for it in raw_items:
+            if it.get("kind") != "ExpressionStatement":
+                return None
+            ex = it.get("expr")
+            if not isinstance(ex, dict) or ex.get("kind") != "AssignmentExpression":
+                return None
+            op_tok = ex.get("operatorToken", {})
+            op_txt = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
+            if op_txt not in ("", "="):
+                return None
+            lhs = ex.get("left")
+            rhs = ex.get("right")
+            if not isinstance(lhs, dict) or not isinstance(rhs, dict):
+                return None
+            out.append((lhs, rhs))
+        return out
+
+    def _lhs_selector_nodes(lhs_node):
+        if not isinstance(lhs_node, dict):
+            return []
+        if lhs_node.get("kind") == "IdentifierName":
+            return []
+        sels = []
+        for kk, vv in lhs_node.items():
+            if kk in ("kind", "identifier", "operator", "operatorToken", "type", "attributes"):
+                continue
+            if isinstance(vv, (dict, list)):
+                sels.append(vv)
+        return sels
+
+    qualifying = []
+    seen_flags = set()
+    for flag_name, inner_pred, raw_body in candidates:
+        if flag_name in seen_flags:
+            continue
+        if flag_name in active_idents:
+            continue
+        if any(k.startswith(flag_name + "[") or k.startswith(flag_name + ".") for k in local_map):
+            continue
+        assigns = _collect_assigns(raw_body)
+        if not assigns:
+            continue
+
+        seen_lhs = set()
+        written_bases = set()
+        read_idents = _collect_all_idents(inner_pred)
+        if _has_side_effect_expr(inner_pred):
+            continue
+        flag_set_seen = False
+        ok = True
+        for lhs, rhs in assigns:
+            if lhs.get("kind") not in ("IdentifierName", "IdentifierSelectName"):
+                ok = False
+                break
+            lhs_sigs = extract_signals(lhs)
+            if len(lhs_sigs) != 1:
+                ok = False
+                break
+            lhs_key = lhs_sigs[0]
+            if lhs_key in seen_lhs:
+                ok = False
+                break
+            seen_lhs.add(lhs_key)
+            lhs_base = lhs_key.split("[", 1)[0].split(".", 1)[0]
+            if not lhs_base:
+                ok = False
+                break
+            if lhs_base in written_bases:
+                ok = False
+                break
+            # Reject loop-varying LHS (e.g. out[i] = d[i]).
+            if loop_var in _collect_all_idents(lhs):
+                ok = False
+                break
+            if lhs_base == flag_name:
+                if _bare_ident_name(lhs) != flag_name or not _is_bare_const_int(rhs, 1, const_map):
+                    ok = False
+                    break
+                flag_set_seen = True
+            written_bases.add(lhs_base)
+            if _has_side_effect_expr(rhs):
+                ok = False
+                break
+            read_idents.update(_collect_all_idents(rhs))
+            for sel_node in _lhs_selector_nodes(lhs):
+                if _has_side_effect_expr(sel_node):
+                    ok = False
+                    break
+                read_idents.update(_collect_all_idents(sel_node))
+            if not ok:
+                break
+
+        if not ok or not flag_set_seen:
+            continue
+        if read_idents & written_bases:
+            continue
+        seen_flags.add(flag_name)
+        qualifying.append({
+            "flag_name": flag_name,
+            "inner_pred": inner_pred,
+            "body_stmt": raw_body,
+        })
+
+    if len(qualifying) != 1:
+        return None
+    return qualifying[0]
+
+
 def _extract_predicate_expr(pred):
     """Return the bare predicate expression from a ConditionalStatement's
     `predicate` field. Slang wraps it in a `ConditionalPredicate` whose
@@ -2371,6 +2883,10 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0):
     elif k == "SequentialBlockStatement":
         for it in stmt.get("items", []):
             _process_stmt_inline(it, local_vars, func_map, depth + 1)
+    elif k == "ElseClause":
+        _inner = stmt.get("clause") or stmt.get("statement")
+        if isinstance(_inner, dict):
+            _process_stmt_inline(_inner, local_vars, func_map, depth)
     elif k == "ForLoopStatement":
         # W20 (parked, left alone this wave): no const_map is passed here, so
         # a parameter-bounded loop inside a function never unrolls.

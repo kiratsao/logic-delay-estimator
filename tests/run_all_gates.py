@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run all Phase 1 + Wave 2A/2B/3A/3B/4A/4B/5A/5B gates with strict ResourceWarning checking."""
+"""Run all Phase 1 + Wave 2A/2B/3A/3B/4A/4B/5A/5B/5C gates with strict ResourceWarning checking."""
 
 import os
 import sys
@@ -23,6 +23,7 @@ MODULES = (
     "test_phase4b_parallel_live_sta",
     "test_phase5_sta_ux",
     "test_phase5b_eval_gates",
+    "test_phase5c_modeling",
 )
 
 

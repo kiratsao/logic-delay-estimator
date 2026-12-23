@@ -54,6 +54,7 @@ class Phase5BEvalGatesTest(unittest.TestCase):
         details, failures = eval_harness._check_scaling_laws()
         self.assertEqual(failures, [], f"scaling failures: {failures}")
         self.assertEqual(details["cam_priority"], details["cam_priority_break"])
+        self.assertEqual(details["cam_priority"], details["cam_priority_sticky"])
         self.assertTrue(eval_harness._cam_log_scaling_ok(details["cam_priority"]))
         self.assertTrue(eval_harness._mux_log_scaling_ok(details["wide_onehot_mux"]))
         self.assertTrue(eval_harness._chain_linear_scaling_ok(details["serial_carry_chain"]))

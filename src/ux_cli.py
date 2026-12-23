@@ -834,13 +834,15 @@ def _cmd_sta(argv):
             raise ValueError(f"--live-max must be >= 1, got {args.live_max!r}")
 
     def _short_err(proc):
-        txt = (proc.stderr.strip() or proc.stdout.strip())
-        if not txt:
+        err_s = (proc.stderr or "").strip()
+        out_s = (proc.stdout or "").strip()
+        combined = "\n".join(x for x in (err_s, out_s) if x)
+        if not combined:
             return "(no output)"
-        key_lines = [ln for ln in txt.splitlines() if "[ERROR]" in ln or "[featab]" in ln or "ERROR" in ln]
+        key_lines = [ln for ln in combined.splitlines() if "[ERROR]" in ln or "[featab]" in ln or "ERROR" in ln]
         if key_lines:
             return " | ".join(key_lines[-3:])[-400:]
-        return txt[-300:]
+        return (err_s or out_s)[-300:]
 
     with tempfile.TemporaryDirectory(prefix="lde_sta_live_") as td:
         if args.lde_json or args.lde_csv:

@@ -9121,6 +9121,35 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                                       "->", "<->"))
     _ONE_BIT_UNARY_OPS = frozenset(("!", "|", "&", "^", "~|", "~&", "~^", "^~"))
 
+    _SHIFT_KINDS = frozenset((
+        "LogicalShiftLeftExpression", "LogicalShiftRightExpression",
+        "ArithmeticShiftLeftExpression", "ArithmeticShiftRightExpression",
+    ))
+    _SHIFT_OPS = frozenset(("<<", ">>", "<<<", ">>>"))
+    _SKIP_META_KEYS = frozenset(("kind", "operator", "operatorToken", "type", "attributes"))
+
+    def _contains_mux_expr(root):
+        visited = set()
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            cid = id(cur)
+            if cid in visited:
+                continue
+            visited.add(cid)
+            if isinstance(cur, dict):
+                ck = cur.get("kind", "")
+                if ck in ("ConditionalExpression", "ArtificialMux"):
+                    return True
+                for kk, vv in cur.items():
+                    if kk not in _SKIP_META_KEYS and isinstance(vv, (dict, list)):
+                        stack.append(vv)
+            elif isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+        return False
+
     def probe(n):
         if not isinstance(n, dict): return 0
         kind = n.get("kind", "")
@@ -9141,6 +9170,15 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 return 1
             if _sfn in ("$clog2", "$bits", "$countones"):
                 return 32
+        if kind == "ConditionalExpression":
+            return max(probe(n.get("left")), probe(n.get("right")))
+        if kind == "ArtificialMux":
+            best = 0
+            for b in n.get("branches") or ():
+                bw = probe(b)
+                if bw > best:
+                    best = bw
+            return best
         # 1-bit-result short-circuit: comparisons, logical ops, and unary
         # reductions all produce a single-bit result no matter how wide
         # their operands are. Use AST kind first, then fall back to the
@@ -9237,11 +9275,32 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
                 if w > 1: return w
             return 0
+        if kind == "IdentifierName":
+            for nm in extract_signals(n):
+                w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                if w > 1: return w
+            return 0
+        if _contains_mux_expr(n):
+            if (kind in _SHIFT_KINDS
+                    or (op_text in _SHIFT_OPS and n.get("left") is not None and n.get("right") is not None)):
+                return probe(n.get("left"))
+            best = 0
+            for k, v in n.items():
+                if k in _SKIP_META_KEYS: continue
+                if isinstance(v, dict):
+                    bw = probe(v)
+                    if bw > best: best = bw
+                elif isinstance(v, list):
+                    for it in v:
+                        if isinstance(it, dict):
+                            bw = probe(it)
+                            if bw > best: best = bw
+            return best
         for nm in extract_signals(n):
             w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
             if w > 1: return w
         for k, v in n.items():
-            if k in ("kind", "operator", "operatorToken", "type", "attributes"): continue
+            if k in _SKIP_META_KEYS: continue
             if isinstance(v, dict):
                 w = probe(v)
                 if w > 1: return w

@@ -67,10 +67,16 @@ def gen_cam_priority(n_entries, width=8, module_name=None, style="rev_overwrite"
     iw = _clog2(n_entries)
     if style == "rev_overwrite":
         loop_hdr = f"    for (i = {n_entries - 1}; i >= 0; i = i - 1) begin\n"
+        cond_line = "      if (match_vec[i]) begin\n"
         break_line = ""
     elif style == "break_loop":
         loop_hdr = f"    for (i = 0; i < {n_entries}; i = i + 1) begin\n"
+        cond_line = "      if (match_vec[i]) begin\n"
         break_line = "        break;\n"
+    elif style == "sticky_flag":
+        loop_hdr = f"    for (i = 0; i < {n_entries}; i = i + 1) begin\n"
+        cond_line = "      if (!hit_v_d && match_vec[i]) begin\n"
+        break_line = ""
     else:
         raise ValueError(f"Unsupported CAM priority style: {style!r}")
     return (
@@ -101,7 +107,7 @@ def gen_cam_priority(n_entries, width=8, module_name=None, style="rev_overwrite"
         f"    hit_idx_d = '0;\n"
         f"    hit_data_d = '0;\n"
         f"{loop_hdr}"
-        f"      if (match_vec[i]) begin\n"
+        f"{cond_line}"
         f"        hit_v_d = 1'b1;\n"
         f"        hit_idx_d = i[{iw - 1}:0];\n"
         f"        hit_data_d = datas[i * {width} +: {width}];\n"
