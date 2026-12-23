@@ -32,7 +32,8 @@ from delay_calc import (_hotspot_wrap, _operand_snippet,
                         calculate_tree_delay)
 from hierarchy import (_build_global_param_leaves, build_hybrid_hierarchy,
                        deepfind_census_line, scancache_census_line)
-from ast_extract import (extract_decl_widths, _int_params_of_body, _psig_of_body, _reachable_visit_key,
+from ast_extract import (extract_decl_widths, _has_loop_generate, _int_params_of_body,
+                         _psig_of_body, _reachable_visit_key,
                          _scan_bare_ifgen, extract_function_decls, extract_param_values,
                          _census_scan_wrapper_params,
                          parse_module_interface, walk_json_for_assignments)
@@ -2273,10 +2274,9 @@ def _main_impl():
                     # the old post-extract_param_values placement left it
                     # naming the PREVIOUS module (or None for the first).
                     fo4_state._CUR_MODULE[0] = mod_name
-                    pmap = extract_param_values(mod_json)
-                    for _bk, _bv in (elab_type_bits.get(mod_name) or {}).items():
-                        if _bv is not None and _bk not in pmap:
-                            pmap[_bk] = _bv
+                    _def_ov = {k: v for k, v in (elab_type_bits.get(mod_name) or {}).items()
+                               if v is not None}
+                    pmap = extract_param_values(mod_json, overrides=_def_ov)
                     # W25-C (ledger 47.2 part C): census-only sibling --
                     # body localparams sit under the SAME
                     # ParameterDeclarationStatement wrapper extract_param_
@@ -2291,30 +2291,26 @@ def _main_impl():
                     walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap, const_map=pmap)
                     parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
                     # L1: per-psig walks, ONLY for defs whose syntax has a bare
-                    # param-conditional IfGenerate AND whose elaborated psigs
-                    # were surveyed. Real per-psig parameter values overlay the
-                    # declaration defaults so loop bounds unroll with instance
-                    # truth; arm choice comes from fo4_state._IFGEN_SELECTION inside the
-                    # walk (via fo4_state._PSIG_CTX).
-                    # [PSIG-SCAN] observability: the scan-hit check is run
-                    # UNCONDITIONALLY (quick mode) so a silent run still shows
-                    # which defs have the construct and where the pipeline
-                    # stopped (syntax-hit vs survey-recorded vs walked).
+                    # param-conditional IfGenerate OR a LoopGenerate AND whose
+                    # elaborated psigs were surveyed. Real per-psig parameter
+                    # values overlay the declaration defaults so loop bounds
+                    # unroll with instance truth; arm choice comes from
+                    # fo4_state._IFGEN_SELECTION inside the walk (via
+                    # fo4_state._PSIG_CTX).
                     _by_psig = fo4_state._IFGEN_SELECTION.get(mod_name)
-                    if _scan_bare_ifgen(mod_json, mod_name, quick=True):
+                    _has_bare_ig = _scan_bare_ifgen(mod_json, mod_name, quick=True)
+                    if _has_bare_ig:
                         fo4_state._PSIG_SCAN_HITS.append(mod_name)
                     if _by_psig:
                         fo4_state._PSIG_SURVEY_DEFS.append(mod_name)
-                    if _by_psig and _scan_bare_ifgen(mod_json, mod_name):
+                    if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json)):
+                        if _has_bare_ig:
+                            _scan_bare_ifgen(mod_json, mod_name)
                         _t_psig = time.time()
                         for _ps, _rec in _by_psig.items():
-                            _ov = {k: v for k, v in (elab_type_bits.get(mod_name) or {}).items()
-                                   if v is not None}
+                            _ov = dict(_def_ov)
                             _ov.update(_rec.get('params') or {})
                             _cm = extract_param_values(mod_json, overrides=_ov)
-                            for _pk, _pv in pmap.items():
-                                if _pk not in _cm:
-                                    _cm[_pk] = _pv
                             fo4_state._PSIG_CTX[0] = (mod_name, _ps)
                             try:
                                 _pm = {}

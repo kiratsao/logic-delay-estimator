@@ -168,20 +168,26 @@
       "total_fo4": 7.2,
       "comb_fo4": 5.7,
       "ff_overhead": 1.5,
-      "startpoint": "8",
+      "startpoint": "t02_mux_priority.req[0]",
       "worst_operator": "Tree Or 6-op",
       "worst_op_delay": 3.0,
       "stages": [
         {
           "delay": 0.0,
-          "operator": "Const/Param",
-          "signal": "8",
+          "operator": "Startpoint",
+          "signal": "t02_mux_priority.req[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{req[0]}",
           "cumulative": 0.0
         },
         {
           "delay": 1.0,
           "operator": "And",
-          "signal": "(req[0] & d0)",
+          "signal": "({req[0]} & d0)",
           "bit_width": 8,
           "cumulative": 1.0
         },

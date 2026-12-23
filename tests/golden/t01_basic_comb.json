@@ -206,20 +206,26 @@
       "total_fo4": 2.6,
       "comb_fo4": 2.6,
       "ff_overhead": 0.0,
-      "startpoint": "8",
+      "startpoint": "t01_basic_comb.sel",
       "worst_operator": "Xor",
       "worst_op_delay": 1.6,
       "stages": [
         {
           "delay": 0.0,
-          "operator": "Const/Param",
-          "signal": "8",
+          "operator": "Startpoint",
+          "signal": "t01_basic_comb.sel",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{sel}",
           "cumulative": 0.0
         },
         {
           "delay": 1.6,
           "operator": "Xor",
-          "signal": "(sel ^ in_b)",
+          "signal": "({sel} ^ in_b)",
           "bit_width": 8,
           "cumulative": 1.6
         },

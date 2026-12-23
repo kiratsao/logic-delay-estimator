@@ -3931,6 +3931,22 @@ def _fold_brackets(name):
     return fo4_state._BRACKET_RE.sub(_repl, name)
 
 
+def _strip_trailing_bracket_group(s):
+    """Strip the final balanced `[...]` group from `s`, or return None."""
+    if not s or not s.endswith(']'):
+        return None
+    depth = 0
+    for idx in range(len(s) - 1, -1, -1):
+        ch = s[idx]
+        if ch == ']':
+            depth += 1
+        elif ch == '[':
+            depth -= 1
+            if depth == 0:
+                return s[:idx] if idx > 0 else None
+    return None
+
+
 def _miss_rescue_nameform(name, global_signal_map):
     """ITEM-1 (ruled 2026-08-11): the 122 were NAME-FORM misses on COMPOSED
     instances -- the design registers `tgt_sel[0][0]` while the reader's
@@ -5139,6 +5155,25 @@ def _big_mux_census(node, branches, label, capped_site, signal=""):
         ",".join(sorted(loop_idents)) if loop_idents else "-")
 
 
+def _bill_power_op(left_node, l_d, l_st, r_d, r_st, width, sig):
+    """Shared billing for PowerExpression and binary '**'."""
+    if _eval_const_int(left_node, fo4_state._GLOBAL_PARAM_VALUES) == 2:
+        op_delay = op_fo4("<<", max(width, 2))
+        label = "Pow2Shift"
+        out = list(r_st)
+        out.append(_make_stage(op_delay, label, bit_width=width, signal=sig))
+        return (r_d + op_delay, out)
+    fo4_state._DIAG_B3_OPS["**"] = fo4_state._DIAG_B3_OPS.get("**", 0) + 1
+    if fo4_state._DIAG_B3_OPS["**"] == 1:
+        logging.getLogger(__name__).warning(
+            "[B3-POWER] non-constant general exponent '**' -- "
+            "conservative multiply fallback billed (width=%d)", width)
+    op_delay = op_fo4("*", width)
+    out = list(l_st if l_d >= r_d else r_st)
+    out.append(_make_stage(op_delay, "PowerFallback", bit_width=width, signal=sig))
+    return (max(l_d, r_d) + op_delay, out)
+
+
 def calculate_tree_delay(node, ctx, _depth=0):
     """Recursively bill an expression-AST `node` and return (delay, stages).
 
@@ -5389,7 +5424,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
     # worst_st via `d > worst_d`. Result: the path stage shows
     # `Passthrough  {` with no real signal. Real-world hit: Path #24
     # stage 0 had signal == '{' on a hazard-detect concat.
-    if kind in ("ConcatenationExpression", "MultipleConcatenation"):
+    if kind in ("ConcatenationExpression", "MultipleConcatenation", "MultipleConcatenationExpression"):
         # `expressions` holds the operand list (interleaved with Comma
         # tokens, exactly like ArgumentList). MultipleConcatenation also
         # has `concatenation.expressions` plus a `replicate` count expr.
@@ -5463,6 +5498,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             _cv = _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES)
             if _cv is not None:
                 return (0.0, [_make_stage(0.0, "Const", signal=f"{_sys_fn}({_cv})")])
+            if _sys_fn == "$bits":
+                # $bits(expr) is always a compile-time constant query; never walk runtime arg delay.
+                return (0.0, [_make_stage(0.0, "Const", signal="$bits(...)")])
             _sargs = _extract_invocation_args(node)
             if len(_sargs) == 1:
                 _arg = _sargs[0]
@@ -5474,12 +5512,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 elif _sys_fn in ("$onehot", "$onehot0"):
                     _sd = max(1, _log2_ceil(_aw)) * 2.0
                     _sl = "OneHotCheck"
-                elif _sys_fn == "$clog2":
+                else:
                     _sd = _log2_ceil(max(_aw, 2)) * fo4_state.MUX_DELAY
                     _sl = "Clog2"
-                else:
-                    _sd = 0.0
-                    _sl = "Bits"
                 _out = list(_ast)
                 _out.append(_make_stage(_sd, _sl, bit_width=_aw, signal=f"{_sys_fn}(...)"))
                 return (_ad + _sd, _out)
@@ -5489,25 +5524,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             return (0.0, [_make_stage(0.0, "Const", signal=f"pow({_pcv})")])
         _pl = node.get("left") or {}
         _pr = node.get("right") or {}
-        _plv = _eval_const_int(_pl, fo4_state._GLOBAL_PARAM_VALUES)
         _pw = max(1, _node_width(node, global_signal_map, elaborator_inst_map))
-        if _plv == 2:
+        if _eval_const_int(_pl, fo4_state._GLOBAL_PARAM_VALUES) == 2:
             _rd, _rst = calculate_tree_delay(_pr, ctx, _depth + 1)
-            _sd = op_fo4("<<", max(_pw, 2))
-            _out = list(_rst)
-            _out.append(_make_stage(_sd, "Pow2Shift", bit_width=_pw, signal="2**(...)"))
-            return (_rd + _sd, _out)
+            return _bill_power_op(_pl, 0.0, [], _rd, _rst, _pw, "2**(...)")
         _ld, _lst = calculate_tree_delay(_pl, ctx, _depth + 1)
         _rd, _rst = calculate_tree_delay(_pr, ctx, _depth + 1)
-        fo4_state._DIAG_B3_OPS["**"] = fo4_state._DIAG_B3_OPS.get("**", 0) + 1
-        if fo4_state._DIAG_B3_OPS["**"] == 1:
-            logging.getLogger(__name__).warning(
-                "[B3-POWER] non-constant general exponent '**' -- "
-                "conservative multiply fallback billed (width=%d)", _pw)
-        _sd = op_fo4("*", _pw)
-        _out = list(_lst if _ld >= _rd else _rst)
-        _out.append(_make_stage(_sd, "PowerFallback", bit_width=_pw, signal="(**)"))
-        return (max(_ld, _rd) + _sd, _out)
+        return _bill_power_op(_pl, _ld, _lst, _rd, _rst, _pw, "(**)")
     if kind == "ConditionalPredicate":
         worst_d, worst_st = -1.0, [_make_stage(0.0, "Empty", signal="[empty pred]")]
         if _M3_ON: _m3w = None; _m3ix = []
@@ -5860,7 +5883,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 sub_d, sub_st = _w4_walk_signal(lookup_name, global_signal_map[lookup_name], ctx, _depth + 1)
                 # W28-M3: A keeps the walk kid; B weighs it against every kid of
                 # this frame (a failed Bug-2 aggregate's kids included).
-                if _M3_ON: _m3_keep(_m3_kid()); _m3_keepB_from(range(_m3_kid() + 1), _m3_kid())
+                _base_kid = _m3_kid() if _M3_ON else None
+                if _M3_ON: _m3_keep(_base_kid); _m3_keepB_from(range(_base_kid + 1), _base_kid)
                 if (not name.endswith("_dpin") and '[' not in name
                         and fo4_state._ARRAY_BASE_INDEX.get(name + "[", ())
                         and isinstance(global_signal_map[lookup_name], dict)
@@ -5868,6 +5892,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                     agg = _aggregate_elem_max(name, ctx, _depth)
                     if agg is not None and agg[0] > sub_d:
                         sub_d, sub_st = agg
+                    elif _M3_ON:
+                        _m3_keep(_base_kid)
             finally:
                 current_path.discard(name); current_path.discard(norm_name)
             result = (sub_d, _with_signal(sub_st, name))
@@ -5952,8 +5978,21 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
 
         # Genvar / Array Slice Stripping Fallback
         if name and '[' in name:
-            base_arr_name = name.split('[')[0]
-            if base_arr_name in global_signal_map:
+            base_arr_name = None
+            _cand = name
+            while _cand.endswith(']'):
+                _next = _strip_trailing_bracket_group(_cand)
+                if not _next:
+                    break
+                _cand = _next
+                if _cand in global_signal_map:
+                    base_arr_name = _cand
+                    break
+            if base_arr_name is None:
+                _fallback = name.split('[', 1)[0]
+                if _fallback in global_signal_map:
+                    base_arr_name = _fallback
+            if base_arr_name is not None:
                 if base_arr_name in current_path:
                     fo4_state._DIAG_LOOPBRK_MADE[0] += 1
                     return (0.0, [_make_stage(0.0, "LoopBreak", signal=base_arr_name,
@@ -5974,7 +6013,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 finally:
                     current_path.discard(name); current_path.discard(base_arr_name)
                 result = (d, _with_signal(st, name))
-                if _W31_PS_ON:      # W31 item (4): a port slice read
+                if _W31_PS_ON and '[' not in base_arr_name:      # W31 item (4): a port slice read
                     result = _w31_ps_slice(name, base_arr_name, node, result, ctx, _depth)
                 _memo_store_x(memo, name, result, current_path, _depth)
                 return result
@@ -7579,21 +7618,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             })
             fo4_state._WIDTH_DIAG["hits"] += 1
         if op == "**":
-            _plv2 = _eval_const_int(node.get("left"), fo4_state._GLOBAL_PARAM_VALUES)
-            if _plv2 == 2:
-                op_delay = op_fo4("<<", max(width, 2))
-                _blabel = "Pow2Shift"
-            else:
-                fo4_state._DIAG_B3_OPS["**"] = fo4_state._DIAG_B3_OPS.get("**", 0) + 1
-                if fo4_state._DIAG_B3_OPS["**"] == 1:
-                    logging.getLogger(__name__).warning(
-                        "[B3-POWER] non-constant general exponent '**' -- "
-                        "conservative multiply fallback billed (width=%d)", width)
-                op_delay = op_fo4("*", width)
-                _blabel = "PowerFallback"
-            out = list(l_st if l_d >= r_d else r_st)
-            out.append(_make_stage(op_delay, _blabel, bit_width=width, signal=sig))
-            return (max(l_d, r_d) + op_delay, out)
+            return _bill_power_op(node.get("left"), l_d, l_st, r_d, r_st, width, sig)
         op_delay = op_fo4(op, width)
         if l_d >= r_d:
             out = list(l_st)
@@ -8418,7 +8443,7 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
         return _operand_snippet(node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
     if k == "SignedCastExpression":
         return _operand_snippet(node.get("inner") or node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
-    if k in ("ConcatenationExpression", "MultipleConcatenation"):
+    if k in ("ConcatenationExpression", "MultipleConcatenation", "MultipleConcatenationExpression"):
         # Render `{a, b, c}` with each operand leaf-stripped via the
         # standard snippet, so the path display reads `{a, b, c}` instead
         # of the bare `{` token text that the generic walker used to emit.

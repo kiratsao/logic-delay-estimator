@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run all Phase 1 + Wave 2A gates with strict ResourceWarning checking."""
+"""Run all Phase 1 + Wave 2A/2B gates with strict ResourceWarning checking."""
 
 import os
 import sys
@@ -16,6 +16,7 @@ MODULES = (
     "test_golden_equivalence",
     "test_determinism",
     "test_phase2a_frontend",
+    "test_phase2b_frontend",
 )
 
 

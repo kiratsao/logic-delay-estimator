@@ -589,6 +589,7 @@ class Phase2AFrontendTest(unittest.TestCase):
                 "  always_comb begin\n"
                 "    automatic int unsigned idx = 0;\n"
                 "    y = '0;\n"
+                "    for (int unsigned i = 0; i < 1; i++) ;\n"
                 f"    {body_stmt}\n"
                 "    y[1] = a[idx];\n"
                 "  end\n"

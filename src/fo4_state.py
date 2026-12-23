@@ -203,6 +203,8 @@ _PSIG_RESOLVE_STATS = {}
 _PSIG_WALK_LOOKUPS = [0, 0]
 _PSIG_CONFLICT_DROPPED = []
 _PSIG_IN_LOOP = [0]
+_GEN_SCOPE_STACK = []
+_GEN_ANON_SEQ = [0]
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
@@ -1713,6 +1715,8 @@ def reset_global_state():
     _PSIG_WALK_LOOKUPS[1] = 0
     _PSIG_CONFLICT_DROPPED.clear()
     _PSIG_IN_LOOP[0] = 0
+    _GEN_SCOPE_STACK.clear()
+    _GEN_ANON_SEQ[0] = 0
 
     _PSIG_WIDTH_BODIES.clear()
 
@@ -2346,7 +2350,9 @@ STATE_REGISTRY = MappingProxyType({
     '_FEATAB_FROM': StateSpec('_FEATAB_FROM', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_FOR_LOOP_DEPTH': StateSpec('_FOR_LOOP_DEPTH', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_GENERIC_EXPR_KINDS_SEEN': StateSpec('_GENERIC_EXPR_KINDS_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_GEN_ANON_SEQ': StateSpec('_GEN_ANON_SEQ', 'clear_per_run', 'worker_private', 'frontend'),
     '_GEN_NOBLOCK_SEEN': StateSpec('_GEN_NOBLOCK_SEEN', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_GEN_SCOPE_STACK': StateSpec('_GEN_SCOPE_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_GLOBAL_PARAM_LEAVES': StateSpec('_GLOBAL_PARAM_LEAVES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GLOBAL_PARAM_LEAVES_BUILT': StateSpec('_GLOBAL_PARAM_LEAVES_BUILT', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GLOBAL_PARAM_VALUES': StateSpec('_GLOBAL_PARAM_VALUES', 'clear_per_run', 'shard_merged', 'frontend'),

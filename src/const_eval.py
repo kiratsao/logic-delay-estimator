@@ -413,11 +413,37 @@ def _is_explicitly_unsigned_const_node(node):
         signing = n.get("signing", {})
         stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
         return stxt == "unsigned"
-    if k in ("ConcatenationExpression", "MultipleConcatenation"):
+    if k in ("ConcatenationExpression", "MultipleConcatenation", "MultipleConcatenationExpression"):
         return True
     if k == "InvocationExpression":
         fn = _extract_sys_name(n.get("left"))
         return fn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0", "$unsigned")
+    if k == "ConditionalExpression":
+        return (_is_explicitly_unsigned_const_node(n.get("left"))
+                or _is_explicitly_unsigned_const_node(n.get("right")))
+    operand = n.get("operand")
+    if isinstance(operand, dict) and n.get("left") is None and n.get("right") is None:
+        op_tok = n.get("operatorToken", {})
+        op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
+        if op_text in ("!", "|", "&", "^", "~|", "~&", "~^", "^~"):
+            return True
+        if op_text in ("+", "-", "~"):
+            return _is_explicitly_unsigned_const_node(operand)
+        return False
+    left = n.get("left")
+    right = n.get("right")
+    if isinstance(left, dict) and isinstance(right, dict):
+        op_tok = n.get("operatorToken", {})
+        op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
+        if k == "PowerExpression" and not op_text:
+            op_text = "**"
+        if op_text in ("==", "!=", "===", "!==", "==?", "!=?", "<", "<=", ">", ">=", "&&", "||"):
+            return True
+        if op_text in ("<<", ">>", "<<<", ">>>", "**"):
+            return _is_explicitly_unsigned_const_node(left)
+        if op_text in ("+", "-", "*", "/", "%", "&", "|", "^", "~^", "^~"):
+            return (_is_explicitly_unsigned_const_node(left)
+                    or _is_explicitly_unsigned_const_node(right))
     return False
 
 
@@ -498,7 +524,10 @@ def _eval_const_int(node, const_map=None):
         if cv is None:
             return None
         branch = node.get("left") if cv else node.get("right")
-        return _eval_const_int(branch, const_map)
+        res = _eval_const_int(branch, const_map)
+        if res is not None and res < 0 and _is_explicitly_unsigned_const_node(node):
+            return None
+        return res
     if k == "ConditionalPredicate":
         conds = node.get("conditions") or []
         if len(conds) == 1 and isinstance(conds[0], dict):
@@ -529,9 +558,7 @@ def _eval_const_int(node, const_map=None):
             else: return None
         except Exception:
             return None
-        if is_signed_lit:
-            if not size_text:
-                return None
+        if size_text:
             try:
                 sw = int(size_text)
             except ValueError:
@@ -539,8 +566,10 @@ def _eval_const_int(node, const_map=None):
             if sw <= 0 or sw > 1024:
                 return None
             v &= (1 << sw) - 1
-            if v >= (1 << (sw - 1)):
+            if is_signed_lit and v >= (1 << (sw - 1)):
                 v -= (1 << sw)
+        elif is_signed_lit:
+            return None
         return v
     if k == "IntegerLiteralExpression":
         lit = node.get("literal", {})
@@ -558,15 +587,15 @@ def _eval_const_int(node, const_map=None):
                 elif base == 'b': v = int(digits, 2)
                 elif base == 'o': v = int(digits, 8)
                 else: return None
-                if is_signed_lit:
-                    if not size_text:
-                        return None
+                if size_text:
                     sw = int(size_text)
                     if sw <= 0 or sw > 1024:
                         return None
                     v &= (1 << sw) - 1
-                    if v >= (1 << (sw - 1)):
+                    if is_signed_lit and v >= (1 << (sw - 1)):
                         v -= (1 << sw)
+                elif is_signed_lit:
+                    return None
                 return v
             except Exception:
                 return None
@@ -583,7 +612,10 @@ def _eval_const_int(node, const_map=None):
             ov = _eval_const_int(operand, const_map)
             if ov is None:
                 return None
-            if op_text == "-": return -ov
+            if op_text == "-":
+                if ov > 0 and _is_explicitly_unsigned_const_node(operand):
+                    return None
+                return -ov
             if op_text == "+": return ov
             if op_text == "!": return int(not ov)
             if op_text == "~": return None  # width unknown; cannot invert safely
@@ -602,24 +634,46 @@ def _eval_const_int(node, const_map=None):
         rv = _eval_const_int(right, const_map)
         if lv is None or rv is None:
             return None
-        if op_text == "+": return lv + rv
-        if op_text == "-": return lv - rv
-        if op_text == "*": return lv * rv
-        if op_text == "/" and rv != 0: return _trunc_div(lv, rv)
-        if op_text == "%" and rv != 0: return _trunc_mod(lv, rv)
+        l_uns = _is_explicitly_unsigned_const_node(left)
+        r_uns = _is_explicitly_unsigned_const_node(right)
+        if op_text in ("+", "-", "*", "/", "%", "&", "|", "^"):
+            if (lv < 0 and r_uns) or (rv < 0 and l_uns):
+                return None
+            if (lv < 0 and l_uns) or (rv < 0 and r_uns):
+                return None
+            if op_text == "+": res = lv + rv
+            elif op_text == "-": res = lv - rv
+            elif op_text == "*": res = lv * rv
+            elif op_text == "/":
+                if rv == 0: return None
+                res = _trunc_div(lv, rv)
+            elif op_text == "%":
+                if rv == 0: return None
+                res = _trunc_mod(lv, rv)
+            elif op_text == "&": res = lv & rv
+            elif op_text == "|": res = lv | rv
+            else: res = lv ^ rv
+            if res < 0 and (l_uns or r_uns):
+                return None
+            return res
         if op_text == "**":
+            if lv < 0 and l_uns:
+                return None
             if 0 <= rv <= 64 and abs(lv) <= (1 << 64):
                 try:
                     return lv ** rv
                 except OverflowError:
                     return None
             return None
-        if op_text in ("<<", "<<<") and 0 <= rv <= 128: return lv << rv
-        if op_text == ">>>" and 0 <= rv <= 128: return lv >> rv
-        if op_text == ">>" and 0 <= rv <= 128: return (lv >> rv) if lv >= 0 else None
+        if op_text in ("<<", "<<<") and 0 <= rv <= 128:
+            return None if (lv < 0 and l_uns) else (lv << rv)
+        if op_text == ">>>" and 0 <= rv <= 128:
+            return None if (lv < 0 and l_uns) else (lv >> rv)
+        if op_text == ">>" and 0 <= rv <= 128:
+            return (lv >> rv) if lv >= 0 else None
         if op_text in ("==", "!=", "<", "<=", ">", ">="):
-            if ((lv < 0 and _is_explicitly_unsigned_const_node(right))
-                    or (rv < 0 and _is_explicitly_unsigned_const_node(left))):
+            if ((lv < 0 and (l_uns or r_uns))
+                    or (rv < 0 and (l_uns or r_uns))):
                 return None
             if op_text == "==": return int(lv == rv)
             if op_text == "!=": return int(lv != rv)
@@ -627,9 +681,6 @@ def _eval_const_int(node, const_map=None):
             if op_text == "<=": return int(lv <= rv)
             if op_text == ">": return int(lv > rv)
             if op_text == ">=": return int(lv >= rv)
-        if op_text == "&": return lv & rv
-        if op_text == "|": return lv | rv
-        if op_text == "^": return lv ^ rv
         if op_text == "&&": return int(bool(lv and rv))
         if op_text == "||": return int(bool(lv or rv))
         return None

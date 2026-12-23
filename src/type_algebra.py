@@ -117,7 +117,7 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None):
     if k in ("IntegerVectorExpression", "IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression"):
         return _literal_signedness(n)
 
-    if k in ("ConcatenationExpression", "MultipleConcatenation"):
+    if k in ("ConcatenationExpression", "MultipleConcatenation", "MultipleConcatenationExpression"):
         return Signedness.UNSIGNED
 
     if k == "SignedCastExpression":
@@ -265,6 +265,16 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
                     res = inner_iv
                 else:
                     res = Interval(0, mask_max, Signedness.UNSIGNED)
+    elif k == "SignedCastExpression":
+        inner = n.get("inner") or n.get("expression") or n.get("expr") or {}
+        inner_iv = eval_interval(inner, width_lookup, signed_lookup, const_map, memo)
+        signing = n.get("signing", {})
+        stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
+        if inner_iv is not None:
+            if stxt == "unsigned" and inner_iv.lo >= 0:
+                res = Interval(inner_iv.lo, inner_iv.hi, Signedness.UNSIGNED)
+            elif stxt == "signed" and inner_iv.signedness is Signedness.SIGNED:
+                res = inner_iv
     elif k == "InvocationExpression":
         fn = _extract_sys_name(n.get("left"))
         args = _extract_invocation_args(n)

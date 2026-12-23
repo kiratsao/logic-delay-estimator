@@ -1,7 +1,25 @@
 import re
 import logging
 import copy
+from types import MappingProxyType
 import fo4_state
+
+# SV compound-assignment operator AST kinds and the bare binary operator
+# each one expands to (immutable module-local constant owned by ast_extract).
+_COMPOUND_ASSIGN_OPS = MappingProxyType({
+    "OrAssignmentExpression": "|",
+    "AndAssignmentExpression": "&",
+    "XorAssignmentExpression": "^",
+    "AddAssignmentExpression": "+",
+    "SubtractAssignmentExpression": "-",
+    "MultiplyAssignmentExpression": "*",
+    "DivideAssignmentExpression": "/",
+    "ModAssignmentExpression": "%",
+    "LogicalLeftShiftAssignmentExpression": "<<",
+    "LogicalRightShiftAssignmentExpression": ">>",
+    "ArithmeticLeftShiftAssignmentExpression": "<<<",
+    "ArithmeticRightShiftAssignmentExpression": ">>>",
+})
 
 _BASE_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 _SIMPLE_INDEX_RE1 = re.compile(r'^[A-Za-z_][A-Za-z0-9_.]*$')
@@ -10,10 +28,146 @@ _SIMPLE_INDEX_RE3 = re.compile(r'^[A-Za-z0-9_.]+\s*:\s*[A-Za-z0-9_.]+$')
 _DOL_IDENT_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
 from utils import (_psig_warn_once, _syntax_text, extract_signals, mux_trace_idents,
                    extract_single_name, get_base_name, get_text_safe)
-from const_eval import _eval_const_int, _r3_eval, _r3_expr_text, _w31_ceval
+from const_eval import _eval_const_int, _r3_eval, _r3_expr_text
 from knobs import W31_B_ON as _W31_B_ON
 
-__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
+__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_has_loop_generate', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
+
+
+def _has_loop_generate(mod_json):
+    """True iff mod_json contains any LoopGenerate node."""
+    stack = [mod_json]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("kind") == "LoopGenerate":
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def _collect_gen_local_signals(members, block):
+    """Collect manglable direct local signals in a LoopGenerate body.
+
+    Returns (local_sigs, can_mangle). Fails closed ([], False) if any
+    descendant is a HierarchyInstantiation, or if any direct DataDeclaration/
+    NetDeclaration declares a struct/union, carries an inline initializer,
+    or yields no declarator names.
+    """
+    stack = [block]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("kind") == "HierarchyInstantiation":
+                return [], False
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    local_sigs = []
+    seen = set()
+    for m in (members if isinstance(members, list) else ()):
+        if not isinstance(m, dict) or m.get("kind") not in ("DataDeclaration", "NetDeclaration"):
+            continue
+        ty = m.get("type")
+        if isinstance(ty, dict) and ty.get("kind") in ("StructUnionType", "StructType", "UnionType"):
+            return [], False
+        decls = m.get("declarators") or []
+        found = 0
+        for d in decls:
+            if not isinstance(d, dict) or d.get("kind") == "Comma":
+                continue
+            if d.get("initializer"):
+                return [], False
+            nm = get_text_safe(d.get("name"))
+            if not nm or nm.startswith("__"):
+                return [], False
+            found += 1
+            if nm not in seen:
+                seen.add(nm)
+                local_sigs.append(nm)
+        if found == 0:
+            return [], False
+    if local_sigs:
+        local_set = set(local_sigs)
+        loop_blocks = set()
+        check_stack = list(members) if isinstance(members, list) else []
+        while check_stack:
+            cur = check_stack.pop()
+            if isinstance(cur, dict):
+                ck = cur.get("kind", "")
+                if ck == "LoopGenerate" and isinstance(cur.get("block"), dict):
+                    loop_blocks.add(id(cur["block"]))
+                elif ck == "GenerateBlock" and id(cur) not in loop_blocks:
+                    if _gen_direct_decl_names(cur.get("members")) & local_set:
+                        return [], False
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        check_stack.append(v)
+            elif isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        check_stack.append(it)
+    return local_sigs, bool(local_sigs)
+
+
+def _gen_direct_decl_names(members):
+    """Return direct DataDeclaration/NetDeclaration declarator names in `members`."""
+    names = set()
+    for m in (members if isinstance(members, list) else ()):
+        if not isinstance(m, dict) or m.get("kind") not in ("DataDeclaration", "NetDeclaration"):
+            continue
+        for d in (m.get("declarators") or ()):
+            if isinstance(d, dict) and d.get("kind") != "Comma":
+                nm = get_text_safe(d.get("name"))
+                if nm:
+                    names.add(nm)
+    return names
+
+
+def _gen_shadows_locals(node, local_names):
+    """True iff a nested GenerateBlock inside `node` redeclares any name in `local_names`."""
+    if not local_names:
+        return False
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            if n.get("kind") == "GenerateBlock" and (
+                    _gen_direct_decl_names(n.get("members")) & local_names):
+                return True
+            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+        elif isinstance(n, list):
+            stack.extend(v for v in n if isinstance(v, (dict, list)))
+    return False
+
+
+def _gen_subst_locals(node, subst, local_names):
+    """_substitute_idents dropping any local signal shadowed by a nested GenerateBlock."""
+    if isinstance(node, list):
+        return [_gen_subst_locals(i, subst, local_names) if isinstance(i, (dict, list)) else i
+                for i in node]
+    if not local_names or not _gen_shadows_locals(node, local_names):
+        return _substitute_idents(node, subst)
+    if node.get("kind") == "GenerateBlock":
+        own = _gen_direct_decl_names(node.get("members")) & local_names
+        if own:
+            subst = {k: v for k, v in subst.items() if k not in own}
+            local_names = local_names - own
+    out = {}
+    for k, v in node.items():
+        out[k] = (_gen_subst_locals(v, subst, local_names)
+                  if isinstance(v, (dict, list)) else v)
+    return out
 
 
 _CONST_FOR_INC_DEC_KINDS = (
@@ -50,7 +204,7 @@ def _block_has_const_for_features(node):
 
 
 def _fold_const_selects(node, const_map):
-    """Fold constant BitSelect expressions inside IdentifierSelectName/ElementSelectExpression."""
+    """Fold constant BitSelect and SimpleRangeSelect endpoints in AST JSON."""
     if isinstance(node, list):
         return [_fold_const_selects(x, const_map) for x in node]
     if not isinstance(node, dict):
@@ -64,6 +218,18 @@ def _fold_const_selects(node, const_map):
                 out = dict(node)
                 out["expr"] = _int_literal_node(val)
                 return out
+    if k == "SimpleRangeSelect":
+        out = dict(node)
+        changed = False
+        for side in ("left", "right"):
+            ep = node.get(side)
+            if isinstance(ep, dict):
+                val = _eval_const_int(ep, const_map)
+                if val is not None:
+                    out[side] = _int_literal_node(val)
+                    changed = True
+        if changed:
+            return out
     out = {}
     for kk, vv in node.items():
         if isinstance(vv, (dict, list)):
@@ -158,7 +324,7 @@ def _poison_modified_scalars(node, scalar_env):
                 if base_nm in scalar_env:
                     scalar_env[base_nm] = None
             elif (k in ("AssignmentExpression", "NonblockingAssignmentExpression")
-                  or k in fo4_state._COMPOUND_ASSIGN_OPS):
+                  or k in _COMPOUND_ASSIGN_OPS):
                 base_nm = _scalar_base_name(extract_single_name(cur.get("left")))
                 if base_nm in scalar_env:
                     scalar_env[base_nm] = None
@@ -214,6 +380,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             _walk_const_for_item(expr, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls)
         return
     if k in _CONST_FOR_INC_DEC_KINDS:
+        _poison_modified_scalars(item.get("operand"), scalar_env)
         nm = extract_single_name(item.get("operand"))
         base_nm = _scalar_base_name(nm)
         if nm in scalar_decls:
@@ -230,6 +397,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         lhs_name = extract_single_name(item.get("left"))
         lhs_base = _scalar_base_name(lhs_name)
         if lhs_name and lhs_name in scalar_decls:
+            _poison_modified_scalars(item.get("left"), scalar_env)
+            _poison_modified_scalars(item.get("right"), scalar_env)
             eff_cm = dict(const_map)
             for sn, sv in scalar_env.items():
                 if isinstance(sv, int):
@@ -238,15 +407,27 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             scalar_env[lhs_name] = val if isinstance(val, int) else None
             return
         if lhs_base and lhs_base in scalar_decls:
+            _poison_modified_scalars(item.get("left"), scalar_env)
+            _poison_modified_scalars(item.get("right"), scalar_env)
             scalar_env[lhs_base] = None
             return
-    if k in fo4_state._COMPOUND_ASSIGN_OPS:
+    if k == "NonblockingAssignmentExpression":
+        lhs_base = _scalar_base_name(extract_single_name(item.get("left")))
+        if lhs_base and lhs_base in scalar_decls:
+            _poison_modified_scalars(item.get("left"), scalar_env)
+            _poison_modified_scalars(item.get("right"), scalar_env)
+            scalar_env[lhs_base] = None
+            return
+    if k in _COMPOUND_ASSIGN_OPS:
         lhs_name = extract_single_name(item.get("left"))
         lhs_base = _scalar_base_name(lhs_name)
         if lhs_base and lhs_base in scalar_decls:
+            _poison_modified_scalars(item.get("left"), scalar_env)
+            _poison_modified_scalars(item.get("right"), scalar_env)
             scalar_env[lhs_base] = None
             return
     if k == "ConditionalStatement":
+        _poison_modified_scalars(item.get("predicate"), scalar_env)
         eff_cm = dict(const_map)
         for sn, sv in scalar_env.items():
             if isinstance(sv, int):
@@ -275,6 +456,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         loop_var, init_val, bound, cmp_op, step, _lf_reason = _extract_for_bounds(item, eff_cm)
         if (loop_var is not None and init_val is not None and bound is not None
                 and cmp_op is not None and step is not None):
+            for _hdr_key in ("initializers", "stopExpr", "steps"):
+                _poison_modified_scalars(item.get(_hdr_key), scalar_env)
             body = item.get("statement", {})
             i = init_val
             n = 0
@@ -308,8 +491,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         _poison_modified_scalars(item, scalar_env)
         walk_json_for_assignments(item, local_map, active_conds, func_map, eff_cm)
         return
-    if k in ("AssignmentExpression", "NonblockingAssignmentExpression") or k in fo4_state._COMPOUND_ASSIGN_OPS:
-        _poison_embedded_inc_dec(item, scalar_env)
+    if k in ("AssignmentExpression", "NonblockingAssignmentExpression") or k in _COMPOUND_ASSIGN_OPS:
+        _poison_modified_scalars(item.get("left"), scalar_env)
+        _poison_modified_scalars(item.get("right"), scalar_env)
         eff_cm = dict(const_map)
         subst_map = {}
         for sn, sv in scalar_env.items():
@@ -606,36 +790,118 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     # L1: bare param-conditional IfGenerate. ONLY active during a per-psig
     # walk (fo4_state._PSIG_CTX set); the plain per-def walk falls through to the
     # generic descent below -- byte-identical to the pre-L1 behavior.
-    if kind == "IfGenerate" and fo4_state._PSIG_CTX[0] is not None:
-        if _walk_ifgen_psig(json_node, local_map, active_conds, func_map, const_map):
+    def _walk_gen_arm(arm, force_scope=False):
+        if not isinstance(arm, dict):
             return
-    if kind == "IfGenerate" and fo4_state._PSIG_IN_LOOP[0] > 0:
-        _ig_cv = _eval_const_int(json_node.get("condition"), const_map)
-        if _ig_cv is not None:
-            if _ig_cv != 0:
-                walk_json_for_assignments(json_node.get("block"), local_map, active_conds, func_map, const_map)
-            elif "elseClause" in json_node:
-                walk_json_for_assignments(json_node.get("elseClause"), local_map, active_conds, func_map, const_map)
+        if arm.get("kind") == "ElseClause":
+            _walk_gen_arm(arm.get("clause"), force_scope=force_scope)
             return
+        if force_scope or arm.get("kind") not in ("GenerateBlock", "IfGenerate"):
+            fo4_state._GEN_ANON_SEQ[0] += 1
+            _pfx = "K" if force_scope else "C"
+            fo4_state._GEN_SCOPE_STACK.append((f"{_pfx}{fo4_state._GEN_ANON_SEQ[0]}", 0))
+            try:
+                walk_json_for_assignments(arm, local_map, active_conds, func_map, const_map)
+            finally:
+                fo4_state._GEN_SCOPE_STACK.pop()
+            return
+        walk_json_for_assignments(arm, local_map, active_conds, func_map, const_map)
+
+    if kind == "IfGenerate":
+        if fo4_state._PSIG_CTX[0] is not None:
+            if _walk_ifgen_psig(json_node, local_map, active_conds, func_map, const_map):
+                return
+        if fo4_state._PSIG_IN_LOOP[0] > 0:
+            _ig_cv = _eval_const_int(json_node.get("condition"), const_map)
+            if _ig_cv is not None:
+                if _ig_cv != 0:
+                    _walk_gen_arm(json_node.get("block"))
+                elif "elseClause" in json_node:
+                    _walk_gen_arm(json_node.get("elseClause"))
+                return
+        _walk_gen_arm(json_node.get("block"), force_scope=True)
+        if "elseClause" in json_node:
+            _walk_gen_arm(json_node.get("elseClause"), force_scope=True)
+        return
+
+    if kind == "CaseGenerate":
+        _cg_items = json_node.get("items", []) or []
+        if fo4_state._PSIG_IN_LOOP[0] > 0:
+            _cg_sel = _eval_const_int(json_node.get("condition"), const_map)
+            if _cg_sel is not None:
+                _cg_all_const = True
+                _cg_matched = None
+                _cg_default = None
+                for _cit in _cg_items:
+                    if not isinstance(_cit, dict):
+                        continue
+                    _ck = _cit.get("kind", "")
+                    _arm = _cit.get("clause") or _cit.get("block") or _cit.get("statement")
+                    if _ck == "DefaultCaseItem":
+                        _cg_default = _arm
+                        continue
+                    _exprs = [
+                        _e for _e in (_cit.get("expressions") or [])
+                        if isinstance(_e, dict) and _e.get("kind") not in ("Comma", "Token")
+                    ]
+                    if not _exprs:
+                        _cg_all_const = False
+                        break
+                    for _e in _exprs:
+                        _ev = _eval_const_int(_e, const_map)
+                        if _ev is None:
+                            _cg_all_const = False
+                            break
+                        if _cg_matched is None and _ev == _cg_sel:
+                            _cg_matched = _arm
+                    if not _cg_all_const:
+                        break
+                if _cg_all_const:
+                    _cg_target = _cg_matched if _cg_matched is not None else _cg_default
+                    if _cg_target is not None:
+                        _walk_gen_arm(_cg_target, force_scope=True)
+                    return
+        for _cit in _cg_items:
+            if isinstance(_cit, dict):
+                _walk_gen_arm(
+                    _cit.get("clause") or _cit.get("block") or _cit.get("statement"),
+                    force_scope=True,
+                )
+        return
 
     # W31(b): a non-loop generate scope (an if-generate arm, a plain named
     # block) evaluates its own localparams and substitutes them into its
     # members (a loop body's are evaluated per iteration below; a body
-    # walked symbolically is left as today).
-    if (kind == "GenerateBlock" and _W31_B_ON
-            and id(json_node) not in _W31_SYM_BODIES):
-        _w31m = json_node.get("members")
-        _w31l = _w31_scope_lps(_w31m)
-        if _w31l and _w31_needs_lps(_w31m, _w31l, _w31_scope_cm(_w31l, const_map)):
-            _w31v, _w31u = _w31_eval_lps(_w31l, _w31_scope_cm(_w31l, const_map))
-            if _w31v:
-                _w31b4 = dict(local_map)
-                _w31um = _w31_lp_walk(_w31m, _w31v, {}, local_map, active_conds,
-                                      func_map, const_map)
-                _w31_stamp(_w31b4, local_map, "%s:%s" % (
-                    _cur_module_name(), _genblock_label(json_node) or "-"),
-                    _w31um)
-                return
+    # walked symbolically is left as today). Always push its scope tag so
+    # nested LoopGenerate locals in sibling arms cannot collide.
+    if kind == "GenerateBlock":
+        _gb_lbl = _genblock_label(json_node)
+        if _gb_lbl:
+            _gb_tag = f"B{len(_gb_lbl)}_{_gb_lbl}"
+        else:
+            fo4_state._GEN_ANON_SEQ[0] += 1
+            _gb_tag = f"C{fo4_state._GEN_ANON_SEQ[0]}"
+        fo4_state._GEN_SCOPE_STACK.append((_gb_tag, 0))
+        try:
+            if _W31_B_ON and id(json_node) not in _W31_SYM_BODIES:
+                _w31m = json_node.get("members")
+                _w31l = _w31_scope_lps(_w31m)
+                if _w31l and _w31_needs_lps(_w31m, _w31l, _w31_scope_cm(_w31l, const_map)):
+                    _w31v, _w31u = _w31_eval_lps(_w31l, _w31_scope_cm(_w31l, const_map))
+                    if _w31v:
+                        _w31b4 = dict(local_map)
+                        _w31um = _w31_lp_walk(_w31m, _w31v, {}, local_map, active_conds,
+                                              func_map, const_map)
+                        _w31_stamp(_w31b4, local_map, "%s:%s" % (
+                            _cur_module_name(), _gb_lbl or "-"),
+                            _w31um)
+                        return
+            for _gk, _gv in json_node.items():
+                if _gk not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                    walk_json_for_assignments(_gv, local_map, active_conds, func_map, const_map)
+            return
+        finally:
+            fo4_state._GEN_SCOPE_STACK.pop()
 
     if kind == "LoopGenerate":
         gv, init_val, bound, cmp_op, step, _lf_reason = _extract_genvar_bounds(json_node, const_map)
@@ -648,16 +914,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 and _lf_reason is not None):
             _warn_loopform_unrecognised("loop-generate", gv, json_node, _lf_reason,
                                         step_field="iterationExpr")
-        # Generate-scope LOCAL signals would need block-scope prefixing
-        # (gen_blk[i].sig) to avoid cross-iteration collision -- out of scope
-        # this round. If any DIRECT member declares a local, skip the unroll
-        # and fall back to the generic (symbolic) walk; flag it.
         has_local_decl = any(
             isinstance(m, dict) and m.get("kind") in ("DataDeclaration", "NetDeclaration")
             for m in (members if isinstance(members, list) else [])
         )
+        local_sigs, can_mangle = _collect_gen_local_signals(members, block) if has_local_decl else ([], False)
         unrollable = (gv is not None and init_val is not None and bound is not None
-                      and cmp_op is not None and step is not None and not has_local_decl)
+                      and cmp_op is not None and step is not None
+                      and (not has_local_decl or can_mangle))
         if (unrollable and isinstance(block, dict)
                 and block.get("kind") not in ("GenerateBlock", "HierarchyInstantiation")):
             # P-2 (ledger 50.36): a body that is a single statement without
@@ -667,15 +931,22 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             i = init_val
             n = 0
             max_iter = fo4_state._UNROLL_CAP
-            # W31(b): the body's own localparams, evaluated per iteration
-            # with the genvar's value (the keys written are stamped).
+            # W31(b): evaluate loop-body localparams unconditionally per iteration
+            # so index localparams (e.g. Idx0/Idx1) resolve alongside nested bounds.
             _w31l = _w31_scope_lps(members) if _W31_B_ON else ()
-            if _w31l and not _w31_needs_lps(members, _w31l,
-                                            _w31_scope_cm(_w31l, const_map)):
-                _w31l = ()      # no nested bound needs them: today's walk
-            _w31b4 = dict(local_map) if _w31l else None
+            _w31_do_stamp = bool(
+                _w31l and _w31_needs_lps(members, _w31l, _w31_scope_cm(_w31l, const_map))
+            )
+            _w31b4 = dict(local_map) if _w31_do_stamp else None
             _w31any = False
             _w31um = set()
+            _raw_lbl = _genblock_label(block)
+            if _raw_lbl:
+                blk_label = f"N{len(_raw_lbl)}_{_raw_lbl}"
+            else:
+                fo4_state._GEN_ANON_SEQ[0] += 1
+                blk_label = f"A{fo4_state._GEN_ANON_SEQ[0]}"
+            local_names = frozenset(local_sigs)
             # L1/C3: an IfGenerate inside this loop body is (potentially)
             # genvar-conditional; the per-(def,psig) selection table cannot
             # represent per-slot arms -- the psig handler declines while the
@@ -683,31 +954,55 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             fo4_state._PSIG_IN_LOOP[0] += 1
             try:
                 while n < max_iter and _loop_continues(i, bound, cmp_op):
-                    subst = {gv: _int_literal_node(i)}
-                    iter_cm = dict(const_map or {})
-                    iter_cm[gv] = i
-                    _w31v = None
-                    if _w31l:
-                        _w31cm = dict(_w31_scope_cm(_w31l, iter_cm) or {})
-                        _w31cm[gv] = i
-                        _w31v, _w31u = _w31_eval_lps(_w31l, _w31cm)
-                    if _w31v:
-                        _w31any = True
-                        _w31um |= _w31_lp_walk(members, _w31v, subst, local_map,
-                                               active_conds, func_map, iter_cm,
-                                               skip_inst=True)
-                    else:
-                        for m in (members if isinstance(members, list) else []):
-                            if not isinstance(m, dict): continue
-                            # Instances stay symbolic for the existing elaborator path;
-                            # don't unroll them (avoids double-registering instance signals).
-                            if m.get("kind") == "HierarchyInstantiation": continue
-                            _sub_m = _fold_const_selects(_substitute_idents(m, subst), iter_cm)
-                            walk_json_for_assignments(_sub_m,
-                                                      local_map, active_conds, func_map, iter_cm)
+                    fo4_state._GEN_SCOPE_STACK.append((blk_label, i))
+                    try:
+                        subst = {gv: _int_literal_node(i)}
+                        iter_cm = dict(const_map or {})
+                        iter_cm[gv] = i
+                        if local_sigs:
+                            _segs = fo4_state._GEN_SCOPE_STACK
+                            scope_tag = f"S{len(_segs)}_" + "_".join(
+                                f"{lbl}_{'m' + str(-idx) if idx < 0 else idx}"
+                                for lbl, idx in _segs
+                            )
+                            cur_mod = fo4_state._CUR_MODULE[0]
+                            r3_tab = fo4_state._R3_DECL.get(cur_mod, {}) if cur_mod else None
+                            for sig in local_sigs:
+                                mangled = f"{scope_tag}_{sig}"
+                                subst[sig] = {"kind": "IdentifierName", "identifier": {"text": mangled}}
+                                if r3_tab is not None and sig in r3_tab:
+                                    r3_tab[mangled] = r3_tab[sig]
+                        _w31v = None
+                        if _w31l:
+                            _w31cm = dict(_w31_scope_cm(_w31l, iter_cm) or {})
+                            _w31cm[gv] = i
+                            _w31v, _w31u = _w31_eval_lps(_w31l, _w31cm)
+                        if _w31v:
+                            _w31any = True
+                            _w31um |= _w31_lp_walk(
+                                members, _w31v, subst, local_map,
+                                active_conds, func_map, iter_cm,
+                                skip_inst=True, skip_decls=bool(local_sigs),
+                                local_names=local_names,
+                            )
+                        else:
+                            for m in (members if isinstance(members, list) else []):
+                                if not isinstance(m, dict): continue
+                                # Instances stay symbolic for the existing elaborator path;
+                                # don't unroll them (avoids double-registering instance signals).
+                                if m.get("kind") == "HierarchyInstantiation": continue
+                                if local_sigs and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
+                                    continue
+                                _sub_node = (_gen_subst_locals(m, subst, local_names)
+                                             if local_names else _substitute_idents(m, subst))
+                                _sub_m = _fold_const_selects(_sub_node, iter_cm)
+                                walk_json_for_assignments(_sub_m,
+                                                          local_map, active_conds, func_map, iter_cm)
+                    finally:
+                        fo4_state._GEN_SCOPE_STACK.pop()
                     i += step
                     n += 1
-                if _w31any:
+                if _w31any and _w31_do_stamp:
                     _w31_stamp(_w31b4, local_map, "%s:%s" % (_cur_module_name(), gv),
                                _w31um)
                 if n >= max_iter and _loop_continues(i, bound, cmp_op):
@@ -796,8 +1091,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     # Rewrite `lhs op= rhs` to `lhs = lhs op rhs` so the rest of the
     # assignment flow (function inlining, register_assignment, mux merge)
     # handles them as plain blocking assigns.
-    if kind in fo4_state._COMPOUND_ASSIGN_OPS:
-        bin_op = fo4_state._COMPOUND_ASSIGN_OPS[kind]
+    if kind in _COMPOUND_ASSIGN_OPS:
+        bin_op = _COMPOUND_ASSIGN_OPS[kind]
         lhs_node = json_node.get("left", {})
         synth_rhs = {
             "kind": "BinaryExpression",
@@ -1365,7 +1660,7 @@ def _loop_body_lhs_names(body_json, limit=256):
         if len(out) >= limit: return
         if isinstance(n, dict):
             k = n.get("kind", "")
-            if k in ("AssignmentExpression", "NonblockingAssignmentExpression"):
+            if k in ("AssignmentExpression", "NonblockingAssignmentExpression") or k in _COMPOUND_ASSIGN_OPS:
                 for nm in extract_signals(n.get("left", {})):
                     if nm not in seen:
                         seen.add(nm); out.append(nm)
@@ -1476,7 +1771,7 @@ def _w31_eval_lps(lps, cm):
     cm = dict(cm or {})
     vals, unres = {}, []
     for nm, init in lps:
-        v = _w31_ceval(_syntax_text(init), cm)
+        v = _eval_const_int(init, cm)
         if v is None:
             unres.append(nm)
             cm.pop(nm, None)
@@ -1501,23 +1796,33 @@ def _w31_shadows(node, names):
     return False
 
 
-def _w31_subst(node, subst, lpn):
+def _w31_subst(node, subst, lpn, local_names=frozenset()):
     """_substitute_idents with the shadow guard: inside a nested generate
-    scope that redeclares a substituted localparam (a name of `lpn`), that
-    name keeps the scope's own declaration."""
+    scope that redeclares a substituted localparam (a name of `lpn`) or a
+    generate-local signal (`local_names`), that name keeps the scope's own
+    declaration."""
     if isinstance(node, list):
-        return [_w31_subst(i, subst, lpn) if isinstance(i, (dict, list)) else i
+        return [_w31_subst(i, subst, lpn, local_names) if isinstance(i, (dict, list)) else i
                 for i in node]
-    if not lpn or not _w31_shadows(node, lpn):
+    has_lp_shadow = bool(lpn and _w31_shadows(node, lpn))
+    has_loc_shadow = bool(local_names and _gen_shadows_locals(node, local_names))
+    if not has_lp_shadow and not has_loc_shadow:
         return _substitute_idents(node, subst)
     if node.get("kind") == "GenerateBlock":
-        own = {nm for nm, _i in _w31_scope_lps(node.get("members"))} & lpn
+        mems = node.get("members")
+        own_lp = ({nm for nm, _i in _w31_scope_lps(mems)} & lpn) if lpn else set()
+        own_loc = (_gen_direct_decl_names(mems) & local_names) if local_names else set()
+        own = own_lp | own_loc
         if own:
             subst = {k: v for k, v in subst.items() if k not in own}
-            lpn = lpn - own
+            if own_lp:
+                lpn = lpn - own_lp
+            if own_loc:
+                local_names = local_names - own_loc
     out = {}
     for k, v in node.items():
-        out[k] = _w31_subst(v, subst, lpn) if isinstance(v, (dict, list)) else v
+        out[k] = (_w31_subst(v, subst, lpn, local_names)
+                  if isinstance(v, (dict, list)) else v)
     return out
 
 
@@ -1576,7 +1881,7 @@ def _w31_merge_base(lhs_name):
 
 
 def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
-                 cm, skip_inst=False):
+                 cm, skip_inst=False, skip_decls=False, local_names=frozenset()):
     """Walk an acting scope's members with its evaluated localparams
     substituted as literals (plus `subst`, e.g. the genvar's) over `cm`
     extended by them, the shadow guard applied. Returns the bases today's
@@ -1596,11 +1901,14 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
                 continue
             if skip_inst and m.get("kind") == "HierarchyInstantiation":
                 continue
+            if skip_decls and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
+                continue
             for lhs in _loop_body_lhs_names(_substitute_idents(m, subst)):
                 b = _w31_merge_base(lhs)
                 if b:
                     merged.add(b)
-            walk_json_for_assignments(_w31_subst(m, sub, lpn), local_map,
+            _sub_m = _fold_const_selects(_w31_subst(m, sub, lpn, local_names), icm)
+            walk_json_for_assignments(_sub_m, local_map,
                                       active_conds, func_map, icm)
     finally:
         _W31_INJECTED.pop()
@@ -2174,6 +2482,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0):
                         first_sel = v
                         break
                 if first_sel is None or not isinstance(body, dict): continue
+                first_sel = inline_calls_in_tree(_substitute_idents(first_sel, local_vars), func_map)
                 arm_vars = dict(local_vars)
                 _process_stmt_inline(body, arm_vars, func_map, depth + 1)
                 arms.append((first_sel, arm_vars))
@@ -2206,26 +2515,6 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0):
     # breaks on the first ReturnStatement and uses its returnValue).
 
 fo4_state._INLINE_DIAG = {"name_misses": 0, "lookup_misses": 0, "samples": [], "fn_probe_hits": 0, "return_miss": 0, "funcmap_miss": 0}
-
-# SV compound-assignment operator AST kinds and the bare binary operator
-# each one expands to. Used by walk_json_for_assignments to rewrite
-# `lhs op= rhs` into `lhs = lhs op rhs` before the normal assignment
-# pipeline. Slang doesn't allow compound NB-assigns (`<<=` with NB
-# semantics), so only the blocking variants are listed.
-fo4_state._COMPOUND_ASSIGN_OPS = {
-    "OrAssignmentExpression":  "|",
-    "AndAssignmentExpression": "&",
-    "XorAssignmentExpression": "^",
-    "AddAssignmentExpression": "+",
-    "SubtractAssignmentExpression": "-",
-    "MultiplyAssignmentExpression": "*",
-    "DivideAssignmentExpression": "/",
-    "ModAssignmentExpression": "%",
-    "LogicalLeftShiftAssignmentExpression":  "<<",
-    "LogicalRightShiftAssignmentExpression": ">>",
-    "ArithmeticLeftShiftAssignmentExpression":  "<<<",
-    "ArithmeticRightShiftAssignmentExpression": ">>>",
-}
 
 
 
@@ -2474,7 +2763,10 @@ def inline_function_call(invocation, func_map, depth=0):
         if isinstance(it, dict) and it.get("kind") == "ReturnStatement": break
         _process_stmt_inline(it, local_vars, func_map, depth + 1)
 
-    subst_return = _substitute_idents(return_expr, local_vars)
+    if not _body_has_return_stmt(func["items"]) and fname in local_vars:
+        subst_return = local_vars[fname]
+    else:
+        subst_return = _substitute_idents(return_expr, local_vars)
 
     # Bounded diagnostic (max 3 hits): trace the body / local / return shape of
     # the hazard / queue-check helpers under investigation. Logic-free -- it
@@ -3454,6 +3746,56 @@ def extract_decl_widths(mod_json, mod_name, pmap):
                 nm = ((dcl.get("name") or {}).get("text")) or ""
                 upd = len((dcl.get("dimensions") or []))
                 record_decl(nm, dims, upd, tname, _ef[0])
+            elif k == "AnsiPortList":
+                prev_ty = None
+                for port in n.get("ports", []) or []:
+                    if not isinstance(port, dict):
+                        continue
+                    pk = port.get("kind", "")
+                    if pk == "Comma":
+                        continue
+                    if pk == "ImplicitAnsiPort":
+                        hdr = port.get("header") or {}
+                        if hdr.get("kind") == "InterfacePortHeader":
+                            prev_ty = None
+                            walk(port)
+                            continue
+                        orig_ty = port.get("dataType") or hdr.get("dataType")
+                        has_dir = bool(get_text_safe(hdr.get("direction")))
+                        has_net = bool(get_text_safe(hdr.get("netType")))
+                        has_var = bool(get_text_safe(hdr.get("varKeyword")))
+                        is_implicit = (isinstance(orig_ty, dict)
+                                       and orig_ty.get("kind") == "ImplicitType")
+                        has_implicit_qual = (is_implicit
+                                             and bool(orig_ty.get("dimensions")
+                                                      or orig_ty.get("signing")))
+                        if (is_implicit and not has_dir and not has_net and not has_var
+                                and not has_implicit_qual and prev_ty is not None):
+                            ty = prev_ty
+                            inherited = True
+                        else:
+                            ty = orig_ty
+                            inherited = False
+                            if orig_ty is not None and (
+                                    not is_implicit or has_dir or has_net or has_var
+                                    or has_implicit_qual):
+                                prev_ty = orig_ty
+                            else:
+                                prev_ty = None
+                        _ef = [False]
+                        dims, tname = typeref(ty, mod_name, _ef)
+                        dcl = port.get("declarator") or {}
+                        nm = ((dcl.get("name") or {}).get("text")) or ""
+                        upd = len((dcl.get("dimensions") or []))
+                        record_decl(nm, dims, upd, tname, _ef[0])
+                        if not inherited and isinstance(orig_ty, dict):
+                            walk(orig_ty)
+                    elif pk in ("ExplicitAnsiPort", "InterfacePort"):
+                        prev_ty = None
+                        walk(port)
+                    else:
+                        walk(port)
+                return
             elif k == "TypedefDeclaration":
                 register_type(((n.get("name") or {}).get("text")) or "",
                               n.get("type"),
@@ -3482,10 +3824,23 @@ def parse_module_interface(mod_json, port_dict, inst_list):
     header = mod_json.get("header", {})
     ports = header.get("ports", {})
     if isinstance(ports, dict) and ports.get("kind") == "AnsiPortList":
+        prev_dir = None
         for port in ports.get("ports", []):
             if isinstance(port, dict) and port.get("kind") in ["ImplicitAnsiPort", "ExplicitAnsiPort", "InterfacePort"]:
+                pk = port.get("kind")
                 port_header = port.get("header", {})
-                direction = get_text_safe(port_header.get("direction")) or "inout"
+                raw_dir = get_text_safe(port_header.get("direction"))
+                if pk == "InterfacePort" or port_header.get("kind") == "InterfacePortHeader":
+                    direction = "inout"
+                    prev_dir = None
+                elif raw_dir:
+                    direction = raw_dir
+                    prev_dir = raw_dir
+                elif pk == "ImplicitAnsiPort" and prev_dir is not None:
+                    direction = prev_dir
+                else:
+                    direction = "inout"
+                    prev_dir = None
                 decl = port.get("declarator", {})
                 name = get_text_safe(decl.get("name"))
                 if name: port_dict[name] = direction
