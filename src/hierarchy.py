@@ -1,5 +1,4 @@
 import re
-import os
 import json
 import logging
 import itertools
@@ -16,7 +15,8 @@ _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 _TRAIL_RANGE_RE = re.compile(r'\[([^\[\]]*:[^\[\]]*)\]$')
 from utils import (_psig_warn_once, extract_signals, get_safe,
                    prefix_identifiers)
-from delay_calc import _eval_const_int, _env_flag01
+from const_eval import _eval_const_int
+from knobs import env_flag01 as _env_flag01, env_raw
 from ast_extract import (_psig_of_body_memo, _resolve_module_signals, register_assignment,
                          _int_params_of_body, _r3_eval)
 
@@ -680,7 +680,7 @@ _DEEPFIND_CENSUS = {}    # type -> [branch, members classified, live kind reads]
 # LDE_DEEPFIND_NODISPATCH=1 never populates the memo, so every member is
 # classified by the live cascade -- the A/B side of the standing neutrality
 # gate (scripts/perf_c1b_deepfind_tests.py).
-_DEEPFIND_NODISPATCH = bool(os.environ.get("LDE_DEEPFIND_NODISPATCH"))
+_DEEPFIND_NODISPATCH = bool(env_raw("LDE_DEEPFIND_NODISPATCH"))
 
 
 def _deepfind_classify(m):
@@ -781,7 +781,7 @@ def deepfind_census_line():
 #   LDE_PSIG_BODIES_DUMP=<path>   fo4_state._PSIG_WIDTH_BODIES keys + each
 #                                 body's hierarchicalPath at exit (the deep
 #                                 find's one product).
-_DEEPFIND_TRACE_PATH = os.environ.get("LDE_DEEPFIND_TRACE") or None
+_DEEPFIND_TRACE_PATH = env_raw("LDE_DEEPFIND_TRACE") or None
 _DEEPFIND_TRACE_FH = (open("%s.%d" % (_DEEPFIND_TRACE_PATH, os.getpid()), "a")
                       if _DEEPFIND_TRACE_PATH else None)
 
@@ -792,7 +792,7 @@ def _deepfind_dump_at_exit():
     if _DEEPFIND_TRACE_FH is not None:
         _DEEPFIND_TRACE_FH.flush()
         _DEEPFIND_TRACE_FH.close()
-    _pb = os.environ.get("LDE_PSIG_BODIES_DUMP")
+    _pb = env_raw("LDE_PSIG_BODIES_DUMP")
     if _pb:
         with open("%s.%d" % (_pb, os.getpid()), "w") as fh:
             for _k in sorted(fo4_state._PSIG_WIDTH_BODIES):
@@ -2207,7 +2207,7 @@ def _dump_param_leaves(leaves):
       <path>          sorted leaf names, one per line
       <path>.values   sorted `name=value` of fo4_state._GLOBAL_PARAM_VALUES
     """
-    path = os.environ.get("LDE_PARAMLEAF_DUMP")
+    path = env_raw("LDE_PARAMLEAF_DUMP")
     if not path:
         return
     with open(path, "w") as fh:

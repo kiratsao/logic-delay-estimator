@@ -1,10 +1,17 @@
-import os
 import re
 import ast as _pyast
 import time
 import logging
 import hashlib
 import fo4_state
+from const_eval import (_eval_const_int, _r3_eval, _r3_expr_text,
+                        _W31_CEVAL_BIN, _W31_CEVAL_TOK, _w31_ceval)
+from knobs import (env_flag01 as _env_flag01, env_int_cap as _env_int_cap,
+                   W31_A_ON as _W31_A_ON, W31_ANY as _W31_ANY,
+                   W31_B_ON as _W31_B_ON, W31_C_ON as _W31_C_ON,
+                   W31_D_ON as _W31_D_ON, W31_DM_ON as _W31_DM_ON,
+                   W31_E_ON as _W31_E_ON, W31_OFF as _W31_OFF,
+                   W31_PS_ON as _W31_PS_ON, W31_UNCAP_MAX as _W31_UNCAP_MAX)
 
 _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 from utils import (_canonical_ast, _log2_ceil, _make_stage, _materialize_stages,
@@ -124,22 +131,6 @@ class DepSet(set):
 # (LDE_PARAM_CENSUS_TOP's shape, cli.py ~3290): a bad or out-of-range
 # value falls back to the documented default with ONE loud WARNING
 # naming the bad value, never a crash.
-def _env_int_cap(name, default):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        val = int(raw)
-        if val < 1:
-            raise ValueError(raw)
-        return val
-    except ValueError:
-        logging.getLogger(__name__).warning(
-            "[O1-MEMO] %s=%r is not a positive integer -- falling back "
-            "to the default %s", name, raw, default)
-        return default
-
-
 _O1_TESTED_CAP = _env_int_cap("LDE_O1_TESTED_CAP", 4096)
 _O1_MEMO_CAP = _env_int_cap("LDE_O1_MEMO_CAP", 64)
 
@@ -257,8 +248,8 @@ _W27_AGREE_ON = fo4_state._W27_AGREE_ON
 # not in fo4_state so the shard capture, which walks fo4_state's containers
 # by name, is byte-identical with the knob off.
 _W27_EVAL = []
-_W27_LIVE = [0]
-_W27_UNWOUND = [0]
+_W27_LIVE = fo4_state._W27_LIVE
+_W27_UNWOUND = fo4_state._W27_UNWOUND
 _W27_PENDING_CAP = _env_int_cap("LDE_W27_PENDING_CAP", 200000)
 _W27_DIFF_SAMPLE_CAP = _env_int_cap("LDE_W27_DIFF_SAMPLES", 20)
 # Distinct keys with a non-conservative verdict. Separate from the sample
@@ -280,11 +271,7 @@ _W27_DIFF_KEYS = set()
 # of a copy; merges / merge_ns / sum_merged still count every pop, aliased
 # or not, so merge_ns per merge and ns per name stay comparable with the
 # PERF-2a lines.
-_W27_COST = {"rejects": 0, "reject_scan_ns": 0, "entries_scanned": 0,
-             "sum_entry_n": 0, "sum_path_at_reject": 0, "stores": 0,
-             "store_ns": 0, "sum_tested_at_store": 0, "merges": 0,
-             "merge_ns": 0, "sum_merged": 0, "hit_merges": 0,
-             "hit_merge_ns": 0, "alias_merges": 0}
+_W27_COST = fo4_state._W27_COST
 
 
 # ---------------------------------------------------------------------------
@@ -1470,18 +1457,6 @@ def _memo_lookup(memo_dict, key, current_path, _depth):
 # (scripts/perf_2a_tests.py). A bad value falls back to off with ONE loud
 # WARNING naming it, never a crash (the W25 item-9 idiom of _env_int_cap).
 # Knob off: one module-global boolean test per store.
-def _env_flag01(name, tag="PERF2A", fallback="checking off"):
-    raw = os.environ.get(name)
-    if raw is None or raw in ("", "0"):
-        return False
-    if raw == "1":
-        return True
-    logging.getLogger(__name__).warning(
-        "[%s] %s=%r is not 0 or 1 -- falling back to the default 0 "
-        "(%s)", tag, name, raw, fallback)
-    return False
-
-
 _PERF2A_CHECK = _env_flag01("LDE_PERF2A_CHECK")
 _PERF2A_CHECKED = [0, 0]
 
@@ -1774,24 +1749,6 @@ def _memo_store_x(memo_dict, key, value, current_path, _depth, frame=None,
 # [UNROLL-CAP-IN-REPORT] or _RUN_FAILURES (exit codes unchanged) -- and
 # names the endpoint in the item's census (fo4_state._DIAG_W31).
 # ---------------------------------------------------------------------------
-_W31_OFF = _env_flag01("LDE_W31_OFF", "W31-UNDER", "W31 on")
-
-
-def _w31_item_on(item):
-    return not _W31_OFF and not _env_flag01(
-        "LDE_W31_%s_OFF" % item, "W31-UNDER", "item (%s) on" % item.lower())
-
-
-_W31_A_ON = _w31_item_on("A")
-_W31_B_ON = _w31_item_on("B")
-_W31_C_ON = _w31_item_on("C")
-_W31_E_ON = _w31_item_on("E")
-_W31_D_ON = _w31_item_on("D")
-_W31_PS_ON = _w31_item_on("PS")
-_W31_ANY = _W31_A_ON or _W31_B_ON or _W31_C_ON
-# [DEPTHMEMO] (ledger 50.45 R2 (i)): on in every W31 run (cli.py names every
-# terminal whose walk touched the depth guard -- D-DEPTHMEMO).
-_W31_DM_ON = not _W31_OFF
 # Every W31 taint tag starts with _W31_TAG; one tag per item (the sites are
 # named in the census, the endpoints by the tag), so a frame's taint grows
 # by at most three names.
@@ -1800,7 +1757,6 @@ _W31_TAG = "<W31"
 # elements than this (before stack filtering -- a pure function of the
 # frozen map, so shard- and memo-safe) keeps today's cap, LOUD through
 # [PORT-CAP32]. Diagnostic knob LDE_W31_UNCAP_MAX (default 4096).
-_W31_UNCAP_MAX = _env_int_cap("LDE_W31_UNCAP_MAX", 4096)
 # item -> the item changed a walk in this process (the guard rule, below).
 _W31_RAN = {"uncap": False, "slice2d": False, "looplp": False,
             "slice1d": False, "portslice": False}
@@ -3144,138 +3100,6 @@ def _w31_groups(tail):
 # W31 constant evaluator (item (b)'s generate-scope localparams, ast_extract;
 # item (a)'s read bounds, _w31_int): $clog2, **, SV truncating / and %,
 # shifts, comparisons, ternary -- never a guess.
-_W31_CEVAL_TOK = re.compile(
-    r"\s*(\$clog2|\d+'[sS]?[dDhHbBoO][0-9a-fA-F_]+|'[01]|\d+"
-    r"|[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*"
-    r"|\*\*|<<<|>>>|<<|>>|<=|>=|==|!=|&&|\|\||[()+\-*/%?:<>!~&|^])")
-# binary operator -> (precedence, function); SV: ** binds tightest and is
-# right-associative, `/` and `%` truncate toward zero
-_W31_CEVAL_BIN = {
-    "**": (9, None), "*": (8, lambda a, b: a * b), "/": (8, None),
-    "%": (8, None), "+": (7, lambda a, b: a + b), "-": (7, lambda a, b: a - b),
-    "<<": (6, None), ">>": (6, None), "<<<": (6, None), ">>>": (6, None),
-    "<": (5, lambda a, b: int(a < b)), "<=": (5, lambda a, b: int(a <= b)),
-    ">": (5, lambda a, b: int(a > b)), ">=": (5, lambda a, b: int(a >= b)),
-    "==": (4, lambda a, b: int(a == b)), "!=": (4, lambda a, b: int(a != b)),
-    "&": (3, lambda a, b: a & b), "^": (2, lambda a, b: a ^ b),
-    "|": (1, lambda a, b: a | b), "&&": (0, lambda a, b: int(bool(a and b))),
-    "||": (-1, lambda a, b: int(bool(a or b)))}
-
-
-def _w31_ceval(text, cm):
-    """The integer value of a constant expression's text, identifiers from
-    `cm` (a dotted name by its last component), or None -- never a guess."""
-    toks, pos = [], 0
-    text = (text or "").strip()
-    while pos < len(text):
-        m = _W31_CEVAL_TOK.match(text, pos)
-        if not m:
-            return None
-        toks.append(m.group(1))
-        pos = m.end()
-    p = [0]
-
-    def peek():
-        return toks[p[0]] if p[0] < len(toks) else None
-
-    def unary():
-        t = peek()
-        if t is None:
-            return None
-        p[0] += 1
-        if t in ("-", "+", "!", "~"):
-            v = unary()
-            if v is None:
-                return None
-            return -v if t == "-" else v if t == "+" else int(not v) if t == "!" else ~v
-        if t == "(":
-            v = cond()
-            if peek() != ")":
-                return None
-            p[0] += 1
-            return v
-        if t == "$clog2":
-            if peek() != "(":
-                return None
-            p[0] += 1
-            v = cond()
-            if peek() != ")" or v is None or v < 0:
-                return None
-            p[0] += 1
-            return 0 if v <= 1 else (v - 1).bit_length()
-        if t[0].isdigit():
-            if "'" in t:
-                sz, _, rest = t.partition("'")
-                rest = rest.lstrip("sS")
-                base = {"d": 10, "h": 16, "b": 2, "o": 8}[rest[0].lower()]
-                try:
-                    return int(rest[1:].replace("_", ""), base)
-                except ValueError:
-                    return None
-            return int(t)
-        if t in ("'0", "'1"):
-            return int(t[1])
-        if t[0].isalpha() or t[0] == "_":
-            v = cm.get(t) if cm else None
-            if v is None and cm and "." in t:
-                v = cm.get(t.rsplit(".", 1)[-1])
-            return v if isinstance(v, int) and not isinstance(v, bool) else None
-        return None
-
-    def binary(minp):
-        a = unary()
-        while a is not None:
-            op = peek()
-            ent = _W31_CEVAL_BIN.get(op)
-            if ent is None or ent[0] < minp:
-                break
-            p[0] += 1
-            b = binary(ent[0] if op == "**" else ent[0] + 1)
-            if b is None:
-                return None
-            if op == "**":
-                if b < 0:
-                    return None
-                a = a ** b
-            elif op in ("/", "%"):
-                if b == 0:
-                    return None
-                q = abs(a) // abs(b)
-                q = q if (a >= 0) == (b >= 0) else -q
-                a = q if op == "/" else a - b * q
-            elif op in ("<<", "<<<"):
-                if b < 0:
-                    return None
-                a = a << b
-            elif op in (">>", ">>>"):
-                if b < 0:
-                    return None
-                a = a >> b
-            else:
-                a = ent[1](a, b)
-        return a
-
-    def cond():
-        c = binary(-1)
-        if c is not None and peek() == "?":
-            p[0] += 1
-            a = cond()
-            if peek() != ":":
-                return None
-            p[0] += 1
-            b = cond()
-            if a is None or b is None:
-                return None
-            return a if c else b
-        return c
-
-    try:
-        v = cond()
-    except (KeyError, IndexError, OverflowError, MemoryError):
-        return None
-    return v if (v is not None and p[0] == len(toks)) else None
-
-
 def _w31_int(txt, pm):
     """The value of a select expression: literal + - * arithmetic
     (_fold_literal_int), else _w31_ceval (/ % ** $clog2 >> ...) with the
@@ -4444,7 +4268,6 @@ def _r3_sel_width(sel_text, mod):
     """Width of one bracket-select TEXT: int for ranges/+:N/-:N (bounds via
     the module's elaborated params, then the global scalar table), None for
     a single index, 'UNEVAL' when bounds do not evaluate."""
-    from ast_extract import _r3_eval
     pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
     pm.update(fo4_state._R3_PARAMS.get("<packages>", {}))
     pm.update(fo4_state._R3_PARAMS.get(mod, {}))
@@ -4925,7 +4748,6 @@ def _w2_sized_literal_width(node):
     NOT widen the operation. Only the direct left/right operands are
     inspected, each stripped of outer parens, and only a FULL-match
     sized literal counts. Local token-text only (no pinned helpers)."""
-    from ast_extract import _r3_expr_text
     import re as _re
     best = 0
     for side in ("left", "right"):
@@ -4949,7 +4771,6 @@ def _w19_enum_const_name(n):
         return None
     if n.get("kind") not in ("IdentifierName", "ScopedName"):
         return None
-    from ast_extract import _r3_expr_text
     # RAW text: '::' is the discriminator between a genuinely
     # package-SCOPED reference and a dotted hierarchical read (W19c
     # verifier F1: an INSTANCE named like a package makes the two
@@ -5139,7 +4960,6 @@ def _w4_shift_data_width(node, l_w, l_const, l_defaulted):
     (caller keeps the pre-W-4 billing verbatim -- never-guess)."""
     if not l_const and not l_defaulted and l_w > 0:
         return l_w, "data_measured"
-    from ast_extract import _r3_expr_text
     import re as _re
     txt = (_r3_expr_text(node.get("left")) or "").strip()
     while txt.startswith("(") and txt.endswith(")"):
@@ -8448,90 +8268,6 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
 
     fo4_state._NODE_CONST_CACHE[nid] = False
     return False
-
-
-def _eval_const_int(node, const_map=None):
-    """Best-effort constant-int evaluator for loop bounds and substituted indices.
-    `const_map` lets IdentifierName references resolve via known module parameters."""
-    if not isinstance(node, dict): return None
-    k = node.get("kind", "")
-    if k == "IdentifierName":
-        if const_map:
-            ident = node.get("identifier", {})
-            nm = ident.get("text", "") if isinstance(ident, dict) else ""
-            if nm in const_map: return const_map[nm]
-            # prefix_identifiers prepends the module name into the identifier
-            # text itself ("bug2_partsel.NEnt"), so a raw lookup misses; fall
-            # back to the leaf so part-select bound evaluation still resolves
-            # the underlying parameter.
-            if '.' in nm:
-                leaf = nm.rsplit('.', 1)[-1]
-                if leaf in const_map: return const_map[leaf]
-        return None
-    if k == "ParenthesizedExpression":
-        inner = node.get("expression") or node.get("expr") or {}
-        return _eval_const_int(inner, const_map)
-    if k == "CastExpression":
-        # W'(1'b1), $bits(...), etc. -- if the inner is a known constant the
-        # whole cast is a constant. Match the same field layout that
-        # calculate_tree_delay uses for unwrap.
-        inner = node.get("expression") or node.get("expr") or node.get("right") or {}
-        return _eval_const_int(inner, const_map)
-    if k == "UnbasedUnsizedLiteralExpression":
-        lit = node.get("literal", {})
-        text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
-        if text == "'0": return 0
-        if text == "'1": return 1
-        return None
-    if k == "IntegerVectorExpression":
-        val_node = node.get("value", {})
-        base_node = node.get("base", {})
-        base_text = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip()
-        digits = (val_node.get("text", "") if isinstance(val_node, dict) else "").strip()
-        base = base_text[-1].lower() if base_text else 'd'
-        try:
-            if base == 'd': return int(digits)
-            if base == 'h': return int(digits, 16)
-            if base == 'b': return int(digits, 2)
-            if base == 'o': return int(digits, 8)
-        except Exception:
-            return None
-        return None
-    if k == "IntegerLiteralExpression":
-        lit = node.get("literal", {})
-        text = lit.get("text", "") if isinstance(lit, dict) else str(lit)
-        text = text.strip()
-        if "'" in text:
-            try:
-                _, val = text.split("'", 1)
-                base = val[0].lower() if val else 'd'
-                digits = val[1:]
-                if base == 'd': return int(digits)
-                if base == 'h': return int(digits, 16)
-                if base == 'b': return int(digits, 2)
-                if base == 'o': return int(digits, 8)
-            except Exception:
-                return None
-        try: return int(text)
-        except Exception: return None
-    # Simple integer binary ops over constant operands -- needed for part-select
-    # bounds like `NEnt-G_RDY` or `WIDTH*2`. Anything else stays unevaluable.
-    left = node.get("left"); right = node.get("right")
-    if isinstance(left, dict) and isinstance(right, dict):
-        op_tok = node.get("operatorToken", {})
-        op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
-        lv = _eval_const_int(left, const_map)
-        rv = _eval_const_int(right, const_map)
-        if lv is None or rv is None: return None
-        if op_text == "+": return lv + rv
-        if op_text == "-": return lv - rv
-        if op_text == "*": return lv * rv
-        if op_text == "/" and rv != 0: return lv // rv
-        if op_text == "%" and rv != 0: return lv % rv
-        if op_text == "<<": return lv << rv
-        if op_text == ">>": return lv >> rv
-        return None
-    return None
 
 
 def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
