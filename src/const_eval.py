@@ -808,6 +808,17 @@ def _eval_const_int(node, const_map=None):
             else: res = lv ^ rv
             if res < 0 and (l_uns or r_uns):
                 return None
+            if op_text in ("+", "-", "*"):
+                _lw = _const_node_explicit_width(left, const_map)
+                _rw = _const_node_explicit_width(right, const_map)
+                if _lw is not None or _rw is not None:
+                    _mw = max(_lw or 32, _rw or 32)
+                    if _mw > 0:
+                        if l_uns or r_uns:
+                            if res < 0 or res >= (1 << _mw):
+                                return None
+                        elif res < -(1 << (_mw - 1)) or res >= (1 << (_mw - 1)):
+                            return None
             return res
         if op_text == "**":
             if lv < 0 and l_uns:
@@ -819,7 +830,17 @@ def _eval_const_int(node, const_map=None):
                     return None
             return None
         if op_text in ("<<", "<<<") and 0 <= rv <= 128:
-            return None if (lv < 0 and l_uns) else (lv << rv)
+            if lv < 0 and l_uns:
+                return None
+            res = lv << rv
+            _lw = _const_node_explicit_width(left, const_map)
+            if _lw is not None and _lw > 0:
+                if l_uns:
+                    if res < 0 or res >= (1 << _lw):
+                        return None
+                elif res < -(1 << (_lw - 1)) or res >= (1 << (_lw - 1)):
+                    return None
+            return res
         if op_text == ">>>" and 0 <= rv <= 128:
             return None if (lv < 0 and l_uns) else (lv >> rv)
         if op_text == ">>" and 0 <= rv <= 128:
@@ -838,6 +859,519 @@ def _eval_const_int(node, const_map=None):
         if op_text == "||": return int(bool(lv or rv))
         return None
     return None
+
+
+def _const_node_explicit_width(node, const_map=None):
+    """Return explicit cast/sized-literal width if node has one, else None."""
+    n = _unwrap_prop_seq_expr(node)
+    if not isinstance(n, dict):
+        return None
+    k = n.get("kind", "")
+    if k == "ParenthesizedExpression":
+        return _const_node_explicit_width(n.get("expression") or n.get("expr"), const_map)
+    if k == "SignedCastExpression":
+        return _const_node_explicit_width(n.get("inner") or n.get("expression") or n.get("expr"), const_map)
+    if k == "CastExpression":
+        left = n.get("left")
+        if isinstance(left, dict):
+            lk = left.get("kind", "")
+            _bw_map = {"IntType": 32, "IntegerType": 32, "ShortIntType": 16, "LongIntType": 64, "ByteType": 8}
+            if lk in _bw_map and not left.get("dimensions"):
+                return _bw_map[lk]
+            if lk and not lk.endswith("Type") and lk != "NamedType":
+                w = _eval_const_int(left, const_map)
+                if isinstance(w, int) and not isinstance(w, bool) and 1 <= w <= 1024:
+                    return w
+        return None
+    return _sized_literal_width(n)
+
+
+def _mask_sv_val(val, width, is_signed):
+    masked = val & ((1 << width) - 1)
+    if is_signed and masked >= (1 << (width - 1)):
+        return masked - (1 << width)
+    return masked
+
+
+def _node_has_risky_sv_op_or_unsigned(node, param_types):
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            k = cur.get("kind", "")
+            if k in ("CastExpression", "SignedCastExpression"):
+                return True
+            if k == "IdentifierName" and param_types:
+                nm = get_text_safe(cur.get("identifier", ""))
+                pt = param_types.get(nm)
+                if pt is None and "." in nm:
+                    pt = param_types.get(nm.rsplit(".", 1)[-1])
+                if pt is not None and not pt[1]:
+                    return True
+            if cur.get("operand") is not None and cur.get("left") is None and cur.get("right") is None:
+                op_t = get_text_safe(cur.get("operatorToken", {}))
+                if op_t in ("~", "-"):
+                    return True
+            if isinstance(cur.get("left"), dict) and isinstance(cur.get("right"), dict):
+                op_t = get_text_safe(cur.get("operatorToken", {}))
+                if op_t in ("+", "-", "*", "<<", "<<<"):
+                    return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+_SV_BUILTIN_WIDTHS = {
+    "IntType": (32, True),
+    "IntegerType": (32, True),
+    "ShortIntType": (16, True),
+    "LongIntType": (64, True),
+    "ByteType": (8, True),
+}
+
+
+def _sv_lookup_val(nm, const_map):
+    if not const_map:
+        return None
+    if nm in const_map:
+        v = const_map[nm]
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    if "." in nm:
+        leaf = nm.rsplit(".", 1)[-1]
+        if leaf in const_map:
+            v = const_map[leaf]
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+    return None
+
+
+def _sv_lookup_type(nm, ptypes):
+    if not ptypes:
+        return None
+    if nm in ptypes:
+        info = ptypes[nm]
+    elif "." in nm:
+        info = ptypes.get(nm.rsplit(".", 1)[-1])
+    else:
+        info = None
+    if (
+        isinstance(info, tuple)
+        and len(info) == 2
+        and isinstance(info[0], int)
+        and not isinstance(info[0], bool)
+        and 1 <= info[0] <= 1024
+        and isinstance(info[1], bool)
+    ):
+        return info
+    return None
+
+
+def _sv_parse_lit(n):
+    k = n.get("kind", "")
+    if k == "UnbasedUnsizedLiteralExpression":
+        lit = n.get("literal", {})
+        text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
+        if text == "'0":
+            return (0, 1, False)
+        return None
+    if k == "IntegerVectorExpression":
+        val_node = n.get("value", {})
+        base_node = n.get("base", {})
+        size_node = n.get("size", {})
+        base_text = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
+        digits = (val_node.get("text", "") if isinstance(val_node, dict) else "").strip().replace("_", "")
+        size_text = (size_node.get("text", "") if isinstance(size_node, dict) else "").strip().replace("_", "")
+        base = base_text[-1] if base_text else "d"
+        is_s = "s" in base_text
+        try:
+            if base == "d": v = int(digits)
+            elif base == "h": v = int(digits, 16)
+            elif base == "b": v = int(digits, 2)
+            elif base == "o": v = int(digits, 8)
+            else: return None
+        except Exception:
+            return None
+        if size_text:
+            try:
+                sw = int(size_text)
+            except ValueError:
+                return None
+            if sw <= 0 or sw > 1024:
+                return None
+            return (_mask_sv_val(v, sw, is_s), sw, is_s)
+        if is_s:
+            return (v, 32, True)
+        return (v & 0xFFFFFFFF, 32, False)
+    if k == "IntegerLiteralExpression":
+        lit = n.get("literal", {})
+        text = (lit.get("text", "") if isinstance(lit, dict) else str(lit)).strip().replace("_", "")
+        if "'" in text:
+            try:
+                size_text, val = text.split("'", 1)
+                is_s = bool(val) and val[0] in ("s", "S")
+                val = val.lstrip("sS")
+                base = val[0].lower() if val else "d"
+                digits = val[1:]
+                if base == "d": v = int(digits)
+                elif base == "h": v = int(digits, 16)
+                elif base == "b": v = int(digits, 2)
+                elif base == "o": v = int(digits, 8)
+                else: return None
+                if size_text:
+                    sw = int(size_text)
+                    if sw <= 0 or sw > 1024:
+                        return None
+                    return (_mask_sv_val(v, sw, is_s), sw, is_s)
+                if is_s:
+                    return (v, 32, True)
+                return (v & 0xFFFFFFFF, 32, False)
+            except Exception:
+                return None
+        try:
+            return (_mask_sv_val(int(text), 32, True), 32, True)
+        except Exception:
+            return None
+    return None
+
+
+def _sv_self_info(n, const_map, ptypes):
+    n = _unwrap_prop_seq_expr(n)
+    if not isinstance(n, dict):
+        return None
+    k = n.get("kind", "")
+    if k == "ParenthesizedExpression":
+        return _sv_self_info(n.get("expression") or n.get("expr"), const_map, ptypes)
+    if k == "ConditionalPredicate":
+        conds = n.get("conditions") or []
+        if len(conds) == 1 and isinstance(conds[0], dict):
+            c0 = conds[0]
+            if c0.get("kind") not in ("", "ConditionalPattern"):
+                return None
+            if c0.get("matchesClause") is not None or not (set(c0.keys()) <= {"kind", "expr"}):
+                return None
+            return _sv_self_info(c0.get("expr"), const_map, ptypes)
+        return None
+    if k in ("UnbasedUnsizedLiteralExpression", "IntegerVectorExpression", "IntegerLiteralExpression"):
+        pl = _sv_parse_lit(n)
+        return None if pl is None else (pl[1], pl[2])
+    if k == "IdentifierName":
+        nm = get_text_safe(n.get("identifier", ""))
+        if _sv_lookup_val(nm, const_map) is None:
+            return None
+        pt = _sv_lookup_type(nm, ptypes)
+        return pt if pt is not None else (None, None)
+    if k == "CastExpression":
+        left = n.get("left")
+        inner = n.get("expression") or n.get("expr") or n.get("right")
+        if not isinstance(left, dict) or not isinstance(inner, dict):
+            return None
+        lk = left.get("kind", "")
+        if lk in _SV_BUILTIN_WIDTHS:
+            if left.get("dimensions"):
+                return None
+            bw, def_s = _SV_BUILTIN_WIDTHS[lk]
+            signing = left.get("signing", {})
+            stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
+            is_s = (stxt == "signed") if stxt in ("signed", "unsigned") else def_s
+            return (bw, is_s)
+        if lk and not lk.endswith("Type") and lk != "NamedType":
+            w = _eval_const_int(left, const_map)
+            if isinstance(w, int) and not isinstance(w, bool) and 1 <= w <= 1024:
+                ii = _sv_self_info(inner, const_map, ptypes)
+                if ii is None or ii[1] is None:
+                    return None
+                return (w, ii[1])
+        return None
+    if k == "SignedCastExpression":
+        inner = n.get("inner") or n.get("expression") or n.get("expr")
+        ii = _sv_self_info(inner, const_map, ptypes)
+        if ii is None or ii[0] is None:
+            return None
+        signing = n.get("signing", {})
+        stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
+        if stxt not in ("signed", "unsigned"):
+            return None
+        return (ii[0], stxt == "signed")
+    if k == "InvocationExpression":
+        sv = _eval_const_sysfunc(n, const_map)
+        if sv is None:
+            return None
+        sfn = _extract_sys_name(n.get("left"))
+        if sfn in ("$onehot", "$onehot0"):
+            return (1, False)
+        return (32, True)
+    if k == "ConditionalExpression":
+        li = _sv_self_info(n.get("left"), const_map, ptypes)
+        ri = _sv_self_info(n.get("right"), const_map, ptypes)
+        if li is None or ri is None:
+            return None
+        if li[0] is None or ri[0] is None:
+            return (None, None)
+        return (max(li[0], ri[0]), li[1] and ri[1])
+    operand = n.get("operand")
+    if isinstance(operand, dict) and n.get("left") is None and n.get("right") is None:
+        op_t = get_text_safe(n.get("operatorToken", {}))
+        if op_t in ("!", "|", "&", "^", "~|", "~&", "~^", "^~"):
+            oi = _sv_self_info(operand, const_map, ptypes)
+            return None if oi is None else (1, False)
+        if op_t in ("+", "-", "~"):
+            return _sv_self_info(operand, const_map, ptypes)
+        return None
+    left = n.get("left")
+    right = n.get("right")
+    if isinstance(left, dict) and isinstance(right, dict):
+        op_t = get_text_safe(n.get("operatorToken", {}))
+        if k == "PowerExpression" and not op_t:
+            op_t = "**"
+        if op_t in ("==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||"):
+            return (1, False)
+        if op_t in ("<<", ">>", "<<<", ">>>", "**"):
+            return _sv_self_info(left, const_map, ptypes)
+        if op_t in ("+", "-", "*", "/", "%", "&", "|", "^", "~^", "^~"):
+            li = _sv_self_info(left, const_map, ptypes)
+            ri = _sv_self_info(right, const_map, ptypes)
+            if li is None or ri is None:
+                return None
+            if li[0] is None or ri[0] is None:
+                return (None, None)
+            return (max(li[0], ri[0]), li[1] and ri[1])
+    return None
+
+
+def infer_const_expr_type(node, const_map=None, param_types=None):
+    """Infer IEEE 1800-2017 self-determined (width, is_signed) or None."""
+    info = _sv_self_info(node, const_map, param_types or {})
+    if info is None or info[0] is None or info[1] is None:
+        return None
+    return info
+
+
+def eval_const_sv_cond(node, const_map=None, param_types=None):
+    """Two-pass IEEE 1800-2017 sec. 11.6.1/11.8.1 constant condition evaluator.
+
+    Returns an int (masked/signed according to SV width rules) or None when
+    width/signedness/value cannot be proven safely (fail-closed).
+    """
+    ptypes = param_types or {}
+
+    def _self_info(n):
+        return _sv_self_info(n, const_map, ptypes)
+
+    def _safe_untyped_fallback(n):
+        if _node_has_risky_sv_op_or_unsigned(n, ptypes):
+            return None
+        v = _eval_const_int(n, const_map)
+        if v is None or v < 0:
+            return None
+        return v
+
+    def _convert(val, sw, ss, ctx_w, ctx_s):
+        u = val & ((1 << sw) - 1)
+        if ctx_s and ss and u >= (1 << (sw - 1)):
+            u -= (1 << sw)
+        return _mask_sv_val(u, ctx_w, ctx_s)
+
+    def _eval_ctx(n, ctx_w, ctx_s):
+        n = _unwrap_prop_seq_expr(n)
+        if not isinstance(n, dict):
+            return None
+        k = n.get("kind", "")
+        if k == "ParenthesizedExpression":
+            return _eval_ctx(n.get("expression") or n.get("expr"), ctx_w, ctx_s)
+        if k == "ConditionalPredicate":
+            conds = n.get("conditions") or []
+            if len(conds) == 1 and isinstance(conds[0], dict):
+                c0 = conds[0]
+                if c0.get("kind") not in ("", "ConditionalPattern"):
+                    return None
+                if c0.get("matchesClause") is not None or not (set(c0.keys()) <= {"kind", "expr"}):
+                    return None
+                return _eval_ctx(c0.get("expr"), ctx_w, ctx_s)
+            return None
+        if k in ("UnbasedUnsizedLiteralExpression", "IntegerVectorExpression", "IntegerLiteralExpression"):
+            pl = _sv_parse_lit(n)
+            if pl is None:
+                return None
+            return _convert(pl[0], pl[1], pl[2], ctx_w, ctx_s)
+        if k == "IdentifierName":
+            nm = get_text_safe(n.get("identifier", ""))
+            raw_v = _sv_lookup_val(nm, const_map)
+            if raw_v is None:
+                return None
+            pt = _sv_lookup_type(nm, ptypes)
+            if pt is None:
+                return None
+            return _convert(raw_v, pt[0], pt[1], ctx_w, ctx_s)
+        if k == "CastExpression":
+            ci = _self_info(n)
+            if ci is None or ci[0] is None:
+                return None
+            inner = n.get("expression") or n.get("expr") or n.get("right")
+            ii = _self_info(inner)
+            if ii is None or ii[0] is None:
+                return None
+            iv = _eval_ctx(inner, max(ci[0], ii[0]), ii[1])
+            if iv is None:
+                return None
+            return _convert(iv, ci[0], ci[1], ctx_w, ctx_s)
+        if k == "SignedCastExpression":
+            ci = _self_info(n)
+            if ci is None or ci[0] is None:
+                return None
+            inner = n.get("inner") or n.get("expression") or n.get("expr")
+            ii = _self_info(inner)
+            if ii is None or ii[0] is None:
+                return None
+            iv = _eval_ctx(inner, ii[0], ii[1])
+            if iv is None:
+                return None
+            iv_bits = iv & ((1 << ii[0]) - 1)
+            return _convert(iv_bits, ci[0], ci[1], ctx_w, ctx_s)
+        if k == "InvocationExpression":
+            sv = _eval_const_sysfunc(n, const_map)
+            si = _self_info(n)
+            if sv is None or si is None or si[0] is None:
+                return None
+            return _convert(sv, si[0], si[1], ctx_w, ctx_s)
+        if k == "ConditionalExpression":
+            pred_info = _self_info(n.get("predicate"))
+            if pred_info is None:
+                return None
+            pv = _eval_ctx(n.get("predicate"), pred_info[0], pred_info[1]) if pred_info[0] is not None else _safe_untyped_fallback(n.get("predicate"))
+            if pv is None:
+                return None
+            branch = n.get("left") if pv else n.get("right")
+            return _eval_ctx(branch, ctx_w, ctx_s)
+        operand = n.get("operand")
+        if isinstance(operand, dict) and n.get("left") is None and n.get("right") is None:
+            op_t = get_text_safe(n.get("operatorToken", {}))
+            if op_t in ("+", "-", "~"):
+                ov = _eval_ctx(operand, ctx_w, ctx_s)
+                if ov is None:
+                    return None
+                if op_t == "+": res = ov
+                elif op_t == "-": res = -ov
+                else: res = ~ov
+                return _mask_sv_val(res, ctx_w, ctx_s)
+            if op_t in ("!", "|", "&", "^", "~|", "~&", "~^", "^~"):
+                oi = _self_info(operand)
+                if oi is None or oi[0] is None:
+                    return None
+                ov = _eval_ctx(operand, oi[0], oi[1])
+                if ov is None:
+                    return None
+                u = ov & ((1 << oi[0]) - 1)
+                if op_t == "!": b = int(u == 0)
+                elif op_t == "|": b = int(u != 0)
+                elif op_t == "&": b = int(u == ((1 << oi[0]) - 1))
+                elif op_t == "^": b = u.bit_count() & 1
+                elif op_t == "~|": b = int(u == 0)
+                elif op_t == "~&": b = int(u != ((1 << oi[0]) - 1))
+                else: b = int((u.bit_count() & 1) == 0)
+                return _convert(b, 1, False, ctx_w, ctx_s)
+            return None
+        left = n.get("left")
+        right = n.get("right")
+        if isinstance(left, dict) and isinstance(right, dict):
+            op_t = get_text_safe(n.get("operatorToken", {}))
+            if k == "PowerExpression" and not op_t:
+                op_t = "**"
+            if op_t in ("+", "-", "*", "/", "%", "&", "|", "^", "~^", "^~"):
+                lv = _eval_ctx(left, ctx_w, ctx_s)
+                rv = _eval_ctx(right, ctx_w, ctx_s)
+                if lv is None or rv is None:
+                    return None
+                if op_t == "+": res = lv + rv
+                elif op_t == "-": res = lv - rv
+                elif op_t == "*": res = lv * rv
+                elif op_t == "/":
+                    if rv == 0: return None
+                    res = _trunc_div(lv, rv)
+                elif op_t == "%":
+                    if rv == 0: return None
+                    res = _trunc_mod(lv, rv)
+                elif op_t == "&": res = lv & rv
+                elif op_t == "|": res = lv | rv
+                elif op_t == "^": res = lv ^ rv
+                else: res = ~(lv ^ rv)
+                return _mask_sv_val(res, ctx_w, ctx_s)
+            if op_t in ("<<", ">>", "<<<", ">>>"):
+                ri = _self_info(right)
+                if ri is None or ri[0] is None:
+                    return None
+                lv = _eval_ctx(left, ctx_w, ctx_s)
+                rv_raw = _eval_ctx(right, ri[0], ri[1])
+                if lv is None or rv_raw is None:
+                    return None
+                sh = rv_raw & ((1 << ri[0]) - 1)
+                if sh > 1024:
+                    return _mask_sv_val(-1 if (op_t == ">>>" and ctx_s and lv < 0) else 0, ctx_w, ctx_s)
+                if op_t in ("<<", "<<<"):
+                    res = lv << sh
+                elif op_t == ">>>" and ctx_s:
+                    res = lv >> sh
+                else:
+                    res = (lv & ((1 << ctx_w) - 1)) >> sh
+                return _mask_sv_val(res, ctx_w, ctx_s)
+            if op_t == "**":
+                ri = _self_info(right)
+                if ri is None or ri[0] is None:
+                    return None
+                lv = _eval_ctx(left, ctx_w, ctx_s)
+                rv = _eval_ctx(right, ri[0], ri[1])
+                if lv is None or rv is None or rv < 0 or rv > 64 or abs(lv) > (1 << 64):
+                    return None
+                try:
+                    return _mask_sv_val(lv ** rv, ctx_w, ctx_s)
+                except OverflowError:
+                    return None
+            if op_t in ("==", "!=", "===", "!==", "<", "<=", ">", ">="):
+                li = _self_info(left)
+                ri = _self_info(right)
+                if li is None or ri is None:
+                    return None
+                if li[0] is None or ri[0] is None:
+                    lv = _safe_untyped_fallback(left)
+                    rv = _safe_untyped_fallback(right)
+                    if lv is None or rv is None:
+                        return None
+                else:
+                    pw = max(li[0], ri[0])
+                    ps = li[1] and ri[1]
+                    lv = _eval_ctx(left, pw, ps)
+                    rv = _eval_ctx(right, pw, ps)
+                    if lv is None or rv is None:
+                        return None
+                if op_t in ("==", "==="): b = int(lv == rv)
+                elif op_t in ("!=", "!=="): b = int(lv != rv)
+                elif op_t == "<": b = int(lv < rv)
+                elif op_t == "<=": b = int(lv <= rv)
+                elif op_t == ">": b = int(lv > rv)
+                else: b = int(lv >= rv)
+                return _convert(b, 1, False, ctx_w, ctx_s)
+            if op_t in ("&&", "||"):
+                li = _self_info(left)
+                ri = _self_info(right)
+                if li is None or ri is None:
+                    return None
+                lv = _eval_ctx(left, li[0], li[1]) if li[0] is not None else _safe_untyped_fallback(left)
+                rv = _eval_ctx(right, ri[0], ri[1]) if ri[0] is not None else _safe_untyped_fallback(right)
+                if lv is None or rv is None:
+                    return None
+                b = int(bool(lv and rv)) if op_t == "&&" else int(bool(lv or rv))
+                return _convert(b, 1, False, ctx_w, ctx_s)
+        return None
+
+    top_info = _self_info(node)
+    if top_info is None:
+        return None
+    if top_info[0] is None:
+        return _safe_untyped_fallback(node)
+    return _eval_ctx(node, top_info[0], top_info[1])
 
 
 __all__ = [
@@ -859,4 +1393,6 @@ __all__ = [
     "_r3_expr_text",
     "_r3_eval",
     "_eval_const_int",
+    "infer_const_expr_type",
+    "eval_const_sv_cond",
 ]

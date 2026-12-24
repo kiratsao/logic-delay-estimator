@@ -77,7 +77,10 @@ def _json_load_strict(fh):
 def _require_finite_float(val, label):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Invalid {label}: {val!r}")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Non-finite {label}: {val!r}") from exc
     if not math.isfinite(fval):
         raise ValueError(f"Non-finite {label}: {val!r}")
     return fval
@@ -112,7 +115,7 @@ def _validate_loaded_path_numbers(paths, source_label):
             for j, st in enumerate(stages):
                 if not isinstance(st, dict):
                     raise ValueError(f"Invalid stage[{j}] in path[{i}] of {source_label!r}")
-                if "delay" in st and st["delay"] is not None:
+                if "delay" in st:
                     _require_finite_float(st["delay"], f"path[{i}].stages[{j}].delay")
 
 

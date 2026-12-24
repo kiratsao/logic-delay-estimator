@@ -81,6 +81,10 @@ _BARE_PORT_LINE_RE = re.compile(
     r"^\s*\S+\s+\((?:net|in|out|input|output)\)\s*$",
     re.IGNORECASE,
 )
+_UNCONSTRAINED_RE = re.compile(
+    r"^\s*\(?\s*path\s+is\s+unconstrained\s*\)?\s*$",
+    re.IGNORECASE,
+)
 _OPENSTA_SKIP_DESC_RE = re.compile(
     r"^\s*(?:[+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s+)+(?:clock\s+|library\s+|input\s+external|output\s+external|time\s+given|max_delay)",
     re.IGNORECASE,
@@ -358,6 +362,13 @@ def _finalize_path(cur, time_scale_ns, skipped):
     startpoint = _clean_endpoint_name(cur.get("startpoint", ""))
     endpoint = _clean_endpoint_name(cur.get("endpoint", ""))
     arrival = cur.get("arrival")
+    if cur.get("unconstrained"):
+        if arrival is None:
+            raise STAParseError(
+                f"Incomplete unconstrained timing path for endpoint {endpoint!r}: missing data arrival time"
+            )
+        skipped["unconstrained"] = skipped.get("unconstrained", 0) + 1
+        return None
     if arrival is None or cur.get("slack") is None:
         raise STAParseError(
             f"Incomplete timing path for endpoint {endpoint!r}: missing data arrival time or slack"
@@ -524,6 +535,7 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                             "arrival": None,
                             "required": None,
                             "slack": None,
+                            "unconstrained": False,
                         }
                         if global_view:
                             _note_view(global_view)
@@ -571,6 +583,11 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                 sm = _SLACK_RE.match(line) or _OPENSTA_SLACK_RE.match(line)
                 if sm:
                     cur["slack"] = _scale_val(sm.group(1), sm.group(2), time_unit_ns)
+                    _flush()
+                    continue
+
+                if _UNCONSTRAINED_RE.match(line):
+                    cur["unconstrained"] = True
                     _flush()
                     continue
 

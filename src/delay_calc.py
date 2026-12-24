@@ -4989,7 +4989,7 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
     if _W31B_KEYS and name in _W31B_KEYS:
         _w31b_enter(name, ctx)
     try:
-        result = calculate_tree_delay(node, ctx, depth)
+        result = calculate_tree_delay(node, ctx, depth, _ctx_signed=True)
     except BaseException:
         if _M23_ON:
             _m23_abort(_m23f)
@@ -5369,6 +5369,117 @@ def _has_partial_or_member_override(nm, global_signal_map):
     return False
 
 
+def _leading_int_brackets(tail):
+    """Parse consecutive leading [nonneg_int] tokens from `tail` -> (tuple_of_ints, rest)."""
+    idxs = []
+    pos = 0
+    n = len(tail)
+    while pos < n and tail[pos] == "[":
+        close = tail.find("]", pos + 1)
+        if close < 0:
+            break
+        tok = tail[pos + 1:close].strip()
+        if not tok.isdigit():
+            break
+        idxs.append(int(tok))
+        pos = close + 1
+    return tuple(idxs), tail[pos:]
+
+
+def _has_conflicting_signal_map_write(nm, global_signal_map):
+    """True when any descendant, non-zero ancestor, or overlapping non-zero sibling exists."""
+    if _has_partial_or_member_override(nm, global_signal_map):
+        return True
+    # Ancestor check: walk '.' and '[' boundaries at bracket depth 0.
+    depth = 0
+    first_br = -1
+    br_sites = []
+    idx_active = bool(fo4_state._ARRAY_BASE_INDEX)
+    dot_active = bool(fo4_state._DOT_CHILD_BASES)
+    for i, ch in enumerate(nm):
+        if ch == "[":
+            if depth == 0:
+                if first_br < 0:
+                    first_br = i
+                br_sites.append(i)
+                anc = nm[:i]
+                if anc in global_signal_map:
+                    anc_drv = global_signal_map[anc]
+                    if not (isinstance(anc_drv, dict) and _is_lit_zero_node(anc_drv)):
+                        return True
+                if dot_active:
+                    if anc in fo4_state._DOT_CHILD_BASES:
+                        pfx_d = anc + "."
+                        for k, v in global_signal_map.items():
+                            if (not k.endswith("_dpin") and k.startswith(pfx_d)
+                                    and not (isinstance(v, dict) and _is_lit_zero_node(v))):
+                                return True
+                else:
+                    pfx_d = anc + "."
+                    if any(
+                        not k.endswith("_dpin") and k.startswith(pfx_d)
+                        and not (isinstance(v, dict) and _is_lit_zero_node(v))
+                        for k, v in global_signal_map.items()
+                    ):
+                        return True
+            depth += 1
+        elif ch == "]":
+            if depth > 0:
+                depth -= 1
+        elif ch == "." and depth == 0:
+            anc = nm[:i]
+            if anc in global_signal_map:
+                anc_drv = global_signal_map[anc]
+                if not (isinstance(anc_drv, dict) and _is_lit_zero_node(anc_drv)):
+                    return True
+            anc_pfx = anc + "["
+            if idx_active:
+                _abi_key = anc[:anc.index("[") + 1] if "[" in anc else anc_pfx
+                anc_entries = (
+                    k for k in fo4_state._ARRAY_BASE_INDEX.get(_abi_key, ())
+                    if k.startswith(anc_pfx)
+                )
+            else:
+                anc_entries = (k for k in global_signal_map if k.startswith(anc_pfx))
+            for k in anc_entries:
+                if k.endswith("_dpin"):
+                    continue
+                k_drv = global_signal_map.get(k)
+                if not (isinstance(k_drv, dict) and _is_lit_zero_node(k_drv)):
+                    return True
+    if first_br < 0:
+        return False
+    # Sibling check for every array prefix in `nm`.
+    for br_i in br_sites:
+        arr_base = nm[:br_i]
+        nm_tail = nm[br_i:]
+        nm_idxs, _ = _leading_int_brackets(nm_tail)
+        if idx_active:
+            entries = fo4_state._ARRAY_BASE_INDEX.get(nm[:first_br + 1], ())
+        else:
+            pfx_a = arr_base + "["
+            entries = [k for k in global_signal_map if k.startswith(pfx_a)]
+        arr_pfx = arr_base + "["
+        for k in entries:
+            if k == nm or k.endswith("_dpin") or not k.startswith(arr_pfx):
+                continue
+            k_drv = global_signal_map.get(k)
+            if isinstance(k_drv, dict) and _is_lit_zero_node(k_drv):
+                continue
+            if (
+                k.startswith(nm + "[")
+                or k.startswith(nm + ".")
+                or nm.startswith(k + "[")
+                or nm.startswith(k + ".")
+            ):
+                return True
+            k_tail = k[br_i:]
+            k_idxs, _ = _leading_int_brackets(k_tail)
+            if not any(a != b for a, b in zip(nm_idxs, k_idxs)):
+                return True
+    return False
+
+
 def _is_proven_const_zero(expr, st, global_signal_map):
     """True when expr is proven identically zero (literal '0/0 or literal-0 driver)."""
     if _is_lit_zero_node(expr):
@@ -5381,7 +5492,7 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         return True
     nm = extract_single_name(expr)
     if nm and nm in global_signal_map:
-        if _has_partial_or_member_override(nm, global_signal_map):
+        if _has_conflicting_signal_map_write(nm, global_signal_map):
             return False
         drv = global_signal_map.get(nm)
         return isinstance(drv, dict) and _is_lit_zero_node(drv)
@@ -5390,28 +5501,11 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         blen = len(base)
         if not _all_literal_int_brackets(nm[blen:]):
             return False
-        if nm in fo4_state._DOT_CHILD_BASES or base in fo4_state._DOT_CHILD_BASES:
+        if _has_conflicting_signal_map_write(nm, global_signal_map):
             return False
-        if not fo4_state._ARRAY_BASE_INDEX and not fo4_state._DOT_CHILD_BASES:
-            pfx_s = base + "."
-            if any(not k.endswith("_dpin") and k.startswith(pfx_s) for k in global_signal_map):
-                return False
         drv = global_signal_map.get(base)
         if isinstance(drv, dict) and _is_lit_zero_node(drv):
-            entries = fo4_state._ARRAY_BASE_INDEX.get(base + "[", ())
-            if not entries and not fo4_state._ARRAY_BASE_INDEX:
-                pfx_a = base + "["
-                entries = [k for k in global_signal_map if k.startswith(pfx_a)]
-            if all(
-                _all_literal_int_brackets(k[blen:])
-                and k != nm
-                and not k.startswith(nm + "[")
-                and not k.startswith(nm + ".")
-                and not nm.startswith(k + "[")
-                and not nm.startswith(k + ".")
-                for k in entries
-            ):
-                return True
+            return True
     return False
 
 
@@ -5848,7 +5942,7 @@ def _flatten_priority_ternary(node, is_self_q_fn):
     return (sels, datas)
 
 
-def calculate_tree_delay(node, ctx, _depth=0, _ctx_unsigned=False):
+def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
     """Recursively bill an expression-AST `node` and return (delay, stages).
 
     THE numeric core: dispatches on node['kind'] (identifiers -> signal-map
@@ -5913,9 +6007,9 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_unsigned=False):
     try:
         if _W27_AGREE_ON:
             delay, stages = _w27_eval_frame(_calculate_tree_delay_impl,
-                                            node, ctx, _depth, _ctx_unsigned)
+                                            node, ctx, _depth, _ctx_signed)
         else:
-            delay, stages = _calculate_tree_delay_impl(node, ctx, _depth, _ctx_unsigned)
+            delay, stages = _calculate_tree_delay_impl(node, ctx, _depth, _ctx_signed)
     except BaseException:
         if _M23_ON:
             _m23_abort(_m23f)
@@ -5960,9 +6054,10 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_unsigned=False):
     return (delay, stages)
 
 
-def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
+def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     """Original calculate_tree_delay dispatch body (unchanged), called
     through the calculate_tree_delay() wrapper above (round-4 fix 1a)."""
+    _eff_ctx_signed = (_depth == 0) if _ctx_signed is None else bool(_ctx_signed)
     # W24-fresh-context-V1b (depth-span half of the memo-hole fix): stamp
     # the CURRENT frame's max_depth_seen slot with `_depth` UNCONDITIONALLY,
     # before anything else (including the depth-limit check below), so the
@@ -6161,7 +6256,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
             # (layer by layer) for the binary-op hook's identity pre-check.
             if node is _W30_RR[0] or node is _W30_PI[0]:
                 _W30_PI[0] = inner
-            return calculate_tree_delay(inner, ctx, _depth + 1, _ctx_unsigned=_ctx_unsigned)
+            return calculate_tree_delay(inner, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
         return (0.0, [_make_stage(0.0, "Empty", signal="()")])
     if kind == "CastExpression":
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
@@ -7119,12 +7214,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
                 _sel_nodes, _data_nodes = _tchain
                 _n_arms = len(_data_nodes)
                 _c_sgn_lu = _make_signed_lookup(elaborator_inst_map)
-                _tchain_uns = _ctx_unsigned or not all(
+                _tchain_sgn = _eff_ctx_signed and all(
                     infer_signedness(_d, signed_lookup=_c_sgn_lu) is Signedness.SIGNED
                     for _d in _data_nodes
                 )
                 _sel_chains = [calculate_tree_delay(s, ctx, _depth + 1) for s in _sel_nodes]
-                _data_chains = [calculate_tree_delay(d, ctx, _depth + 1, _ctx_unsigned=_tchain_uns) for d in _data_nodes]
+                _data_chains = [calculate_tree_delay(d, ctx, _depth + 1, _ctx_signed=_tchain_sgn) for d in _data_nodes]
                 if (all(_is_const_only(st) for _, st in _sel_chains)
                         and all(_is_const_only(st) for _, st in _data_chains)):
                     return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-?:]")])
@@ -7189,13 +7284,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
                 return (_bd + _sd, out)
 
         _t_sgn_lu = _make_signed_lookup(elaborator_inst_map)
-        _t_uns = _ctx_unsigned or not (
+        _t_sgn = _eff_ctx_signed and (
             infer_signedness(node.get("left"), signed_lookup=_t_sgn_lu) is Signedness.SIGNED
             and infer_signedness(node.get("right"), signed_lookup=_t_sgn_lu) is Signedness.SIGNED
         )
-        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1, _ctx_unsigned=_t_uns)
+        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1, _ctx_signed=_t_sgn)
         _m3l = _m3_kid() if _M3_ON else None
-        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1, _ctx_unsigned=_t_uns)
+        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1, _ctx_signed=_t_sgn)
         _m3r = _m3_kid() if _M3_ON else None
         if _M3_ON: _m3w = None; _m3ix = [_m3l, _m3r]
 
@@ -7526,7 +7621,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
             uniq = {_branch_key(b) for b in branches}
             if len(uniq) == 1:
                 if _mt: _mt("identical-branch-collapse")
-                _cd, _cst = calculate_tree_delay(branches[0], ctx, _depth + 1)
+                _cd, _cst = calculate_tree_delay(branches[0], ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
                 # W23-LOOPFORM verifier fix V2a: a capped loop whose minted
                 # arms are STRUCTURALLY identical (e.g. `x = c ? a : x` with
                 # no lane index inside the ternary) collapses here with NO
@@ -7543,8 +7638,15 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
         all_chains = []  # [(d, st), ...] across branches+selects
         worst_d, worst_st = -1.0, []
         if _M3_ON: _m3w = None; _m3ix = []
-        for op in list(branches) + list(selects):
-            d, st = calculate_tree_delay(op, ctx, _depth + 1)
+        for op in list(branches):
+            d, st = calculate_tree_delay(op, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+            all_chains.append((d, st))
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if d > worst_d:
+                worst_d, worst_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        for op in list(selects):
+            d, st = calculate_tree_delay(op, ctx, _depth + 1, _ctx_signed=False)
             all_chains.append((d, st))
             if _M3_ON: _m3ix.append(_m3_kid())
             if d > worst_d:
@@ -8242,7 +8344,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
                     if len(operands) == 1:
                         return calculate_tree_delay(
                             operands[0], ctx, _depth + 1,
-                            _ctx_unsigned=(_ctx_unsigned if op in ("|", "&", "^", "~^", "^~") else False),
+                            _ctx_signed=(_eff_ctx_signed if op in ("|", "&", "^", "~^", "^~") else False),
                         )
                 # 1-bit complementary-== tautology: `(sig==0) || (sig==1)` over a
                 # 1-bit `sig` covers BOTH values -> always 1 -> synth folds to
@@ -8272,21 +8374,23 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
                 # serial Add->Sub chain. Synthesis turns this into one
                 # compound adder; treating it as a single layer matches that.
                 operands = flatten_add_sub(node)
+                _raw_operands = list(operands)
                 operands = [o for o in operands if _eval_const_int(o) not in (0,)]
                 if not operands: operands = [node.get("left"), node.get("right")]
 
-            _nary_uns = False
+            _nary_sgn = False
             if op in ("+", "-", "&", "|", "^", "~^", "^~"):
                 _n_sgn_lu = _make_signed_lookup(elaborator_inst_map)
-                _nary_uns = _ctx_unsigned or not all(
+                _sgn_ops = _raw_operands if op in ("+", "-") else operands
+                _nary_sgn = _eff_ctx_signed and all(
                     infer_signedness(_o, signed_lookup=_n_sgn_lu) is Signedness.SIGNED
-                    for _o in operands
+                    for _o in _sgn_ops
                 )
             op_chains = []
             worst_d, worst_st = -1.0, []
             if _M3_ON: _m3w = None; _m3ix = []
             for o in operands:
-                d, st = calculate_tree_delay(o, ctx, _depth + 1, _ctx_unsigned=_nary_uns)
+                d, st = calculate_tree_delay(o, ctx, _depth + 1, _ctx_signed=_nary_sgn)
                 op_chains.append((d, st))
                 if _M3_ON: _m3ix.append(_m3_kid())
                 if d > worst_d:
@@ -8492,27 +8596,27 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
             if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
             return (_raw_fl_d, out)
 
-        _b_l_uns = False
-        _b_r_uns = False
+        _b_l_sgn = False
+        _b_r_sgn = False
         if op in ("+", "-", "*", "/", "%", "&", "|", "^", "~^", "^~"):
             _b_sgn_lu = _make_signed_lookup(elaborator_inst_map)
-            _b_l_uns = _ctx_unsigned or not (
+            _b_l_sgn = _eff_ctx_signed and (
                 infer_signedness(node.get("left"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
                 and infer_signedness(node.get("right"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
             )
-            _b_r_uns = _b_l_uns
-        elif op in ("==", "!=", "===", "!==", "<", "<=", ">", ">="):
+            _b_r_sgn = _b_l_sgn
+        elif op in ("==", "!=", "===", "!==", "==?", "!=?", "<", "<=", ">", ">="):
             _b_sgn_lu = _make_signed_lookup(elaborator_inst_map)
-            _b_l_uns = not (
+            _b_l_sgn = (
                 infer_signedness(node.get("left"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
                 and infer_signedness(node.get("right"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
             )
-            _b_r_uns = _b_l_uns
+            _b_r_sgn = _b_l_sgn
         elif op in ("<<", ">>", "<<<", ">>>"):
-            _b_l_uns = _ctx_unsigned
-        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1, _ctx_unsigned=_b_l_uns)
+            _b_l_sgn = _eff_ctx_signed
+        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1, _ctx_signed=_b_l_sgn)
         _m3l = _m3_kid() if _M3_ON else None
-        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1, _ctx_unsigned=_b_r_uns)
+        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1, _ctx_signed=_b_r_sgn)
         _m3r = _m3_kid() if _M3_ON else None
 
         sig = LazySignal(_sig_binary, node.get("left"), node.get("right"), op)
@@ -8876,7 +8980,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
         if op in ("<<", ">>", "<<<", ">>>"):
             _sgn_fn = _make_signed_lookup(elaborator_inst_map)
             _data_sgn = infer_signedness(node.get("left"), signed_lookup=_sgn_fn)
-            _eff_sgn = Signedness.UNSIGNED if _ctx_unsigned else _data_sgn
+            _eff_sgn = _data_sgn if _eff_ctx_signed else Signedness.UNSIGNED
             _bs_dw = 1 if (not l_const and _is_proven_1b(node.get("left"), elaborator_inst_map)) else width
             _shift_w = r_w if (not r_const and r_w > 0 and not _r_wdef) else None
             _bs = barrel_shift_delay(
@@ -9059,7 +9163,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
 
         d, st = calculate_tree_delay(
             operand_expr, ctx, _depth + 1,
-            _ctx_unsigned=(_ctx_unsigned if op in ("~", "+", "-") else False),
+            _ctx_signed=(_eff_ctx_signed if op in ("~", "+", "-") else False),
         )
         sig = LazySignal(_sig_unary, op, operand_expr)
         if _is_const_only(st):

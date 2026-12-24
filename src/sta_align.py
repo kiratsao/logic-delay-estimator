@@ -178,7 +178,10 @@ class EndpointPrefixTree:
     def _concrete_indices(seg):
         return tuple(tok for tok in _BRACKET_RE.findall(seg) if tok != "[*]")
 
-    def _check_unique(self, segs, root, kind_label, root_prefix, raw_segs=None, exact_sta_segs=None):
+    def _check_unique(
+        self, segs, root, kind_label, root_prefix,
+        raw_segs=None, exact_sta_segs=None, bus_dedup=False,
+    ):
         depth, cands = self._longest_rev_matches(root, segs)
         if depth == 0 or not cands:
             return None
@@ -205,7 +208,10 @@ class EndpointPrefixTree:
                 rtl_suf = rtl_align_segs[-depth:] if len(rtl_align_segs) >= depth else rtl_align_segs
                 if len(sta_suf) == len(rtl_suf):
                     mismatch = False
-                    for ss, rs in zip(sta_suf, rtl_suf):
+                    last_i = len(sta_suf) - 1
+                    for seg_i, (ss, rs) in enumerate(zip(sta_suf, rtl_suf)):
+                        if bus_dedup and seg_i == last_i:
+                            continue
                         si = self._concrete_indices(ss)
                         ri = self._concrete_indices(rs)
                         if si and ri and si != ri:
@@ -265,7 +271,7 @@ class EndpointPrefixTree:
             return ("matched", cands[0], kind_label)
         return ("ambiguous_many_to_one", cands, depth)
 
-    def align_endpoint(self, sta_ep, root_prefix="", synth_map=None):
+    def align_endpoint(self, sta_ep, root_prefix="", synth_map=None, bus_dedup=False):
         """Align a single STA endpoint to an LDE RTL endpoint (fail-closed on ties)."""
         raw = (sta_ep or "").strip()
         if not raw:
@@ -357,7 +363,10 @@ class EndpointPrefixTree:
         for mode, segs, trie, raw_segs in attempts:
             if not segs:
                 continue
-            res = self._check_unique(segs, trie, mode, root_prefix, raw_segs=raw_segs, exact_sta_segs=ex)
+            res = self._check_unique(
+                segs, trie, mode, root_prefix,
+                raw_segs=raw_segs, exact_sta_segs=ex, bus_dedup=bus_dedup,
+            )
             if res is None:
                 continue
             tag, payload, info = res
@@ -531,7 +540,9 @@ def align_sta_to_lde(
     group_counts = {}
 
     for sp in work_sta:
-        res = trie.align_endpoint(sp.endpoint, root_prefix=root_prefix, synth_map=synth_map)
+        res = trie.align_endpoint(
+            sp.endpoint, root_prefix=root_prefix, synth_map=synth_map, bus_dedup=bus_dedup,
+        )
         if res["status"] == "matched":
             ep = res["lde_endpoint"]
             lr = lde_by_ep[ep]

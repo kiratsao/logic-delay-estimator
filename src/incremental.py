@@ -514,6 +514,25 @@ def compute_global_ctx_digest(
     }
 
 
+def real_file_buffer_path(sm, bid):
+    """Return abs path for a pyslang SourceManager buffer backed by a real file, else ''."""
+    if sm is None:
+        return ""
+    try:
+        fp = os.fspath(sm.getFullPath(bid))
+    except Exception:
+        return ""
+    if not fp or fp == "." or fp.startswith("<"):
+        return ""
+    try:
+        raw_fn = os.fspath(sm.getRawFileName(bid))
+    except Exception:
+        return ""
+    if not raw_fn or raw_fn.startswith("<"):
+        return ""
+    return os.path.abspath(fp)
+
+
 def collect_loaded_files(comp, sm, ordered_inputs, filelist_paths, config_path, mock_file):
     """Collect regular file snapshots, include resolutions, and reverse include map."""
     skip_abs = os.path.abspath(mock_file) if mock_file else ""
@@ -525,27 +544,27 @@ def collect_loaded_files(comp, sm, ordered_inputs, filelist_paths, config_path, 
     for p in list(ordered_inputs or ()) + list(filelist_paths or ()):
         if p:
             ap = os.path.abspath(p)
-            if ap != skip_abs and os.path.isfile(ap):
-                primary_files.add(ap)
+            if ap == skip_abs:
+                continue
+            if not os.path.isfile(ap):
+                raise FileNotFoundError(f"Source/filelist missing during run: {ap}")
+            primary_files.add(ap)
     if config_path:
         ap = os.path.abspath(config_path)
-        if ap != skip_abs and os.path.isfile(ap):
+        if ap != skip_abs:
+            if not os.path.isfile(ap):
+                raise FileNotFoundError(f"Config missing during run: {ap}")
             primary_files.add(ap)
 
     if sm is not None:
-        try:
-            for bid in sm.getAllBuffers():
-                try:
-                    fp = os.fspath(sm.getFullPath(bid))
-                except Exception:
-                    continue
-                if not fp:
-                    continue
-                ap = os.path.abspath(fp)
-                if ap != skip_abs and os.path.isfile(ap) and ap not in primary_files:
-                    include_files.add(ap)
-        except Exception:
-            pass
+        for bid in sm.getAllBuffers():
+            ap = real_file_buffer_path(sm, bid)
+            if not ap or ap == skip_abs:
+                continue
+            if not os.path.isfile(ap):
+                raise FileNotFoundError(f"Parsed buffer file missing during run: {ap}")
+            if ap not in primary_files:
+                include_files.add(ap)
 
     if comp is not None and sm is not None:
         seen_inc = set()
@@ -559,17 +578,19 @@ def collect_loaded_files(comp, sm, ordered_inputs, filelist_paths, config_path, 
                     inc_path_str = str(getattr(inc, "path", "") or "")
                     is_sys = bool(getattr(inc, "isSystem", False))
                     buf = getattr(inc, "buffer", None)
-                    resolved = os.fspath(sm.getFullPath(buf.id)) if buf is not None else ""
+                    resolved = real_file_buffer_path(sm, buf.id) if buf is not None else ""
                     syn = getattr(inc, "syntax", None)
                     sr = getattr(syn, "sourceRange", None) if syn is not None else None
-                    inc_from = os.fspath(sm.getFullPath(sr.start.buffer)) if sr is not None else ""
+                    inc_from = real_file_buffer_path(sm, sr.start.buffer) if sr is not None else ""
                 except Exception:
                     continue
                 if not inc_path_str or not resolved:
                     continue
                 res_abs = os.path.abspath(resolved)
-                if res_abs == skip_abs or not os.path.isfile(res_abs):
+                if res_abs == skip_abs:
                     continue
+                if not os.path.isfile(res_abs):
+                    raise FileNotFoundError(f"Included file missing during run: {res_abs}")
                 from_abs = os.path.abspath(inc_from) if (inc_from and os.path.isfile(inc_from)) else ""
                 rec = (inc_path_str, from_abs, res_abs, is_sys)
                 if rec not in seen_inc:
@@ -1182,6 +1203,7 @@ __all__ = [
     "extract_rhs_deps",
     "build_reverse_csr",
     "compute_global_ctx_digest",
+    "real_file_buffer_path",
     "collect_loaded_files",
     "try_tier1_warm_hit",
     "IncrementalPlan",

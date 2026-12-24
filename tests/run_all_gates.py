@@ -26,6 +26,7 @@ MODULES = (
     "test_phase5b_eval_gates",
     "test_phase5c_modeling",
     "test_pr2_review_round1",
+    "test_pr2_review_round2",
 )
 
 PART1_MODULES = MODULES[:9]

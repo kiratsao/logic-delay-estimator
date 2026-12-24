@@ -1151,6 +1151,19 @@ def _cache_bypass_reason(args, cfg=None):
     return ""
 
 
+_SLANG_EXTRA_VALUE_OPTS = frozenset((
+    "-G", "-U", "-W", "-j",
+    "--undefine-macro", "--std", "--timescale", "--compat", "--timing",
+    "--error-limit", "--threads", "--top", "--diag-hierarchy",
+    "--defaultLibName", "--max-include-depth", "--max-parse-depth",
+    "--max-lexer-errors", "--max-hierarchy-depth", "--max-generate-steps",
+    "--max-constexpr-depth", "--max-constexpr-steps", "--max-instance-array",
+    "--max-udp-coverage-notes", "--ignore-directive", "--suppress-warnings",
+    "--suppress-macro-warnings", "--max-case-analysis-steps",
+    "--max-loop-analysis-steps", "--depfile-target",
+))
+
+
 def _compute_cache_inputs(args, cfg, slang_args, logger):
     """Pure-Python (zero pyslang) extraction of canonical cache provenance inputs."""
     filelists = []
@@ -1256,7 +1269,7 @@ def _compute_cache_inputs(args, cfg, slang_args, logger):
         elif a.startswith("--define-macro="):
             cli_defines.append(a.split("=", 1)[1])
             extra_flags.append(a)
-        elif a in ("-G", "-U") and k + 1 < n:
+        elif a in _SLANG_EXTRA_VALUE_OPTS and k + 1 < n:
             extra_flags.append(f"{a}={slang_args[k + 1]}")
             k += 2
             continue
@@ -2042,21 +2055,8 @@ def _main_impl():
             if _cache_path:
                 _has_glob_src = any(
                     (not os.path.isfile(_p) or glob.has_magic(_p))
-                    for _p in (_cache_ordered_inputs or ())
+                    for _p in (list(_cache_ordered_inputs or ()) + list(_cache_filelist_paths or ()))
                 )
-                if not _has_glob_src:
-                    _sk = 0
-                    _sn = len(slang_args)
-                    while _sk < _sn:
-                        _sa = slang_args[_sk]
-                        if _sa in ("-f", "-F", "-y", "--libdir", "-I", "--include-directory", "-D", "--define-macro", "-G", "-U", "--top"):
-                            _sk += 2
-                            continue
-                        if not _sa.startswith("-") and not _sa.startswith("+"):
-                            if not os.path.isfile(_sa) or glob.has_magic(_sa):
-                                _has_glob_src = True
-                                break
-                        _sk += 1
             else:
                 _has_glob_src = False
             if _cache_path and _has_glob_src:
@@ -2154,14 +2154,34 @@ def _main_impl():
             # B2: collect EVERY -f/-F in order -- a scalar here silently
             # dropped all but the last filelist (dropped RTL = under-count).
             _filelists.append(slang_args[_k + 1]); _k += 2; continue
+        if _a == "-v" and _k + 1 < len(slang_args):
+            _cli_sources.append(slang_args[_k + 1]); _k += 2; continue
+        if _a in ("-y", "--libdir", "--lib-dir", "-Y", "--libext", "--libmap") and _k + 1 < len(slang_args):
+            _k += 2; continue
         if _a.startswith("+incdir+"):
             for _d in _a[len("+incdir+"):].split("+"):
                 if _d:
                     _cli_incdirs.append(_d)
+        elif _a in ("-I", "--include-directory", "-isystem", "--isystem") and _k + 1 < len(slang_args):
+            _cli_incdirs.append(slang_args[_k + 1]); _k += 2; continue
+        elif _a.startswith("-I") and len(_a) > 2:
+            _cli_incdirs.append(_a[2:])
+        elif _a.startswith("--include-directory="):
+            _cli_incdirs.append(_a.split("=", 1)[1])
+        elif _a.startswith(("-isystem=", "--isystem=")):
+            _cli_incdirs.append(_a.split("=", 1)[1])
         elif _a.startswith("+define+"):
             for _df in _a[len("+define+"):].split("+"):
                 if _df:
                     _cli_defines.append(_df)
+        elif _a in ("-D", "--define-macro") and _k + 1 < len(slang_args):
+            _cli_defines.append(slang_args[_k + 1]); _k += 2; continue
+        elif _a.startswith("-D") and len(_a) > 2:
+            _cli_defines.append(_a[2:])
+        elif _a.startswith("--define-macro="):
+            _cli_defines.append(_a.split("=", 1)[1])
+        elif _a in _SLANG_EXTRA_VALUE_OPTS and _k + 1 < len(slang_args):
+            _k += 2; continue
         elif not _a.startswith("-") and not _a.startswith("+"):
             _cli_sources.append(_a)
         _k += 1
@@ -2282,15 +2302,12 @@ def _main_impl():
             if not _source_raced and _b1_sm is not None:
                 _skip_abs_post = os.path.abspath(mock_file) if mock_file else ""
                 for _bid in _b1_sm.getAllBuffers():
-                    try:
-                        _fp = os.fspath(_b1_sm.getFullPath(_bid))
-                    except Exception:
+                    _ap = incremental.real_file_buffer_path(_b1_sm, _bid)
+                    if not _ap or _ap == _skip_abs_post:
                         continue
-                    if not _fp:
-                        continue
-                    _ap = os.path.abspath(_fp)
-                    if _ap == _skip_abs_post or not os.path.isfile(_ap):
-                        continue
+                    if not os.path.isfile(_ap):
+                        _source_raced = True
+                        break
                     _post_s = _post_by_path.get(_ap)
                     if _post_s is None:
                         _source_raced = True
@@ -6594,18 +6611,26 @@ def _main_impl():
         and _new_sig_digests is not None
     ):
         try:
-            _f_snaps, _i_snaps, _inc_res, _rev_inc = incremental.collect_loaded_files(
-                comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
-                args.config, mock_file,
-            )
-            _post_walk_ok = (_post_parse_f_snaps is not None and _post_parse_i_snaps is not None)
+            try:
+                _f_snaps, _i_snaps, _inc_res, _rev_inc = incremental.collect_loaded_files(
+                    comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
+                    args.config, mock_file,
+                )
+                _post_walk_ok = (_post_parse_f_snaps is not None and _post_parse_i_snaps is not None)
+            except FileNotFoundError:
+                _f_snaps = _i_snaps = _inc_res = _rev_inc = None
+                _post_walk_ok = False
             if _post_walk_ok:
+                _pp_by_path = {_s[0]: _s for _s in (_post_parse_f_snaps + _post_parse_i_snaps)}
                 _pw_by_path = {_s[0]: _s for _s in (_f_snaps + _i_snaps)}
-                for _ps in (_post_parse_f_snaps + _post_parse_i_snaps):
-                    _ws = _pw_by_path.get(_ps[0])
-                    if _ws is None or _ws[2] != _ps[2] or _ws[5] != _ps[5]:
-                        _post_walk_ok = False
-                        break
+                if set(_pp_by_path) != set(_pw_by_path) or _inc_res != _post_parse_inc_res:
+                    _post_walk_ok = False
+                else:
+                    for _path_k, _ps in _pp_by_path.items():
+                        _ws = _pw_by_path[_path_k]
+                        if _ws[2] != _ps[2] or _ws[5] != _ps[5]:
+                            _post_walk_ok = False
+                            break
             if not _post_walk_ok:
                 logger.warning("[CACHE] source/include file modified during run -- skipping cache write")
             else:
