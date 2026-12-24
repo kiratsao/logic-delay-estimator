@@ -6642,7 +6642,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 if _W30_BOOKL[0]: _w30x_hit(name, _depth)
                 if _W31_DSM_REC: _w31_dsm_ident(node, _hit[1])
                 if "@hits" in memo: memo["@hits"] += 1
-                if '[' in name and len(_hit[1]) == 1 and _hit[1][0].get("operator") == "Startpoint":
+                if (
+                    '[' in name
+                    and len(_hit[1]) == 1
+                    and _hit[1][0].get("operator") == "Startpoint"
+                    and (_hit[1][0].get("_stop") or {}).get("cls") != "QPIN"
+                ):
                     _disp_name = get_node_name(node, use_orig=True) or name
                     _st0 = _hit[1][0]
                     if _disp_name != _st0.get("signal"):
@@ -6659,7 +6664,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     if "@hits" in memo: memo["@hits"] += 1
                     # Re-tag the last stage with the caller's original name
                     # form so the report shows the reader's bracket spelling.
-                    if '[' in name and len(_hit[1]) == 1 and _hit[1][0].get("operator") == "Startpoint":
+                    if (
+                        '[' in name
+                        and len(_hit[1]) == 1
+                        and _hit[1][0].get("operator") == "Startpoint"
+                        and (_hit[1][0].get("_stop") or {}).get("cls") != "QPIN"
+                    ):
                         _disp_name = get_node_name(node, use_orig=True) or name
                         _st0 = _hit[1][0]
                         _re = {**_st0, "signal": _disp_name}

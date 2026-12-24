@@ -191,6 +191,9 @@ _IFGEN_SELECTION = {}
 _PSIG_MODULE_MAP = {}
 _MODULE_CONST_MAPS = {}
 _PSIG_CONST_MAPS = {}
+_MODULE_WALK_SPEC = {}
+_PATH_PSIG_BODIES = {}
+_PARTIAL_PSIG_CACHE = {}
 _PSIG_ACTIVE_DEFS = set()
 _PSIG_CTX = [None]
 _PSIG_WARNED = set()
@@ -1748,6 +1751,9 @@ def reset_global_state():
     _PSIG_MODULE_MAP.clear()
     _MODULE_CONST_MAPS.clear()
     _PSIG_CONST_MAPS.clear()
+    _MODULE_WALK_SPEC.clear()
+    _PATH_PSIG_BODIES.clear()
+    _PARTIAL_PSIG_CACHE.clear()
     _PSIG_ACTIVE_DEFS.clear()
     _PSIG_WARNED.clear()
 
@@ -2431,6 +2437,7 @@ STATE_REGISTRY = MappingProxyType({
     '_MAP_ROW_PARENTS': StateSpec('_MAP_ROW_PARENTS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_MISS_RECORDS': StateSpec('_MISS_RECORDS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_MODULE_CONST_MAPS': StateSpec('_MODULE_CONST_MAPS', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_MODULE_WALK_SPEC': StateSpec('_MODULE_WALK_SPEC', 'clear_per_run', 'shard_merged', 'frontend'),
     '_MUX_DIAG': StateSpec('_MUX_DIAG', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_NEXT_HEARTBEAT': StateSpec('_NEXT_HEARTBEAT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_NODE_CONST_CACHE': StateSpec('_NODE_CONST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
@@ -2448,6 +2455,8 @@ STATE_REGISTRY = MappingProxyType({
     '_PARAM_REF_WIDTH': StateSpec('_PARAM_REF_WIDTH', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_SCOPE_CACHE': StateSpec('_PARAM_SCOPE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),
     '_PARAM_UNRESOLVED': StateSpec('_PARAM_UNRESOLVED', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PARTIAL_PSIG_CACHE': StateSpec('_PARTIAL_PSIG_CACHE', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PATH_PSIG_BODIES': StateSpec('_PATH_PSIG_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PLAIN_REACHABLE': StateSpec('_PLAIN_REACHABLE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PORT_DROP_INSTANCE': StateSpec('_PORT_DROP_INSTANCE', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_DROP_TAGS': StateSpec('_PORT_DROP_TAGS', 'clear_per_run', 'shard_merged', 'cross_phase'),

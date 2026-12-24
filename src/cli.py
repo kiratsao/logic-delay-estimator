@@ -2637,6 +2637,9 @@ def _main_impl():
     fo4_state._PSIG_MODULE_MAP.clear()
     fo4_state._MODULE_CONST_MAPS.clear()
     fo4_state._PSIG_CONST_MAPS.clear()
+    fo4_state._MODULE_WALK_SPEC.clear()
+    fo4_state._PATH_PSIG_BODIES.clear()
+    fo4_state._PARTIAL_PSIG_CACHE.clear()
     fo4_state._PSIG_ACTIVE_DEFS.clear()
     # W15-C5 (ruled): param-unresolved is GLOBAL once-per-name -- this phase
     # clear (survey -> extract boundary) was re-arming it, printing every
@@ -2656,6 +2659,11 @@ def _main_impl():
     fo4_state._PSIG_IN_LOOP[0] = 0
     fo4_state._PSIG_WIDTH_BODIES.clear()
     _t_occ_start = time.time()
+    _top_dname = ""
+    _surveyed_defs = set()
+    _surveyed_psigs = {}
+    _surveyed_failed_defs = set()
+    _survey_truncated = [False]
     if target_inst is not None:
         # psig_ctx: [psig_or_None, body_symbol] -- psig computed lazily on the
         # FIRST named bare GenerateBlock under this instance body, so bodies
@@ -2677,9 +2685,11 @@ def _main_impl():
                 return
             try:
                 _ps = _psig_of_body(_body_obj)
+                _surveyed_defs.add(_def_name)
                 if not _ps:
                     return
                 _iparams = _int_params_of_body(_body_obj)
+                _surveyed_psigs.setdefault(_def_name, {}).setdefault(_ps, _iparams)
                 rec = fo4_state._IFGEN_SELECTION.setdefault(
                     _def_name, {}).setdefault(
                         _ps,
@@ -2689,13 +2699,42 @@ def _main_impl():
                 if rec['params'] is None:
                     rec['params'] = _iparams
             except Exception as _se:
+                _surveyed_failed_defs.add(_def_name)
                 fo4_state._IFGEN_FALLBACK_COUNT[0] += 1
                 _psig_warn_once(("survey-inst", _def_name),
                                 f"inst psig record failed: {_se!r}")
 
+        def _survey_instarray(_arr, _mname, _parent_def, _depth):
+            if _depth > 200:
+                _survey_truncated[0] = True
+                return
+            try:
+                _elems = list(_arr)
+            except TypeError:
+                _elems = []
+            for _e in _elems:
+                _ebody = getattr(_e, 'body', None)
+                if _ebody is not None:
+                    fo4_state._SITE_OCC.setdefault((_parent_def, _mname), [0, 0])[0] += 1
+                    _edefn = getattr(_ebody, 'definition', None)
+                    _ecdef = getattr(_edefn, 'name', '') if _edefn is not None else ''
+                    if _ecdef:
+                        fo4_state._SITE_SELTYPE.setdefault(
+                            (_parent_def, _mname), set()).add(_ecdef)
+                        _record_inst_psig(_ecdef, _ebody)
+                    _survey_sites(_ebody, _ecdef, _depth + 1,
+                                  psig_ctx=[None, _ebody], in_array=False)
+                else:
+                    _etag = _walk_tag(_e)
+                    if _etag == 'instarray':
+                        _survey_instarray(_e, _mname, _parent_def, _depth + 1)
+                    elif _etag == 'uninst':
+                        fo4_state._SITE_OCC.setdefault((_parent_def, _mname), [0, 0])[1] += 1
+
         def _survey_sites(scope, parent_def, depth=0, psig_ctx=None,
                           in_array=False, in_unsel=False):
             if depth > 200:
+                _survey_truncated[0] = True
                 return
             try:
                 # C1b: iterate the scope DIRECTLY -- the loop never indexes or
@@ -2748,30 +2787,10 @@ def _main_impl():
                 elif _tag == 'instarray':
                     # W24-A-ii: an array-of-instances declaration (`mod
                     # u_x [N-1:0] (...)`, no genvar loop) has no `.body` of
-                    # its own -- mirror the `mbody is not None` branch above
-                    # for each element that resolved, so the array site's
-                    # own bare-ifgen selection (and every def reachable below
-                    # it) is surveyed instead of being silently invisible
-                    # (pre-fix: not even an fb_nobody attempt is counted for
-                    # it -- the def never becomes psig-active at all).
+                    # its own -- recurse into 1-D or multi-dimensional elements
+                    # so every resolved instance and def below it is surveyed.
                     mname = getattr(m, 'name', '') or ''
-                    try:
-                        _elems = list(m)
-                    except TypeError:
-                        _elems = []
-                    for _e in _elems:
-                        _ebody = getattr(_e, 'body', None)
-                        if _ebody is None:
-                            continue
-                        fo4_state._SITE_OCC.setdefault((parent_def, mname), [0, 0])[0] += 1
-                        _edefn = getattr(_ebody, 'definition', None)
-                        _ecdef = getattr(_edefn, 'name', '') if _edefn is not None else ''
-                        if _ecdef:
-                            fo4_state._SITE_SELTYPE.setdefault(
-                                (parent_def, mname), set()).add(_ecdef)
-                            _record_inst_psig(_ecdef, _ebody)
-                        _survey_sites(_ebody, _ecdef, depth + 1,
-                                      psig_ctx=[None, _ebody], in_array=False)
+                    _survey_instarray(m, mname, parent_def, depth)
                 elif _tag == 'genblock' or _tag == 'genarray':
                     _is_arr = _tag == 'genarray'
                     _m_unsel = bool(getattr(m, 'isUninstantiated', False))
@@ -2898,8 +2917,24 @@ def _main_impl():
                 _collect_elab_type_bits(mem, depth + 1)
                 continue
             elif "InstanceArray" in mk:
-                for elem in getattr(mem, "elements", []) or []:
-                    _collect_elab_type_bits(elem, depth + 1)
+                _ia_q = list(reversed(list(getattr(mem, "elements", None) or ())))
+                if not _ia_q:
+                    try:
+                        _ia_q = list(reversed(list(mem)))
+                    except TypeError:
+                        _ia_q = []
+                while _ia_q:
+                    elem = _ia_q.pop()
+                    if "InstanceArray" in str(getattr(elem, "kind", "")):
+                        _sub = list(getattr(elem, "elements", None) or ())
+                        if not _sub:
+                            try:
+                                _sub = list(elem)
+                            except TypeError:
+                                _sub = []
+                        _ia_q.extend(reversed(_sub))
+                    else:
+                        _collect_elab_type_bits(elem, depth + 1)
                 continue
             elif "GenerateBlock" in mk and not getattr(mem, "isUninstantiated", False):
                 _walk_elab_scope(mem, bucket, depth + 1)
@@ -3078,16 +3113,24 @@ def _main_impl():
                     if fo4_state._MUX_TRACE:           # W8 LDE_MUX_TRACE
                         fo4_state._TRACE_CUR_MODULE[0] = mod_name
                     _by_psig = fo4_state._IFGEN_SELECTION.get(mod_name)
+                    _all_psigs = _surveyed_psigs.get(mod_name)
                     _ov_keys = set()
-                    if _by_psig:
-                        for _ps, _rec in _by_psig.items():
-                            _rp = _rec.get('params') or {}
-                            for _pk, _pv in _rp.items():
+                    if target_inst is not None and (
+                        _survey_truncated[0]
+                        or mod_name in _surveyed_failed_defs
+                        or (mod_name != _top_dname and mod_name not in _surveyed_defs)
+                    ):
+                        _ov_keys.update(pmap.keys())
+                    elif _all_psigs:
+                        for _ps, _rp in _all_psigs.items():
+                            for _pk, _pv in (_rp or {}).items():
                                 if _pk in pmap and _pv != pmap[_pk]:
                                     _ov_keys.add(_pk)
                             for _pk, _ in _ps:
-                                if _pk in pmap and _pk not in _rp:
+                                if _pk in pmap and _pk not in (_rp or {}):
                                     _ov_keys.add(_pk)
+                    if _all_psigs and len(_all_psigs) >= 2:
+                        fo4_state._MODULE_WALK_SPEC[mod_name] = (mod_json, fmap, _def_ov)
                     _def_cm = (
                         extract_param_values(mod_json, overrides=_def_ov, skip_keys=_ov_keys)
                         if _ov_keys else pmap
@@ -3095,7 +3138,8 @@ def _main_impl():
                     _def_pt = extract_param_types(mod_json, _def_cm)
                     fo4_state._MODULE_CONST_MAPS[mod_name] = (_def_cm, _def_pt)
                     walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
-                                              const_map=_def_cm, param_types=_def_pt)
+                                              const_map=_def_cm, param_types=_def_pt,
+                                              unroll_const_map=(pmap if _ov_keys else None))
                     parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
                     # L1: per-psig walks, for defs whose syntax has a bare
                     # param-conditional IfGenerate, a LoopGenerate, a
@@ -3293,6 +3337,7 @@ def _main_impl():
             logger.warning("[DIAG] eager-compose guard tripped (>100k drain rounds); stopping")
             break
     fo4_state._LAZY_FROZEN[0] = True
+    fo4_state._MODULE_WALK_SPEC.clear()
     # Populate post-eager-compose non-parameter symbol leaves for _safe_param_map()
     # without altering _SIGNAL_LEAF_NAMES (legacy lazy/eager _is_parameter_name parity).
     fo4_state._NONPARAM_LEAF_NAMES.clear()

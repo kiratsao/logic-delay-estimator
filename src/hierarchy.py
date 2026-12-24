@@ -23,7 +23,8 @@ from const_eval import (
 )
 from knobs import env_flag01 as _env_flag01, env_raw
 from ast_extract import (_fold_const_selects, _psig_of_body_memo,
-                         _resolve_module_const_map, _resolve_module_signals,
+                         _reachable_visit_key, _resolve_module_const_map,
+                         _resolve_module_for_bodies, _resolve_module_signals,
                          _strip_shadow, register_assignment,
                          _int_params_of_body, _r3_eval)
 
@@ -38,6 +39,135 @@ class RecursiveInstantiationError(RuntimeError):
     recursion: the AST inst_map is parameter-agnostic (it lists both arms of a
     terminating generate-if), so composition of a recursive type can never
     terminate. Parameter-aware recursion support is deliberately DEFERRED."""
+
+
+def _first_inst_in_array(arr, _depth=0):
+    """Recursively flatten 1-D or N-D InstanceArray to find a resolved instance."""
+    if arr is None or _depth > 16:
+        return None
+    try:
+        elems = list(arr)
+    except TypeError:
+        return None
+    for e in elems:
+        if getattr(e, 'body', None) is not None:
+            return e
+        if "InstanceArray" in str(getattr(e, "kind", "")):
+            sub = _first_inst_in_array(e, _depth + 1)
+            if sub is not None:
+                return sub
+    return None
+
+
+def _collect_child_bodies_by_name(parent_bodies):
+    """Collect deduplicated elaborated child bodies per child instance name across parent bodies."""
+    by_name = {}
+    dedup_seen = {}
+
+    def _add(cname, body):
+        if not cname or body is None:
+            return
+        lst = by_name.get(cname)
+        if lst is None:
+            by_name[cname] = [body]
+            return
+        defn = getattr(body, 'definition', None)
+        dname = getattr(defn, 'name', '') if defn is not None else ''
+        seen = dedup_seen.get(cname)
+        if seen is None:
+            seen = set()
+            for prev in lst:
+                pdef = getattr(prev, 'definition', None)
+                pdname = getattr(pdef, 'name', '') if pdef is not None else ''
+                pk = _reachable_visit_key(prev, pdname)
+                seen.add((pdname, pk if pk is not None else id(prev)))
+            dedup_seen[cname] = seen
+        key = _reachable_visit_key(body, dname)
+        sig = (dname, key if key is not None else id(body))
+        if sig not in seen:
+            seen.add(sig)
+            lst.append(body)
+
+    def _scan(scope, _depth=0):
+        if scope is None or _depth > 16:
+            return
+        try:
+            members = list(scope)
+        except TypeError:
+            return
+        for m in members:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch == _DF_INSTANCE_ARRAY:
+                e = _first_inst_in_array(m)
+                if e is not None:
+                    _add(getattr(m, 'name', ''), getattr(e, 'body', None))
+            elif branch == _DF_GENERATE_BLOCK_ARRAY:
+                if getattr(m, 'isUninstantiated', False):
+                    continue
+                try:
+                    slots = list(m)
+                except TypeError:
+                    continue
+                for s in slots:
+                    scell = _DEEPFIND_BRANCH.get(type(s))
+                    if scell is None:
+                        scell = _deepfind_classify(s)
+                    if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, 'isUninstantiated', False):
+                        _scan(s, _depth + 1)
+            elif branch == _DF_GENERATE_BLOCK:
+                if getattr(m, 'isUninstantiated', False):
+                    continue
+                _scan(m, _depth + 1)
+            elif branch == _DF_INSTANCE:
+                mbody = getattr(m, 'body', None)
+                if mbody is not None:
+                    _add(getattr(m, 'name', ''), mbody)
+
+    for pbody in parent_bodies:
+        _scan(pbody)
+    return by_name
+
+
+def _bodies_same_sel_arms(bodies):
+    """True iff all elaborated bodies share identical selected/unselected generate-scope trees."""
+    if not bodies or len(bodies) <= 1:
+        return True
+
+    def _fp(scope, _depth=0):
+        if _depth > 16:
+            return None
+        out = []
+        try:
+            members = list(scope)
+        except TypeError:
+            return None
+        for m in members:
+            k = str(getattr(m, "kind", ""))
+            if "Generate" not in k:
+                continue
+            nm = getattr(m, "name", "") or "?"
+            if getattr(m, "isUninstantiated", False):
+                out.append((_depth, nm, "UNSEL"))
+                continue
+            sub = _fp(m, _depth + 1)
+            if sub is None:
+                return None
+            out.append((_depth, nm, "SEL", sub))
+        return tuple(out)
+
+    try:
+        ref = _fp(bodies[0])
+        if ref is None:
+            return False
+        for b in bodies[1:]:
+            if _fp(b) != ref:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, inst_map, global_map, elab_inst_map, elaborator_body, visited, logger, prune_substrings=None, psig_body=None, _type_chain=frozenset()):
@@ -83,8 +213,21 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
     # that. Connection mapping and elab_inst_map below keep using the
     # regular elaborator_body exclusively.
     _eff_sig_body = elaborator_body if elaborator_body is not None else psig_body
-    _sig_map = _resolve_module_signals(ast_mod_type, module_map, _eff_sig_body)
-    _mod_cm, _mod_pt = _resolve_module_const_map(ast_mod_type, _eff_sig_body)
+    if _eff_sig_body is not None:
+        _eff_dn = getattr(getattr(_eff_sig_body, "definition", None), "name", "")
+        if _eff_dn and _eff_dn != ast_mod_type:
+            _eff_sig_body = None
+    _all_parent_bodies = fo4_state._PATH_PSIG_BODIES.get((current_path, ast_mod_type))
+    if _all_parent_bodies is None:
+        _all_parent_bodies = [_eff_sig_body] if _eff_sig_body is not None else []
+    if len(_all_parent_bodies) > 1:
+        _sig_map, (_mod_cm, _mod_pt) = _resolve_module_for_bodies(
+            ast_mod_type, module_map, _eff_sig_body, _all_parent_bodies,
+            same_sel_arms=_bodies_same_sel_arms(_all_parent_bodies),
+        )
+    else:
+        _sig_map = _resolve_module_signals(ast_mod_type, module_map, _eff_sig_body)
+        _mod_cm, _mod_pt = _resolve_module_const_map(ast_mod_type, _eff_sig_body)
     _field_written = {}   # M4-P1: port base -> [field lhs...] written per-field
     if _sig_map is not None:
         for lhs, rhs in _sig_map.items():
@@ -150,9 +293,19 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
         fo4_state._W1_GENERATION[0] += 1
 
     if ast_mod_type in inst_map:
+        _child_bodies_by_name = (
+            _collect_child_bodies_by_name(_all_parent_bodies)
+            if (fo4_state._PSIG_ACTIVE_DEFS and _all_parent_bodies and inst_map[ast_mod_type])
+            else {}
+        )
         for inst in inst_map[ast_mod_type]:
             child_name = inst['name']
             child_type = inst['type']
+            _raw_cands = _child_bodies_by_name.get(child_name)
+            _cands = [
+                _cb for _cb in _raw_cands
+                if getattr(getattr(_cb, 'definition', None), 'name', '') == child_type
+            ] if _raw_cands else []
 
             child_lower = child_name.lower()
             if any(s in child_lower for s in prune_substrings):
@@ -210,6 +363,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                     _evid = elaborator_body if elaborator_body is not None else psig_body
                     _park = False
                     if (_evid is not None
+                            and len(_all_parent_bodies) <= 1
                             and current_path not in fo4_state._SITEFOLD_ALT_BODIES):
                         _ec = get_elab_child(_evid, child_name)
                         _depthcap_before = fo4_state._DIAG_DEEPFIND_DEPTHCAP[0]
@@ -604,8 +758,19 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                             if _deep is not None:
                                 break
                     if _deep is not None:
-                        try: child_psig_body = getattr(_deep, "body")
-                        except Exception: pass
+                        try:
+                            _db = getattr(_deep, "body")
+                            _ddn = getattr(getattr(_db, "definition", None), "name", "")
+                            if not _ddn or _ddn == child_type:
+                                child_psig_body = _db
+                        except Exception:
+                            pass
+            if _cands:
+                _cp_dn = getattr(getattr(child_psig_body, "definition", None), "name", "") if child_psig_body is not None else ""
+                if child_psig_body is None or (_cp_dn and _cp_dn != child_type):
+                    child_psig_body = _cands[0]
+            if len(_cands) > 1:
+                fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _cands
 
             if _in_gen:
                 # Generate-nested site, selected somewhere: PortCrossings are
@@ -881,9 +1046,9 @@ def _find_elab_inst_deep(elaborator_body, child_name, _depth=0, _owner_path=None
                 _DEEPFIND_TRACE_FH.write(
                     f"{_depth}\t{type(m).__name__}\tInstanceArray\t{m_name}\n")
             if m_name == child_name:
-                for e in list(m):
-                    if getattr(e, 'body', None) is not None:
-                        return e
+                _e = _first_inst_in_array(m)
+                if _e is not None:
+                    return _e
             continue
         if branch == _DF_GENERATE_BLOCK_ARRAY:
             if _DEEPFIND_TRACE_FH is not None:
