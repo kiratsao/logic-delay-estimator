@@ -2934,7 +2934,8 @@ def _w31_dynsel_walk(base, indexed, enum_keys, ctx, _depth, m3ix, m3w):
 
 
 def _w31_portagg_walk(name, base, indexed, enum_keys, blocks, ctx, _depth,
-                      m3ix, agg_on, agg_win, agg_best_in, agg_inside, node):
+                      m3ix, agg_on, agg_win, agg_best_in, agg_inside, node,
+                      block_per_elem=False):
     """Bug-3b's enumeration: today's 32 elements, or (W31(a)) every element
     -- a select read: today's 32 plus the in-range ones -- with the blocked
     set `blocks` pushed ONCE around the walks (the hoist) -> (worst_d,
@@ -2955,7 +2956,14 @@ def _w31_portagg_walk(name, base, indexed, enum_keys, blocks, ctx, _depth,
                     _w31_still_capped("port-agg", base, len(enum_keys))
                     break
                 cw = worst_d
-            d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+            if block_per_elem:
+                current_path.add(k)
+                try:
+                    d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+                finally:
+                    current_path.discard(k)
+            else:
+                d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
             if m3ix is not None: m3ix.append(_m3_kid())
             if d > worst_d:
                 worst_d, worst_st = d, st
@@ -6727,6 +6735,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                         sub_d, sub_st = agg
                     elif _M3_ON:
                         _m3_keep(_base_kid)
+                elif '[' in lookup_name and not lookup_name.endswith("_dpin"):
+                    sub_d, sub_st = _walk_sym_aliases(lookup_name, ctx, _depth, sub_d, sub_st, _base_kid)
             finally:
                 current_path.discard(name); current_path.discard(norm_name)
             result = (sub_d, _with_signal(sub_st, name))
@@ -6785,6 +6795,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             d, st = calculate_tree_delay(new_node, ctx, _depth + 1)
                         else:
                             d, st = _w4_walk_signal(prefix, target_node, ctx, _depth + 1)
+                        if '[' in norm_name:
+                            _p_kid = _m3_kid() if _M3_ON else None
+                            d, st = _walk_sym_aliases(norm_name, ctx, _depth, d, st, _p_kid)
                     finally:
                         current_path.discard(name); current_path.discard(prefix)
                     result = (d, _with_signal(st, name))
@@ -6805,7 +6818,16 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         if name and '[' in name and name not in global_signal_map:
             agg = _aggregate_elem_max(name, ctx, _depth)
             if agg is not None:
-                result = (agg[0], _with_signal(agg[1], name))
+                current_path.add(name)
+                if norm_name != name:
+                    current_path.add(norm_name)
+                try:
+                    ad, ast_ = _walk_sym_aliases(norm_name, ctx, _depth, agg[0], agg[1], base_kid=None)
+                finally:
+                    current_path.discard(name)
+                    if norm_name != name:
+                        current_path.discard(norm_name)
+                result = (ad, _with_signal(ast_, name))
                 if name not in current_path: _w31_store(memo, name, result, current_path, _depth)
                 return result
 
@@ -6841,10 +6863,16 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 # entry was (soundly, but needlessly) reusable almost never.
                 # Moved after the finally, like the prefix-route fix.
                 current_path.add(name); current_path.add(base_arr_name)
+                if norm_name != name:
+                    current_path.add(norm_name)
                 try:
                     d, st = _w4_walk_signal(base_arr_name, target_node, ctx, _depth + 1)
+                    _a_kid = _m3_kid() if _M3_ON else None
+                    d, st = _walk_sym_aliases(norm_name, ctx, _depth, d, st, _a_kid)
                 finally:
                     current_path.discard(name); current_path.discard(base_arr_name)
+                    if norm_name != name:
+                        current_path.discard(norm_name)
                 result = (d, _with_signal(st, name))
                 if _W31_PS_ON and '[' not in base_arr_name:      # W31 item (4): a port slice read
                     result = _w31_ps_slice(name, base_arr_name, node, result, ctx, _depth)
@@ -6919,14 +6947,20 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 # every element, unless the structural guard keeps today's
                 # cap (keyed on the map, len(indexed)); a select read walks
                 # today's 32 plus the elements its range can touch.
-                extra_blocks = [s for s in indexed if s not in current_path]
-                if name not in current_path:
-                    extra_blocks.append(name)
+                if fo4_state._ARRAY_SYM_INDEX.get(prefix):
+                    extra_blocks = [s for s in indexed if s not in current_path]
+                    if name not in current_path:
+                        extra_blocks.append(name)
+                    _block_per_elem = False
+                else:
+                    extra_blocks = [name] if name not in current_path else []
+                    _block_per_elem = True
                 (worst_d, worst_st, _m3w, _agg_win, _agg_best_in,
                  _agg_inside) = _w31_portagg_walk(
                     name, search_base, indexed, enum_keys, extra_blocks, ctx,
                     _depth, _m3ix if _M3_ON else None, _agg_on, _agg_win,
-                    _agg_best_in, _agg_inside, node)
+                    _agg_best_in, _agg_inside, node,
+                    block_per_elem=_block_per_elem)
                 if worst_st:
                     if _agg_on and _agg_win is not None:
                         _agg_note("bug3b", name, _agg_win, max(0.0, worst_d),
@@ -10464,6 +10498,77 @@ def _aggregate_elem_max(base, ctx, _depth):
                   _agg_inside)
     if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
     return (max(0.0, worst_d), worst_st)
+
+
+def _get_sym_alias_keys(read_key, global_signal_map):
+    """Return (candidate_keys, pool_len) for stripped-param symbolic aliases of `read_key`."""
+    if not read_key or '[' not in read_key or read_key.endswith("_dpin"):
+        return ((), 0)
+    if not fo4_state._ARRAY_BASE_INDEX:
+        return ((), 0)
+    pfx = read_key[:read_key.find('[') + 1]
+    read_is_param_sym = (
+        read_key in fo4_state._PARAM_SYM_KEYS
+        or read_key in fo4_state._PARAM_SYM_READS
+    )
+    pool = (
+        fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
+        if read_is_param_sym
+        else fo4_state._ARRAY_PARAM_SYM_INDEX.get(pfx, ())
+    )
+    if not pool:
+        return ((), 0)
+    return ([k for k in pool if fo4_state.sym_key_may_alias(read_key, k)], len(pool))
+
+
+def _walk_sym_aliases(read_key, ctx, _depth, cur_d, cur_st, base_kid=None):
+    """Merge worst delay across stripped-param symbolic/literal sibling writes aliasing `read_key`."""
+    cands, pool_len = _get_sym_alias_keys(read_key, ctx.signal_map)
+    if not cands:
+        return (cur_d, cur_st)
+    current_path = ctx.current_path
+    active = [sk for sk in cands if sk not in current_path]
+    if not active:
+        if _W27_AGREE_ON:
+            fo4_state._W27_REROUTE[0] += 1
+            if _M3_ON:
+                _m3_fire()
+        return (cur_d, cur_st)
+    if len(active) > 32 and not _w31_uncap(pool_len):
+        _sbase = read_key[:read_key.find('[')]
+        _pc = fo4_state._DIAG_PORTCAP32
+        if "sym-alias:" + _sbase not in _pc:
+            _pc["sym-alias:" + _sbase] = len(active)
+        _w31_still_capped("sym-alias", _sbase, len(active))
+        active = active[:32]
+    best_d, best_st = cur_d, cur_st
+    if _M3_ON:
+        if base_kid is None:
+            win_kid = _M3_STACK[-1][3][0] if (_M3_STACK and _M3_STACK[-1][3]) else None
+            all_kids = list(range(len(_M3_STACK[-1][1]))) if _M3_STACK else []
+        else:
+            win_kid = base_kid
+            all_kids = [base_kid]
+    else:
+        win_kid = None
+        all_kids = []
+    for sk in active:
+        current_path.add(sk)
+        try:
+            sd, sst = _w4_walk_signal(sk, ctx.signal_map[sk], ctx, _depth + 1)
+        finally:
+            current_path.discard(sk)
+        if _M3_ON:
+            sk_kid = _m3_kid()
+            all_kids.append(sk_kid)
+        if sd > best_d or (sd == best_d and _is_const_only(best_st) and not _is_const_only(sst)):
+            best_d, best_st = sd, sst
+            if _M3_ON:
+                win_kid = sk_kid
+    if _M3_ON:
+        _m3_keep(win_kid)
+        _m3_keepB_from(all_kids, win_kid)
+    return (best_d, best_st)
 
 
 

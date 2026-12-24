@@ -271,6 +271,23 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
         for k in keys:
             edges.append((k, tok))
         edges.append((tok, base))
+    for pfx, sym_keys in fo4_state._ARRAY_PARAM_SYM_INDEX.items():
+        sym_tok = "\x01arrsym:" + pfx
+        for sk in sym_keys:
+            edges.append((sk, sym_tok))
+        for k in fo4_state._ARRAY_BASE_INDEX.get(pfx, ()):
+            edges.append((sym_tok, k))
+    _rev_param_syms = {}
+    for rk in (fo4_state._PARAM_SYM_KEYS | fo4_state._PARAM_SYM_READS):
+        if '[' not in rk or rk.endswith("_dpin"):
+            continue
+        _rev_param_syms.setdefault(rk[:rk.find('[') + 1], []).append(rk)
+    for pfx, rks in _rev_param_syms.items():
+        rsym_tok = "\x01arrsym_r:" + pfx
+        for k in fo4_state._ARRAY_BASE_INDEX.get(pfx, ()):
+            edges.append((k, rsym_tok))
+        for rk in rks:
+            edges.append((rsym_tok, rk))
     for xbase, keys in fo4_state._STRUCT_MEMBER_CHILDREN.items():
         tok = "\x01st:" + xbase
         for k in keys:
@@ -501,6 +518,8 @@ def compute_global_ctx_digest(
         ("w31_r2_wd", sorted((k, list(v) if isinstance(v, tuple) else v) for k, v in (w31_r2_wd or {}).items())),
         ("w31b_keys", sorted(w31b_keys or ())),
         ("has_capped_loops", bool(fo4_state._CAPPED_LOOPS)),
+        ("_PARAM_SYM_KEYS", sorted(fo4_state._PARAM_SYM_KEYS)),
+        ("_PARAM_SYM_READS", sorted(fo4_state._PARAM_SYM_READS)),
     ]
     _canon_hash_update(h, payload)
     array_bases = {k: sorted(v) for k, v in sorted(fo4_state._ARRAY_BASE_INDEX.items())}

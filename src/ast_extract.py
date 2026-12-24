@@ -175,7 +175,7 @@ def _collect_enum_member_names(type_node):
 
 
 def _collect_pkg_import_names(node):
-    """Collect imported item names (or '*' for wildcard) from PackageImportDeclaration."""
+    """Collect imported item names (or '*' for unknown wildcard) from PackageImportDeclaration."""
     names = set()
     if not isinstance(node, dict):
         return names
@@ -185,7 +185,12 @@ def _collect_pkg_import_names(node):
         it = item.get("item")
         if isinstance(it, dict):
             if it.get("kind") == "Star" or get_text_safe(it) == "*":
-                names.add("*")
+                pkg_nm = get_text_safe(item.get("package"))
+                pkg_syms = fo4_state._PKG_EXPORT_NAMES.get(pkg_nm) if pkg_nm else None
+                if pkg_syms is not None:
+                    names.update(pkg_syms)
+                else:
+                    names.add("*")
             else:
                 nm = get_text_safe(it)
                 if nm:
@@ -477,6 +482,225 @@ def _strip_shadow(mapping, names):
     if "*" in names:
         return {}
     return {kk: vv for kk, vv in mapping.items() if kk not in names}
+
+
+def _strip_shadow_unroll(ucm, names):
+    """Apply _strip_shadow across None, a single unroll dict, or a sequence of dicts."""
+    if ucm is None or not names:
+        return ucm
+    if isinstance(ucm, dict):
+        return _strip_shadow(ucm, names) or {}
+    return tuple(_strip_shadow(cm, names) or {} for cm in ucm)
+
+
+def _bind_unroll_var(ucm, var, val):
+    """Bind loop variable var=val across None, a single unroll dict, or a sequence of dicts."""
+    if ucm is None:
+        return None
+    if isinstance(ucm, dict):
+        out = dict(ucm)
+        out[var] = val
+        return out
+    return tuple({**cm, var: val} for cm in ucm)
+
+
+def _merge_unroll_dict(ucm, extra):
+    """Overlay dict `extra` onto None, a single unroll dict, or a sequence of dicts."""
+    if ucm is None or not extra:
+        return ucm
+    if isinstance(ucm, dict):
+        out = dict(ucm)
+        out.update(extra)
+        return out
+    return tuple({**cm, **extra} for cm in ucm)
+
+
+def _eval_block_lps_unroll(ucm, members, lps, direct_sh):
+    """Evaluate block-local localparams per unroll candidate without touching const_map."""
+    if ucm is None or not lps:
+        return ucm
+    typed_lps = _w31_scope_lps_typed(members)
+    lp_names = {nm for nm, _ in lps}
+    base_sh = direct_sh | lp_names
+    is_single = isinstance(ucm, dict)
+    cands = (ucm,) if is_single else ucm
+    out = []
+    for cm in cands:
+        eval_cm = _strip_shadow(_w31_scope_cm(lps, cm), direct_sh) or {}
+        vals, _ = _w31_eval_lps(typed_lps, eval_cm)
+        nxt = dict(_strip_shadow(cm, base_sh) or {})
+        if vals:
+            nxt.update(vals)
+        out.append(nxt)
+    return out[0] if is_single else tuple(out)
+
+
+def _active_stripped_params(const_map, unroll_const_map):
+    """Return unshadowed parameter names present in unroll_const_map but missing from const_map."""
+    if unroll_const_map is None:
+        return ()
+    cands = (unroll_const_map,) if isinstance(unroll_const_map, dict) else unroll_const_map
+    cm = const_map or ()
+    stripped = {
+        k
+        for d in cands
+        if isinstance(d, dict)
+        for k in d
+        if k not in cm
+    }
+    if not stripped:
+        return ()
+    out_slot = fo4_state._PARAM_SYM_OUT[0]
+    if out_slot is not None and out_slot[2]:
+        stripped -= out_slot[2].keys()
+    return stripped
+
+
+def _record_param_sym_reads(node, const_map, unroll_const_map):
+    """Record read signal keys whose bracket selects reference an unshadowed stripped param."""
+    out_slot = fo4_state._PARAM_SYM_OUT[0]
+    if out_slot is None or unroll_const_map is None or not isinstance(node, dict):
+        return
+    stripped = _active_stripped_params(const_map, unroll_const_map)
+    if not stripped:
+        return
+    read_set = out_slot[1]
+    for sn in extract_signals(node):
+        if '[' in sn and fo4_state.bracket_uses_any_ident(sn, stripped):
+            read_set.add(sn)
+
+
+def _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=False):
+    """Record stripped-param symbolic LHS writes (non-FF) and RHS reads (always)."""
+    out_slot = fo4_state._PARAM_SYM_OUT[0]
+    if out_slot is None or unroll_const_map is None:
+        return
+    stripped = _active_stripped_params(const_map, unroll_const_map)
+    if not stripped:
+        return
+    lhs_set = out_slot[0]
+    is_struct_ret = isinstance(rhs, dict) and rhs.get("kind") == "InlinedStructReturn"
+    if not is_ff:
+        if is_struct_ret:
+            for _suf in rhs.get("fields", {}):
+                _base = lhs_name + ("" if _suf.startswith("[") else ".") + _suf
+                if '[' in _base and fo4_state.bracket_uses_any_ident(_base, stripped):
+                    lhs_set.add(_base)
+            if lhs_name and '[' in lhs_name and fo4_state.bracket_uses_any_ident(lhs_name, stripped):
+                lhs_set.add(lhs_name)
+        elif (
+            lhs_name
+            and '[' in lhs_name
+            and not lhs_name.endswith("_dpin")
+            and fo4_state.bracket_uses_any_ident(lhs_name, stripped)
+        ):
+            lhs_set.add(lhs_name)
+    if is_struct_ret:
+        for _fn in rhs.get("fields", {}).values():
+            _record_param_sym_reads(_fn, const_map, unroll_const_map)
+    else:
+        _record_param_sym_reads(rhs, const_map, unroll_const_map)
+
+
+def _compute_block_const_lp_env(prev_env, members, lps, direct_sh, const_map, resolved_in_cm=None):
+    """Compute lexically scoped constant-localparam env for a GenerateBlock/LoopGenerate."""
+    lp_names = {nm for nm, _ in (lps or ())}
+    kill = set(direct_sh or ()) | lp_names | set(resolved_in_cm or ())
+    base_env = _strip_shadow(prev_env, kill) or {}
+    if not lps:
+        return base_env
+    probe_cm = dict(_strip_shadow(_w31_scope_cm(lps, const_map), direct_sh) or {})
+    if base_env:
+        probe_cm.update(base_env)
+    const_vals, _ = _w31_eval_lps(_w31_scope_lps_typed(members), probe_cm)
+    if const_vals:
+        for nm, val in const_vals.items():
+            if resolved_in_cm and nm in resolved_in_cm:
+                continue
+            base_env[nm] = val
+    return base_env
+
+
+def _record_param_sym_inst(node, const_map, unroll_const_map):
+    """Record active stripped-param names visible at a HierarchyInstantiation site."""
+    out_slot = fo4_state._PARAM_SYM_OUT[0]
+    if out_slot is None or unroll_const_map is None or not isinstance(node, dict):
+        return
+    mod_type = get_base_name(node.get("type", {}))
+    if not mod_type:
+        return
+    stripped = _active_stripped_params(const_map, unroll_const_map)
+    inst_map_out = out_slot[3]
+    for inst in node.get("instances", ()):
+        if not isinstance(inst, dict):
+            continue
+        inst_name = get_text_safe(inst.get("name"))
+        if not inst_name:
+            inst_name = get_text_safe(inst.get("decl", {}).get("name"))
+        if inst_name:
+            inst_map_out.setdefault((inst_name, mod_type), set()).update(stripped)
+
+
+def _resolve_covering_loop_iters(extractor_fn, node, const_map, unroll_const_map):
+    """Resolve loop bounds using covering candidate unroll_const_map when const_map misses."""
+    if unroll_const_map is None:
+        res = extractor_fn(node, const_map)
+        return (*res, None)
+    base_res = extractor_fn(node, const_map, record_census=False)
+    if all(x is not None for x in base_res[:5]):
+        extractor_fn(node, const_map, record_census=True)
+        return (*base_res, None)
+    cands = (unroll_const_map,) if isinstance(unroll_const_map, dict) else tuple(unroll_const_map)
+    if not cands:
+        res = extractor_fn(node, const_map)
+        return (*res, None)
+    max_iter = fo4_state._UNROLL_CAP
+    valid_res = []
+    vals_list = []
+    capped_list = []
+    first_reason_res = None
+    for cm in cands:
+        r = extractor_fn(node, cm, record_census=False)
+        if all(x is not None for x in r[:5]):
+            vals = []
+            cur_i = r[1]
+            n = 0
+            while n < max_iter and _loop_continues(cur_i, r[2], r[3]):
+                vals.append(cur_i)
+                cur_i += r[4]
+                n += 1
+            capped = bool(n >= max_iter and _loop_continues(cur_i, r[2], r[3]))
+            valid_res.append((cm, r))
+            vals_list.append(vals)
+            capped_list.append(capped)
+        elif first_reason_res is None and r[5] is not None:
+            first_reason_res = (cm, r)
+    if not valid_res:
+        if first_reason_res is not None:
+            extractor_fn(node, first_reason_res[0], record_census=True)
+            return (*first_reason_res[1], None)
+        res = extractor_fn(node, const_map, record_census=True)
+        return (*res, None)
+    best = max(range(len(valid_res)), key=lambda idx: (capped_list[idx], len(vals_list[idx])))
+    best_cm, best_r = valid_res[best]
+    extractor_fn(node, best_cm, record_census=True)
+    best_set = set(vals_list[best])
+    if capped_list[best] or all(set(vs) <= best_set for vs in vals_list):
+        return (*best_r, None)
+    seen = set()
+    union_vals = []
+    for vs in vals_list:
+        for v in vs:
+            if v not in seen:
+                seen.add(v)
+                union_vals.append(v)
+    steps = [r[4] for _, r in valid_res]
+    if all(s > 0 for s in steps):
+        union_vals.sort()
+    elif all(s < 0 for s in steps):
+        union_vals.sort(reverse=True)
+    union_capped = len(union_vals) > max_iter
+    return (*best_r, (union_vals[:max_iter], union_capped))
 
 
 def _direct_block_decl_names(stmt):
@@ -787,7 +1011,7 @@ def _collect_proc_reassigned_bases(node):
 
 def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                          param_types=None, scalar_ptypes=None, shadow_decls=None, block_saved=None,
-                         fn_const_map=None, fn_param_types=None):
+                         fn_const_map=None, fn_param_types=None, unroll_const_map=None):
     """Walk statements in a block using constant-cond pruning and local scalar tracking."""
     if scalar_ptypes is None:
         scalar_ptypes = {}
@@ -802,7 +1026,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             _walk_const_for_item(sub, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                                  param_types=param_types, scalar_ptypes=scalar_ptypes,
                                  shadow_decls=shadow_decls, block_saved=block_saved,
-                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                 unroll_const_map=unroll_const_map)
         return
     if not isinstance(item, dict):
         return
@@ -901,8 +1126,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 }
                 _call_cm = _strip_shadow(const_map, scalar_decls | shadow_decls) or {}
                 _call_pt = _strip_shadow(param_types, scalar_decls | shadow_decls)
+                _call_ucm = _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls)
                 walk_json_for_assignments(synth, local_map, active_conds, func_map, _call_cm, param_types=_call_pt,
-                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                          unroll_const_map=_call_ucm)
         return
     if k == "SequentialBlockStatement":
         blk_shadow = set(shadow_decls)
@@ -912,7 +1139,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 _walk_const_for_item(sub, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                                      param_types=param_types, scalar_ptypes=scalar_ptypes,
                                      shadow_decls=blk_shadow, block_saved=blk_saved,
-                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                     unroll_const_map=unroll_const_map)
         finally:
             _restore_scalar_locals(blk_saved, scalar_env, scalar_decls, scalar_ptypes)
         return
@@ -922,7 +1150,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             _walk_const_for_item(expr, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                                  param_types=param_types, scalar_ptypes=scalar_ptypes,
                                  shadow_decls=shadow_decls, block_saved=block_saved,
-                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                 unroll_const_map=unroll_const_map)
         return
     if k in _CONST_FOR_INC_DEC_KINDS:
         _poison_modified_scalars(item.get("operand"), scalar_env, func_map=func_map)
@@ -941,8 +1170,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             scalar_env[base_nm] = None
         _inc_cm = _strip_shadow(const_map, shadow_decls) or {}
         _inc_pt = _strip_shadow(param_types, shadow_decls)
+        _inc_ucm = _strip_shadow_unroll(unroll_const_map, shadow_decls)
         walk_json_for_assignments(item, local_map, active_conds, func_map, _inc_cm, param_types=_inc_pt,
-                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                  unroll_const_map=_inc_ucm)
         return
     if k == "AssignmentExpression":
         lhs_name = extract_single_name(item.get("left"))
@@ -974,8 +1205,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 rewritten["right"] = _fold_const_selects(rhs_sub, eff_cm, eff_pt)
             _call_cm = _strip_shadow(const_map, scalar_decls | shadow_decls) or {}
             _call_pt = _strip_shadow(param_types, scalar_decls | shadow_decls)
+            _call_ucm = _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls)
             walk_json_for_assignments(rewritten, local_map, active_conds, func_map, _call_cm, param_types=_call_pt,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=_call_ucm)
             return
         _lhs_bns = _lhs_written_bases(item.get("left"))
         if any(_bn in scalar_decls for _bn in _lhs_bns):
@@ -1017,8 +1250,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 rewritten["right"] = _fold_const_selects(rhs_sub, eff_cm, eff_pt)
             _call_cm = _strip_shadow(const_map, scalar_decls | shadow_decls) or {}
             _call_pt = _strip_shadow(param_types, scalar_decls | shadow_decls)
+            _call_ucm = _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls)
             walk_json_for_assignments(rewritten, local_map, active_conds, func_map, _call_cm, param_types=_call_pt,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=_call_ucm)
             return
     if k == "ConditionalStatement":
         _poison_modified_scalars(item.get("predicate"), scalar_env, func_map=func_map)
@@ -1034,45 +1269,58 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             _walk_const_for_item(item.get("statement"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                                  param_types=param_types, scalar_ptypes=scalar_ptypes,
                                  shadow_decls=shadow_decls, block_saved=block_saved,
-                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                 unroll_const_map=unroll_const_map)
             return
         if cv == 0:
             if "elseClause" in item:
                 _walk_const_for_item(item.get("elseClause"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                                      param_types=param_types, scalar_ptypes=scalar_ptypes,
                                      shadow_decls=shadow_decls, block_saved=block_saved,
-                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                     unroll_const_map=unroll_const_map)
             return
         # Runtime condition: poison modified scalars and fall back to normal walk.
         _poison_modified_scalars(item.get("statement"), scalar_env, func_map=func_map)
         _poison_modified_scalars(item.get("elseClause"), scalar_env, func_map=func_map)
         _cond_cm = dict(_strip_shadow(const_map, scalar_decls | shadow_decls) or {})
         _cond_pt = dict(_strip_shadow(param_types, scalar_decls | shadow_decls) or {})
-        for sn, sv in scalar_env.items():
-            if isinstance(sv, int):
-                _cond_cm[sn] = sv
-                if sn in scalar_ptypes:
-                    _cond_pt[sn] = scalar_ptypes[sn]
+        _scalar_ints = {sn: sv for sn, sv in scalar_env.items() if isinstance(sv, int)}
+        for sn, sv in _scalar_ints.items():
+            _cond_cm[sn] = sv
+            if sn in scalar_ptypes:
+                _cond_pt[sn] = scalar_ptypes[sn]
+        _cond_ucm = _merge_unroll_dict(
+            _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls),
+            _scalar_ints,
+        )
         walk_json_for_assignments(item, local_map, active_conds, func_map, _cond_cm, param_types=_cond_pt,
-                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                  unroll_const_map=_cond_ucm)
         return
     if k == "ElseClause":
         _walk_const_for_item(item.get("clause"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                              param_types=param_types, scalar_ptypes=scalar_ptypes,
                              shadow_decls=shadow_decls, block_saved=block_saved,
-                             fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                             unroll_const_map=unroll_const_map)
         return
     if k == "ForLoopStatement":
         eff_cm = dict(_strip_shadow(const_map, shadow_decls) or {})
         eff_pt = dict(_strip_shadow(param_types, shadow_decls) or {})
-        for sn, sv in scalar_env.items():
-            if isinstance(sv, int):
-                eff_cm[sn] = sv
-                if sn in scalar_ptypes:
-                    eff_pt[sn] = scalar_ptypes[sn]
+        _scalar_ints = {sn: sv for sn, sv in scalar_env.items() if isinstance(sv, int)}
+        for sn, sv in _scalar_ints.items():
+            eff_cm[sn] = sv
+            if sn in scalar_ptypes:
+                eff_pt[sn] = scalar_ptypes[sn]
+        eff_ucm = _merge_unroll_dict(
+            _strip_shadow_unroll(unroll_const_map, shadow_decls),
+            _scalar_ints,
+        )
         _hdr_decls = _for_header_decl_names(item)
         hdr_cm = _strip_shadow(eff_cm, _hdr_decls) or {}
         hdr_pt = _strip_shadow(eff_pt, _hdr_decls)
+        hdr_ucm = _strip_shadow_unroll(eff_ucm, _hdr_decls)
         for_hdr_saved = {}
         for _dn in _hdr_decls:
             for_hdr_saved[_dn] = (
@@ -1084,19 +1332,25 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             scalar_decls.discard(_dn)
             scalar_ptypes.pop(_dn, None)
         try:
-            loop_var, init_val, bound, cmp_op, step, _lf_reason = _extract_for_bounds(item, hdr_cm)
+            loop_var, init_val, bound, cmp_op, step, _lf_reason, _ov_iters = _resolve_covering_loop_iters(
+                _extract_for_bounds, item, hdr_cm, hdr_ucm
+            )
             if (loop_var is not None and init_val is not None and bound is not None
                     and cmp_op is not None and step is not None):
                 body = item.get("statement", {})
                 if _lf_reason is None:
-                    _sf_vals = []
-                    _sf_i = init_val
-                    _sf_n = 0
-                    while _sf_n < fo4_state._UNROLL_CAP and _loop_continues(_sf_i, bound, cmp_op):
-                        _sf_vals.append(_sf_i)
-                        _sf_i += step
-                        _sf_n += 1
-                    if len(_sf_vals) >= 2 and not _loop_continues(_sf_i, bound, cmp_op):
+                    if _ov_iters is not None:
+                        _sf_vals, _sf_capped = _ov_iters
+                    else:
+                        _sf_vals = []
+                        _sf_i = init_val
+                        _sf_n = 0
+                        while _sf_n < fo4_state._UNROLL_CAP and _loop_continues(_sf_i, bound, cmp_op):
+                            _sf_vals.append(_sf_i)
+                            _sf_i += step
+                            _sf_n += 1
+                        _sf_capped = _loop_continues(_sf_i, bound, cmp_op)
+                    if len(_sf_vals) >= 2 and not _sf_capped:
                         _pc_match = _detect_popcount_for(item) if not active_conds else None
                         if _pc_match is not None:
                             _pc_acc = _pc_match.get("acc_name", "")
@@ -1124,7 +1378,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             if not _other_tracked:
                                 _poison_modified_scalars(item, scalar_env, func_map=func_map)
                                 walk_json_for_assignments(item, local_map, active_conds, func_map, eff_cm, param_types=eff_pt,
-                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                          unroll_const_map=eff_ucm)
                                 return
                 _lv_type = None if loop_var in _hdr_decls else scalar_ptypes.get(loop_var)
                 for _init_n in (item.get("initializers") or ()):
@@ -1147,14 +1402,32 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 i = init_val
                 n = 0
                 max_iter = fo4_state._UNROLL_CAP
+                if _ov_iters is not None:
+                    _run_vals, _run_capped = _ov_iters
+                else:
+                    _run_vals = []
+                    _tmp_i = init_val
+                    while n < max_iter and _loop_continues(_tmp_i, bound, cmp_op):
+                        _run_vals.append(_tmp_i)
+                        _tmp_i += step
+                        n += 1
+                    _run_capped = bool(n >= max_iter and _loop_continues(_tmp_i, bound, cmp_op))
+                n = 0
                 fo4_state._FOR_LOOP_DEPTH[0] += 1
                 try:
-                    while n < max_iter and _loop_continues(i, bound, cmp_op):
+                    for i in _run_vals:
                         iter_cm = dict(_strip_shadow(const_map, _body_shadow) or {})
-                        for sn, sv in scalar_env.items():
-                            if isinstance(sv, int):
-                                iter_cm[sn] = sv
+                        _cur_scalars = {sn: sv for sn, sv in scalar_env.items() if isinstance(sv, int)}
+                        iter_cm.update(_cur_scalars)
                         iter_cm[loop_var] = i
+                        iter_ucm = _bind_unroll_var(
+                            _merge_unroll_dict(
+                                _strip_shadow_unroll(unroll_const_map, _body_shadow),
+                                _cur_scalars,
+                            ),
+                            loop_var,
+                            i,
+                        )
                         iter_pt = dict(_strip_shadow(param_types, _body_shadow) or {})
                         if _lv_type is not None:
                             iter_pt[loop_var] = _lv_type
@@ -1168,12 +1441,12 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             _walk_const_for_item(subst_body, local_map, active_conds, func_map, iter_cm, scalar_env, scalar_decls,
                                                  param_types=iter_pt, scalar_ptypes=scalar_ptypes,
                                                  shadow_decls=set(_body_shadow), block_saved=iter_saved,
-                                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                 unroll_const_map=iter_ucm)
                         finally:
                             _restore_scalar_locals(iter_saved, scalar_env, scalar_decls, scalar_ptypes)
-                        i += step
                         n += 1
-                    if n >= max_iter and _loop_continues(i, bound, cmp_op):
+                    if _run_capped:
                         _lhs_names = _loop_body_lhs_names(body)
                         _stop_r = item.get("stopExpr", {}).get("right") if isinstance(item.get("stopExpr"), dict) else None
                         _site = _report_unroll_cap("for-loop", loop_var, init_val,
@@ -1187,7 +1460,8 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 return
             _poison_modified_scalars(item, scalar_env, func_map=func_map)
             walk_json_for_assignments(item, local_map, active_conds, func_map, hdr_cm, param_types=hdr_pt,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=hdr_ucm)
             return
         finally:
             _restore_scalar_locals(for_hdr_saved, scalar_env, scalar_decls, scalar_ptypes)
@@ -1216,14 +1490,18 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             rewritten["right"] = _fold_const_selects(rhs_sub, eff_cm, eff_pt)
         _call_cm = _strip_shadow(const_map, scalar_decls | shadow_decls) or {}
         _call_pt = _strip_shadow(param_types, scalar_decls | shadow_decls)
+        _call_ucm = _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls)
         walk_json_for_assignments(rewritten, local_map, active_conds, func_map, _call_cm, param_types=_call_pt,
-                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                  unroll_const_map=_call_ucm)
         return
     _poison_modified_scalars(item, scalar_env, func_map=func_map)
     _fb_cm = _strip_shadow(const_map, shadow_decls) or {}
     _fb_pt = _strip_shadow(param_types, shadow_decls)
+    _fb_ucm = _strip_shadow_unroll(unroll_const_map, shadow_decls)
     walk_json_for_assignments(item, local_map, active_conds, func_map, _fb_cm, param_types=_fb_pt,
-                              fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                              unroll_const_map=_fb_ucm)
 
 
 def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=None, const_map=None, param_types=None,
@@ -1265,24 +1543,32 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _scalar_env = {}
         _scalar_decls = set()
         _walk_const_for_item(json_node, local_map, active_conds, func_map, const_map, _scalar_env, _scalar_decls,
-                             param_types=param_types, fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                             param_types=param_types, fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                             unroll_const_map=unroll_const_map)
         return
 
     if kind == "SequentialBlockStatement":
         cur_cm = const_map
         cur_pt = param_types
+        cur_ucm = unroll_const_map
         for _sub in json_node.get("items") or ():
             if isinstance(_sub, dict):
                 _dn = _direct_block_decl_names(_sub)
                 if _dn:
                     cur_cm = _strip_shadow(cur_cm, _dn) or {}
                     cur_pt = _strip_shadow(cur_pt, _dn)
+                    cur_ucm = _strip_shadow_unroll(cur_ucm, _dn)
             walk_json_for_assignments(_sub, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=cur_ucm)
         return
 
     # Skip function decl bodies -- they're inlined on demand at call sites.
     if kind == "FunctionDeclaration": return
+
+    if kind == "HierarchyInstantiation":
+        _record_param_sym_inst(json_node, const_map, unroll_const_map)
+        return
 
     if kind in ("ProceduralBlock", "AlwaysCombBlock", "AlwaysBlock", "AlwaysFFBlock", "AlwaysLatchBlock"):
         _p_stmt = json_node.get("statement")
@@ -1291,14 +1577,16 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _reassigned, _has_task_call = _collect_proc_reassignment_info(_p_stmt)
         if not _reassigned and not _has_task_call:
             walk_json_for_assignments(_p_stmt, local_map, active_conds, func_map, const_map, param_types=param_types,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=unroll_const_map)
             return
         _before = {
             _bk: (id(_bv), len(_bv["branches"]) if isinstance(_bv, dict) and _bv.get("kind") == "ArtificialMux" else 0)
             for _bk, _bv in local_map.items()
         }
         walk_json_for_assignments(_p_stmt, local_map, active_conds, func_map, const_map, param_types=param_types,
-                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                  unroll_const_map=unroll_const_map)
         for _ak, _av in local_map.items():
             if not isinstance(_av, dict):
                 continue
@@ -1346,6 +1634,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         case_expr = json_node.get("expr") or json_node.get("expression") or {}
         if isinstance(case_expr, dict):
             case_expr = _fold_const_selects(case_expr, const_map, param_types)
+            _record_param_sym_reads(case_expr, const_map, unroll_const_map)
         items = json_node.get("items", []) or []
         # Capture the `unique` / `unique0` / `priority` qualifier so the
         # delay model can pick the right structure:
@@ -1364,30 +1653,33 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         lvalue_branches = {}  # lvalue -> [rhs, ...]
         extra_select_signals = []
 
-        def _collect_case_assigns(clause, cur_cm, cur_pt):
+        def _collect_case_assigns(clause, cur_cm, cur_pt, cur_ucm=None):
             if isinstance(clause, list):
-                for it in clause: _collect_case_assigns(it, cur_cm, cur_pt)
+                for it in clause: _collect_case_assigns(it, cur_cm, cur_pt, cur_ucm)
                 return
             if not isinstance(clause, dict): return
             ck = clause.get("kind", "")
             if ck == "SequentialBlockStatement":
                 seq_cm = cur_cm
                 seq_pt = cur_pt
+                seq_ucm = cur_ucm
                 for _sit in clause.get("items") or ():
                     if isinstance(_sit, dict):
                         _dn = _direct_block_decl_names(_sit)
                         if _dn:
                             seq_cm = _strip_shadow(seq_cm, _dn) or {}
                             seq_pt = _strip_shadow(seq_pt, _dn)
-                    _collect_case_assigns(_sit, seq_cm, seq_pt)
+                            seq_ucm = _strip_shadow_unroll(seq_ucm, _dn)
+                    _collect_case_assigns(_sit, seq_cm, seq_pt, seq_ucm)
                 return
             if ck == "ForLoopStatement":
                 _sh = _for_header_decl_names(clause) | _loop_body_decl_names(clause.get("statement", {}))
                 _l_cm = _strip_shadow(cur_cm, _sh) or {}
                 _l_pt = _strip_shadow(cur_pt, _sh)
+                _l_ucm = _strip_shadow_unroll(cur_ucm, _sh)
                 for kk, vv in clause.items():
                     if kk in ("kind", "operator", "operatorToken", "type", "attributes"): continue
-                    if isinstance(vv, (dict, list)): _collect_case_assigns(vv, _l_cm, _l_pt)
+                    if isinstance(vv, (dict, list)): _collect_case_assigns(vv, _l_cm, _l_pt, _l_ucm)
                 return
             if ck == "ConditionalStatement":
                 pred = clause.get("predicate", {})
@@ -1395,9 +1687,11 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     for c in pred.get("conditions", []) or []:
                         e = c.get("expr") if isinstance(c, dict) else None
                         if isinstance(e, dict):
-                            extra_select_signals.append(_fold_const_selects(e, cur_cm, cur_pt))
-                if "statement" in clause:  _collect_case_assigns(clause["statement"], cur_cm, cur_pt)
-                if "elseClause" in clause: _collect_case_assigns(clause["elseClause"], cur_cm, cur_pt)
+                            _fe = _fold_const_selects(e, cur_cm, cur_pt)
+                            _record_param_sym_reads(_fe, cur_cm, cur_ucm)
+                            extra_select_signals.append(_fe)
+                if "statement" in clause:  _collect_case_assigns(clause["statement"], cur_cm, cur_pt, cur_ucm)
+                if "elseClause" in clause: _collect_case_assigns(clause["elseClause"], cur_cm, cur_pt, cur_ucm)
                 return
             if ck == "ExpressionStatement":
                 expr = clause.get("expr", {})
@@ -1408,7 +1702,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         rhs_f, func_map, caller_cm=cur_cm, caller_pt=cur_pt,
                         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                     )
+                    _is_ff = expr.get("kind") == "NonblockingAssignmentExpression"
                     for lhs_name in extract_signals(lhs_f):
+                        _record_param_sym_lhs(lhs_name, rhs, cur_cm, cur_ucm, is_ff=_is_ff)
                         lvalue_branches.setdefault(lhs_name, []).append(rhs)
                 return
             if ck in ("AssignmentExpression", "NonblockingAssignmentExpression"):
@@ -1418,22 +1714,25 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     rhs_f, func_map, caller_cm=cur_cm, caller_pt=cur_pt,
                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                 )
+                _is_ff = ck == "NonblockingAssignmentExpression"
                 for lhs_name in extract_signals(lhs_f):
+                    _record_param_sym_lhs(lhs_name, rhs, cur_cm, cur_ucm, is_ff=_is_ff)
                     lvalue_branches.setdefault(lhs_name, []).append(rhs)
                 return
             if ck == "CaseStatement":
                 # Nested case -- recurse normally so its own branch builds.
                 walk_json_for_assignments(clause, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
-                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                          unroll_const_map=cur_ucm)
                 return
             for kk, vv in clause.items():
                 if kk in ("kind", "operator", "operatorToken", "type", "attributes"): continue
-                if isinstance(vv, (dict, list)): _collect_case_assigns(vv, cur_cm, cur_pt)
+                if isinstance(vv, (dict, list)): _collect_case_assigns(vv, cur_cm, cur_pt, cur_ucm)
 
         for item in items:
             if not isinstance(item, dict): continue
             clause = item.get("clause") or item.get("statement") or item.get("body")
-            if isinstance(clause, dict): _collect_case_assigns(clause, const_map, param_types)
+            if isinstance(clause, dict): _collect_case_assigns(clause, const_map, param_types, unroll_const_map)
 
         for lv, rhses in lvalue_branches.items():
             selects = []
@@ -1451,7 +1750,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _hdr_decls = _for_header_decl_names(json_node)
         for_cm = _strip_shadow(const_map, _hdr_decls) or {}
         for_pt = _strip_shadow(param_types, _hdr_decls)
-        loop_var, init_val, bound, cmp_op, step, _lf_reason = _extract_for_bounds(json_node, for_cm)
+        for_ucm = _strip_shadow_unroll(unroll_const_map, _hdr_decls)
+        loop_var, init_val, bound, cmp_op, step, _lf_reason, _ov_iters = _resolve_covering_loop_iters(
+            _extract_for_bounds, json_node, for_cm, for_ucm
+        )
         # W23-LOOPFORM: bounds resolved but the comparison or step form is
         # unrecognised (or the step's sign/divisibility can never reach the
         # bound) -- never a silent '<'/+1 default. PER-SITE, no dedup (V1b);
@@ -1479,12 +1781,18 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 acc = popcount_info["acc_name"]
                 pred = popcount_info["pred_template"]
                 terms = []
-                i = init_val; n = 0
                 _pop_site = None
-                while n < fo4_state._UNROLL_CAP and _loop_continues(i, bound, cmp_op):
-                    terms.append(_substitute_idents(pred, {loop_var: _int_literal_node(i)}))
-                    i += step; n += 1
-                if n >= fo4_state._UNROLL_CAP and _loop_continues(i, bound, cmp_op):
+                if _ov_iters is not None:
+                    _pc_vals, _pc_capped = _ov_iters
+                    terms = [_substitute_idents(pred, {loop_var: _int_literal_node(_iv)}) for _iv in _pc_vals]
+                    n = len(_pc_vals)
+                else:
+                    i = init_val; n = 0
+                    while n < fo4_state._UNROLL_CAP and _loop_continues(i, bound, cmp_op):
+                        terms.append(_substitute_idents(pred, {loop_var: _int_literal_node(i)}))
+                        i += step; n += 1
+                    _pc_capped = bool(n >= fo4_state._UNROLL_CAP and _loop_continues(i, bound, cmp_op))
+                if _pc_capped:
                     # m3: cap hit -> terms beyond it are DROPPED (under-count)
                     _pop_site = _report_unroll_cap("popcount", loop_var, init_val,
                                        json_node.get("stopExpr", {}).get("right"),
@@ -1519,14 +1827,18 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     local_map[acc] = synth
                     return
 
-            _sf_vals = []
-            _sf_i = init_val
-            _sf_n = 0
-            while _sf_n < fo4_state._UNROLL_CAP and _loop_continues(_sf_i, bound, cmp_op):
-                _sf_vals.append(_sf_i)
-                _sf_i += step
-                _sf_n += 1
-            if _lf_reason is None and len(_sf_vals) >= 2 and not _loop_continues(_sf_i, bound, cmp_op):
+            if _ov_iters is not None:
+                _sf_vals, _sf_capped = _ov_iters
+            else:
+                _sf_vals = []
+                _sf_i = init_val
+                _sf_n = 0
+                while _sf_n < fo4_state._UNROLL_CAP and _loop_continues(_sf_i, bound, cmp_op):
+                    _sf_vals.append(_sf_i)
+                    _sf_i += step
+                    _sf_n += 1
+                _sf_capped = _loop_continues(_sf_i, bound, cmp_op)
+            if _lf_reason is None and len(_sf_vals) >= 2 and not _sf_capped:
                 sticky_info = _detect_sticky_first_hit_for(
                     json_node, local_map, loop_var, active_conds=active_conds, const_map=for_cm,
                 )
@@ -1549,7 +1861,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             fo4_state._FOR_LOOP_DEPTH[0] += 1
                             try:
                                 walk_json_for_assignments(substituted, local_map, active_conds, func_map, for_cm, param_types=for_pt,
-                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                          unroll_const_map=for_ucm)
                             finally:
                                 fo4_state._FOR_LOOP_DEPTH[0] -= 1
                     finally:
@@ -1566,11 +1879,21 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             loop_locals = _loop_body_decl_names(body)
             fo4_state._LOOP_LOCAL_FRAMES.append(loop_locals)
             try:
-                i = init_val
                 max_iter = fo4_state._UNROLL_CAP
+                if _ov_iters is not None:
+                    _run_vals, _run_capped = _ov_iters
+                else:
+                    _run_vals = []
+                    _tmp_i = init_val
+                    _tmp_n = 0
+                    while _tmp_n < max_iter and _loop_continues(_tmp_i, bound, cmp_op):
+                        _run_vals.append(_tmp_i)
+                        _tmp_i += step
+                        _tmp_n += 1
+                    _run_capped = bool(_tmp_n >= max_iter and _loop_continues(_tmp_i, bound, cmp_op))
                 n = 0
                 _dbg = logging.getLogger(__name__)
-                while n < max_iter and _loop_continues(i, bound, cmp_op):
+                for i in _run_vals:
                     substituted = _substitute_idents(body, {loop_var: _int_literal_node(i)})
                     if _dbg.isEnabledFor(logging.DEBUG):
                         # Surface a sample of the post-substitution lhs strings
@@ -1599,12 +1922,12 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     fo4_state._FOR_LOOP_DEPTH[0] += 1
                     try:
                         walk_json_for_assignments(substituted, local_map, active_conds, func_map, for_cm, param_types=for_pt,
-                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                  unroll_const_map=for_ucm)
                     finally:
                         fo4_state._FOR_LOOP_DEPTH[0] -= 1
-                    i += step
                     n += 1
-                if n >= max_iter and _loop_continues(i, bound, cmp_op):
+                if _run_capped:
                     # m3: cap hit -> iterations beyond it are DROPPED (under-count)
                     _lhs_names = _loop_body_lhs_names(body)
                     _site = _report_unroll_cap("behavioral-for", loop_var, init_val,
@@ -1646,7 +1969,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             for k, v in json_node.items():
                 if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
                     walk_json_for_assignments(v, local_map, active_conds, func_map, for_cm, param_types=for_pt,
-                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                              unroll_const_map=for_ucm)
         finally:
             fo4_state._LOOP_LOCAL_FRAMES.pop()
         return
@@ -1794,17 +2118,25 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     if _w31v:
                         _gb_base_sh = _gb_direct | {nm for nm, _ in _gb_lps if nm not in _w31v}
                         _w31cm_in = _strip_shadow(const_map, _gb_base_sh) or {}
-                        _w31ucm_in = (
-                            _strip_shadow(unroll_const_map, _gb_base_sh)
-                            if unroll_const_map is not None else None
-                        )
+                        _w31ucm_in = _eval_block_lps_unroll(unroll_const_map, _w31m, _w31l, _gb_direct)
                         _w31pt = dict(_strip_shadow(param_types, _gb_base_sh) or {})
                         _w31pt.update(_w31t)
                         _w31b4 = dict(local_map)
-                        _w31um = _w31_lp_walk(_w31m, _w31v, {}, local_map, active_conds,
-                                              func_map, _w31cm_in, param_types=_w31pt, lps_types=_w31t,
-                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                              unroll_const_map=_w31ucm_in)
+                        _gb_psym = fo4_state._PARAM_SYM_OUT[0]
+                        if _gb_psym is not None and unroll_const_map is not None:
+                            _saved_clpe = _gb_psym[2]
+                            _gb_psym[2] = _compute_block_const_lp_env(
+                                _saved_clpe, _w31m, _w31l, _gb_direct, const_map,
+                                resolved_in_cm=_w31v.keys(),
+                            )
+                        try:
+                            _w31um = _w31_lp_walk(_w31m, _w31v, {}, local_map, active_conds,
+                                                  func_map, _w31cm_in, param_types=_w31pt, lps_types=_w31t,
+                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                  unroll_const_map=_w31ucm_in)
+                        finally:
+                            if _gb_psym is not None and unroll_const_map is not None:
+                                _gb_psym[2] = _saved_clpe
                         _w31_stamp(_w31b4, local_map, "%s:%s" % (
                             _cur_module_name(), _gb_lbl or "-"),
                             _w31um)
@@ -1812,15 +2144,25 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             _gb_sh = _gb_direct | {nm for nm, _ in _gb_lps}
             _gb_cm = _strip_shadow(const_map, _gb_sh) or {}
             _gb_ucm = (
-                _strip_shadow(unroll_const_map, _gb_sh)
-                if unroll_const_map is not None else None
+                _eval_block_lps_unroll(unroll_const_map, _gb_mems, _gb_lps, _gb_direct)
+                if _gb_lps else _strip_shadow_unroll(unroll_const_map, _gb_sh)
             )
             _gb_pt = _strip_shadow(param_types, _gb_sh)
-            for _gk, _gv in json_node.items():
-                if _gk not in ("kind", "operator", "operatorToken", "attributes", "type"):
-                    walk_json_for_assignments(_gv, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
-                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                              unroll_const_map=_gb_ucm)
+            _gb_psym = fo4_state._PARAM_SYM_OUT[0]
+            if _gb_psym is not None and unroll_const_map is not None:
+                _saved_clpe = _gb_psym[2]
+                _gb_psym[2] = _compute_block_const_lp_env(
+                    _saved_clpe, _gb_mems, _gb_lps, _gb_direct, const_map
+                )
+            try:
+                for _gk, _gv in json_node.items():
+                    if _gk not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                        walk_json_for_assignments(_gv, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
+                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                  unroll_const_map=_gb_ucm)
+            finally:
+                if _gb_psym is not None and unroll_const_map is not None:
+                    _gb_psym[2] = _saved_clpe
             return
         finally:
             fo4_state._GEN_SCOPE_STACK.pop()
@@ -1830,8 +2172,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             "ContinuousAssign", "ProceduralBlock",
             "LoopGenerate", "IfGenerate", "CaseGenerate",
         )
-        gv, init_val, bound, cmp_op, step, _lf_reason = _extract_genvar_bounds(
-            json_node, unroll_const_map if unroll_const_map is not None else const_map
+        gv, init_val, bound, cmp_op, step, _lf_reason, _ov_iters = _resolve_covering_loop_iters(
+            _extract_genvar_bounds, json_node, const_map, unroll_const_map
         )
         block = json_node.get("block", {})
         if isinstance(block, dict) and "members" in block:
@@ -1861,9 +2203,32 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             # begin/end has no `members`, so the unroll below walks nothing.
             _gen_noblock_warn(gv)
         if unrollable:
-            i = init_val
-            n = 0
+            if isinstance(block, dict) and block.get("kind") == "HierarchyInstantiation":
+                _lg_psym_b = fo4_state._PARAM_SYM_OUT[0]
+                if _lg_psym_b is not None and gv:
+                    _saved_b_clpe = _lg_psym_b[2]
+                    _lg_psym_b[2] = _strip_shadow(_saved_b_clpe, {gv}) or {}
+                try:
+                    _record_param_sym_inst(
+                        block,
+                        _strip_shadow(const_map, {gv}) or {},
+                        _strip_shadow_unroll(unroll_const_map, {gv}),
+                    )
+                finally:
+                    if _lg_psym_b is not None and gv:
+                        _lg_psym_b[2] = _saved_b_clpe
             max_iter = fo4_state._UNROLL_CAP
+            if _ov_iters is not None:
+                _run_vals, _run_capped = _ov_iters
+            else:
+                _run_vals = []
+                _tmp_i = init_val
+                _tmp_n = 0
+                while _tmp_n < max_iter and _loop_continues(_tmp_i, bound, cmp_op):
+                    _run_vals.append(_tmp_i)
+                    _tmp_i += step
+                    _tmp_n += 1
+                _run_capped = bool(_tmp_n >= max_iter and _loop_continues(_tmp_i, bound, cmp_op))
             # W31(b): evaluate loop-body localparams unconditionally per iteration
             # so index localparams (e.g. Idx0/Idx1) resolve alongside nested bounds.
             _w31l = _w31_scope_lps(members) if _W31_B_ON else ()
@@ -1886,16 +2251,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             # represent per-slot arms -- the psig handler declines while the
             # flag is up and the generic all-arms behavior is preserved.
             fo4_state._PSIG_IN_LOOP[0] += 1
+            n = 0
             try:
-                while n < max_iter and _loop_continues(i, bound, cmp_op):
+                for i in _run_vals:
                     fo4_state._GEN_SCOPE_STACK.append((blk_label, i))
                     try:
                         subst = {gv: _int_literal_node(i)}
                         iter_cm = dict(const_map or {})
                         iter_cm[gv] = i
-                        iter_ucm = dict(unroll_const_map) if unroll_const_map is not None else None
-                        if iter_ucm is not None:
-                            iter_ucm[gv] = i
+                        iter_ucm = _bind_unroll_var(unroll_const_map, gv, i)
                         iter_pt = dict(param_types or {})
                         iter_pt[gv] = (32, True)
                         if local_sigs:
@@ -1923,51 +2287,72 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             _w31any = True
                             _w31_unres = _lg_direct | {nm for nm, _ in _w31l if nm not in _w31v}
                             _w31cm_in = _strip_shadow(iter_cm, _w31_unres) or {}
-                            _w31ucm_in = (
-                                _strip_shadow(iter_ucm, _w31_unres)
-                                if iter_ucm is not None else None
-                            )
+                            _w31ucm_in = _eval_block_lps_unroll(iter_ucm, members, _w31l, _lg_direct)
                             _w31pt = dict(_strip_shadow(iter_pt, _w31_unres) or {})
                             _w31pt.update(_w31t)
-                            _w31um |= _w31_lp_walk(
-                                members, _w31v, subst, local_map,
-                                active_conds, func_map, _w31cm_in,
-                                skip_inst=True, skip_decls=bool(local_sigs),
-                                local_names=local_names, param_types=_w31pt, lps_types=_w31t,
-                                fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                unroll_const_map=_w31ucm_in,
-                            )
+                            _lg_psym = fo4_state._PARAM_SYM_OUT[0]
+                            if _lg_psym is not None and unroll_const_map is not None:
+                                _saved_clpe = _lg_psym[2]
+                                _prev_iter = _strip_shadow(_saved_clpe, {gv}) or {}
+                                _lg_psym[2] = _compute_block_const_lp_env(
+                                    _prev_iter, members, _w31l, _lg_direct, iter_cm,
+                                    resolved_in_cm=_w31v.keys(),
+                                )
+                            try:
+                                _w31um |= _w31_lp_walk(
+                                    members, _w31v, subst, local_map,
+                                    active_conds, func_map, _w31cm_in,
+                                    skip_inst=True, skip_decls=bool(local_sigs),
+                                    local_names=local_names, param_types=_w31pt, lps_types=_w31t,
+                                    fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                    unroll_const_map=_w31ucm_in,
+                                )
+                            finally:
+                                if _lg_psym is not None and unroll_const_map is not None:
+                                    _lg_psym[2] = _saved_clpe
                         else:
                             _lp_sh = _lg_direct | ({nm for nm, _ in _w31l} if _w31l else set())
                             _m_cm = _strip_shadow(iter_cm, _lp_sh) or {}
                             _m_ucm = (
-                                _strip_shadow(iter_ucm, _lp_sh)
-                                if iter_ucm is not None else None
+                                _eval_block_lps_unroll(iter_ucm, members, _w31l, _lg_direct)
+                                if _w31l else _strip_shadow_unroll(iter_ucm, _lg_direct)
                             )
                             _m_pt = _strip_shadow(iter_pt, _lp_sh)
-                            for m in (members if isinstance(members, list) else []):
-                                if not isinstance(m, dict): continue
-                                # Instances stay symbolic for the existing elaborator path;
-                                # don't unroll them (avoids double-registering instance signals).
-                                if m.get("kind") == "HierarchyInstantiation": continue
-                                if local_sigs and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
-                                    continue
-                                _sub_node = (_gen_subst_locals(m, subst, local_names)
-                                             if local_names else _substitute_idents(m, subst))
-                                _sub_m = _fold_const_selects(_sub_node, _m_cm, _m_pt)
-                                walk_json_for_assignments(_sub_m,
-                                                          local_map, active_conds, func_map, _m_cm,
-                                                          param_types=_m_pt,
-                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                                          unroll_const_map=_m_ucm)
+                            _lg_psym = fo4_state._PARAM_SYM_OUT[0]
+                            if _lg_psym is not None and unroll_const_map is not None:
+                                _saved_clpe = _lg_psym[2]
+                                _prev_iter = _strip_shadow(_saved_clpe, {gv}) or {}
+                                _lg_psym[2] = _compute_block_const_lp_env(
+                                    _prev_iter, members, _w31l, _lg_direct, iter_cm
+                                )
+                            try:
+                                for m in (members if isinstance(members, list) else []):
+                                    if not isinstance(m, dict): continue
+                                    # Instances stay symbolic for the existing elaborator path;
+                                    # don't unroll them (avoids double-registering instance signals).
+                                    if m.get("kind") == "HierarchyInstantiation":
+                                        _record_param_sym_inst(m, _m_cm, _m_ucm)
+                                        continue
+                                    if local_sigs and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
+                                        continue
+                                    _sub_node = (_gen_subst_locals(m, subst, local_names)
+                                                 if local_names else _substitute_idents(m, subst))
+                                    _sub_m = _fold_const_selects(_sub_node, _m_cm, _m_pt)
+                                    walk_json_for_assignments(_sub_m,
+                                                              local_map, active_conds, func_map, _m_cm,
+                                                              param_types=_m_pt,
+                                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                              unroll_const_map=_m_ucm)
+                            finally:
+                                if _lg_psym is not None and unroll_const_map is not None:
+                                    _lg_psym[2] = _saved_clpe
                     finally:
                         fo4_state._GEN_SCOPE_STACK.pop()
-                    i += step
                     n += 1
                 if _w31any and _w31_do_stamp:
                     _w31_stamp(_w31b4, local_map, "%s:%s" % (_cur_module_name(), gv),
                                _w31um)
-                if n >= max_iter and _loop_continues(i, bound, cmp_op):
+                if _run_capped:
                     # m3: cap hit -> generate slots beyond it are DROPPED (under-count)
                     _lhs_names = _loop_body_lhs_names(members)
                     _site = _report_unroll_cap("loop-generate", gv, init_val,
@@ -2017,19 +2402,25 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 if isinstance(members, list) else set()
             )
             _lg_cm = _strip_shadow(const_map, _lg_sh) or {}
-            _lg_ucm = (
-                _strip_shadow(unroll_const_map, _lg_sh)
-                if unroll_const_map is not None else None
-            )
+            _lg_ucm = _strip_shadow_unroll(unroll_const_map, _lg_sh)
             _lg_pt = _strip_shadow(param_types, _lg_sh)
-            for k, v in json_node.items():
-                if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
-                    _k_cm = const_map if k == "initialExpr" else _lg_cm
-                    _k_ucm = unroll_const_map if k == "initialExpr" else _lg_ucm
-                    _k_pt = param_types if k == "initialExpr" else _lg_pt
-                    walk_json_for_assignments(v, local_map, active_conds, func_map, _k_cm, param_types=_k_pt,
-                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                              unroll_const_map=_k_ucm)
+            _lg_psym_f = fo4_state._PARAM_SYM_OUT[0]
+            _saved_f_clpe = _lg_psym_f[2] if _lg_psym_f is not None else None
+            _stripped_f_clpe = (_strip_shadow(_saved_f_clpe, _lg_sh) or {}) if _lg_psym_f is not None else None
+            try:
+                for k, v in json_node.items():
+                    if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                        _k_cm = const_map if k == "initialExpr" else _lg_cm
+                        _k_ucm = unroll_const_map if k == "initialExpr" else _lg_ucm
+                        _k_pt = param_types if k == "initialExpr" else _lg_pt
+                        if _lg_psym_f is not None:
+                            _lg_psym_f[2] = _saved_f_clpe if k == "initialExpr" else _stripped_f_clpe
+                        walk_json_for_assignments(v, local_map, active_conds, func_map, _k_cm, param_types=_k_pt,
+                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                  unroll_const_map=_k_ucm)
+            finally:
+                if _lg_psym_f is not None:
+                    _lg_psym_f[2] = _saved_f_clpe
         finally:
             if _w31sb is not None:
                 _W31_SYM_BODIES.discard(_w31sb)
@@ -2044,16 +2435,22 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             for cond in pred.get("conditions", []):
                 if isinstance(cond, dict):
                     expr = cond.get("expr", {})
-                    if expr: pred_conds.append(_fold_const_selects(expr, const_map, param_types))
+                    if expr:
+                        _fe = _fold_const_selects(expr, const_map, param_types)
+                        _record_param_sym_reads(_fe, const_map, unroll_const_map)
+                        pred_conds.append(_fe)
         if isinstance(pred, dict):
             walk_json_for_assignments(pred, local_map, active_conds, func_map, const_map, param_types=param_types,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=unroll_const_map)
         if "statement" in json_node:
             walk_json_for_assignments(json_node["statement"], local_map, pred_conds, func_map, const_map, param_types=param_types,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=unroll_const_map)
         if "elseClause" in json_node:
             walk_json_for_assignments(json_node["elseClause"], local_map, active_conds, func_map, const_map, param_types=param_types,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types)
+                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                      unroll_const_map=unroll_const_map)
         return
 
     if kind == "ContinuousAssign":
@@ -2066,6 +2463,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                 )
                 for lhs_name in extract_signals(lhs_f):
+                    _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=False)
                     _register_assignment_expand(lhs_name, rhs, local_map, active_conds)
         return
 
@@ -2096,6 +2494,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
         )
         for lhs_name in extract_signals(lhs_node):
+            _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=False)
             register_assignment(lhs_name, rhs, local_map, active_conds)
         return
 
@@ -2115,6 +2514,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         )
 
         for lhs_name in extract_signals(lhs_f):
+            _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=is_ff)
             _register_assignment_expand(lhs_name, rhs, local_map, active_conds, is_ff=is_ff)
         return
 
@@ -2131,6 +2531,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     init_f, func_map, caller_cm=const_map, caller_pt=param_types,
                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                 )
+                _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=False)
                 register_assignment(lhs_name, rhs, local_map, active_conds)
         return
 
@@ -3140,10 +3541,7 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
         sub[nm] = _typed_int_literal_node(v, (lps_types or {}).get(nm))
     icm = dict(cm or {})
     icm.update(lps_vals)
-    iucm = None
-    if unroll_const_map is not None:
-        iucm = dict(unroll_const_map)
-        iucm.update(lps_vals)
+    iucm = _merge_unroll_dict(unroll_const_map, lps_vals)
     ipt = dict(param_types or {})
     if lps_types:
         ipt.update(lps_types)
@@ -3154,8 +3552,10 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
         for m in members if isinstance(members, list) else ():
             if not isinstance(m, dict):
                 continue
-            if skip_inst and m.get("kind") == "HierarchyInstantiation":
-                continue
+            if m.get("kind") == "HierarchyInstantiation":
+                _record_param_sym_inst(m, icm, iucm)
+                if skip_inst:
+                    continue
             if skip_decls and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
                 continue
             for lhs in _loop_body_lhs_names(_substitute_idents(m, subst)):
@@ -3357,7 +3757,7 @@ def _resolve_step_and_reason(steps_field, loop_var, const_map, init_val, bound, 
     return step, None
 
 
-def _extract_for_bounds(stmt, const_map=None):
+def _extract_for_bounds(stmt, const_map=None, record_census=True):
     """Extract (loop_var_name, init_int, bound_int, cmp_op, step, reason)
     from a ForLoopStatement. cmp_op is one of '<','<=','>','>=','!=' or None
     when the comparison kind is unrecognised (NEVER a silent '<' default --
@@ -3405,9 +3805,10 @@ def _extract_for_bounds(stmt, const_map=None):
         # this site has no compensating layer downstream (unlike the
         # decl-dim width site), so a genuine census survivor referenced
         # here always also fails the fold here.
-        fo4_state._census_record_ref(
-            fo4_state._PARAM_REF_LOOP, "loop-bound", _cur_module_name(),
-            _syntax_text(stop.get("right")), bound is None)
+        if record_census:
+            fo4_state._census_record_ref(
+                fo4_state._PARAM_REF_LOOP, "loop-bound", _cur_module_name(),
+                _syntax_text(stop.get("right")), bound is None)
     step, reason = None, None
     if loop_var:
         step, reason = _resolve_step_and_reason(
@@ -3415,12 +3816,12 @@ def _extract_for_bounds(stmt, const_map=None):
     # W21b: record the induction NAME even when bounds are unresolvable --
     # the symbolic-walk fallback is exactly the path that leaks the index
     # into composed RHS trees (the field top-of-ranking pollution).
-    if loop_var:
+    if loop_var and record_census:
         fo4_state._LOOPVAR_LEAVES.add(loop_var)
     return loop_var, init_val, bound, cmp_op, step, reason
 
 
-def _extract_genvar_bounds(node, const_map=None):
+def _extract_genvar_bounds(node, const_map=None, record_census=True):
     """(genvar_name, init_int, bound_int, cmp_op, step, reason) from a
     LoopGenerate header `for (genvar g = INIT; g <cmp> BOUND; ITER)`.
     Mirrors _extract_for_bounds but reads the flat genvar header
@@ -3446,14 +3847,15 @@ def _extract_genvar_bounds(node, const_map=None):
         bound = _eval_const_int(stop.get("right"), const_map)
         # W25-C (ledger 47.2 part C): see _extract_for_bounds -- same
         # loop-bound reference recording, no compensating layer.
-        fo4_state._census_record_ref(
-            fo4_state._PARAM_REF_LOOP, "loop-bound", _cur_module_name(),
-            _syntax_text(stop.get("right")), bound is None)
+        if record_census:
+            fo4_state._census_record_ref(
+                fo4_state._PARAM_REF_LOOP, "loop-bound", _cur_module_name(),
+                _syntax_text(stop.get("right")), bound is None)
     step, reason = None, None
     if gv:
         step, reason = _resolve_step_and_reason(
             node.get("iterationExpr"), gv, const_map, init_val, bound, cmp_op)
-    if gv:
+    if gv and record_census:
         fo4_state._LOOPVAR_LEAVES.add(gv)   # W21b: see _extract_for_bounds
     return gv, init_val, bound, cmp_op, step, reason
 
@@ -5308,11 +5710,11 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
             fo4_state._MODULE_CONST_MAPS.get(ast_mod_type, (None, None)),
         )
     distinct_psigs = []
-    _seen_ps = set()
-    for p in psigs:
-        if p not in _seen_ps:
-            _seen_ps.add(p)
-            distinct_psigs.append(p)
+    _psig_to_body = {}
+    for _p, _b in zip(psigs, all_bodies):
+        if _p not in _psig_to_body:
+            _psig_to_body[_p] = _b
+            distinct_psigs.append(_p)
     if len(distinct_psigs) <= 1:
         return (
             _resolve_module_signals(ast_mod_type, module_map, elaborator_body),
@@ -5340,14 +5742,16 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
         _sel_psig is None
         and not (_skip_keys & set(_def_cm.keys()))
         and all(_def_cm.get(k) == v for k, v in _agreed_rp.items())
-        and (_spec is None or not _has_loop_generate(_spec[0]))
+        and (_spec is None or (not _has_loop_generate(_spec[0]) and not _has_param_for_loop(_spec[0])))
     ):
         return (module_map.get(ast_mod_type), _def_pair)
+    _sorted_psigs = tuple(sorted(distinct_psigs))
     _cache_key = (
         ast_mod_type,
         tuple(sorted(_agreed_rp.items())),
         tuple(sorted(_skip_keys)),
         _sel_psig,
+        _sorted_psigs,
     )
     _cached = fo4_state._PARTIAL_PSIG_CACHE.get(_cache_key)
     if _cached is not None:
@@ -5362,16 +5766,44 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
     _ov.update(_agreed_rp)
     _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_keys)
     _pt = extract_param_types(mod_json, _cm)
+    _ucm_list = []
+    for _ps_b in _sorted_psigs:
+        _pair_b = fo4_state._PSIG_CONST_MAPS.get((ast_mod_type, _ps_b))
+        if _pair_b is not None and isinstance(_pair_b[0], dict):
+            _ucm_list.append(_pair_b[0])
+        else:
+            _rp_b = _int_params_of_body(_psig_to_body[_ps_b])
+            _uov = dict(_def_ov)
+            _uov.update(_rp_b)
+            _uskip = {_pk for _pk, _ in _ps_b} - set(_rp_b.keys())
+            _ucm_list.append(extract_param_values(mod_json, overrides=_uov, skip_keys=_uskip))
+    _ucm_tuple = tuple(_ucm_list) if _ucm_list else None
     _pm = {}
     _saved_mod = fo4_state._CUR_MODULE[0]
     _saved_ctx = fo4_state._PSIG_CTX[0]
+    _saved_psym = fo4_state._PARAM_SYM_OUT[0]
+    _sym_lhs = set()
+    _sym_reads = set()
+    _sym_inst = {}
     fo4_state._CUR_MODULE[0] = ast_mod_type
     fo4_state._PSIG_CTX[0] = (ast_mod_type, _sel_psig) if _sel_psig is not None else None
+    fo4_state._PARAM_SYM_OUT[0] = [_sym_lhs, _sym_reads, {}, _sym_inst] if _ucm_tuple else None
     try:
-        walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm, param_types=_pt)
+        walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm, param_types=_pt,
+                                  unroll_const_map=_ucm_tuple)
     finally:
         fo4_state._CUR_MODULE[0] = _saved_mod
         fo4_state._PSIG_CTX[0] = _saved_ctx
+        fo4_state._PARAM_SYM_OUT[0] = _saved_psym
+    if _ucm_tuple:
+        _mod_stripped = frozenset(_active_stripped_params(_cm, _ucm_tuple))
+        if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:
+            fo4_state._SIGMAP_PARAM_SYM[id(_pm)] = (
+                frozenset(_sym_lhs),
+                frozenset(_sym_reads),
+                _mod_stripped,
+                {k: frozenset(v) for k, v in _sym_inst.items()},
+            )
     _res = (_pm, (_cm, _pt))
     fo4_state._PARTIAL_PSIG_CACHE[_cache_key] = _res
     return _res

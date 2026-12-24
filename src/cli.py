@@ -44,8 +44,8 @@ from reporting import (_report_sources_summary, _w31_cover_rows,
                        _w31_gen_bound_consumed, _write_report_file)
 from utils import (_build_path_records, _make_stage, _materialize_stages,
                    _print_path_block, _psig_warn_summary,
-                   _psig_warn_once, export_report, get_safe, setup_logger,
-                   AstDepthError)
+                   _psig_warn_once, export_report, get_safe, get_text_safe,
+                   setup_logger, AstDepthError)
 from delay_calc import (_hotspot_wrap, _operand_snippet,
                         _r3_chain, _w19_decl_leaf_blocklist,
                         calculate_tree_delay)
@@ -2640,6 +2640,12 @@ def _main_impl():
     fo4_state._MODULE_WALK_SPEC.clear()
     fo4_state._PATH_PSIG_BODIES.clear()
     fo4_state._PARTIAL_PSIG_CACHE.clear()
+    fo4_state._PKG_EXPORT_NAMES.clear()
+    fo4_state._SIGMAP_PARAM_SYM.clear()
+    fo4_state._PARAM_SYM_OUT[0] = None
+    fo4_state._PARAM_SYM_KEYS.clear()
+    fo4_state._PARAM_SYM_READS.clear()
+    fo4_state._ARRAY_PARAM_SYM_INDEX.clear()
     fo4_state._PSIG_ACTIVE_DEFS.clear()
     # W15-C5 (ruled): param-unresolved is GLOBAL once-per-name -- this phase
     # clear (survey -> extract boundary) was re-arming it, printing every
@@ -2984,6 +2990,11 @@ def _main_impl():
     # calls in user modules can never be inlined -- the function lives
     # in the package and was invisible to extract_function_decls().
     package_func_map: dict = {}
+    fo4_state._PKG_EXPORT_NAMES.clear()
+    _pkg_direct = {}
+    _pkg_imports = {}
+    _pkg_exports = {}
+    _pkg_export_all = set()
     for _tree in comp.getSyntaxTrees():
         def _collect_pkg_funcs(node):
             if node is None: return
@@ -3043,6 +3054,56 @@ def _main_impl():
                     _acc = fo4_state._R3_PARAMS.setdefault("<packages>", {})
                     extract_decl_widths(pkg_json, "<packages>", _pkg_pmap)
                     _acc.update(_pkg_pmap)
+                    if _pkg_name != "<packages>":
+                        _pdir = _pkg_direct.setdefault(_pkg_name, set())
+                        _pimp = _pkg_imports.setdefault(_pkg_name, [])
+                        _pexp = _pkg_exports.setdefault(_pkg_name, [])
+                        for _pm in (pkg_json.get("members") or ()):
+                            if not isinstance(_pm, dict):
+                                continue
+                            _pmk = _pm.get("kind", "")
+                            if _pmk in ("DataDeclaration", "NetDeclaration"):
+                                for _d in (_pm.get("declarators") or ()):
+                                    if isinstance(_d, dict) and _d.get("kind") != "Comma":
+                                        _dn = get_text_safe(_d.get("name"))
+                                        if _dn:
+                                            _pdir.add(_dn)
+                                _pdir.update(ast_extract._collect_enum_member_names(_pm.get("type")))
+                            elif _pmk == "ParameterDeclarationStatement":
+                                _pd = _pm.get("parameter")
+                                if isinstance(_pd, dict) and _pd.get("kind") == "ParameterDeclaration":
+                                    for _d in (_pd.get("declarators") or ()):
+                                        if isinstance(_d, dict) and _d.get("kind") != "Comma":
+                                            _dn = get_text_safe(_d.get("name"))
+                                            if _dn:
+                                                _pdir.add(_dn)
+                                    _pdir.update(ast_extract._collect_enum_member_names(_pd.get("type")))
+                            elif _pmk == "TypedefDeclaration":
+                                _tn = get_text_safe(_pm.get("name"))
+                                if _tn:
+                                    _pdir.add(_tn)
+                                _pdir.update(ast_extract._collect_enum_member_names(_pm.get("type")))
+                            elif _pmk in ("FunctionDeclaration", "TaskDeclaration"):
+                                _fn = get_text_safe((_pm.get("prototype") or {}).get("name")) or get_text_safe(_pm.get("name"))
+                                if _fn:
+                                    _pdir.add(_fn)
+                            elif _pmk == "ClassDeclaration":
+                                _cn = get_text_safe(_pm.get("name"))
+                                if _cn:
+                                    _pdir.add(_cn)
+                            elif _pmk in ("PackageImportDeclaration", "PackageExportDeclaration"):
+                                _dst = _pimp if _pmk == "PackageImportDeclaration" else _pexp
+                                for _it in (_pm.get("items") or ()):
+                                    if not isinstance(_it, dict) or _it.get("kind") != "PackageImportItem":
+                                        continue
+                                    _ipkg = get_text_safe(_it.get("package"))
+                                    _iit = _it.get("item")
+                                    if isinstance(_iit, dict) and _ipkg:
+                                        _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
+                                        if _inm:
+                                            _dst.append((_ipkg, _inm))
+                            elif _pmk == "PackageExportAllDeclaration":
+                                _pkg_export_all.add(_pkg_name)
                 except Exception as _e:
                     # B8 (fail-loud): this package's functions will NOT inline
                     # -> callee logic depth silently missing (under-count).
@@ -3056,6 +3117,48 @@ def _main_impl():
             if _members:
                 for _m in list(_members): _collect_pkg_funcs(_m)
         _collect_pkg_funcs(_tree.root)
+    for _pkg in fo4_state._PACKAGE_BODIES:
+        _pn = getattr(_pkg, "name", "") or ""
+        if not _pn:
+            continue
+        _pdir = _pkg_direct.setdefault(_pn, set())
+        try:
+            _pmems = list(_pkg)
+        except TypeError:
+            _pmems = ()
+        for _m in _pmems:
+            _mk = str(getattr(_m, "kind", ""))
+            _mn = getattr(_m, "name", "") or ""
+            if _mn and "WildcardImport" not in _mk and "ExplicitImport" not in _mk:
+                _pdir.add(_mn)
+    _all_pkgs = sorted(set(_pkg_direct) | set(_pkg_imports) | set(_pkg_exports) | _pkg_export_all)
+    _resolved_pkgs = {p: set(_pkg_direct.get(p, ())) for p in _all_pkgs}
+    for _ in range(len(_all_pkgs) + 2):
+        _changed = False
+        for _p in _all_pkgs:
+            _cur = _resolved_pkgs[_p]
+            _before = len(_cur)
+            for _ep, _ei in _pkg_exports.get(_p, ()):
+                if _ei != "*":
+                    _cur.add(_ei)
+                elif _ep in _resolved_pkgs:
+                    _cur.update(_resolved_pkgs[_ep])
+                else:
+                    _cur.add("*")
+            if _p in _pkg_export_all:
+                for _ip, _ii in _pkg_imports.get(_p, ()):
+                    if _ii != "*":
+                        _cur.add(_ii)
+                    elif _ip in _resolved_pkgs:
+                        _cur.update(_resolved_pkgs[_ip])
+                    else:
+                        _cur.add("*")
+            if len(_cur) != _before:
+                _changed = True
+        if not _changed:
+            break
+    for _p, _names in _resolved_pkgs.items():
+        fo4_state._PKG_EXPORT_NAMES[_p] = frozenset(_names)
     if package_func_map:
         logger.debug("[PKG-FUNC] registered %d package function(s): %s",
                      len(package_func_map), sorted(package_func_map.keys())[:8])
@@ -3129,7 +3232,7 @@ def _main_impl():
                             for _pk, _ in _ps:
                                 if _pk in pmap and _pk not in (_rp or {}):
                                     _ov_keys.add(_pk)
-                    if _all_psigs and len(_all_psigs) >= 2:
+                    if (_all_psigs and (len(_all_psigs) >= 2 or _ov_keys)) or _survey_truncated[0]:
                         fo4_state._MODULE_WALK_SPEC[mod_name] = (mod_json, fmap, _def_ov)
                     _def_cm = (
                         extract_param_values(mod_json, overrides=_def_ov, skip_keys=_ov_keys)
@@ -3137,9 +3240,40 @@ def _main_impl():
                     )
                     _def_pt = extract_param_types(mod_json, _def_cm)
                     fo4_state._MODULE_CONST_MAPS[mod_name] = (_def_cm, _def_pt)
-                    walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
-                                              const_map=_def_cm, param_types=_def_pt,
-                                              unroll_const_map=(pmap if _ov_keys else None))
+                    _def_ucm = None
+                    if _ov_keys:
+                        _def_ucm_list = []
+                        for _ps, _rp in sorted((_all_psigs or {}).items()):
+                            _uov = dict(_def_ov)
+                            _uov.update(_rp or {})
+                            _uskip = {_pk for _pk, _ in _ps} - set((_rp or {}).keys())
+                            _def_ucm_list.append(
+                                extract_param_values(mod_json, overrides=_uov, skip_keys=_uskip)
+                            )
+                        if (not _def_ucm_list or _survey_truncated[0]
+                                or mod_name in _surveyed_failed_defs):
+                            _def_ucm_list.append(pmap)
+                        _def_ucm = tuple(_def_ucm_list)
+                    _saved_psym = fo4_state._PARAM_SYM_OUT[0]
+                    _sym_lhs = set()
+                    _sym_reads = set()
+                    _sym_inst = {}
+                    fo4_state._PARAM_SYM_OUT[0] = [_sym_lhs, _sym_reads, {}, _sym_inst] if _def_ucm is not None else None
+                    try:
+                        walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
+                                                  const_map=_def_cm, param_types=_def_pt,
+                                                  unroll_const_map=_def_ucm)
+                    finally:
+                        fo4_state._PARAM_SYM_OUT[0] = _saved_psym
+                    if _def_ucm is not None:
+                        _mod_stripped = frozenset(ast_extract._active_stripped_params(_def_cm, _def_ucm))
+                        if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:
+                            fo4_state._SIGMAP_PARAM_SYM[id(module_map[mod_name])] = (
+                                frozenset(_sym_lhs),
+                                frozenset(_sym_reads),
+                                _mod_stripped,
+                                {k: frozenset(v) for k, v in _sym_inst.items()},
+                            )
                     parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
                     # L1: per-psig walks, for defs whose syntax has a bare
                     # param-conditional IfGenerate, a LoopGenerate, a
@@ -3338,6 +3472,7 @@ def _main_impl():
             break
     fo4_state._LAZY_FROZEN[0] = True
     fo4_state._MODULE_WALK_SPEC.clear()
+    fo4_state._SIGMAP_PARAM_SYM.clear()
     # Populate post-eager-compose non-parameter symbol leaves for _safe_param_map()
     # without altering _SIGNAL_LEAF_NAMES (legacy lazy/eager _is_parameter_name parity).
     fo4_state._NONPARAM_LEAF_NAMES.clear()
@@ -3616,6 +3751,8 @@ def _main_impl():
     # `base[` prefix. After this, the enum-entry fallback in calculate_tree_delay
     # is a dict lookup instead of a full map scan.
     fo4_state._ARRAY_BASE_INDEX.clear()
+    fo4_state._ARRAY_SYM_INDEX.clear()
+    fo4_state._ARRAY_PARAM_SYM_INDEX.clear()
     fo4_state._DOT_CHILD_BASES.clear()
     fo4_state._DPIN_ARRAY_BASES.clear()
     for _k in global_signal_map.keys():
@@ -3630,6 +3767,8 @@ def _main_impl():
         if _br >= 0:
             _pfx = _k[:_br + 1]  # includes the '['
             fo4_state._ARRAY_BASE_INDEX.setdefault(_pfx, []).append(_k)
+            fo4_state.index_array_sym_key(_k)
+            fo4_state.index_array_param_sym_key(_k)
         fo4_state.index_partial_override_key(_k)
     # M4-P1b whole-struct-from-children: index the member-array prefixes so a
     # whole-struct read can find its `X.member[i]` children in O(1). Keyed by

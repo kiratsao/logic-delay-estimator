@@ -228,6 +228,16 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
     else:
         _sig_map = _resolve_module_signals(ast_mod_type, module_map, _eff_sig_body)
         _mod_cm, _mod_pt = _resolve_module_const_map(ast_mod_type, _eff_sig_body)
+    _psym = fo4_state._SIGMAP_PARAM_SYM.get(id(_sig_map)) if _sig_map is not None else None
+    if _psym is not None:
+        _ps_lhs, _ps_reads, _mod_stripped, _inst_stripped = _psym
+        for _pk in _ps_lhs:
+            fo4_state._PARAM_SYM_KEYS.add(f"{current_path}.{_pk}")
+        for _rk in _ps_reads:
+            fo4_state._PARAM_SYM_READS.add(f"{current_path}.{_rk}")
+    else:
+        _mod_stripped = frozenset()
+        _inst_stripped = {}
     _field_written = {}   # M4-P1: port base -> [field lhs...] written per-field
     if _sig_map is not None:
         for lhs, rhs in _sig_map.items():
@@ -496,6 +506,15 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
             _inst_gsh = inst.get("gen_shadow")
             _conn_cm = _strip_shadow(_mod_cm, _inst_gsh) if _inst_gsh else _mod_cm
             _conn_pt = _strip_shadow(_mod_pt, _inst_gsh) if _inst_gsh else _mod_pt
+            _site_st = _inst_stripped.get((child_name, child_type))
+            if _site_st is not None:
+                _conn_stripped = _site_st
+            else:
+                _conn_stripped = (
+                    (frozenset() if "*" in _inst_gsh else (_mod_stripped - _inst_gsh))
+                    if (_mod_stripped and _inst_gsh)
+                    else _mod_stripped
+                )
             elab_child_inst = get_elab_child(elaborator_body, child_name)
             elab_connections_mapped = False
 
@@ -570,6 +589,12 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                     continue
                                 internal_path = f"{child_path}.{port_name}"
                                 ext_path = f"{current_path}.{ext_name}"
+                                if (_conn_stripped and '[' in ext_name
+                                        and fo4_state.bracket_uses_any_ident(ext_name, _conn_stripped)):
+                                    if is_input:
+                                        fo4_state._PARAM_SYM_READS.add(ext_path)
+                                    else:
+                                        fo4_state._PARAM_SYM_KEYS.add(ext_path)
 
                                 if is_input:
                                     global_map[internal_path] = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": ext_path}}}
@@ -636,10 +661,17 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
 
                     crossing_node = {"kind": "PortCrossing", "port_name": port_name, "expr": prefixed_expr}
                     if direction == "input":
+                        if _conn_stripped:
+                            for _sn in extract_signals(expr_ast):
+                                if '[' in _sn and fo4_state.bracket_uses_any_ident(_sn, _conn_stripped):
+                                    fo4_state._PARAM_SYM_READS.add(f"{current_path}.{_sn}")
                         global_map[child_port_path] = crossing_node
                     else:
                         for parent_wire in extract_signals(expr_ast):
                             parent_wire_path = f"{current_path}.{parent_wire}"
+                            if (_conn_stripped and '[' in parent_wire
+                                    and fo4_state.bracket_uses_any_ident(parent_wire, _conn_stripped)):
+                                fo4_state._PARAM_SYM_KEYS.add(parent_wire_path)
                             rhs_json = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": child_port_path}}}
                             register_assignment(parent_wire_path, rhs_json, global_map)
                             # W21-FSPROBE: inline node -> cold note.
@@ -2605,6 +2637,8 @@ def _lazy_splice_for(name):
                 _br = _k.find('[')
                 if _br >= 0:
                     fo4_state._ARRAY_BASE_INDEX.setdefault(_k[:_br + 1], []).append(_k)
+                    fo4_state.index_array_sym_key(_k)
+                    fo4_state.index_array_param_sym_key(_k)
                 fo4_state.index_partial_override_key(_k)
         return True
     return False

@@ -1330,9 +1330,174 @@ _PARAM_SCOPE_CACHE = {}
 _GLOBAL_PARAM_VALUES = {}
 
 _PACKAGE_BODIES = []
+_PKG_EXPORT_NAMES = {}
 _KNOWN_PORTS = set()
 _ARRAY_BASE_INDEX = {}
+_ARRAY_SYM_INDEX = {}
+_SIGMAP_PARAM_SYM = {}
+_PARAM_SYM_OUT = [None]
+_PARAM_SYM_KEYS = set()
+_PARAM_SYM_READS = set()
+_ARRAY_PARAM_SYM_INDEX = {}
 _DOT_CHILD_BASES = set()
+
+_LIT_BRACKET_RE = re.compile(r'^-?\d+(?:\s*:\s*-?\d+)?$')
+_SV_LIT_STRIP_RE = re.compile(r"(?:\d+\s*)?'(?:[sS]?[bBoOdDhH][0-9a-fA-F_xXzZ?]+|[01xXzZ])")
+_BRACKET_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def has_symbolic_bracket(k):
+    """True iff any top-level balanced [...] group in k is unclosed or non-literal."""
+    if not k or '[' not in k:
+        return False
+    pos = k.find('[')
+    n = len(k)
+    while pos < n:
+        br = k.find('[', pos)
+        if br < 0:
+            break
+        depth = 0
+        end = -1
+        for i in range(br, n):
+            if k[i] == '[':
+                depth += 1
+            elif k[i] == ']':
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            return True
+        if not _LIT_BRACKET_RE.match(k[br + 1:end].strip()):
+            return True
+        pos = end + 1
+    return False
+
+
+def bracket_uses_any_ident(k, names):
+    """True iff any top-level balanced [...] group in k references an ident in names."""
+    if not k or not names or '[' not in k:
+        return False
+    pos = k.find('[')
+    n = len(k)
+    while pos < n:
+        br = k.find('[', pos)
+        if br < 0:
+            break
+        depth = 0
+        end = -1
+        for i in range(br, n):
+            if k[i] == '[':
+                depth += 1
+            elif k[i] == ']':
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            inner = k[br + 1:]
+            pos = n
+        else:
+            inner = k[br + 1:end]
+            pos = end + 1
+        cleaned = _SV_LIT_STRIP_RE.sub(' ', inner)
+        for m in _BRACKET_IDENT_RE.finditer(cleaned):
+            st = m.start()
+            if st > 0 and cleaned[st - 1] == '.':
+                continue
+            if st >= 2 and cleaned[st - 2:st] == '::':
+                continue
+            if m.group(0) in names:
+                return True
+    return False
+
+
+def index_array_sym_key(k):
+    """Record non-_dpin key k in _ARRAY_SYM_INDEX when it carries a symbolic bracket."""
+    if not k or k.endswith("_dpin") or '[' not in k:
+        return
+    if has_symbolic_bracket(k):
+        _ARRAY_SYM_INDEX.setdefault(k[:k.find('[') + 1], []).append(k)
+
+
+def index_array_param_sym_key(k):
+    """Record non-_dpin stripped-param symbolic key k in _ARRAY_PARAM_SYM_INDEX."""
+    if not k or k.endswith("_dpin") or '[' not in k:
+        return
+    if k in _PARAM_SYM_KEYS and has_symbolic_bracket(k):
+        _ARRAY_PARAM_SYM_INDEX.setdefault(k[:k.find('[') + 1], []).append(k)
+
+
+def _parse_select_tokens(tail):
+    """Parse select suffix starting at '[' into [('idx', text) | ('fld', name)]."""
+    toks = []
+    pos = 0
+    n = len(tail)
+    while pos < n:
+        ch = tail[pos]
+        if ch == '[':
+            depth = 0
+            end = -1
+            for i in range(pos, n):
+                if tail[i] == '[':
+                    depth += 1
+                elif tail[i] == ']':
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            if end < 0:
+                toks.append(("idx", tail[pos + 1:]))
+                break
+            toks.append(("idx", tail[pos + 1:end]))
+            pos = end + 1
+        elif ch == '.':
+            pos += 1
+            start = pos
+            while pos < n and tail[pos] not in '.[':
+                pos += 1
+            if pos > start:
+                toks.append(("fld", tail[start:pos]))
+        else:
+            break
+    return toks
+
+
+def _lit_bracket_range(tok):
+    """Return inclusive (lo, hi) for a literal int or int:int bracket, else None."""
+    s = tok.strip()
+    if not _LIT_BRACKET_RE.match(s):
+        return None
+    if ':' in s:
+        a, b = s.split(':', 1)
+        ia, ib = int(a.strip()), int(b.strip())
+        return (ia, ib) if ia <= ib else (ib, ia)
+    iv = int(s)
+    return (iv, iv)
+
+
+def sym_key_may_alias(read_key, cand_key):
+    """True iff two indexed keys sharing a base may overlap at runtime."""
+    if read_key == cand_key:
+        return False
+    br_r = read_key.find('[')
+    br_s = cand_key.find('[')
+    if br_r < 0 or br_s < 0 or read_key[:br_r] != cand_key[:br_s]:
+        return False
+    toks_r = _parse_select_tokens(read_key[br_r:])
+    toks_s = _parse_select_tokens(cand_key[br_s:])
+    for (kr, vr), (ks, vs) in zip(toks_r, toks_s):
+        if kr != ks:
+            return True
+        if kr == "fld":
+            if vr != vs:
+                return False
+        else:
+            rr = _lit_bracket_range(vr)
+            rs = _lit_bracket_range(vs)
+            if rr is not None and rs is not None and (rr[1] < rs[0] or rs[1] < rr[0]):
+                return False
+    return True
 
 
 def index_partial_override_key(k):
@@ -1626,8 +1791,15 @@ def reset_global_state():
     _PSIG_FAMILY_COUNTS.clear()
 
     _PACKAGE_BODIES.clear()
+    _PKG_EXPORT_NAMES.clear()
     _KNOWN_PORTS.clear()
     _ARRAY_BASE_INDEX.clear()
+    _ARRAY_SYM_INDEX.clear()
+    _SIGMAP_PARAM_SYM.clear()
+    _PARAM_SYM_OUT[0] = None
+    _PARAM_SYM_KEYS.clear()
+    _PARAM_SYM_READS.clear()
+    _ARRAY_PARAM_SYM_INDEX.clear()
     _DOT_CHILD_BASES.clear()
     _NODE_CONST_CACHE.clear()
     _BIT_WIDTH_CACHE.clear()
@@ -2017,6 +2189,7 @@ _SHARD_SCAFFOLD = frozenset((
     # W30's per-frame / per-terminal guard bookkeeping (ledger 50.36).
     "_W30_HW", "_W30_GUARD", "_W30_ACTIVE",
     "_W27_LIVE", "_W27_UNWOUND", "_W27_COST", "_DYN_TRACKER",
+    "_PARAM_SYM_OUT", "_SIGMAP_PARAM_SYM",
     "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY",
 ))
 
@@ -2319,6 +2492,8 @@ STATE_REGISTRY = MappingProxyType({
     '_AGG_SELFTEST_DONE': StateSpec('_AGG_SELFTEST_DONE', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_AGG_SIG_CACHE': StateSpec('_AGG_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_ARRAY_BASE_INDEX': StateSpec('_ARRAY_BASE_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_ARRAY_PARAM_SYM_INDEX': StateSpec('_ARRAY_PARAM_SYM_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_ARRAY_SYM_INDEX': StateSpec('_ARRAY_SYM_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_AUTOBIND': StateSpec('_AUTOBIND', 'clear_per_run', 'shard_merged', 'frontend'),
     '_BIG_MUX_LOGGED': StateSpec('_BIG_MUX_LOGGED', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_BIT_WIDTH_CACHE': StateSpec('_BIT_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
@@ -2454,9 +2629,13 @@ STATE_REGISTRY = MappingProxyType({
     '_PARAM_REF_SEEN': StateSpec('_PARAM_REF_SEEN', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_REF_WIDTH': StateSpec('_PARAM_REF_WIDTH', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_SCOPE_CACHE': StateSpec('_PARAM_SCOPE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),
+    '_PARAM_SYM_KEYS': StateSpec('_PARAM_SYM_KEYS', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_PARAM_SYM_OUT': StateSpec('_PARAM_SYM_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_PARAM_SYM_READS': StateSpec('_PARAM_SYM_READS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PARAM_UNRESOLVED': StateSpec('_PARAM_UNRESOLVED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARTIAL_PSIG_CACHE': StateSpec('_PARTIAL_PSIG_CACHE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PATH_PSIG_BODIES': StateSpec('_PATH_PSIG_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PKG_EXPORT_NAMES': StateSpec('_PKG_EXPORT_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PLAIN_REACHABLE': StateSpec('_PLAIN_REACHABLE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PORT_DROP_INSTANCE': StateSpec('_PORT_DROP_INSTANCE', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_DROP_TAGS': StateSpec('_PORT_DROP_TAGS', 'clear_per_run', 'shard_merged', 'cross_phase'),
@@ -2491,6 +2670,7 @@ STATE_REGISTRY = MappingProxyType({
     '_SAFE_PARAM_MAP_CACHE': StateSpec('_SAFE_PARAM_MAP_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SCAN_CACHE': StateSpec('_SCAN_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE_STAT': StateSpec('_SCAN_CACHE_STAT', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_SIGMAP_PARAM_SYM': StateSpec('_SIGMAP_PARAM_SYM', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_SIGNAL_DEADLINE': StateSpec('_SIGNAL_DEADLINE', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_SIGNAL_LEAF_NAMES': StateSpec('_SIGNAL_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_SITEFOLD_ALT_BODIES': StateSpec('_SITEFOLD_ALT_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
