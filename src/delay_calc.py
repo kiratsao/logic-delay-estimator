@@ -5355,6 +5355,20 @@ def _is_lit_zero_node(n):
     return is_safe_zero_leaf(n, _safe_param_map())
 
 
+def _has_partial_or_member_override(nm, global_signal_map):
+    """True when any element ([...]) or struct-member (.field) override exists for `nm`."""
+    if fo4_state._ARRAY_BASE_INDEX.get(nm + "[") or (nm in fo4_state._DOT_CHILD_BASES):
+        return True
+    if not fo4_state._ARRAY_BASE_INDEX and not fo4_state._DOT_CHILD_BASES:
+        pfx_a = nm + "["
+        pfx_s = nm + "."
+        return any(
+            not k.endswith("_dpin") and (k.startswith(pfx_a) or k.startswith(pfx_s))
+            for k in global_signal_map
+        )
+    return False
+
+
 def _is_proven_const_zero(expr, st, global_signal_map):
     """True when expr is proven identically zero (literal '0/0 or literal-0 driver)."""
     if _is_lit_zero_node(expr):
@@ -5367,6 +5381,8 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         return True
     nm = extract_single_name(expr)
     if nm and nm in global_signal_map:
+        if _has_partial_or_member_override(nm, global_signal_map):
+            return False
         drv = global_signal_map.get(nm)
         return isinstance(drv, dict) and _is_lit_zero_node(drv)
     if nm and "[" in nm and "[?]" not in nm:
@@ -5374,9 +5390,18 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         blen = len(base)
         if not _all_literal_int_brackets(nm[blen:]):
             return False
+        if nm in fo4_state._DOT_CHILD_BASES or base in fo4_state._DOT_CHILD_BASES:
+            return False
+        if not fo4_state._ARRAY_BASE_INDEX and not fo4_state._DOT_CHILD_BASES:
+            pfx_s = base + "."
+            if any(not k.endswith("_dpin") and k.startswith(pfx_s) for k in global_signal_map):
+                return False
         drv = global_signal_map.get(base)
         if isinstance(drv, dict) and _is_lit_zero_node(drv):
             entries = fo4_state._ARRAY_BASE_INDEX.get(base + "[", ())
+            if not entries and not fo4_state._ARRAY_BASE_INDEX:
+                pfx_a = base + "["
+                entries = [k for k in global_signal_map if k.startswith(pfx_a)]
             if all(
                 _all_literal_int_brackets(k[blen:])
                 and k != nm
@@ -5823,7 +5848,7 @@ def _flatten_priority_ternary(node, is_self_q_fn):
     return (sels, datas)
 
 
-def calculate_tree_delay(node, ctx, _depth=0):
+def calculate_tree_delay(node, ctx, _depth=0, _ctx_unsigned=False):
     """Recursively bill an expression-AST `node` and return (delay, stages).
 
     THE numeric core: dispatches on node['kind'] (identifiers -> signal-map
@@ -5888,9 +5913,9 @@ def calculate_tree_delay(node, ctx, _depth=0):
     try:
         if _W27_AGREE_ON:
             delay, stages = _w27_eval_frame(_calculate_tree_delay_impl,
-                                            node, ctx, _depth)
+                                            node, ctx, _depth, _ctx_unsigned)
         else:
-            delay, stages = _calculate_tree_delay_impl(node, ctx, _depth)
+            delay, stages = _calculate_tree_delay_impl(node, ctx, _depth, _ctx_unsigned)
     except BaseException:
         if _M23_ON:
             _m23_abort(_m23f)
@@ -5935,7 +5960,7 @@ def calculate_tree_delay(node, ctx, _depth=0):
     return (delay, stages)
 
 
-def _calculate_tree_delay_impl(node, ctx, _depth=0):
+def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_unsigned=False):
     """Original calculate_tree_delay dispatch body (unchanged), called
     through the calculate_tree_delay() wrapper above (round-4 fix 1a)."""
     # W24-fresh-context-V1b (depth-span half of the memo-hole fix): stamp
@@ -6136,7 +6161,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             # (layer by layer) for the binary-op hook's identity pre-check.
             if node is _W30_RR[0] or node is _W30_PI[0]:
                 _W30_PI[0] = inner
-            return calculate_tree_delay(inner, ctx, _depth + 1)
+            return calculate_tree_delay(inner, ctx, _depth + 1, _ctx_unsigned=_ctx_unsigned)
         return (0.0, [_make_stage(0.0, "Empty", signal="()")])
     if kind == "CastExpression":
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
@@ -7093,8 +7118,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             if _tchain is not None:
                 _sel_nodes, _data_nodes = _tchain
                 _n_arms = len(_data_nodes)
+                _c_sgn_lu = _make_signed_lookup(elaborator_inst_map)
+                _tchain_uns = _ctx_unsigned or not all(
+                    infer_signedness(_d, signed_lookup=_c_sgn_lu) is Signedness.SIGNED
+                    for _d in _data_nodes
+                )
                 _sel_chains = [calculate_tree_delay(s, ctx, _depth + 1) for s in _sel_nodes]
-                _data_chains = [calculate_tree_delay(d, ctx, _depth + 1) for d in _data_nodes]
+                _data_chains = [calculate_tree_delay(d, ctx, _depth + 1, _ctx_unsigned=_tchain_uns) for d in _data_nodes]
                 if (all(_is_const_only(st) for _, st in _sel_chains)
                         and all(_is_const_only(st) for _, st in _data_chains)):
                     return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-?:]")])
@@ -7105,7 +7135,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                         and prove_mutually_exclusive_predicates(
                             _sel_nodes, _ast_equal,
                             const_map=_safe_param_map(),
-                            width_fn=_strict_width_fn)):
+                            width_fn=_strict_width_fn,
+                            signed_fn=lambda _e, _lu=_c_sgn_lu: infer_signedness(_e, signed_lookup=_lu))):
                     _cands = [(max(0.0, d), 1, i, st) for i, (d, st) in enumerate(_data_chains)]
                     _cands.extend((max(0.0, d), 0, i, st) for i, (d, st) in enumerate(_sel_chains))
                     _wd, _is_d, _wi, _wst = max(
@@ -7157,9 +7188,14 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                                        signal=LazySignal(_sig_ternary, node)))
                 return (_bd + _sd, out)
 
-        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1)
+        _t_sgn_lu = _make_signed_lookup(elaborator_inst_map)
+        _t_uns = _ctx_unsigned or not (
+            infer_signedness(node.get("left"), signed_lookup=_t_sgn_lu) is Signedness.SIGNED
+            and infer_signedness(node.get("right"), signed_lookup=_t_sgn_lu) is Signedness.SIGNED
+        )
+        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1, _ctx_unsigned=_t_uns)
         _m3l = _m3_kid() if _M3_ON else None
-        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1)
+        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1, _ctx_unsigned=_t_uns)
         _m3r = _m3_kid() if _M3_ON else None
         if _M3_ON: _m3w = None; _m3ix = [_m3l, _m3r]
 
@@ -8061,10 +8097,15 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
 
         decoded = (
             (node.get("is_case") and case_q != "priority")
-            or (loop_branches and _is_decoded_select_chain(selects))
+            or (
+                loop_branches
+                and not node.get("__reassigned_select")
+                and _is_decoded_select_chain(selects)
+            )
         )
         if (not decoded
                 and case_q != "priority"
+                and not node.get("__reassigned_select")
                 and len(selects) >= 2
                 and len(selects) in (len(branches) - 1, len(branches))
                 and not any(
@@ -8072,10 +8113,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                     for _d0, _st0 in all_chains for _s0 in _st0
                 )):
             _mux_strict_w = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
+            _mux_sgn_lu = _make_signed_lookup(elaborator_inst_map)
             if prove_mutually_exclusive_predicates(
                     selects, _ast_equal,
                     const_map=_safe_param_map(),
-                    width_fn=_mux_strict_w):
+                    width_fn=_mux_strict_w,
+                    signed_fn=lambda _e, _lu=_mux_sgn_lu: infer_signedness(_e, signed_lookup=_lu)):
                 decoded = True
 
         # [MUX-DIAG] capture the FIRST 5 muxes where the dispatcher chose
@@ -8197,7 +8240,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                             deduped.append(_o)
                     operands = deduped
                     if len(operands) == 1:
-                        return calculate_tree_delay(operands[0], ctx, _depth + 1)
+                        return calculate_tree_delay(
+                            operands[0], ctx, _depth + 1,
+                            _ctx_unsigned=(_ctx_unsigned if op in ("|", "&", "^", "~^", "^~") else False),
+                        )
                 # 1-bit complementary-== tautology: `(sig==0) || (sig==1)` over a
                 # 1-bit `sig` covers BOTH values -> always 1 -> synth folds to
                 # const (0 delay). For OR, any such pair makes the whole OR
@@ -8229,11 +8275,18 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
                 operands = [o for o in operands if _eval_const_int(o) not in (0,)]
                 if not operands: operands = [node.get("left"), node.get("right")]
 
+            _nary_uns = False
+            if op in ("+", "-", "&", "|", "^", "~^", "^~"):
+                _n_sgn_lu = _make_signed_lookup(elaborator_inst_map)
+                _nary_uns = _ctx_unsigned or not all(
+                    infer_signedness(_o, signed_lookup=_n_sgn_lu) is Signedness.SIGNED
+                    for _o in operands
+                )
             op_chains = []
             worst_d, worst_st = -1.0, []
             if _M3_ON: _m3w = None; _m3ix = []
             for o in operands:
-                d, st = calculate_tree_delay(o, ctx, _depth + 1)
+                d, st = calculate_tree_delay(o, ctx, _depth + 1, _ctx_unsigned=_nary_uns)
                 op_chains.append((d, st))
                 if _M3_ON: _m3ix.append(_m3_kid())
                 if d > worst_d:
@@ -8439,9 +8492,27 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
             return (_raw_fl_d, out)
 
-        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1)
+        _b_l_uns = False
+        _b_r_uns = False
+        if op in ("+", "-", "*", "/", "%", "&", "|", "^", "~^", "^~"):
+            _b_sgn_lu = _make_signed_lookup(elaborator_inst_map)
+            _b_l_uns = _ctx_unsigned or not (
+                infer_signedness(node.get("left"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
+                and infer_signedness(node.get("right"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
+            )
+            _b_r_uns = _b_l_uns
+        elif op in ("==", "!=", "===", "!==", "<", "<=", ">", ">="):
+            _b_sgn_lu = _make_signed_lookup(elaborator_inst_map)
+            _b_l_uns = not (
+                infer_signedness(node.get("left"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
+                and infer_signedness(node.get("right"), signed_lookup=_b_sgn_lu) is Signedness.SIGNED
+            )
+            _b_r_uns = _b_l_uns
+        elif op in ("<<", ">>", "<<<", ">>>"):
+            _b_l_uns = _ctx_unsigned
+        l_d, l_st = calculate_tree_delay(node.get("left"), ctx, _depth + 1, _ctx_unsigned=_b_l_uns)
         _m3l = _m3_kid() if _M3_ON else None
-        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1)
+        r_d, r_st = calculate_tree_delay(node.get("right"), ctx, _depth + 1, _ctx_unsigned=_b_r_uns)
         _m3r = _m3_kid() if _M3_ON else None
 
         sig = LazySignal(_sig_binary, node.get("left"), node.get("right"), op)
@@ -8805,10 +8876,11 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
         if op in ("<<", ">>", "<<<", ">>>"):
             _sgn_fn = _make_signed_lookup(elaborator_inst_map)
             _data_sgn = infer_signedness(node.get("left"), signed_lookup=_sgn_fn)
+            _eff_sgn = Signedness.UNSIGNED if _ctx_unsigned else _data_sgn
             _bs_dw = 1 if (not l_const and _is_proven_1b(node.get("left"), elaborator_inst_map)) else width
             _shift_w = r_w if (not r_const and r_w > 0 and not _r_wdef) else None
             _bs = barrel_shift_delay(
-                op, _bs_dw, _shift_w, l_d, r_d, _data_sgn, mux_delay=fo4_state.MUX_DELAY
+                op, _bs_dw, _shift_w, l_d, r_d, _eff_sgn, mux_delay=fo4_state.MUX_DELAY
             )
             if _bs is not None:
                 _bs_tot, _bs_sd, _bs_mode, _bs_pick_r = _bs
@@ -8985,7 +9057,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0):
             width = None
             label = f"Unary {_op_label(op)}"
 
-        d, st = calculate_tree_delay(operand_expr, ctx, _depth + 1)
+        d, st = calculate_tree_delay(
+            operand_expr, ctx, _depth + 1,
+            _ctx_unsigned=(_ctx_unsigned if op in ("~", "+", "-") else False),
+        )
         sig = LazySignal(_sig_unary, op, operand_expr)
         if _is_const_only(st):
             return (0.0, [_make_stage(0.0, "Const/Param", signal=sig)])
@@ -9707,7 +9782,7 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
     if k == "ParenthesizedExpression":
         return _operand_snippet(node.get("expression") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
     if k == "CastExpression":
-        return _operand_snippet(node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
+        return _operand_snippet(node.get("expression") or node.get("expr") or node.get("right") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
     if k == "SignedCastExpression":
         return _operand_snippet(node.get("inner") or node.get("expression") or node.get("expr") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
     if k in ("ConcatenationExpression", "MultipleConcatenation", "MultipleConcatenationExpression"):

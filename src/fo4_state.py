@@ -1327,6 +1327,29 @@ _GLOBAL_PARAM_VALUES = {}
 _PACKAGE_BODIES = []
 _KNOWN_PORTS = set()
 _ARRAY_BASE_INDEX = {}
+_DOT_CHILD_BASES = set()
+
+
+def index_partial_override_key(k):
+    """Record all dot-member and nested-bracket ancestors of non-_dpin key `k`."""
+    if not k or k.endswith("_dpin"):
+        return
+    depth = 0
+    seen_bracket = False
+    for i, ch in enumerate(k):
+        if ch == '[':
+            if depth == 0:
+                if seen_bracket:
+                    _DOT_CHILD_BASES.add(k[:i])
+                seen_bracket = True
+            depth += 1
+        elif ch == ']':
+            if depth > 0:
+                depth -= 1
+        elif ch == '.' and depth == 0:
+            _DOT_CHILD_BASES.add(k[:i])
+
+
 _LAZY_SITES = {}
 _SITE_OCC = {}
 # W25-B (ledger 47.2 part B): root cause of parameterized submodule/
@@ -1600,6 +1623,7 @@ def reset_global_state():
     _PACKAGE_BODIES.clear()
     _KNOWN_PORTS.clear()
     _ARRAY_BASE_INDEX.clear()
+    _DOT_CHILD_BASES.clear()
     _NODE_CONST_CACHE.clear()
     _BIT_WIDTH_CACHE.clear()
     _SCAN_CACHE.clear()                   # SCANCACHE (ledger 50.54)
@@ -2298,6 +2322,7 @@ STATE_REGISTRY = MappingProxyType({
     '_DIAG_ASTDEPTH': StateSpec('_DIAG_ASTDEPTH', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_B3_OPS': StateSpec('_DIAG_B3_OPS', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_B4': StateSpec('_DIAG_B4', 'reset_per_run', 'shard_merged', 'cross_phase'),
+    '_DOT_CHILD_BASES': StateSpec('_DOT_CHILD_BASES', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_BODYNONE': StateSpec('_DIAG_BODYNONE', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_BODYNONE_PATHS': StateSpec('_DIAG_BODYNONE_PATHS', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_CONST_REANCH': StateSpec('_DIAG_CONST_REANCH', 'reset_per_run', 'shard_merged', 'delay_walk'),

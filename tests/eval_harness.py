@@ -17,6 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 TESTS = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TRUTH_DIR = os.path.join(TESTS, "truth")
+DEFAULT_ENDPOINT_BASELINE = os.path.join(TESTS, "t2_endpoint_baseline.json")
 
 for _p in (SRC, TESTS):
     if _p not in sys.path:
@@ -341,6 +342,7 @@ def _compute_t2_metrics(truth_rows, lde_by_design):
         "worst_underestimate": worst_under,
         "top_k_recall": top_k_recall,
         "unsupported_count": total_unsupported,
+        "matched_endpoints": {p["key"]: p["lde_comb"] for p in sorted(matched_pairs, key=lambda r: r["key"])},
         "per_design": per_design,
     }
 
@@ -406,12 +408,19 @@ def build_truth_cache(truth_dir=DEFAULT_TRUTH_DIR):
         "min_top_k_recall": round(max(0.50, metrics["top_k_recall"] - 0.125), 4),
         "max_unsupported_count": int(metrics["unsupported_count"]),
         "max_worst_underestimate_drop": 5.0,
+        "max_deep_cone_mae_increase": 2.0,
+        "max_deep_cone_spearman_drop": 0.05,
+        "max_endpoint_drop_fo4": 2.0,
+        "max_endpoint_drop_frac": 0.25,
+        "max_endpoint_ratio_over": 1.5,
+        "max_endpoint_over_pad_fo4": 2.0,
         "baseline_worst_underestimate": metrics["worst_underestimate"],
         "baseline_matched_stem_count": metrics["matched_stem_count"],
         "baseline_spearman": sp,
         "baseline_deep_cone_spearman": metrics["deep_cone_spearman"],
         "baseline_deep_cone_mae": metrics["deep_cone_mae"],
         "baseline_top_k_recall": metrics["top_k_recall"],
+        "per_endpoint_baseline_comb_fo4": metrics["matched_endpoints"],
         "per_design_min_matched": {
             did: int(info["matched_stems"])
             for did, info in sorted(metrics["per_design"].items())
@@ -856,6 +865,70 @@ def run_t2_gates(truth_dir=DEFAULT_TRUTH_DIR, lde_override_fn=None):
         if got_m < int(min_m):
             failures.append(f"ratchet {did}: matched_stems {got_m} < {min_m}")
 
+    base_mc = thresholds.get("baseline_matched_stem_count")
+    if base_mc is not None and metrics["matched_stem_count"] < int(base_mc):
+        failures.append(f"matched_stem_count {metrics['matched_stem_count']} < baseline {int(base_mc)}")
+
+    ep_cfg = {}
+    if isinstance(thresholds.get("per_endpoint_baseline_comb_fo4"), dict):
+        ep_cfg = thresholds
+    elif (
+        os.path.abspath(truth_dir) == os.path.abspath(DEFAULT_TRUTH_DIR)
+        and os.path.isfile(DEFAULT_ENDPOINT_BASELINE)
+    ):
+        with open(DEFAULT_ENDPOINT_BASELINE, "r", encoding="utf-8") as fh:
+            ep_cfg = json.load(fh)
+
+    def _tol(name, default_val):
+        if name in thresholds:
+            return float(thresholds[name])
+        if name in ep_cfg:
+            return float(ep_cfg[name])
+        return float(default_val)
+
+    max_dmae_inc = _tol("max_deep_cone_mae_increase", 2.0)
+    max_dsp_drop = _tol("max_deep_cone_spearman_drop", 0.05)
+    base_dmae = thresholds.get("baseline_deep_cone_mae")
+    if base_dmae is not None:
+        if metrics["deep_cone_mae"] is None or metrics["deep_cone_mae"] > float(base_dmae) + max_dmae_inc:
+            failures.append(
+                f"deep_cone_mae {metrics['deep_cone_mae']} > {float(base_dmae) + max_dmae_inc}"
+            )
+    base_dsp = thresholds.get("baseline_deep_cone_spearman")
+    if base_dsp is not None:
+        if metrics["deep_cone_spearman"] is None or metrics["deep_cone_spearman"] < float(base_dsp) - max_dsp_drop:
+            failures.append(
+                f"deep_cone_spearman {metrics['deep_cone_spearman']} < {float(base_dsp) - max_dsp_drop}"
+            )
+
+    ep_baselines = ep_cfg.get("per_endpoint_baseline_comb_fo4") or {}
+    if ep_baselines:
+        max_ep_drop_fo4 = _tol("max_endpoint_drop_fo4", 2.0)
+        max_ep_drop_frac = _tol("max_endpoint_drop_frac", 0.25)
+        max_ep_ratio_over = _tol("max_endpoint_ratio_over", 1.5)
+        max_ep_over_pad = _tol("max_endpoint_over_pad_fo4", 2.0)
+        got_eps = metrics.get("matched_endpoints") or {}
+        for key, base_v in sorted(ep_baselines.items()):
+            if ":" not in key:
+                continue
+            did, stem = key.split(":", 1)
+            if stem not in (truth_rows.get(did) or {}):
+                continue
+            base_comb = float(base_v)
+            if key not in got_eps:
+                failures.append(f"endpoint {key}: missing from matched endpoints (baseline {base_comb})")
+                continue
+            got_comb = float(got_eps[key])
+            if base_comb > 0.0 and got_comb <= 0.0:
+                failures.append(f"endpoint {key}: collapsed to {got_comb} (baseline {base_comb})")
+            elif base_comb > 0.0 and (
+                (base_comb - got_comb) > max_ep_drop_fo4
+                or got_comb < base_comb * (1.0 - max_ep_drop_frac)
+            ):
+                failures.append(f"endpoint {key}: dropped to {got_comb} (baseline {base_comb})")
+            elif got_comb > base_comb * max_ep_ratio_over + max_ep_over_pad:
+                failures.append(f"endpoint {key}: blew up to {got_comb} (baseline {base_comb})")
+
     return {
         "schema_version": 1,
         "tier": "T2",
@@ -868,8 +941,26 @@ def run_t2_gates(truth_dir=DEFAULT_TRUTH_DIR, lde_override_fn=None):
     }
 
 
+def _mutate_comb_by_stem(base_data, stem_fn):
+    out = {}
+    for did, info in base_data.items():
+        new_paths = []
+        for p in info["paths"]:
+            np_ = dict(p)
+            stem = sta_align.bus_stem(str(np_.get("endpoint", "")))
+            comb = float(np_.get("comb_fo4", 0.0))
+            total = float(np_.get("total_fo4", 0.0))
+            new_comb = float(stem_fn(did, stem, comb))
+            if new_comb != comb:
+                np_["comb_fo4"] = new_comb
+                np_["total_fo4"] = max(0.0, total + (new_comb - comb))
+            new_paths.append(np_)
+        out[did] = {"paths": new_paths, "unsupported_count": info["unsupported_count"]}
+    return out
+
+
 def run_mutation_sanity(truth_dir=DEFAULT_TRUTH_DIR):
-    """Confirm T2 rejects manifest tampering, inverted delays, and dropped endpoints."""
+    """Confirm T2 rejects manifest tampering, inverted/scaled/zeroed delays, and dropped endpoints."""
     base_data = _run_lde_on_calib(truth_dir=truth_dir)
     results = {}
 
@@ -908,6 +999,37 @@ def run_mutation_sanity(truth_dir=DEFAULT_TRUTH_DIR):
 
     v_drop = run_t2_gates(truth_dir=truth_dir, lde_override_fn=_drop)
     results["dropped_endpoints"] = {"rejected": not v_drop["passed"], "failures": v_drop["failures"]}
+
+    # (d) Scale all comb_fo4 by 5x
+    scaled_5x = _mutate_comb_by_stem(base_data, lambda _did, _stem, c: c * 5.0)
+    v_scale5 = run_t2_gates(truth_dir=truth_dir, lde_override_fn=lambda _d: scaled_5x)
+    results["scale_x5"] = {"rejected": not v_scale5["passed"], "failures": v_scale5["failures"]}
+
+    # (e) Zero the first 12 non-zero matched stems
+    truth_rows = _load_truth_csv(os.path.join(truth_dir, "yosys_truth.csv"))
+    base_metrics = _compute_t2_metrics(truth_rows, base_data)
+    nonzero_keys = sorted(k for k, v in base_metrics["matched_endpoints"].items() if v > 0.0)
+    zero12_set = set(nonzero_keys[:12])
+    zero12_data = _mutate_comb_by_stem(
+        base_data, lambda did, stem, c: 0.0 if f"{did}:{stem}" in zero12_set else c
+    )
+    v_zero12 = run_t2_gates(truth_dir=truth_dir, lde_override_fn=lambda _d: zero12_data)
+    results["zero_12_endpoints"] = {"rejected": not v_zero12["passed"], "failures": v_zero12["failures"]}
+
+    # (f) Zero every single non-zero matched stem individually
+    unrejected = []
+    for target_k in nonzero_keys:
+        one_data = _mutate_comb_by_stem(
+            base_data, lambda did, stem, c, _tk=target_k: 0.0 if f"{did}:{stem}" == _tk else c
+        )
+        v_one = run_t2_gates(truth_dir=truth_dir, lde_override_fn=lambda _d, _od=one_data: _od)
+        if v_one["passed"]:
+            unrejected.append(target_k)
+    results["zero_every_single_nonzero_endpoint"] = {
+        "rejected": len(unrejected) == 0,
+        "checked": len(nonzero_keys),
+        "unrejected": unrejected,
+    }
 
     all_ok = all(r["rejected"] for r in results.values())
     return {"passed": all_ok, "mutations": results}

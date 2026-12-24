@@ -61,6 +61,30 @@ _SLACK_RE = re.compile(
     r"^\s*slack\s*(?:\([^)]*\))?\s+([+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:nan|inf(?:inity)?)))(?:\s*([fpnum]?s))?(?:\s|$)",
     re.IGNORECASE,
 )
+_OPENSTA_ARRIVAL_RE = re.compile(
+    r"^\s*([+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:nan|inf(?:inity)?)))(?:\s*([fpnum]?s))?\s+data\s+arrival\s+time(?:\s|$)",
+    re.IGNORECASE,
+)
+_OPENSTA_REQUIRED_RE = re.compile(
+    r"^\s*([+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:nan|inf(?:inity)?)))(?:\s*([fpnum]?s))?\s+data\s+required\s+time(?:\s|$)",
+    re.IGNORECASE,
+)
+_OPENSTA_SLACK_RE = re.compile(
+    r"^\s*([+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:nan|inf(?:inity)?)))(?:\s*([fpnum]?s))?\s+slack(?:\s*\([^)]*\))?(?:\s|$)",
+    re.IGNORECASE,
+)
+_OPENSTA_POINT_RE = re.compile(
+    r"^\s*((?:[+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:nan|inf(?:inity)?))(?:[fpnum]?s|[fpnu]?F)?\s+)+)([v^rfRF]\s+)?(\S+)\s+\(([^)]+)\)(?:\s+(?:<-|[HL&*@]|\([rf]\)))*\s*$",
+    re.IGNORECASE,
+)
+_BARE_PORT_LINE_RE = re.compile(
+    r"^\s*\S+\s+\((?:net|in|out|input|output)\)\s*$",
+    re.IGNORECASE,
+)
+_OPENSTA_SKIP_DESC_RE = re.compile(
+    r"^\s*(?:[+-]?(?:[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s+)+(?:clock\s+|library\s+|input\s+external|output\s+external|time\s+given|max_delay)",
+    re.IGNORECASE,
+)
 _POINT_RE = re.compile(
     r"^\s*(\S+)\s+\(([^)\s]+)\)\s+(.*)$"
 )
@@ -215,7 +239,13 @@ def _parse_numeric_tail(tail, time_scale_ns, cap_scale_ff):
         if tok in ("r", "f", "R", "F", "rise", "fall"):
             edge = tok[0].lower()
             continue
-        if tok in ("&", "*", "^", "@"):
+        if tok == "^":
+            edge = "r"
+            continue
+        if tok in ("v", "V"):
+            edge = "f"
+            continue
+        if tok in ("&", "*", "@", "<-", "H", "L", "(r)", "(f)"):
             continue
         cm = _CAP_TOK_RE.match(tok)
         if cm:
@@ -228,6 +258,8 @@ def _parse_numeric_tail(tail, time_scale_ns, cap_scale_ff):
                 raise STAParseError(f"Non-finite scaled capacitance value: {tok!r}")
             continue
         nm = _NUM_TOK_RE.match(tok)
+        if not nm:
+            raise STAParseError(f"Malformed numeric token in STA stage row: {tok!r}")
         if nm:
             val = float(nm.group(1))
             unit = nm.group(2)
@@ -326,8 +358,10 @@ def _finalize_path(cur, time_scale_ns, skipped):
     startpoint = _clean_endpoint_name(cur.get("startpoint", ""))
     endpoint = _clean_endpoint_name(cur.get("endpoint", ""))
     arrival = cur.get("arrival")
-    if arrival is None:
-        arrival = stages[-1].arrival_ns if stages else 0.0
+    if arrival is None or cur.get("slack") is None:
+        raise STAParseError(
+            f"Incomplete timing path for endpoint {endpoint!r}: missing data arrival time or slack"
+        )
     launch_clk_q = 0.0
     launch_arrival = 0.0
     first_data_idx = 0
@@ -433,6 +467,10 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
         pending_pin = None
         in_points = False
 
+    def _is_port_tag(ctype):
+        low = ctype.strip().lower()
+        return low in ("in", "out", "net", "input", "output")
+
     try:
         with _open_report_stream(path) as fh:
             for line_idx, raw_line in enumerate(fh):
@@ -507,25 +545,30 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                 if cur is None:
                     continue
 
-                if stripped.startswith("Point ") or stripped.startswith("Point\t"):
+                if (
+                    stripped.startswith("Point ")
+                    or stripped.startswith("Point\t")
+                    or ("Description" in stripped and ("Time" in stripped or "Delay" in stripped))
+                ):
                     in_points = True
                     pending_pin = None
                     continue
 
-                am = _ARRIVAL_RE.match(line)
+                am = _ARRIVAL_RE.match(line) or _OPENSTA_ARRIVAL_RE.match(line)
                 if am:
-                    cur["arrival"] = _scale_val(am.group(1), am.group(2), time_unit_ns)
+                    if cur.get("arrival") is None:
+                        cur["arrival"] = _scale_val(am.group(1), am.group(2), time_unit_ns)
                     pending_pin = None
                     in_points = False
                     continue
 
-                rm = _REQUIRED_RE.match(line)
+                rm = _REQUIRED_RE.match(line) or _OPENSTA_REQUIRED_RE.match(line)
                 if rm:
                     cur["required"] = _scale_val(rm.group(1), rm.group(2), time_unit_ns)
                     pending_pin = None
                     continue
 
-                sm = _SLACK_RE.match(line)
+                sm = _SLACK_RE.match(line) or _OPENSTA_SLACK_RE.match(line)
                 if sm:
                     cur["slack"] = _scale_val(sm.group(1), sm.group(2), time_unit_ns)
                     _flush()
@@ -534,7 +577,7 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                 if not in_points:
                     continue
 
-                if stripped.startswith(_SKIP_ROW_PREFIXES):
+                if stripped.startswith(_SKIP_ROW_PREFIXES) or _OPENSTA_SKIP_DESC_RE.match(line):
                     pending_pin = None
                     continue
 
@@ -542,7 +585,8 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                     cm = _CONT_RE.match(line)
                     if cm:
                         ctype = cm.group(1).strip()
-                        parsed_tail = _parse_numeric_tail(cm.group(2), time_scale_ns=time_unit_ns, cap_scale_ff=cap_unit_ff)
+                        tail_s = cm.group(2).strip()
+                        parsed_tail = _parse_numeric_tail(tail_s, time_scale_ns=time_unit_ns, cap_scale_ff=cap_unit_ff)
                         if parsed_tail is not None:
                             incr_ns, arr_ns, cap_ff, edge = parsed_tail
                             cur["stages"].append(
@@ -556,15 +600,49 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                                     is_buf_inv=_is_buf_inv_cell(ctype),
                                 )
                             )
+                        elif tail_s and not _is_port_tag(ctype):
+                            raise STAParseError(
+                                f"Malformed stage timing numbers on line {line_idx + 1}: {stripped!r}"
+                            )
                         pending_pin = None
                         continue
                     pending_pin = None
+
+                opm = _OPENSTA_POINT_RE.match(line)
+                if opm:
+                    lead_nums = opm.group(1).strip()
+                    edge_tok = (opm.group(2) or "").strip()
+                    pin = opm.group(3).strip()
+                    ctype = opm.group(4).strip()
+                    parsed_tail = _parse_numeric_tail(
+                        f"{lead_nums} {edge_tok}".strip(),
+                        time_scale_ns=time_unit_ns,
+                        cap_scale_ff=cap_unit_ff,
+                    )
+                    if parsed_tail is None:
+                        raise STAParseError(
+                            f"Malformed OpenSTA stage timing numbers on line {line_idx + 1}: {stripped!r}"
+                        )
+                    incr_ns, arr_ns, cap_ff, edge = parsed_tail
+                    cur["stages"].append(
+                        STAStage(
+                            pin=pin,
+                            cell_type=ctype,
+                            incr_ns=round(incr_ns, 6),
+                            arrival_ns=round(arr_ns, 6),
+                            cap_ff=round(cap_ff, 6) if cap_ff is not None else None,
+                            edge=edge,
+                            is_buf_inv=_is_buf_inv_cell(ctype),
+                        )
+                    )
+                    continue
 
                 pm = _POINT_RE.match(line)
                 if pm:
                     pin = pm.group(1).strip()
                     ctype = pm.group(2).strip()
-                    parsed_tail = _parse_numeric_tail(pm.group(3), time_scale_ns=time_unit_ns, cap_scale_ff=cap_unit_ff)
+                    tail_s = pm.group(3).strip()
+                    parsed_tail = _parse_numeric_tail(tail_s, time_scale_ns=time_unit_ns, cap_scale_ff=cap_unit_ff)
                     if parsed_tail is not None:
                         incr_ns, arr_ns, cap_ff, edge = parsed_tail
                         cur["stages"].append(
@@ -578,11 +656,27 @@ def parse_report_timing(path, view_filter=None, strict_views=False):
                                 is_buf_inv=_is_buf_inv_cell(ctype),
                             )
                         )
+                    elif tail_s and not _is_port_tag(ctype):
+                        raise STAParseError(
+                            f"Malformed stage timing numbers on line {line_idx + 1}: {stripped!r}"
+                        )
                     continue
 
                 wm = _PIN_WRAP_RE.match(line)
                 if wm and not _IN_PORT_TAG_RE.match(stripped) and not _OUT_PORT_TAG_RE.match(stripped):
                     pending_pin = wm.group(1)
+                    continue
+
+                if (
+                    stripped
+                    and not set(stripped) <= {"-", "=", "_"}
+                    and not _BARE_PORT_LINE_RE.match(line)
+                    and "(" in stripped
+                    and ")" in stripped
+                ):
+                    raise STAParseError(
+                        f"Malformed STA stage line {line_idx + 1}: {stripped!r}"
+                    )
 
             _flush()
     except STAParseError:
@@ -716,18 +810,20 @@ def analyze_netlist_levels(netlist_path, top_module=None, liberty_arcs=None):
                 if isinstance(b, int):
                     net_drivers[b] = ("__FF__", cname)
             d_bits = conns.get("D") or []
+            in_bits = list(d_bits)
+            sdff_func = False
             if is_sdff:
                 se_bits = conns.get("SE") or []
-                se_const_zero = _is_const_zero_bits(se_bits)
-                if not se_const_zero and se_bits:
-                    in_bits = list(d_bits) + list(conns.get("SI") or []) + list(se_bits)
+                if not _is_const_zero_bits(se_bits) and se_bits:
+                    in_bits.extend(conns.get("SI") or [])
+                    in_bits.extend(se_bits)
                     sdff_func = True
-                else:
-                    in_bits = list(d_bits)
-                    sdff_func = False
-            else:
-                in_bits = list(d_bits)
-                sdff_func = False
+            _ctrl_pins = ("E", "EN", "CE", "R", "S", "SR", "SRST", "RST", "SET", "LOAD")
+            for _pn, _pbits in sorted(conns.items()):
+                if _pn.upper() in _ctrl_pins and _pbits and not _is_const_zero_bits(_pbits):
+                    in_bits.extend(_pbits)
+                    if is_sdff:
+                        sdff_func = True
             seq_endpoints[f"{mod_name}.{cname}"] = (
                 [b for b in in_bits if isinstance(b, int)],
                 sdff_func,

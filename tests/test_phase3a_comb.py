@@ -240,10 +240,14 @@ endmodule
 
     def test_02_mutually_exclusive_mux_and_yosys_4style(self):
         # Rule 1: distinct constants.
+        w4 = lambda _n: 4
+        u_sgn = lambda _n: type_algebra.Signedness.UNSIGNED
         self.assertTrue(
             comb_models.prove_mutually_exclusive_predicates(
                 [_sv_expr_json("sel == 2'd0"), _sv_expr_json("sel == 2'd1"), _sv_expr_json("sel == 2'd2")],
                 _ast_eq_json,
+                width_fn=w4,
+                signed_fn=u_sgn,
             )
         )
         # Rule 1 negative: duplicate constant.
@@ -251,6 +255,8 @@ endmodule
             comb_models.prove_mutually_exclusive_predicates(
                 [_sv_expr_json("sel == 2'd1"), _sv_expr_json("sel == 2'd1")],
                 _ast_eq_json,
+                width_fn=w4,
+                signed_fn=u_sgn,
             )
         )
         # Rule 2: 1-bit orthogonal conjunction cubes.
@@ -283,6 +289,8 @@ endmodule
             comb_models.prove_mutually_exclusive_predicates(
                 [_sv_expr_json("x < 4"), _sv_expr_json("x >= 4 && x <= 7"), _sv_expr_json("x > 7")],
                 _ast_eq_json,
+                width_fn=w4,
+                signed_fn=u_sgn,
             )
         )
         # Rule 3 negative: overlapping intervals.
@@ -290,6 +298,8 @@ endmodule
             comb_models.prove_mutually_exclusive_predicates(
                 [_sv_expr_json("x <= 4"), _sv_expr_json("x >= 4")],
                 _ast_eq_json,
+                width_fn=w4,
+                signed_fn=u_sgn,
             )
         )
 

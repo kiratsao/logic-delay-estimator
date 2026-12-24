@@ -799,9 +799,18 @@ def plan_tier3_incremental(
             reader.close()
             return None
 
+        if cross_tainted:
+            reader.close()
+            if logger is not None:
+                logger.info(
+                    "[CACHE] Tier-3 bypassed: %d depth-guard/memo-order-tainted root(s) in cache",
+                    len(cross_tainted),
+                )
+            return None
+
         dirty_roots = set()
         for r in roots:
-            if r in impacted or r not in old_td or r in cross_tainted:
+            if r in impacted or r not in old_td:
                 dirty_roots.add(r)
                 continue
             val = old_td.get(r)

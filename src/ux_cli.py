@@ -66,22 +66,74 @@ def _emit_output(payload_obj, text_str, use_json, out_path):
     sys.stdout.write(body)
 
 
+def _reject_nonfinite_const(tok):
+    raise ValueError(f"Non-finite JSON constant rejected: {tok!r}")
+
+
+def _json_load_strict(fh):
+    return json.load(fh, parse_constant=_reject_nonfinite_const)
+
+
+def _require_finite_float(val, label):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid {label}: {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite {label}: {val!r}")
+    return fval
+
+
+def _parse_finite_csv_float(raw, label):
+    txt = str(raw) if raw is not None and raw != "" else "0.0"
+    try:
+        fval = float(txt)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label}: {raw!r}") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite {label}: {raw!r}")
+    return fval
+
+
+def _validate_loaded_path_numbers(paths, source_label):
+    for i, p in enumerate(paths):
+        if not isinstance(p, dict):
+            raise ValueError(f"Invalid path record #{i} in {source_label!r}")
+        for fld in ("total_fo4", "comb_fo4"):
+            if fld not in p:
+                raise ValueError(f"Missing required field {fld!r} in path #{i} of {source_label!r}")
+            _require_finite_float(p[fld], f"path[{i}].{fld}")
+        for opt_fld in ("ff_overhead", "worst_op_delay"):
+            if opt_fld in p and p[opt_fld] is not None:
+                _require_finite_float(p[opt_fld], f"path[{i}].{opt_fld}")
+        stages = p.get("stages")
+        if stages is not None:
+            if not isinstance(stages, list):
+                raise ValueError(f"Invalid stages list in path[{i}] of {source_label!r}")
+            for j, st in enumerate(stages):
+                if not isinstance(st, dict):
+                    raise ValueError(f"Invalid stage[{j}] in path[{i}] of {source_label!r}")
+                if "delay" in st and st["delay"] is not None:
+                    _require_finite_float(st["delay"], f"path[{i}].stages[{j}].delay")
+
+
 def _load_lde_paths(json_path="", csv_path=""):
-    """Load LDE path records and metadata from JSON or CSV."""
+    """Load LDE path records and metadata from JSON or CSV with strict finite validation."""
     if json_path:
         with open(json_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = _json_load_strict(fh)
         if not isinstance(data, dict) or not isinstance(data.get("paths"), list):
             raise ValueError(f"Invalid LDE JSON report format: {json_path!r}")
+        _validate_loaded_path_numbers(data["paths"], json_path)
         return data.get("metadata") or {}, data["paths"]
     if csv_path:
         paths = []
         with open(csv_path, "r", encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
             for row in reader:
-                total_v = float(row.get("Total_LD", 0.0) or 0.0)
-                comb_v = float(row.get("Comb_LD", 0.0) or 0.0)
-                ff_v = float(row.get("FF_Overhead", 0.0) or 0.0)
+                total_v = _parse_finite_csv_float(row.get("Total_LD"), "Total_LD")
+                comb_v = _parse_finite_csv_float(row.get("Comb_LD"), "Comb_LD")
+                ff_v = _parse_finite_csv_float(row.get("FF_Overhead"), "FF_Overhead")
+                worst_v = _parse_finite_csv_float(row.get("Worst_Op_Delay"), "Worst_Op_Delay")
                 paths.append({
                     "rank": int(row.get("Rank", len(paths) + 1) or (len(paths) + 1)),
                     "endpoint": str(row.get("Endpoint", "")),
@@ -91,7 +143,7 @@ def _load_lde_paths(json_path="", csv_path=""):
                     "ff_overhead": ff_v,
                     "startpoint": str(row.get("Startpoint", "")),
                     "worst_operator": str(row.get("Worst_Operator", "")),
-                    "worst_op_delay": float(row.get("Worst_Op_Delay", 0.0) or 0.0),
+                    "worst_op_delay": worst_v,
                     "stages": [],
                 })
         return {"source_csv": os.path.abspath(csv_path), "total_paths": len(paths)}, paths
@@ -113,7 +165,7 @@ def resolve_threshold(cli_val=None, profile_path=None, corner=None, default_val=
         return _validate_nonneg_number(cli_val, "CLI threshold"), "cli"
     if profile_path:
         with open(profile_path, "r", encoding="utf-8") as fh:
-            prof = json.load(fh)
+            prof = _json_load_strict(fh)
         if not isinstance(prof, dict):
             raise ValueError(f"Profile JSON must be an object: {profile_path!r}")
         if corner and isinstance(prof.get("corners"), dict) and corner in prof["corners"]:
@@ -139,11 +191,12 @@ def validate_stage_sum_equation(paths, tol=0.05):
         if not stages:
             continue
         checked += 1
-        ssum = sum(float(st.get("delay", 0.0)) for st in stages)
-        total = float(p.get("total_fo4", 0.0))
-        if abs(ssum - total) > tol:
+        ep = str(p.get("endpoint", ""))
+        ssum = sum(_require_finite_float(st.get("delay", 0.0), f"{ep}.stage.delay") for st in stages)
+        total = _require_finite_float(p.get("total_fo4", 0.0), f"{ep}.total_fo4")
+        if not math.isfinite(ssum) or abs(ssum - total) > tol:
             mismatches.append({
-                "endpoint": str(p.get("endpoint", "")),
+                "endpoint": ep,
                 "stage_sum": round(ssum, 4),
                 "total_fo4": round(total, 4),
                 "diff": round(ssum - total, 4),
@@ -195,7 +248,7 @@ def classify_confidence_and_risk(paths, threshold, icg_threshold=None, fanout_wa
 
     for p in paths:
         ep = str(p.get("endpoint", ""))
-        total = float(p.get("total_fo4", 0.0))
+        total = _require_finite_float(p.get("total_fo4", 0.0), f"{ep}.total_fo4")
         is_to = _path_is_timeout(p)
         is_inc = _path_has_incomplete_cut(p)
         is_cg = _path_is_clock_gating(p)
@@ -322,7 +375,7 @@ def _cmd_doctor(argv):
     if args.config:
         try:
             with open(args.config, "r", encoding="utf-8") as fh:
-                cobj = json.load(fh)
+                cobj = _json_load_strict(fh)
             ok = isinstance(cobj, dict)
             checks["config"] = {"path": os.path.abspath(args.config), "valid_json": ok}
             if not ok:
@@ -553,9 +606,17 @@ def _cmd_explain(argv):
     if args.sta_report:
         sr = sta_parser.parse_report_timing(args.sta_report)
         worst_map = sta_parser.aggregate_worst_view(sr.paths)
-        aligned = sta_align.align_sta_to_lde(list(worst_map.values()), [target])
-        if aligned["matched"]:
-            sta_info = aligned["matched"][0]
+        aligned = sta_align.align_sta_to_lde(list(worst_map.values()), paths)
+        ep_matches = [m for m in aligned["matched"] if m.get("lde_endpoint") == ep]
+        if ep_matches:
+            sta_info = min(
+                ep_matches,
+                key=lambda m: (
+                    m["sta_slack_ns"] if m.get("sta_slack_ns") is not None else math.inf,
+                    -(m.get("sta_arrival_ns") or 0.0),
+                    str(m.get("sta_endpoint", "")),
+                ),
+            )
 
     rtl_loc = _locate_rtl_source(args.rtl_root, ep) if args.rtl_root else None
     stage_sum_check = validate_stage_sum_equation([target])
@@ -815,7 +876,7 @@ def _cmd_sta(argv):
     synth_map = None
     if args.synth_map:
         with open(args.synth_map, "r", encoding="utf-8") as fh:
-            synth_map = json.load(fh)
+            synth_map = _json_load_strict(fh)
     nl_levels = None
     if args.netlist_json:
         nl_levels = sta_parser.analyze_netlist_levels(

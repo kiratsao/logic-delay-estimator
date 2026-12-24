@@ -315,13 +315,41 @@ def _extract_bool_literal(node, width_fn, allow_tilde=True):
     return None
 
 
-def prove_mutually_exclusive_predicates(preds, ast_equal_fn, const_map=None, width_fn=None):
+def _is_self_determined_ref(node):
+    """True only for plain identifier / select / scoped references (no arithmetic width shift)."""
+    cur = _unparen(node)
+    if not isinstance(cur, dict):
+        return False
+    k = cur.get("kind", "")
+    if k in ("IdentifierName", "IdentifierSelectName", "ScopedName"):
+        return True
+    if k == "ElementSelectExpression":
+        return _is_self_determined_ref(cur.get("value"))
+    return False
+
+
+def _is_safe_unsigned_target(tgt, width_fn, signed_fn):
+    if not _is_self_determined_ref(tgt):
+        return False
+    if width_fn is None or signed_fn is None:
+        return False
+    tw = width_fn(tgt)
+    if not (isinstance(tw, int) and not isinstance(tw, bool) and tw > 0):
+        return False
+    return signed_fn(tgt) is Signedness.UNSIGNED
+
+
+def prove_mutually_exclusive_predicates(
+    preds, ast_equal_fn, const_map=None, width_fn=None, signed_fn=None
+):
     """Prove pairwise mutual exclusion across >=2 predicates.
 
     Uses three sound rules with whole-expression equality:
-    1. Distinct non-negative unsigned constant equalities against the same target.
+    1. Distinct non-negative unsigned constant equalities against the same
+       self-determined unsigned target with known positive width.
     2. Orthogonal 1-bit boolean conjunction cubes (disallowing ~ inside bitwise &).
-    3. Disjoint closed integer intervals from non-negative unsigned bounds.
+    3. Disjoint closed integer intervals from non-negative unsigned bounds on
+       self-determined unsigned targets with known positive width.
     """
     if not preds or len(preds) < 2:
         return False
@@ -336,7 +364,10 @@ def prove_mutually_exclusive_predicates(preds, ast_equal_fn, const_map=None, wid
     eq_items = [_extract_eq_target_const(p, const_map) for p in norm_preds]
     if all(it is not None for it in eq_items):
         ref_tgt = eq_items[0][0]
-        if all(ast_equal_fn(tgt, ref_tgt) for tgt, _ in eq_items[1:]):
+        if (
+            _is_safe_unsigned_target(ref_tgt, width_fn, signed_fn)
+            and all(ast_equal_fn(tgt, ref_tgt) for tgt, _ in eq_items[1:])
+        ):
             consts = [c for _, c in eq_items]
             if len(set(consts)) == len(consts):
                 return True
@@ -370,7 +401,7 @@ def prove_mutually_exclusive_predicates(preds, ast_equal_fn, const_map=None, wid
         if all_orth:
             return True
 
-    # Rule 3: disjoint closed integer intervals on a shared target expression.
+    # Rule 3: disjoint closed integer intervals on a shared self-determined unsigned target.
     targets = []
 
     def _target_id(tgt):
@@ -388,6 +419,8 @@ def prove_mutually_exclusive_predicates(preds, ast_equal_fn, const_map=None, wid
             if rc is None:
                 continue
             tgt, op, cval = rc
+            if not _is_safe_unsigned_target(tgt, width_fn, signed_fn):
+                continue
             tid = _target_id(tgt)
             lo, hi = iv_map.get(tid, (None, None))
             if op == "==":

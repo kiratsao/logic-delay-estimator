@@ -2429,9 +2429,11 @@ def _lazy_splice_for(name):
         # preserve insertion order, so the new keys are exactly the tail.
         if len(gm) > n_before:
             for _k in itertools.islice(iter(gm.keys()), n_before, None):
-                _br = _k.find('[')
-                if _br < 0 or _k.endswith("_dpin"):
+                if _k.endswith("_dpin"):
                     continue
-                fo4_state._ARRAY_BASE_INDEX.setdefault(_k[:_br + 1], []).append(_k)
+                _br = _k.find('[')
+                if _br >= 0:
+                    fo4_state._ARRAY_BASE_INDEX.setdefault(_k[:_br + 1], []).append(_k)
+                fo4_state.index_partial_override_key(_k)
         return True
     return False

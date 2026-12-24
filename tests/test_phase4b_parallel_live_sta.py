@@ -455,7 +455,7 @@ class Phase4BParallelLiveSTATest(unittest.TestCase):
         self.assertEqual(trie1.align_endpoint("top.u_a.q_out_reg[7]")["lde_endpoint"], "top.gen_blk.u_a.q_out_dpin")
         self.assertEqual(trie1.align_endpoint("top.u_b.q_out_reg[7]")["lde_endpoint"], "top.g_0.u_b.q_out_dpin")
         self.assertEqual(trie1.align_endpoint("top.u_c[0].q_out_reg[7]")["lde_endpoint"], "top.gen_blk.u_c[0].q_out_dpin")
-        self.assertEqual(trie1.align_endpoint("top.u_c[5].q_out_reg[7]")["lde_endpoint"], "top.gen_blk.u_c[0].q_out_dpin")
+        self.assertEqual(trie1.align_endpoint("top.u_c[5].q_out_reg[7]")["status"], "unmatched")
         # Extra gen_blk in STA absent from RTL endpoint fails closed (matching gen_exact).
         self.assertEqual(trie1.align_endpoint("top.gen_blk.u_d.q_out_reg[7]")["reason"], "prefix_mismatch")
         self.assertEqual(trie1.align_endpoint("top.gen_blk.u_d.q_out_dpin")["reason"], "prefix_mismatch")

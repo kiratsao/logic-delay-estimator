@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run all Phase 1 + Wave 2A/2B/3A/3B/4A/4B/5A/5B/5C gates with strict ResourceWarning checking."""
 
+import argparse
 import os
 import sys
 import time
@@ -24,22 +25,35 @@ MODULES = (
     "test_phase5_sta_ux",
     "test_phase5b_eval_gates",
     "test_phase5c_modeling",
+    "test_pr2_review_round1",
 )
+
+PART1_MODULES = MODULES[:9]
+PART2_MODULES = MODULES[9:]
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Run LDE gate suites.")
+    ap.add_argument("--part", choices=("1", "2", "all"), default="all")
+    args = ap.parse_args()
+    selected = (
+        PART1_MODULES if args.part == "1"
+        else PART2_MODULES if args.part == "2"
+        else MODULES
+    )
     t0 = time.monotonic()
     warnings.simplefilter("error", ResourceWarning)
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for mod in MODULES:
+    for mod in selected:
         suite.addTests(loader.loadTestsFromName(mod))
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     dt = time.monotonic() - t0
     ok = result.wasSuccessful()
+    tag = "ALL GATES" if args.part == "all" else f"PART {args.part} GATES"
     print(
-        f"ALL GATES {'PASS' if ok else 'FAIL'}: "
+        f"{tag} {'PASS' if ok else 'FAIL'}: "
         f"ran={result.testsRun} failures={len(result.failures)} "
         f"errors={len(result.errors)} skipped={len(result.skipped)} "
         f"elapsed={dt:.2f}s"

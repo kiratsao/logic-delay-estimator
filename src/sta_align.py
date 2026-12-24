@@ -174,7 +174,11 @@ class EndpointPrefixTree:
 
     _EXACT_MODES = frozenset({"exact", "gen_exact", "leaf_stem", "gen_leaf_stem"})
 
-    def _check_unique(self, segs, root, kind_label, root_prefix, raw_segs=None):
+    @staticmethod
+    def _concrete_indices(seg):
+        return tuple(tok for tok in _BRACKET_RE.findall(seg) if tok != "[*]")
+
+    def _check_unique(self, segs, root, kind_label, root_prefix, raw_segs=None, exact_sta_segs=None):
         depth, cands = self._longest_rev_matches(root, segs)
         if depth == 0 or not cands:
             return None
@@ -191,6 +195,28 @@ class EndpointPrefixTree:
             if not compat:
                 return None
             cands = compat
+        if not is_exact and exact_sta_segs is not None:
+            sta_align_segs = _collapse_gen_labels(exact_sta_segs) if is_gen else exact_sta_segs
+            sta_suf = sta_align_segs[-depth:] if len(sta_align_segs) >= depth else sta_align_segs
+            idx_ok = []
+            for c in cands:
+                cex, _cwi = normalize_endpoint_segments(c, strip_pin_suffix=True)
+                rtl_align_segs = _collapse_gen_labels(cex) if is_gen else cex
+                rtl_suf = rtl_align_segs[-depth:] if len(rtl_align_segs) >= depth else rtl_align_segs
+                if len(sta_suf) == len(rtl_suf):
+                    mismatch = False
+                    for ss, rs in zip(sta_suf, rtl_suf):
+                        si = self._concrete_indices(ss)
+                        ri = self._concrete_indices(rs)
+                        if si and ri and si != ri:
+                            mismatch = True
+                            break
+                    if mismatch:
+                        continue
+                idx_ok.append(c)
+            if not idx_ok:
+                return None
+            cands = idx_ok
         if root_prefix:
             scoped = [c for c in cands if _prefix_matches(c, root_prefix)]
             if not scoped:
@@ -209,6 +235,30 @@ class EndpointPrefixTree:
                     full_matched.append(c)
             if full_matched:
                 cands = full_matched
+            else:
+                return ("prefix_mismatch", cands, depth)
+        else:
+            rp_segs = ()
+            if root_prefix:
+                rp_ex, _rp_wi = normalize_endpoint_segments(root_prefix, strip_pin_suffix=False)
+                rp_segs = _collapse_gen_labels(rp_ex) if is_gen else rp_ex
+            hier_ok = []
+            for c in cands:
+                cex, cwi = normalize_endpoint_segments(c, strip_pin_suffix=True)
+                target = cex if is_exact else cwi
+                if is_gen:
+                    target = _collapse_gen_labels(target)
+                lead = target[:max(0, len(target) - depth)]
+                if not lead:
+                    hier_ok.append(c)
+                elif root_prefix and len(lead) <= len(rp_segs) and rp_segs[:len(lead)] == lead:
+                    hier_ok.append(c)
+                elif not root_prefix and len(lead) == 1:
+                    hier_ok.append(c)
+            if hier_ok:
+                cands = hier_ok
+            elif len(cands) > 1:
+                return ("ambiguous_many_to_one", cands, depth)
             else:
                 return ("prefix_mismatch", cands, depth)
         if len(cands) == 1:
@@ -307,7 +357,7 @@ class EndpointPrefixTree:
         for mode, segs, trie, raw_segs in attempts:
             if not segs:
                 continue
-            res = self._check_unique(segs, trie, mode, root_prefix, raw_segs=raw_segs)
+            res = self._check_unique(segs, trie, mode, root_prefix, raw_segs=raw_segs, exact_sta_segs=ex)
             if res is None:
                 continue
             tag, payload, info = res

@@ -611,8 +611,39 @@ def _eval_const_int(node, const_map=None):
                     return v if isinstance(v, int) and not isinstance(v, bool) else None
         return None
     if k == "CastExpression":
+        left = node.get("left")
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
-        return _eval_const_int(inner, const_map)
+        val = _eval_const_int(inner, const_map)
+        if val is None or not isinstance(left, dict):
+            return None
+        lk = left.get("kind", "")
+        builtin_widths = {
+            "IntType": (32, True),
+            "IntegerType": (32, True),
+            "ShortIntType": (16, True),
+            "LongIntType": (64, True),
+            "ByteType": (8, True),
+        }
+        if lk in builtin_widths:
+            if left.get("dimensions"):
+                return None
+            bw, def_signed = builtin_widths[lk]
+            signing = left.get("signing", {})
+            stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
+            is_signed = (stxt == "signed") if stxt in ("signed", "unsigned") else def_signed
+            masked = val & ((1 << bw) - 1)
+            if not is_signed:
+                return masked
+            return masked - (1 << bw) if masked >= (1 << (bw - 1)) else masked
+        if lk and not lk.endswith("Type") and lk != "NamedType":
+            w = _eval_const_int(left, const_map)
+            if isinstance(w, int) and not isinstance(w, bool) and w > 0:
+                masked = val & ((1 << w) - 1)
+                if _is_explicitly_unsigned_const_node(inner):
+                    return masked
+                if 0 <= masked < (1 << (w - 1)):
+                    return masked
+        return None
     if k == "SignedCastExpression":
         inner = node.get("inner") or node.get("expression") or node.get("expr") or {}
         val = _eval_const_int(inner, const_map)

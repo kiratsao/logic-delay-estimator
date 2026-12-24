@@ -1,6 +1,7 @@
 import sys
 import os
 import gc
+import glob
 import hashlib
 import json
 import time
@@ -2004,7 +2005,13 @@ def _main_impl():
     cfg = {"macro_defines": [], "debug_signals": [], "prune_instance_substrings": [], "debug_module_dump": []}
     if args.config:
         try:
-            with open(args.config) as cf: cfg.update(json.load(cf))
+            def _reject_nf(tok):
+                raise ValueError(f"Non-finite JSON constant: {tok!r}")
+            with open(args.config) as cf:
+                _loaded_cfg = json.load(cf, parse_constant=_reject_nf)
+            if not isinstance(_loaded_cfg, dict):
+                raise ValueError("config JSON root must be an object")
+            cfg.update(_loaded_cfg)
         except Exception as e:
             logger.error(f"Failed to load --config {args.config}: {e}")
             sys.exit(1)
@@ -2032,7 +2039,33 @@ def _main_impl():
             except Exception as _ce:
                 logger.warning("[CACHE] provenance setup failed (%s) -- bypassing cache", _ce)
                 _cache_path = ""
-            if _cache_path and _cache_has_ylib and os.path.isfile(_cache_path):
+            if _cache_path:
+                _has_glob_src = any(
+                    (not os.path.isfile(_p) or glob.has_magic(_p))
+                    for _p in (_cache_ordered_inputs or ())
+                )
+                if not _has_glob_src:
+                    _sk = 0
+                    _sn = len(slang_args)
+                    while _sk < _sn:
+                        _sa = slang_args[_sk]
+                        if _sa in ("-f", "-F", "-y", "--libdir", "-I", "--include-directory", "-D", "--define-macro", "-G", "-U", "--top"):
+                            _sk += 2
+                            continue
+                        if not _sa.startswith("-") and not _sa.startswith("+"):
+                            if not os.path.isfile(_sa) or glob.has_magic(_sa):
+                                _has_glob_src = True
+                                break
+                        _sk += 1
+            else:
+                _has_glob_src = False
+            if _cache_path and _has_glob_src:
+                logger.info(
+                    "[CACHE] bypassed due to glob or non-regular source path"
+                )
+                _cache_write_enabled = False
+                _cache_path = ""
+            elif _cache_path and _cache_has_ylib and os.path.isfile(_cache_path):
                 logger.info(
                     "[CACHE] Tier-1 bypassed due to -y/libdir library search dirs "
                     "(verifying via parse/elaborate)"
@@ -2133,6 +2166,23 @@ def _main_impl():
             _cli_sources.append(_a)
         _k += 1
 
+    _source_raced = False
+    _pre_parse_snaps = {}
+    _post_parse_f_snaps = None
+    _post_parse_i_snaps = None
+    _post_parse_inc_res = None
+    _post_parse_rev_inc = None
+    if _cache_write_enabled:
+        _skip_abs_pre = os.path.abspath(mock_file) if mock_file else ""
+        for _pp in list(_cache_ordered_inputs or ()) + list(_cache_filelist_paths or ()) + ([args.config] if args.config else []):
+            if _pp:
+                _ap = os.path.abspath(_pp)
+                if _ap != _skip_abs_pre and os.path.isfile(_ap):
+                    try:
+                        _pre_parse_snaps[_ap] = cache_contract.snapshot_file(_ap)
+                    except OSError:
+                        _source_raced = True
+
     driver = None
     if _filelists:
         _t_phase_start = time.time()
@@ -2214,6 +2264,57 @@ def _main_impl():
     # selection block.
     _b1_sm = (getattr(comp, "sourceManager", None)
               or (getattr(driver, "sourceManager", None) if driver is not None else None))
+
+    if _cache_write_enabled and not _source_raced:
+        try:
+            _post_parse_f_snaps, _post_parse_i_snaps, _post_parse_inc_res, _post_parse_rev_inc = (
+                incremental.collect_loaded_files(
+                    comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
+                    args.config, mock_file,
+                )
+            )
+            _post_by_path = {_s[0]: _s for _s in (_post_parse_f_snaps + _post_parse_i_snaps)}
+            for _ap, _pre_s in _pre_parse_snaps.items():
+                _post_s = _post_by_path.get(_ap)
+                if _post_s is None or _post_s[2] != _pre_s[2] or _post_s[5] != _pre_s[5]:
+                    _source_raced = True
+                    break
+            if not _source_raced and _b1_sm is not None:
+                _skip_abs_post = os.path.abspath(mock_file) if mock_file else ""
+                for _bid in _b1_sm.getAllBuffers():
+                    try:
+                        _fp = os.fspath(_b1_sm.getFullPath(_bid))
+                    except Exception:
+                        continue
+                    if not _fp:
+                        continue
+                    _ap = os.path.abspath(_fp)
+                    if _ap == _skip_abs_post or not os.path.isfile(_ap):
+                        continue
+                    _post_s = _post_by_path.get(_ap)
+                    if _post_s is None:
+                        _source_raced = True
+                        break
+                    try:
+                        _stxt = _b1_sm.getSourceText(_bid)
+                    except Exception:
+                        _source_raced = True
+                        break
+                    if isinstance(_stxt, str):
+                        if _stxt.endswith("\x00"):
+                            _stxt = _stxt[:-1]
+                        _bsha = hashlib.sha256(_stxt.encode("utf-8", errors="surrogateescape")).hexdigest()
+                    elif isinstance(_stxt, (bytes, bytearray)):
+                        _braw = bytes(_stxt[:-1] if _stxt.endswith(b"\x00") else _stxt)
+                        _bsha = hashlib.sha256(_braw).hexdigest()
+                    else:
+                        _source_raced = True
+                        break
+                    if _bsha != _post_s[5]:
+                        _source_raced = True
+                        break
+        except Exception:
+            _source_raced = True
 
     # C1b: seed the scope walkers' type table and arm the branch-taken trace
     # before either walker runs.
@@ -3424,18 +3525,21 @@ def _main_impl():
     # `base[` prefix. After this, the enum-entry fallback in calculate_tree_delay
     # is a dict lookup instead of a full map scan.
     fo4_state._ARRAY_BASE_INDEX.clear()
+    fo4_state._DOT_CHILD_BASES.clear()
     fo4_state._DPIN_ARRAY_BASES.clear()
     for _k in global_signal_map.keys():
         _br = _k.find('[')
-        if _br < 0: continue
         if _k.endswith("_dpin"):
             # EPSILON: bracketed flop-site keys (arr_q[g_x]_dpin), indexed by
             # pre-'[' base for the bracket-aware QPIN *classing* (log-only;
             # the delay-path enum fallback still excludes _dpin by design).
-            fo4_state._DPIN_ARRAY_BASES.add(_k[:_br])
+            if _br >= 0:
+                fo4_state._DPIN_ARRAY_BASES.add(_k[:_br])
             continue
-        _pfx = _k[:_br + 1]  # includes the '['
-        fo4_state._ARRAY_BASE_INDEX.setdefault(_pfx, []).append(_k)
+        if _br >= 0:
+            _pfx = _k[:_br + 1]  # includes the '['
+            fo4_state._ARRAY_BASE_INDEX.setdefault(_pfx, []).append(_k)
+        fo4_state.index_partial_override_key(_k)
     # M4-P1b whole-struct-from-children: index the member-array prefixes so a
     # whole-struct read can find its `X.member[i]` children in O(1). Keyed by
     # the struct base X (the prefix before the last '.member' that carries the
@@ -4141,6 +4245,11 @@ def _main_impl():
                                 sys.stdout.flush()
                     _c_fails = list(fo4_state._RUN_FAILURES[_rf0:])
                     _cd, _cbad = fo4_state._shard_delta(_csnap0, fo4_state._shard_snapshot())
+                    _c_cross = bool(
+                        fo4_state._DIAG_DEPTHMEMO["eps"]
+                        or fo4_state._DIAG_DYNSELMEMO["eps"]
+                        or fo4_state._DIAG_W30["healed_eps"]
+                    )
                     return {
                         "temp_delays": c_delays,
                         "timed_out_roots": sorted(set(c_to)),
@@ -4148,6 +4257,7 @@ def _main_impl():
                         "run_failures": _c_fails,
                         "census_delta": fo4_state._shard_enc(_cd),
                         "census_unmergeable": [list(x) for x in _cbad],
+                        "cross_tainted": _c_cross,
                     }
 
                 logger.info(
@@ -4172,6 +4282,16 @@ def _main_impl():
                 except parallel_fork.ParallelWorkerError as _pwe:
                     logger.error("[WORKERS] %s", _pwe)
                     sys.exit(1)
+                if _fork_results is not None and any(
+                    _pl.get("cross_tainted") for _ch_roots, _pl in _fork_results
+                ):
+                    logger.warning(
+                        "[WORKERS] depth-guard/memo-order-tainted endpoint(s) detected in "
+                        "parallel chunks -- discarding parallel results and re-running "
+                        "sequentially for 1==N determinism"
+                    )
+                    _fork_results = None
+                    _run_sequential = True
                 if _fork_results is not None:
                     _f_union = {}
                     _f_to = set()
@@ -4765,6 +4885,20 @@ def _main_impl():
             sys.stdout.flush()
     _carried_memo_entries = {}
     _carried_memo_dyn_edges = {}
+    if (
+        not _lazy_corrupt_fallback
+        and _inc_plan is not None
+        and (
+            fo4_state._DIAG_DEPTHMEMO["eps"]
+            or fo4_state._DIAG_DYNSELMEMO["eps"]
+            or fo4_state._DIAG_W30["healed_eps"]
+        )
+    ):
+        logger.warning(
+            "[CACHE] Tier-3 re-walk hit depth-guard/memo-order taint -- "
+            "discarding partial merge and running full cold walk"
+        )
+        _lazy_corrupt_fallback = True
     if _lazy_corrupt_fallback:
         if _inc_plan is not None:
             _inc_plan.reader.close()
@@ -6430,7 +6564,25 @@ def _main_impl():
     #      LDE_M3_SHADOW=1 without LDE_W27_AGREE=1 (top of _main_impl, before
     #      the RTL is read; stderr "[M2-REGION] FATAL: ..." / "[M3-SHADOW]
     #      FATAL: ..."). Nothing produced.
+    _cross_tainted = sorted(
+        set(fo4_state._DIAG_DEPTHMEMO["eps"])
+        | set(fo4_state._DIAG_DYNSELMEMO["eps"])
+        | set(fo4_state._DIAG_W30["healed_eps"])
+    )
     if (
+        _cache_write_enabled
+        and _source_raced
+    ):
+        logger.warning("[CACHE] source/include file modified during parse -- skipping cache write")
+    elif (
+        _cache_write_enabled
+        and _cross_tainted
+    ):
+        logger.warning(
+            "[CACHE] skipping cache write: %d depth-guard/memo-order-tainted endpoint(s) present",
+            len(_cross_tainted),
+        )
+    elif (
         _cache_write_enabled
         and not fo4_state._RUN_FAILURES
         and not _timed_out_roots
@@ -6446,77 +6598,83 @@ def _main_impl():
                 comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
                 args.config, mock_file,
             )
-            _cross_tainted = sorted(
-                set(fo4_state._DIAG_DEPTHMEMO["eps"])
-                | set(fo4_state._DIAG_DYNSELMEMO["eps"])
-                | set(fo4_state._DIAG_W30["healed_eps"])
-            )
-            _results_payload = {
-                "top_name": top_name,
-                "port_map": {top_name: dict(port_map.get(top_name, {}))} if top_name in port_map else {},
-                "autobind": dict(fo4_state._AUTOBIND),
-                "hier": dict(fo4_state._HIER),
-                "ep_note": [list(_ep_note[0]), _ep_note[1], _ep_note[2]] if _ep_note is not None else None,
-                "ab_note": list(_ab_note) if _ab_note is not None else None,
-                "temp_delays": {_k: [_v[0], _v[1]] for _k, _v in temp_delays.items()},
-                "cross_root_tainted": _cross_tainted,
-            }
-            _res_txt = json.dumps(_results_payload, allow_nan=False, separators=(",", ":"))
-            if json.loads(_res_txt) != _results_payload:
-                raise cache_store.CacheCorruptError("results payload failed JSON round-trip")
-            _prov_payload = {
-                "complete": True,
-                "cache_written_ns": time.time_ns(),
-                "provenance_key": cache_contract.provenance_to_dict(_cache_pk),
-                "file_snapshots": _f_snaps,
-                "include_snapshots": _i_snaps,
-                "include_resolutions": _inc_res,
-                "reverse_includes": _rev_inc,
-            }
-            _fresh_memo = incremental.serialize_clean_memo(memo, _materialize_stages, max_keys=20000)
-            _fresh_memo_dyn = _walk_signal_map.export_memo_dyn_edges(memo, _fresh_memo.keys())
-            _memo_out = {}
-            _memo_dyn_out = {}
-            for _mk in sorted(_fresh_memo.keys()):
-                if _mk in _fresh_memo_dyn:
-                    _memo_out[_mk] = _fresh_memo[_mk]
-                    _memo_dyn_out[_mk] = _fresh_memo_dyn[_mk]
-                    if len(_memo_out) >= 20000:
+            _post_walk_ok = (_post_parse_f_snaps is not None and _post_parse_i_snaps is not None)
+            if _post_walk_ok:
+                _pw_by_path = {_s[0]: _s for _s in (_f_snaps + _i_snaps)}
+                for _ps in (_post_parse_f_snaps + _post_parse_i_snaps):
+                    _ws = _pw_by_path.get(_ps[0])
+                    if _ws is None or _ws[2] != _ps[2] or _ws[5] != _ps[5]:
+                        _post_walk_ok = False
                         break
-            if len(_memo_out) < 20000:
-                for _mk in sorted(_carried_memo_entries.keys()):
-                    if _mk not in _memo_out and _mk in _carried_memo_dyn_edges:
-                        _memo_out[_mk] = _carried_memo_entries[_mk]
-                        _memo_dyn_out[_mk] = _carried_memo_dyn_edges[_mk]
+            if not _post_walk_ok:
+                logger.warning("[CACHE] source/include file modified during run -- skipping cache write")
+            else:
+                _results_payload = {
+                    "top_name": top_name,
+                    "port_map": {top_name: dict(port_map.get(top_name, {}))} if top_name in port_map else {},
+                    "autobind": dict(fo4_state._AUTOBIND),
+                    "hier": dict(fo4_state._HIER),
+                    "ep_note": [list(_ep_note[0]), _ep_note[1], _ep_note[2]] if _ep_note is not None else None,
+                    "ab_note": list(_ab_note) if _ab_note is not None else None,
+                    "temp_delays": {_k: [_v[0], _v[1]] for _k, _v in temp_delays.items()},
+                    "cross_root_tainted": _cross_tainted,
+                }
+                _res_txt = json.dumps(_results_payload, allow_nan=False, separators=(",", ":"))
+                if json.loads(_res_txt) != _results_payload:
+                    raise cache_store.CacheCorruptError("results payload failed JSON round-trip")
+                _prov_payload = {
+                    "complete": True,
+                    "cache_written_ns": time.time_ns(),
+                    "provenance_key": cache_contract.provenance_to_dict(_cache_pk),
+                    "file_snapshots": _f_snaps,
+                    "include_snapshots": _i_snaps,
+                    "include_resolutions": _inc_res,
+                    "reverse_includes": _rev_inc,
+                }
+                _fresh_memo = incremental.serialize_clean_memo(memo, _materialize_stages, max_keys=20000)
+                _fresh_memo_dyn = _walk_signal_map.export_memo_dyn_edges(memo, _fresh_memo.keys())
+                _memo_out = {}
+                _memo_dyn_out = {}
+                for _mk in sorted(_fresh_memo.keys()):
+                    if _mk in _fresh_memo_dyn:
+                        _memo_out[_mk] = _fresh_memo[_mk]
+                        _memo_dyn_out[_mk] = _fresh_memo_dyn[_mk]
                         if len(_memo_out) >= 20000:
                             break
-            _gctx_payload = {
-                "global_ctx_sha256": _gctx_info["global_ctx_sha256"],
-                "signal_digests": _new_sig_digests,
-                "array_bases": _gctx_info["array_bases"],
-                "struct_children": _gctx_info["struct_children"],
-                "dpin_array_bases": _gctx_info["dpin_array_bases"],
-                "root_dyn_edges": _new_root_dyn_edges,
-                "memo_dyn_edges": _memo_dyn_out,
-            }
-            _write_csr = incremental.build_reverse_csr(
-                global_signal_map,
-                root_dyn_edges=_new_root_dyn_edges,
-                elab_inst_map=elab_inst_map,
-                memo_dyn_edges=_memo_dyn_out,
-            )
-            cache_store.write_cache_file(
-                _cache_path,
-                _prov_payload,
-                _results_payload,
-                _gctx_payload,
-                _write_csr,
-                memo_entries=_memo_out,
-            )
-            logger.info(
-                "[CACHE] wrote cache %s (%d roots, %d memo keys)",
-                _cache_path, len(temp_delays), len(_memo_out),
-            )
+                if len(_memo_out) < 20000:
+                    for _mk in sorted(_carried_memo_entries.keys()):
+                        if _mk not in _memo_out and _mk in _carried_memo_dyn_edges:
+                            _memo_out[_mk] = _carried_memo_entries[_mk]
+                            _memo_dyn_out[_mk] = _carried_memo_dyn_edges[_mk]
+                            if len(_memo_out) >= 20000:
+                                break
+                _gctx_payload = {
+                    "global_ctx_sha256": _gctx_info["global_ctx_sha256"],
+                    "signal_digests": _new_sig_digests,
+                    "array_bases": _gctx_info["array_bases"],
+                    "struct_children": _gctx_info["struct_children"],
+                    "dpin_array_bases": _gctx_info["dpin_array_bases"],
+                    "root_dyn_edges": _new_root_dyn_edges,
+                    "memo_dyn_edges": _memo_dyn_out,
+                }
+                _write_csr = incremental.build_reverse_csr(
+                    global_signal_map,
+                    root_dyn_edges=_new_root_dyn_edges,
+                    elab_inst_map=elab_inst_map,
+                    memo_dyn_edges=_memo_dyn_out,
+                )
+                cache_store.write_cache_file(
+                    _cache_path,
+                    _prov_payload,
+                    _results_payload,
+                    _gctx_payload,
+                    _write_csr,
+                    memo_entries=_memo_out,
+                )
+                logger.info(
+                    "[CACHE] wrote cache %s (%d roots, %d memo keys)",
+                    _cache_path, len(temp_delays), len(_memo_out),
+                )
         except Exception as _cw_exc:
             logger.error(
                 "[CACHE] failed to write cache %s (%s) -- stdout/report is authoritative",
