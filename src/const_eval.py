@@ -1003,9 +1003,12 @@ def _sv_parse_lit(n):
             if sw <= 0 or sw > 1024:
                 return None
             return (_mask_sv_val(v, sw, is_s), sw, is_s)
-        if is_s:
-            return (v, 32, True)
-        return (v & 0xFFFFFFFF, 32, False)
+        if digits.startswith(("-", "+")):
+            return None
+        sw = max(32, v.bit_length() + (1 if (is_s and base == "d") else 0))
+        if sw > 1024:
+            return None
+        return (_mask_sv_val(v, sw, is_s), sw, is_s)
     if k == "IntegerLiteralExpression":
         lit = n.get("literal", {})
         text = (lit.get("text", "") if isinstance(lit, dict) else str(lit)).strip().replace("_", "")
@@ -1013,7 +1016,8 @@ def _sv_parse_lit(n):
             try:
                 size_text, val = text.split("'", 1)
                 is_s = bool(val) and val[0] in ("s", "S")
-                val = val.lstrip("sS")
+                if is_s:
+                    val = val[1:]
                 base = val[0].lower() if val else "d"
                 digits = val[1:]
                 if base == "d": v = int(digits)
@@ -1026,9 +1030,12 @@ def _sv_parse_lit(n):
                     if sw <= 0 or sw > 1024:
                         return None
                     return (_mask_sv_val(v, sw, is_s), sw, is_s)
-                if is_s:
-                    return (v, 32, True)
-                return (v & 0xFFFFFFFF, 32, False)
+                if digits.startswith(("-", "+")):
+                    return None
+                sw = max(32, v.bit_length() + (1 if (is_s and base == "d") else 0))
+                if sw > 1024:
+                    return None
+                return (_mask_sv_val(v, sw, is_s), sw, is_s)
             except Exception:
                 return None
         try:

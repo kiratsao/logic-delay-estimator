@@ -8980,8 +8980,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         if op in ("<<", ">>", "<<<", ">>>"):
             _sgn_fn = _make_signed_lookup(elaborator_inst_map)
             _data_sgn = infer_signedness(node.get("left"), signed_lookup=_sgn_fn)
-            _eff_sgn = _data_sgn if _eff_ctx_signed else Signedness.UNSIGNED
             _bs_dw = 1 if (not l_const and _is_proven_1b(node.get("left"), elaborator_inst_map)) else width
+            _eff_sgn = _data_sgn if (_eff_ctx_signed or (_bs_dw is not None and _bs_dw > 1)) else Signedness.UNSIGNED
             _shift_w = r_w if (not r_const and r_w > 0 and not _r_wdef) else None
             _bs = barrel_shift_delay(
                 op, _bs_dw, _shift_w, l_d, r_d, _eff_sgn, mux_delay=fo4_state.MUX_DELAY
