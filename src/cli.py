@@ -2635,6 +2635,8 @@ def _main_impl():
     fo4_state._SITE_OCC.clear()
     fo4_state._IFGEN_SELECTION.clear()
     fo4_state._PSIG_MODULE_MAP.clear()
+    fo4_state._MODULE_CONST_MAPS.clear()
+    fo4_state._PSIG_CONST_MAPS.clear()
     fo4_state._PSIG_ACTIVE_DEFS.clear()
     # W15-C5 (ruled): param-unresolved is GLOBAL once-per-name -- this phase
     # clear (survey -> extract boundary) was re-arming it, printing every
@@ -2674,10 +2676,10 @@ def _main_impl():
             if not _def_name or _body_obj is None:
                 return
             try:
-                _iparams = _int_params_of_body(_body_obj)
-                if not _iparams:
-                    return
                 _ps = _psig_of_body(_body_obj)
+                if not _ps:
+                    return
+                _iparams = _int_params_of_body(_body_obj)
                 rec = fo4_state._IFGEN_SELECTION.setdefault(
                     _def_name, {}).setdefault(
                         _ps,
@@ -3075,16 +3077,34 @@ def _main_impl():
                         fo4_state._WDUMP_PARAMS[mod_name] = dict(pmap)
                     if fo4_state._MUX_TRACE:           # W8 LDE_MUX_TRACE
                         fo4_state._TRACE_CUR_MODULE[0] = mod_name
-                    walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap, const_map=pmap)
-                    parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
-                    # L1: per-psig walks, ONLY for defs whose syntax has a bare
-                    # param-conditional IfGenerate OR a LoopGenerate AND whose
-                    # elaborated psigs were surveyed. Real per-psig parameter
-                    # values overlay the declaration defaults so loop bounds
-                    # unroll with instance truth; arm choice comes from
-                    # fo4_state._IFGEN_SELECTION inside the walk (via
-                    # fo4_state._PSIG_CTX).
                     _by_psig = fo4_state._IFGEN_SELECTION.get(mod_name)
+                    _ov_keys = set()
+                    if _by_psig:
+                        for _ps, _rec in _by_psig.items():
+                            _rp = _rec.get('params') or {}
+                            for _pk, _pv in _rp.items():
+                                if _pk in pmap and _pv != pmap[_pk]:
+                                    _ov_keys.add(_pk)
+                            for _pk, _ in _ps:
+                                if _pk in pmap and _pk not in _rp:
+                                    _ov_keys.add(_pk)
+                    _def_cm = (
+                        extract_param_values(mod_json, overrides=_def_ov, skip_keys=_ov_keys)
+                        if _ov_keys else pmap
+                    )
+                    _def_pt = extract_param_types(mod_json, _def_cm)
+                    fo4_state._MODULE_CONST_MAPS[mod_name] = (_def_cm, _def_pt)
+                    walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
+                                              const_map=_def_cm, param_types=_def_pt)
+                    parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
+                    # L1: per-psig walks, for defs whose syntax has a bare
+                    # param-conditional IfGenerate, a LoopGenerate, a
+                    # param-bounded for loop, OR any surveyed parameter override
+                    # whose elaborated psigs were surveyed. Real per-psig
+                    # parameter values overlay the declaration defaults so loop
+                    # bounds and select indices resolve with instance truth; arm
+                    # choice comes from fo4_state._IFGEN_SELECTION inside the
+                    # walk (via fo4_state._PSIG_CTX).
                     _has_bare_ig = _scan_bare_ifgen(mod_json, mod_name, quick=True)
                     if _has_bare_ig:
                         fo4_state._PSIG_SCAN_HITS.append(mod_name)
@@ -3093,18 +3113,22 @@ def _main_impl():
                         for r in _by_psig.values()
                     ):
                         fo4_state._PSIG_SURVEY_DEFS.append(mod_name)
-                    if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json) or _has_param_for_loop(mod_json)):
+                    if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json) or _has_param_for_loop(mod_json) or _ov_keys):
                         if _has_bare_ig:
                             _scan_bare_ifgen(mod_json, mod_name)
                         _t_psig = time.time()
                         for _ps, _rec in _by_psig.items():
+                            _rp = _rec.get('params') or {}
                             _ov = dict(_def_ov)
-                            _ov.update(_rec.get('params') or {})
-                            _cm = extract_param_values(mod_json, overrides=_ov)
+                            _ov.update(_rp)
+                            _skip_p = {_pk for _pk, _ in _ps} - set(_rp.keys())
+                            _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p)
+                            _pt = extract_param_types(mod_json, _cm)
+                            fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
                             fo4_state._PSIG_CTX[0] = (mod_name, _ps)
                             try:
                                 _pm = {}
-                                walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm)
+                                walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm, param_types=_pt)
                                 fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
                             finally:
                                 fo4_state._PSIG_CTX[0] = None

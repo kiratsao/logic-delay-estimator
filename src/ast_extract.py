@@ -34,7 +34,7 @@ from const_eval import (_eval_const_int, _extract_invocation_args, _extract_sys_
                         infer_const_expr_type)
 from knobs import W31_B_ON as _W31_B_ON
 
-__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', 'extract_param_types', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_has_loop_generate', '_has_param_for_loop', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
+__all__ = ['walk_json_for_assignments', 'extract_function_decls', 'extract_param_values', 'extract_param_types', '_last_assign_rhs_to', '_find_func_return', '_substitute_idents', '_fold_const_selects', '_strip_shadow', '_extract_for_bounds', '_extract_genvar_bounds', '_extract_step_value', '_extract_loop_step', '_step_reaches_bound', '_cur_module_name', '_loop_body_lhs_names', '_warn_loopform_unrecognised', '_report_unroll_cap', '_loop_continues', '_int_literal_node', '_loop_body_decl_names', '_detect_popcount_for', '_extract_predicate_expr', '_process_stmt_inline', '_unwrap_prop_seq', '_extract_call_fname', '_body_has_return_stmt', '_body_assigns_func_name', 'inline_function_call', 'inline_calls_in_tree', '_base_ident', '_is_loop_local_name', '_node_mentions_base', '_assignment_is_accumulating', 'register_assignment', '_register_assignment_expand', '_psig_of_body', '_reachable_visit_key', '_int_params_of_body', '_ifgen_cond_loop_invariant', '_genblock_label', '_ifgen_chain', '_scan_bare_ifgen', '_has_loop_generate', '_has_param_for_loop', '_walk_ifgen_psig', '_psig_resolve_count', '_resolve_module_signals', '_resolve_module_const_map', 'extract_decl_widths', 'parse_module_interface', '_psig_of_body_memo', '_census_scan_wrapper_params']
 
 
 def _has_loop_generate(mod_json):
@@ -148,17 +148,61 @@ def _collect_gen_local_signals(members, block):
     return local_sigs, bool(local_sigs)
 
 
+def _collect_enum_member_names(type_node):
+    """Collect enumerator constant names from EnumType (including nested in structs/unions)."""
+    names = set()
+    if not isinstance(type_node, dict):
+        return names
+    stack = [type_node]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        ck = cur.get("kind", "")
+        if ck == "EnumType":
+            for em in (cur.get("members") or ()):
+                if isinstance(em, dict) and em.get("kind") != "Comma":
+                    nm = get_text_safe(em.get("name"))
+                    if nm:
+                        names.add(nm)
+        elif ck in ("StructType", "UnionType", "StructUnionType"):
+            for sm in (cur.get("members") or ()):
+                if isinstance(sm, dict):
+                    sty = sm.get("type")
+                    if isinstance(sty, dict):
+                        stack.append(sty)
+    return names
+
+
 def _gen_direct_decl_names(members):
-    """Return direct DataDeclaration/NetDeclaration declarator names in `members`."""
+    """Return direct declaration and enum-member names introduced in `members`."""
     names = set()
     for m in (members if isinstance(members, list) else ()):
-        if not isinstance(m, dict) or m.get("kind") not in ("DataDeclaration", "NetDeclaration"):
+        if not isinstance(m, dict):
             continue
-        for d in (m.get("declarators") or ()):
-            if isinstance(d, dict) and d.get("kind") != "Comma":
-                nm = get_text_safe(d.get("name"))
-                if nm:
-                    names.add(nm)
+        mk = m.get("kind", "")
+        if mk in ("DataDeclaration", "NetDeclaration"):
+            for d in (m.get("declarators") or ()):
+                if isinstance(d, dict) and d.get("kind") != "Comma":
+                    nm = get_text_safe(d.get("name"))
+                    if nm:
+                        names.add(nm)
+            names.update(_collect_enum_member_names(m.get("type")))
+        elif mk == "TypedefDeclaration":
+            nm = get_text_safe(m.get("name"))
+            if nm:
+                names.add(nm)
+            names.update(_collect_enum_member_names(m.get("type")))
+        elif mk == "ParameterDeclarationStatement":
+            pd = m.get("parameter")
+            if isinstance(pd, dict) and pd.get("kind") == "ParameterDeclaration":
+                names.update(_collect_enum_member_names(pd.get("type")))
+        elif mk == "GenvarDeclaration":
+            for ident in (m.get("identifiers") or ()):
+                if isinstance(ident, dict) and ident.get("kind") != "Comma":
+                    nm = get_base_name(ident)
+                    if nm:
+                        names.add(nm)
     return names
 
 
@@ -413,7 +457,7 @@ def _strip_shadow(mapping, names):
 
 
 def _direct_block_decl_names(stmt):
-    """Return direct DataDeclaration, NetDeclaration, or ParameterDeclarationStatement names."""
+    """Return direct declaration and enum-member names from a block statement."""
     names = set()
     if not isinstance(stmt, dict):
         return names
@@ -421,10 +465,17 @@ def _direct_block_decl_names(stmt):
     decls = None
     if sk in ("DataDeclaration", "NetDeclaration"):
         decls = stmt.get("declarators")
+        names.update(_collect_enum_member_names(stmt.get("type")))
     elif sk == "ParameterDeclarationStatement":
         pd = stmt.get("parameter")
         if isinstance(pd, dict) and pd.get("kind") == "ParameterDeclaration":
             decls = pd.get("declarators")
+            names.update(_collect_enum_member_names(pd.get("type")))
+    elif sk == "TypedefDeclaration":
+        nm = get_text_safe(stmt.get("name"))
+        if nm:
+            names.add(nm)
+        names.update(_collect_enum_member_names(stmt.get("type")))
     for d in (decls or ()):
         if isinstance(d, dict) and d.get("kind") != "Comma":
             nm = get_text_safe(d.get("name"))
@@ -731,7 +782,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
     if not isinstance(item, dict):
         return
     k = item.get("kind", "")
-    if k in ("NetDeclaration", "ParameterDeclarationStatement"):
+    if k in ("NetDeclaration", "ParameterDeclarationStatement", "TypedefDeclaration"):
         _decl_nms = _direct_block_decl_names(item)
         if _decl_nms:
             if block_saved is not None:
@@ -748,6 +799,17 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 scalar_ptypes.pop(_dn, None)
                 scalar_decls.discard(_dn)
     if k == "DataDeclaration":
+        for _en in _collect_enum_member_names(item.get("type")):
+            if block_saved is not None and _en not in block_saved:
+                block_saved[_en] = (
+                    _en in scalar_env, scalar_env.get(_en),
+                    _en in scalar_decls,
+                    _en in scalar_ptypes, scalar_ptypes.get(_en),
+                )
+            shadow_decls.add(_en)
+            scalar_env.pop(_en, None)
+            scalar_ptypes.pop(_en, None)
+            scalar_decls.discard(_en)
         _is_int_scalar = _is_int_scalar_decl_type(item.get("type"))
         _tinfo = _param_decl_type_info(item.get("type"), const_map) if _is_int_scalar else None
         for d in item.get("declarators") or ():
@@ -1685,18 +1747,18 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         try:
             _gb_mems = json_node.get("members")
             _gb_lps = _w31_scope_lps(_gb_mems) if isinstance(_gb_mems, list) else ()
+            _gb_direct = _gen_direct_decl_names(_gb_mems) if isinstance(_gb_mems, list) else set()
             if _W31_B_ON and id(json_node) not in _W31_SYM_BODIES:
                 _w31m = _gb_mems
                 _w31l = _gb_lps
-                if _w31l and _w31_needs_lps(_w31m, _w31l, _w31_scope_cm(_w31l, const_map)):
+                _w31_eval_cm = _strip_shadow(_w31_scope_cm(_w31l, const_map), _gb_direct)
+                if _w31l and _w31_needs_lps(_w31m, _w31l, _w31_eval_cm):
                     _w31t = {}
-                    _w31v, _w31u = _w31_eval_lps(_w31_scope_lps_typed(_w31m), _w31_scope_cm(_w31l, const_map),
-                                                 out_types=_w31t, param_types=param_types)
+                    _w31_eval_pt = _strip_shadow(param_types, _gb_direct)
+                    _w31v, _w31u = _w31_eval_lps(_w31_scope_lps_typed(_w31m), _w31_eval_cm,
+                                                 out_types=_w31t, param_types=_w31_eval_pt)
                     if _w31v:
-                        _gb_base_sh = (
-                            (_gen_direct_decl_names(_gb_mems) if isinstance(_gb_mems, list) else set())
-                            | {nm for nm, _ in _gb_lps if nm not in _w31v}
-                        )
+                        _gb_base_sh = _gb_direct | {nm for nm, _ in _gb_lps if nm not in _w31v}
                         _w31cm_in = _strip_shadow(const_map, _gb_base_sh) or {}
                         _w31pt = dict(_strip_shadow(param_types, _gb_base_sh) or {})
                         _w31pt.update(_w31t)
@@ -1708,10 +1770,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             _cur_module_name(), _gb_lbl or "-"),
                             _w31um)
                         return
-            _gb_sh = (
-                (_gen_direct_decl_names(_gb_mems) | {nm for nm, _ in _gb_lps})
-                if isinstance(_gb_mems, list) else set()
-            )
+            _gb_sh = _gb_direct | {nm for nm, _ in _gb_lps}
             _gb_cm = _strip_shadow(const_map, _gb_sh) or {}
             _gb_pt = _strip_shadow(param_types, _gb_sh)
             for _gk, _gv in json_node.items():
@@ -1762,8 +1821,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             # W31(b): evaluate loop-body localparams unconditionally per iteration
             # so index localparams (e.g. Idx0/Idx1) resolve alongside nested bounds.
             _w31l = _w31_scope_lps(members) if _W31_B_ON else ()
+            _lg_direct = _gen_direct_decl_names(members) if isinstance(members, list) else set()
             _w31_do_stamp = bool(
-                _w31l and _w31_needs_lps(members, _w31l, _w31_scope_cm(_w31l, const_map))
+                _w31l and _w31_needs_lps(members, _w31l, _strip_shadow(_w31_scope_cm(_w31l, const_map), _lg_direct))
             )
             _w31b4 = dict(local_map) if _w31_do_stamp else None
             _w31any = False
@@ -1805,13 +1865,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _w31v = None
                         _w31t = {}
                         if _w31l:
-                            _w31cm = dict(_w31_scope_cm(_w31l, iter_cm) or {})
+                            _w31cm = dict(_strip_shadow(_w31_scope_cm(_w31l, iter_cm), _lg_direct) or {})
                             _w31cm[gv] = i
+                            _w31_eval_pt = _strip_shadow(iter_pt, _lg_direct)
                             _w31v, _w31u = _w31_eval_lps(_w31_scope_lps_typed(members), _w31cm,
-                                                         out_types=_w31t, param_types=iter_pt)
+                                                         out_types=_w31t, param_types=_w31_eval_pt)
                         if _w31v:
                             _w31any = True
-                            _w31_unres = {nm for nm, _ in _w31l if nm not in _w31v}
+                            _w31_unres = _lg_direct | {nm for nm, _ in _w31l if nm not in _w31v}
                             _w31cm_in = _strip_shadow(iter_cm, _w31_unres) or {}
                             _w31pt = dict(_strip_shadow(iter_pt, _w31_unres) or {})
                             _w31pt.update(_w31t)
@@ -1823,7 +1884,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                             )
                         else:
-                            _lp_sh = {nm for nm, _ in _w31l} if _w31l else set()
+                            _lp_sh = _lg_direct | ({nm for nm, _ in _w31l} if _w31l else set())
                             _m_cm = _strip_shadow(iter_cm, _lp_sh) or {}
                             _m_pt = _strip_shadow(iter_pt, _lp_sh)
                             for m in (members if isinstance(members, list) else []):
@@ -2236,12 +2297,13 @@ def extract_param_types(mod_json, const_map=None):
     return out
 
 
-def extract_param_values(mod_json, overrides=None):
+def extract_param_values(mod_json, overrides=None, skip_keys=None):
     """Walk a ModuleDeclaration and capture {param_name: int_value} for parameters
     whose default is a statically evaluable integer. Useful for unrolling loops
     whose bounds reference parameters."""
     params = dict(overrides) if overrides else {}
     override_keys = set(params.keys())
+    _skip = set(skip_keys) if skip_keys else set()
     def walk(n):
         if isinstance(n, dict):
             kind = n.get("kind", "")
@@ -2249,7 +2311,7 @@ def extract_param_values(mod_json, overrides=None):
                 for d in n.get("declarators", []) or []:
                     if isinstance(d, dict):
                         nm = get_text_safe(d.get("name"))
-                        if nm in override_keys:
+                        if nm in override_keys or nm in _skip:
                             continue
                         init = d.get("initializer")
                         if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
@@ -2258,7 +2320,7 @@ def extract_param_values(mod_json, overrides=None):
                             val = _apply_param_decl_type(_eval_const_int(init, params), n.get("type"), params)
                             if val is not None:
                                 params[nm] = val
-                            else:
+                            elif not _skip:
                                 # m2 (one-shot): unresolvable parameter -> any
                                 # loop bounded by it will not unroll (the
                                 # slli_* known-fail family). Never silent.
@@ -5141,6 +5203,23 @@ def _resolve_module_signals(ast_mod_type, module_map, elaborator_body):
     return module_map.get(ast_mod_type)
 
 
+def _resolve_module_const_map(ast_mod_type, elaborator_body):
+    """Return the (const_map, param_types) pair matching _resolve_module_signals."""
+    if ast_mod_type in fo4_state._PSIG_ACTIVE_DEFS and elaborator_body is not None:
+        try:
+            psig = _psig_of_body(elaborator_body)
+        except Exception:
+            psig = None
+        if psig is not None:
+            pair = fo4_state._PSIG_CONST_MAPS.get((ast_mod_type, psig))
+            if pair is not None:
+                return pair
+    pair = fo4_state._MODULE_CONST_MAPS.get(ast_mod_type)
+    if pair is not None:
+        return pair
+    return (None, None)
+
+
 
 
 
@@ -5580,7 +5659,7 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                 name = get_text_safe(decl.get("name"))
                 if name: port_dict[name] = direction
 
-    def walk_body(node, in_gen=False):
+    def walk_body(node, in_gen=False, gen_shadow=frozenset()):
         if isinstance(node, dict):
             kind = node.get("kind", "")
             # Track generate-construct ancestry: instances under a loop/if/case
@@ -5590,6 +5669,16 @@ def parse_module_interface(mod_json, port_dict, inst_list):
             # transparent; so did the pre-descent baseline).
             if kind in ("LoopGenerate", "IfGenerate", "CaseGenerate"):
                 in_gen = True
+            if kind == "GenerateBlock":
+                _gb_mems = node.get("members")
+                if isinstance(_gb_mems, list):
+                    _gb_sh = _gen_direct_decl_names(_gb_mems) | {nm for nm, _ in _w31_scope_lps(_gb_mems)}
+                    if _gb_sh:
+                        gen_shadow = gen_shadow | _gb_sh
+            elif kind == "LoopGenerate":
+                _gv = get_text_safe(node.get("identifier"))
+                if _gv:
+                    gen_shadow = gen_shadow | {_gv}
             if kind == "PortDeclaration":
                 d_tok = node.get("header", {}).get("direction", {})
                 c_dir = get_text_safe(d_tok) or "inout"
@@ -5638,10 +5727,17 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                         _conn_pos += 1
 
                     if inst_name and mod_type:
-                        inst_list.append({"name": inst_name, "type": mod_type, "connections": connections, "has_wildcard": has_wildcard, "in_generate": in_gen})
-            for v in node.values(): walk_body(v, in_gen)
+                        inst_list.append({
+                            "name": inst_name,
+                            "type": mod_type,
+                            "connections": connections,
+                            "has_wildcard": has_wildcard,
+                            "in_generate": in_gen,
+                            "gen_shadow": gen_shadow,
+                        })
+            for v in node.values(): walk_body(v, in_gen, gen_shadow)
         elif isinstance(node, list):
-            for i in node: walk_body(i, in_gen)
+            for i in node: walk_body(i, in_gen, gen_shadow)
 
     for member in mod_json.get("members", []): walk_body(member)
 

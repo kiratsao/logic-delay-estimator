@@ -22,7 +22,9 @@ from const_eval import (
     is_unsized_fill_one,
 )
 from knobs import env_flag01 as _env_flag01, env_raw
-from ast_extract import (_psig_of_body_memo, _resolve_module_signals, register_assignment,
+from ast_extract import (_fold_const_selects, _psig_of_body_memo,
+                         _resolve_module_const_map, _resolve_module_signals,
+                         _strip_shadow, register_assignment,
                          _int_params_of_body, _r3_eval)
 
 __all__ = ['build_hybrid_hierarchy', 'get_elab_child', '_find_elab_inst_deep', '_find_elab_inst_in_array', '_is_parameter_name', '_find_elab_symbol_deep', 'get_bit_width_from_elaborator', '_find_in_elab_recursive', '_param_leaf_lookup_table', '_build_global_param_leaves', '_lazy_splice_for', '_inst_params', 'RecursiveInstantiationError']
@@ -80,9 +82,9 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
     # deep-found body still provides the parameter signature -- and ONLY
     # that. Connection mapping and elab_inst_map below keep using the
     # regular elaborator_body exclusively.
-    _sig_map = _resolve_module_signals(
-        ast_mod_type, module_map,
-        elaborator_body if elaborator_body is not None else psig_body)
+    _eff_sig_body = elaborator_body if elaborator_body is not None else psig_body
+    _sig_map = _resolve_module_signals(ast_mod_type, module_map, _eff_sig_body)
+    _mod_cm, _mod_pt = _resolve_module_const_map(ast_mod_type, _eff_sig_body)
     _field_written = {}   # M4-P1: port base -> [field lhs...] written per-field
     if _sig_map is not None:
         for lhs, rhs in _sig_map.items():
@@ -337,6 +339,9 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                     fo4_state._DIAG_PORTPARK["c_selmatch"] += 1
                 fo4_state._PORT_DROP_INSTANCE[child_path] = "TYPE_UNMAPPED"
 
+            _inst_gsh = inst.get("gen_shadow")
+            _conn_cm = _strip_shadow(_mod_cm, _inst_gsh) if _inst_gsh else _mod_cm
+            _conn_pt = _strip_shadow(_mod_pt, _inst_gsh) if _inst_gsh else _mod_pt
             elab_child_inst = get_elab_child(elaborator_body, child_name)
             elab_connections_mapped = False
 
@@ -366,6 +371,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                             if syntax:
                                 try:
                                     expr_json = json.loads(syntax.to_json())
+                                    expr_json = _fold_const_selects(expr_json, _conn_cm, _conn_pt)
                                     rhs_signals = extract_signals(expr_json)
                                 except Exception: pass
 
@@ -461,7 +467,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                 (child_path, f"<pos#{_pi}>"), "POS_OVERFLOW")
                             continue
                     explicit_ports.add(port_name)
-                    expr_ast = conn['expr']
+                    expr_ast = _fold_const_selects(conn['expr'], _conn_cm, _conn_pt)
                     child_port_path = f"{child_path}.{port_name}"
                     direction = child_ports.get(port_name, "input")
                     # W21-FSPROBE: an OUTPUT connection's expr names sinks,
