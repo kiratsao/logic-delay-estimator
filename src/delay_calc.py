@@ -51,7 +51,8 @@ from knobs import (env_flag01 as _env_flag01, env_int_cap as _env_int_cap,
 _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 from utils import (_canonical_ast, _log2_ceil, _make_stage, _materialize_stages,
                    _normalize_brackets, _syntax_text, mux_trace_idents,
-                   extract_signals, extract_single_name, get_text_safe, LazySignal)
+                   extract_signals, extract_single_name, get_node_name,
+                   get_text_safe, LazySignal)
 
 # Elab services, injected once per run by cli via set_elab_services(). This
 # replaces the old per-call `import hierarchy` shims: it removes the hot-path
@@ -6614,10 +6615,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             # Placed BEFORE the LoopBreak/memo checks so A cuts even when it
             # is on the current path or already cached.
             _ab_from = fo4_state._FEATAB_FROM[0]
-            if _ab_from and (name == _ab_from or norm_name == _ab_from):
-                fo4_state._DIAG_FEATAB["launch_hits"] += 1
-                return (fo4_state._FEATAB_K,
-                        [_make_stage(0.0, "Startpoint", signal=name)])
+            if _ab_from:
+                _orig_name = get_node_name(node, use_orig=True) if '[' in name else name
+                if name == _ab_from or norm_name == _ab_from or _orig_name == _ab_from:
+                    fo4_state._DIAG_FEATAB["launch_hits"] += 1
+                    _sig = _orig_name if _orig_name == _ab_from else name
+                    return (fo4_state._FEATAB_K,
+                            [_make_stage(0.0, "Startpoint", signal=_sig)])
 
             if name in current_path or norm_name in current_path:
                 fo4_state._DIAG_LOOPBRK_MADE[0] += 1
@@ -6638,6 +6642,14 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 if _W30_BOOKL[0]: _w30x_hit(name, _depth)
                 if _W31_DSM_REC: _w31_dsm_ident(node, _hit[1])
                 if "@hits" in memo: memo["@hits"] += 1
+                if '[' in name and len(_hit[1]) == 1 and _hit[1][0].get("operator") == "Startpoint":
+                    _disp_name = get_node_name(node, use_orig=True) or name
+                    _st0 = _hit[1][0]
+                    if _disp_name != _st0.get("signal"):
+                        _re = {**_st0, "signal": _disp_name}
+                        if isinstance(_st0.get("_stop"), dict):
+                            _re["_stop"] = {**_st0["_stop"], "raw": _disp_name}
+                        return (_hit[0], [_re])
                 return _hit
             if norm_name != name:
                 _hit = _memo_lookup(memo, norm_name, current_path, _depth)
@@ -6647,6 +6659,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     if "@hits" in memo: memo["@hits"] += 1
                     # Re-tag the last stage with the caller's original name
                     # form so the report shows the reader's bracket spelling.
+                    if '[' in name and len(_hit[1]) == 1 and _hit[1][0].get("operator") == "Startpoint":
+                        _disp_name = get_node_name(node, use_orig=True) or name
+                        _st0 = _hit[1][0]
+                        _re = {**_st0, "signal": _disp_name}
+                        if isinstance(_st0.get("_stop"), dict):
+                            _re["_stop"] = {**_st0["_stop"], "raw": _disp_name}
+                        return (_hit[0], [_re])
                     return (_hit[0], _with_signal(_hit[1], name))
             if "@misses" in memo: memo["@misses"] += 1
 
@@ -7123,20 +7142,21 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         # QPIN and input reads as STARTPOINT ahead of NAMEFORM (fixture ground
         # truth: tests/rtl/f1_nameform_q.sv). The delta-baseline class is kept
         # per-miss in the migration table for real-design comparability.
+        _disp_name = (get_node_name(node, use_orig=True) or name) if (name and '[' in name) else name
         _cls = None
         if name:
             try:
-                _old = _classify_miss_old(name)
+                _old = _classify_miss_old(_disp_name)
                 _cls = _classify_miss_new(name, global_signal_map)
                 _diag_record_migration(_old, _cls)
-                _diag_record_miss(_cls, name, name, global_signal_map)
+                _diag_record_miss(_cls, _disp_name, _disp_name, global_signal_map)
             except Exception as _e:  # diagnostics must never kill the run
                 fo4_state._DIAG_EMIT_ERRORS[0] += 1
                 if not fo4_state._DIAG_EMIT_ERR_FIRST:
                     fo4_state._DIAG_EMIT_ERR_FIRST.append(
-                        f"classify({name!r}): {_e!r}")
+                        f"classify({_disp_name!r}): {_e!r}")
 
-        safe_name = name if name else "[unnamed]"
+        safe_name = _disp_name if _disp_name else "[unnamed]"
         # W6a-C1 stop_class: STARTPOINT-classified misses are TOP INPUT reads
         # (setup-only, correct today); everything else is a TRUNCATION. The
         # refined ladder verdict rides along as ladder_cls for DIAG exposure

@@ -53,8 +53,8 @@ from hierarchy import (_build_global_param_leaves, build_hybrid_hierarchy,
                        deepfind_census_line, scancache_census_line)
 from ast_extract import (extract_decl_widths, _has_loop_generate, _has_param_for_loop,
                          _int_params_of_body, _psig_of_body, _reachable_visit_key,
-                         _scan_bare_ifgen, extract_function_decls, extract_param_values,
-                         _census_scan_wrapper_params,
+                         _scan_bare_ifgen, extract_function_decls, extract_param_types,
+                         extract_param_values, _census_scan_wrapper_params,
                          parse_module_interface, walk_json_for_assignments)
 
 __all__ = ['_build_arg_parser', 'main']
@@ -2954,7 +2954,7 @@ def _main_impl():
             if "PackageDeclaration" in _k:
                 try:
                     pkg_json = json.loads(node.to_json())
-                    package_func_map.update(extract_function_decls(pkg_json))
+                    _pkg_funcs = extract_function_decls(pkg_json)
                     # W8 R3: packages carry the struct typedefs (member
                     # widths) and package-scope params. Collected under the
                     # reserved "<packages>" scope (fo4_state._R3_PARAMS,
@@ -2992,6 +2992,11 @@ def _main_impl():
                                          get_safe(_pkg_name_node, "text", "")) or "<packages>"
                     fo4_state._CUR_MODULE[0] = _pkg_name
                     _pkg_pmap = extract_param_values(pkg_json)
+                    _pkg_pt = extract_param_types(pkg_json, _pkg_pmap)
+                    for _fn_rec in _pkg_funcs.values():
+                        _fn_rec["scope_cm"] = _pkg_pmap
+                        _fn_rec["scope_pt"] = _pkg_pt
+                    package_func_map.update(_pkg_funcs)
                     # W25-C (ledger 47.2 part C): census-only sibling --
                     # package localparams sit under the SAME
                     # ParameterDeclarationStatement wrapper extract_param_

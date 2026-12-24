@@ -67,7 +67,7 @@ def get_base_name(n):
 fo4_state._NAME_MAX_DEPTH = 50
 
 
-def _selector_idx_text(expr, _depth=0, _visited=None):
+def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
     """Render a selector index expression as a short string for display + name
     matching. Tries get_node_name first; on miss, handles range-selects /
     function calls / generic binary so `arr[i+1]`, `arr[NEnt-1]`, `arr[w<<2]`,
@@ -75,34 +75,36 @@ def _selector_idx_text(expr, _depth=0, _visited=None):
     non-empty bracket content (the report renderer needs that to keep
     distinct indexed signals from collapsing into the bare base)."""
     if not isinstance(expr, dict): return get_text_safe(expr) or "?"
+    if use_orig and isinstance(expr.get("__orig_src"), str) and expr["__orig_src"]:
+        return expr["__orig_src"]
     kind = expr.get("kind", "")
 
     # Range-select wrappers (when called directly on these as the top expr).
     if kind in ("SimpleRangeSelect", "RangeSelect"):
-        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited)
-        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited)
+        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
         return f"{l}:{r}"
     if kind == "AscendingRangeSelect":
-        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited)
-        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited)
+        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
         return f"{l}+:{r}"
     if kind == "DescendingRangeSelect":
-        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited)
-        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited)
+        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
         return f"{l}-:{r}"
 
     # System / user function call: $bits(x), $clog2(N), my_func(a,b)
     if kind == "InvocationExpression":
         left = expr.get("left", {})
         if isinstance(left, dict):
-            func_name = get_node_name(left, _depth + 1, _visited)
+            func_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig)
             if not func_name:
                 func_name = get_text_safe(left.get("identifier", {})) or get_text_safe(left)
         else:
             func_name = get_text_safe(left)
         return f"{func_name or 'func'}(...)"
 
-    name = get_node_name(expr, _depth, _visited)
+    name = get_node_name(expr, _depth, _visited, use_orig=use_orig)
     if name: return name
 
     # Generic binary fallback: SubtractExpression / AddExpression / shifts /
@@ -111,8 +113,8 @@ def _selector_idx_text(expr, _depth=0, _visited=None):
     op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
     left = expr.get("left"); right = expr.get("right")
     if op and isinstance(left, dict) and isinstance(right, dict):
-        l = _selector_idx_text(left, _depth + 1, _visited)
-        r = _selector_idx_text(right, _depth + 1, _visited)
+        l = _selector_idx_text(left, _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(right, _depth + 1, _visited, use_orig=use_orig)
         return f"{l}{op}{r}"
 
     fallback = get_text_safe(expr) or "?"
@@ -126,7 +128,7 @@ def _selector_idx_text(expr, _depth=0, _visited=None):
     return fallback
 
 
-def get_node_name(node, _depth=0, _visited=None):
+def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     if _depth > fo4_state._NAME_MAX_DEPTH: return ""
     if not isinstance(node, dict): return ""
     if _visited is None: _visited = set()
@@ -167,30 +169,30 @@ def get_node_name(node, _depth=0, _visited=None):
             elif sel_kind in ["ElementSelect", "BitSelect"]:
                 idx_node = sel.get("selector", sel)
                 expr = idx_node.get("expr") or idx_node.get("value") or idx_node
-                idx = _selector_idx_text(expr, _depth + 1, _visited)
+                idx = _selector_idx_text(expr, _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{idx}]"
             elif sel_kind in ("RangeSelect", "SimpleRangeSelect"):
                 # Standard part-select [MSB:LSB].
                 left_sel = sel.get("left", {})
                 right_sel = sel.get("right", {})
-                l_text = _selector_idx_text(left_sel, _depth + 1, _visited)
-                r_text = _selector_idx_text(right_sel, _depth + 1, _visited)
+                l_text = _selector_idx_text(left_sel, _depth + 1, _visited, use_orig=use_orig)
+                r_text = _selector_idx_text(right_sel, _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{l_text}:{r_text}]"
             elif sel_kind == "AscendingRangeSelect":
                 # data[start +: width]
-                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited)
-                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited)
+                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{l_text}+:{r_text}]"
             elif sel_kind == "DescendingRangeSelect":
                 # data[end -: width]
-                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited)
-                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited)
+                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{l_text}-:{r_text}]"
         return base
 
     elif kind == "MemberAccessExpression":
         base_expr = node.get("value") or node.get("expression") or node.get("expr") or node.get("left") or {}
-        base = get_node_name(base_expr, _depth + 1, _visited)
+        base = get_node_name(base_expr, _depth + 1, _visited, use_orig=use_orig)
         member = get_text_safe(node.get("name"))
         if base and member: return f"{base}.{member}"
         return base
@@ -198,31 +200,31 @@ def get_node_name(node, _depth=0, _visited=None):
     elif kind == "ScopedName":
         left = node.get("left", {})
         right = node.get("right", {})
-        l_name = get_node_name(left, _depth + 1, _visited) if isinstance(left, dict) else get_text_safe(left)
-        r_name = get_node_name(right, _depth + 1, _visited) if isinstance(right, dict) else get_text_safe(right)
+        l_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig) if isinstance(left, dict) else get_text_safe(left)
+        r_name = get_node_name(right, _depth + 1, _visited, use_orig=use_orig) if isinstance(right, dict) else get_text_safe(right)
         if l_name and r_name: return f"{l_name}.{r_name}"
         return l_name or r_name
 
     elif kind in ["ElementSelectExpression", "ElementSelect"]:
         left_expr = node.get("left") or node.get("value") or node.get("expr") or {}
-        base = get_node_name(left_expr, _depth + 1, _visited)
+        base = get_node_name(left_expr, _depth + 1, _visited, use_orig=use_orig)
         selector = node.get("selector", {})
         sel_kind = selector.get("kind", "")
         if sel_kind in ("RangeSelect", "SimpleRangeSelect"):
-            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited)
-            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited)
+            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
             return f"{base}[{l_text}:{r_text}]"
         if sel_kind == "AscendingRangeSelect":
-            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited)
-            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited)
+            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
             return f"{base}[{l_text}+:{r_text}]"
         if sel_kind == "DescendingRangeSelect":
-            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited)
-            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited)
+            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
             return f"{base}[{l_text}-:{r_text}]"
 
         sel_expr = selector.get("expr") or selector.get("value") or selector
-        sel_text = _selector_idx_text(sel_expr, _depth + 1, _visited) if isinstance(sel_expr, dict) else (get_text_safe(sel_expr) or "?")
+        sel_text = _selector_idx_text(sel_expr, _depth + 1, _visited, use_orig=use_orig) if isinstance(sel_expr, dict) else (get_text_safe(sel_expr) or "?")
         if base: return f"{base}[{sel_text}]"
         return ""
 
