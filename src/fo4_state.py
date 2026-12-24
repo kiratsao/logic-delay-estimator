@@ -1339,6 +1339,13 @@ _PARAM_SYM_OUT = [None]
 _PARAM_SYM_KEYS = set()
 _PARAM_SYM_READS = set()
 _ARRAY_PARAM_SYM_INDEX = {}
+_FOLDED_READS_OUT = [None]
+_SIGMAP_FOLDED_READS = {}
+_FOLDED_SELECT_READS = set()
+_OPT_WRITE_OUT = [None]
+_OPTIONAL_WRITE_DEPTH = [0]
+_SIGMAP_OPT_WRITES = {}
+_OPTIONAL_WRITE_KEYS = set()
 _DOT_CHILD_BASES = set()
 
 _LIT_BRACKET_RE = re.compile(r'^-?\d+(?:\s*:\s*-?\d+)?$')
@@ -1800,6 +1807,13 @@ def reset_global_state():
     _PARAM_SYM_KEYS.clear()
     _PARAM_SYM_READS.clear()
     _ARRAY_PARAM_SYM_INDEX.clear()
+    _FOLDED_READS_OUT[0] = None
+    _SIGMAP_FOLDED_READS.clear()
+    _FOLDED_SELECT_READS.clear()
+    _OPT_WRITE_OUT[0] = None
+    _OPTIONAL_WRITE_DEPTH[0] = 0
+    _SIGMAP_OPT_WRITES.clear()
+    _OPTIONAL_WRITE_KEYS.clear()
     _DOT_CHILD_BASES.clear()
     _NODE_CONST_CACHE.clear()
     _BIT_WIDTH_CACHE.clear()
@@ -2190,6 +2204,8 @@ _SHARD_SCAFFOLD = frozenset((
     "_W30_HW", "_W30_GUARD", "_W30_ACTIVE",
     "_W27_LIVE", "_W27_UNWOUND", "_W27_COST", "_DYN_TRACKER",
     "_PARAM_SYM_OUT", "_SIGMAP_PARAM_SYM",
+    "_FOLDED_READS_OUT", "_SIGMAP_FOLDED_READS",
+    "_OPT_WRITE_OUT", "_OPTIONAL_WRITE_DEPTH", "_SIGMAP_OPT_WRITES",
     "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY",
 ))
 
@@ -2577,6 +2593,8 @@ STATE_REGISTRY = MappingProxyType({
     '_ENUM_MEMBER_W': StateSpec('_ENUM_MEMBER_W', 'clear_per_run', 'shard_merged', 'frontend'),
     '_FANOUT_READS': StateSpec('_FANOUT_READS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_FEATAB_FROM': StateSpec('_FEATAB_FROM', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
+    '_FOLDED_READS_OUT': StateSpec('_FOLDED_READS_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_FOLDED_SELECT_READS': StateSpec('_FOLDED_SELECT_READS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_FOR_LOOP_DEPTH': StateSpec('_FOR_LOOP_DEPTH', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_FS_INTERN_CACHE': StateSpec('_FS_INTERN_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GENERIC_EXPR_KINDS_SEEN': StateSpec('_GENERIC_EXPR_KINDS_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
@@ -2619,6 +2637,9 @@ STATE_REGISTRY = MappingProxyType({
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NONPARAM_LEAF_NAMES': StateSpec('_NONPARAM_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_O1_MEMO_ON': StateSpec('_O1_MEMO_ON', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_OPTIONAL_WRITE_DEPTH': StateSpec('_OPTIONAL_WRITE_DEPTH', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_OPTIONAL_WRITE_KEYS': StateSpec('_OPTIONAL_WRITE_KEYS', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_OPT_WRITE_OUT': StateSpec('_OPT_WRITE_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
     '_OVERRIDABLE_PARAM_NAMES': StateSpec('_OVERRIDABLE_PARAM_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PACKAGE_BODIES': StateSpec('_PACKAGE_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_COLLISION_DEFAULTED': StateSpec('_PARAM_COLLISION_DEFAULTED', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -2670,6 +2691,8 @@ STATE_REGISTRY = MappingProxyType({
     '_SAFE_PARAM_MAP_CACHE': StateSpec('_SAFE_PARAM_MAP_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SCAN_CACHE': StateSpec('_SCAN_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE_STAT': StateSpec('_SCAN_CACHE_STAT', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_SIGMAP_FOLDED_READS': StateSpec('_SIGMAP_FOLDED_READS', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    '_SIGMAP_OPT_WRITES': StateSpec('_SIGMAP_OPT_WRITES', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_SIGMAP_PARAM_SYM': StateSpec('_SIGMAP_PARAM_SYM', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_SIGNAL_DEADLINE': StateSpec('_SIGNAL_DEADLINE', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_SIGNAL_LEAF_NAMES': StateSpec('_SIGNAL_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'cross_phase'),

@@ -2646,6 +2646,13 @@ def _main_impl():
     fo4_state._PARAM_SYM_KEYS.clear()
     fo4_state._PARAM_SYM_READS.clear()
     fo4_state._ARRAY_PARAM_SYM_INDEX.clear()
+    fo4_state._FOLDED_READS_OUT[0] = None
+    fo4_state._SIGMAP_FOLDED_READS.clear()
+    fo4_state._FOLDED_SELECT_READS.clear()
+    fo4_state._OPT_WRITE_OUT[0] = None
+    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+    fo4_state._SIGMAP_OPT_WRITES.clear()
+    fo4_state._OPTIONAL_WRITE_KEYS.clear()
     fo4_state._PSIG_ACTIVE_DEFS.clear()
     # W15-C5 (ruled): param-unresolved is GLOBAL once-per-name -- this phase
     # clear (survey -> extract boundary) was re-arming it, printing every
@@ -3251,20 +3258,35 @@ def _main_impl():
                                 extract_param_values(mod_json, overrides=_uov, skip_keys=_uskip)
                             )
                         if (not _def_ucm_list or _survey_truncated[0]
-                                or mod_name in _surveyed_failed_defs):
+                                or mod_name in _surveyed_failed_defs
+                                or (mod_name != _top_dname and mod_name not in _surveyed_defs)):
                             _def_ucm_list.append(pmap)
+                            if (_survey_truncated[0] or mod_name in _surveyed_failed_defs
+                                    or (mod_name != _top_dname and mod_name not in _surveyed_defs)):
+                                _def_ucm_list.append(None)
                         _def_ucm = tuple(_def_ucm_list)
                     _saved_psym = fo4_state._PARAM_SYM_OUT[0]
+                    _saved_freads = fo4_state._FOLDED_READS_OUT[0]
+                    _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
+                    _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
                     _sym_lhs = set()
                     _sym_reads = set()
                     _sym_inst = {}
+                    _fold_reads = set()
+                    _opt_writes = set()
                     fo4_state._PARAM_SYM_OUT[0] = [_sym_lhs, _sym_reads, {}, _sym_inst] if _def_ucm is not None else None
+                    fo4_state._FOLDED_READS_OUT[0] = _fold_reads
+                    fo4_state._OPT_WRITE_OUT[0] = _opt_writes
+                    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
                     try:
                         walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
                                                   const_map=_def_cm, param_types=_def_pt,
                                                   unroll_const_map=_def_ucm)
                     finally:
                         fo4_state._PARAM_SYM_OUT[0] = _saved_psym
+                        fo4_state._FOLDED_READS_OUT[0] = _saved_freads
+                        fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
+                        fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
                     if _def_ucm is not None:
                         _mod_stripped = frozenset(ast_extract._active_stripped_params(_def_cm, _def_ucm))
                         if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:
@@ -3274,6 +3296,10 @@ def _main_impl():
                                 _mod_stripped,
                                 {k: frozenset(v) for k, v in _sym_inst.items()},
                             )
+                    if _fold_reads:
+                        fo4_state._SIGMAP_FOLDED_READS[id(module_map[mod_name])] = frozenset(_fold_reads)
+                    if _opt_writes:
+                        fo4_state._SIGMAP_OPT_WRITES[id(module_map[mod_name])] = frozenset(_opt_writes)
                     parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
                     # L1: per-psig walks, for defs whose syntax has a bare
                     # param-conditional IfGenerate, a LoopGenerate, a
@@ -3304,12 +3330,27 @@ def _main_impl():
                             _pt = extract_param_types(mod_json, _cm)
                             fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
                             fo4_state._PSIG_CTX[0] = (mod_name, _ps)
+                            _saved_freads_p = fo4_state._FOLDED_READS_OUT[0]
+                            _saved_owrite_p = fo4_state._OPT_WRITE_OUT[0]
+                            _saved_owdepth_p = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+                            _fold_reads_p = set()
+                            _opt_writes_p = set()
+                            fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
+                            fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
+                            fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
                             try:
                                 _pm = {}
                                 walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm, param_types=_pt)
                                 fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
+                                if _fold_reads_p:
+                                    fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
+                                if _opt_writes_p:
+                                    fo4_state._SIGMAP_OPT_WRITES[id(_pm)] = frozenset(_opt_writes_p)
                             finally:
                                 fo4_state._PSIG_CTX[0] = None
+                                fo4_state._FOLDED_READS_OUT[0] = _saved_freads_p
+                                fo4_state._OPT_WRITE_OUT[0] = _saved_owrite_p
+                                fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth_p
                         fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
                         fo4_state._PSIG_STATS[0] += 1
                         fo4_state._PSIG_STATS[1] += len(_by_psig)
@@ -3473,6 +3514,8 @@ def _main_impl():
     fo4_state._LAZY_FROZEN[0] = True
     fo4_state._MODULE_WALK_SPEC.clear()
     fo4_state._SIGMAP_PARAM_SYM.clear()
+    fo4_state._SIGMAP_FOLDED_READS.clear()
+    fo4_state._SIGMAP_OPT_WRITES.clear()
     # Populate post-eager-compose non-parameter symbol leaves for _safe_param_map()
     # without altering _SIGNAL_LEAF_NAMES (legacy lazy/eager _is_parameter_name parity).
     fo4_state._NONPARAM_LEAF_NAMES.clear()

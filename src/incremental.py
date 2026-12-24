@@ -288,6 +288,71 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
             edges.append((k, rsym_tok))
         for rk in rks:
             edges.append((rsym_tok, rk))
+    _folded_by_pfx = {}
+    for fk in fo4_state._FOLDED_SELECT_READS:
+        if '[' not in fk or fk.endswith("_dpin"):
+            continue
+        _folded_by_pfx.setdefault(fk[:fk.find('[') + 1], []).append(fk)
+    for pfx, fks in _folded_by_pfx.items():
+        sym_keys = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
+        if not sym_keys:
+            continue
+        ftok = "\x01arrsym_f:" + pfx
+        for sk in sym_keys:
+            edges.append((sk, ftok))
+        for fk in fks:
+            edges.append((ftok, fk))
+        for k in fo4_state._ARRAY_BASE_INDEX.get(pfx, ()):
+            if any(k == fk or k.startswith(fk + ".") or k.startswith(fk + "[") for fk in fks):
+                edges.append((ftok, k))
+    for ok in fo4_state._OPTIONAL_WRITE_KEYS:
+        if ok.endswith("_dpin"):
+            continue
+        if '.' in ok:
+            _parts = ok.split('.')
+            for _pi in range(len(_parts) - 1, 0, -1):
+                _pfx = '.'.join(_parts[:_pi])
+                if _pfx in global_signal_map:
+                    edges.append((_pfx, ok))
+                    _tn = global_signal_map[_pfx]
+                    _bn = ""
+                    if isinstance(_tn, dict):
+                        if _tn.get("kind") == "PortCrossing":
+                            _bn = utils.extract_single_name(_tn.get("expr", {}))
+                        elif _tn.get("kind") in (
+                            "IdentifierName", "IdentifierSelectName",
+                            "MemberAccessExpression", "ElementSelectExpression", "ScopedName",
+                        ):
+                            _bn = utils.extract_single_name(_tn)
+                    if _bn:
+                        edges.append((f"{_bn}.{'.'.join(_parts[_pi:])}", ok))
+                    break
+        if '[' in ok:
+            _cand = ok
+            while _cand.endswith(']'):
+                _depth = 0
+                _open_i = -1
+                for _ci in range(len(_cand) - 1, -1, -1):
+                    if _cand[_ci] == ']':
+                        _depth += 1
+                    elif _cand[_ci] == '[':
+                        _depth -= 1
+                        if _depth == 0:
+                            _open_i = _ci
+                            break
+                if _open_i <= 0:
+                    break
+                _cand = _cand[:_open_i]
+                if _cand in global_signal_map:
+                    edges.append((_cand, ok))
+            _base0 = ok.split('[', 1)[0]
+            if _base0 and _base0 in global_signal_map:
+                edges.append((_base0, ok))
+        _ab_key = ok.split('[', 1)[0] + "["
+        if _ab_key in fo4_state._ARRAY_BASE_INDEX:
+            edges.append(("\x01arr:" + _ab_key, ok))
+        if ok in fo4_state._STRUCT_MEMBER_CHILDREN:
+            edges.append(("\x01st:" + ok, ok))
     for xbase, keys in fo4_state._STRUCT_MEMBER_CHILDREN.items():
         tok = "\x01st:" + xbase
         for k in keys:
@@ -520,6 +585,8 @@ def compute_global_ctx_digest(
         ("has_capped_loops", bool(fo4_state._CAPPED_LOOPS)),
         ("_PARAM_SYM_KEYS", sorted(fo4_state._PARAM_SYM_KEYS)),
         ("_PARAM_SYM_READS", sorted(fo4_state._PARAM_SYM_READS)),
+        ("_FOLDED_SELECT_READS", sorted(fo4_state._FOLDED_SELECT_READS)),
+        ("_OPTIONAL_WRITE_KEYS", sorted(fo4_state._OPTIONAL_WRITE_KEYS)),
     ]
     _canon_hash_update(h, payload)
     array_bases = {k: sorted(v) for k, v in sorted(fo4_state._ARRAY_BASE_INDEX.items())}

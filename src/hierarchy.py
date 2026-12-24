@@ -22,11 +22,12 @@ from const_eval import (
     is_unsized_fill_one,
 )
 from knobs import env_flag01 as _env_flag01, env_raw
-from ast_extract import (_fold_const_selects, _psig_of_body_memo,
-                         _reachable_visit_key, _resolve_module_const_map,
-                         _resolve_module_for_bodies, _resolve_module_signals,
-                         _strip_shadow, register_assignment,
-                         _int_params_of_body, _r3_eval)
+from ast_extract import (_collect_folded_select_signals,
+                         _collect_select_ident_signals, _fold_const_selects,
+                         _psig_of_body_memo, _reachable_visit_key,
+                         _resolve_module_const_map, _resolve_module_for_bodies,
+                         _resolve_module_signals, _strip_shadow,
+                         register_assignment, _int_params_of_body, _r3_eval)
 
 __all__ = ['build_hybrid_hierarchy', 'get_elab_child', '_find_elab_inst_deep', '_find_elab_inst_in_array', '_is_parameter_name', '_find_elab_symbol_deep', 'get_bit_width_from_elaborator', '_find_in_elab_recursive', '_param_leaf_lookup_table', '_build_global_param_leaves', '_lazy_splice_for', '_inst_params', 'RecursiveInstantiationError']
 
@@ -238,6 +239,15 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
     else:
         _mod_stripped = frozenset()
         _inst_stripped = {}
+    if _sig_map is not None:
+        _freads = fo4_state._SIGMAP_FOLDED_READS.get(id(_sig_map))
+        if _freads:
+            for _fk in _freads:
+                fo4_state._FOLDED_SELECT_READS.add(f"{current_path}.{_fk}")
+        _owrites = fo4_state._SIGMAP_OPT_WRITES.get(id(_sig_map))
+        if _owrites:
+            for _ok in _owrites:
+                fo4_state._OPTIONAL_WRITE_KEYS.add(f"{current_path}.{_ok}")
     _field_written = {}   # M4-P1: port base -> [field lhs...] written per-field
     if _sig_map is not None:
         for lhs, rhs in _sig_map.items():
@@ -540,11 +550,19 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                             is_input = "In" in direction
 
                             rhs_signals = []
+                            expr_json = None
+                            _conn_ast_psym = set()
                             syntax = getattr(expr, "syntax", None)
                             if syntax:
                                 try:
                                     expr_json = json.loads(syntax.to_json())
                                     expr_json = _fold_const_selects(expr_json, _conn_cm, _conn_pt)
+                                    if _conn_stripped:
+                                        _conn_ast_psym = set(_collect_select_ident_signals(expr_json, _conn_stripped))
+                                    if is_input:
+                                        for _fsn in _collect_folded_select_signals(expr_json):
+                                            if '[' in _fsn:
+                                                fo4_state._FOLDED_SELECT_READS.add(f"{current_path}.{_fsn}")
                                     rhs_signals = extract_signals(expr_json)
                                 except Exception: pass
 
@@ -590,7 +608,8 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                 internal_path = f"{child_path}.{port_name}"
                                 ext_path = f"{current_path}.{ext_name}"
                                 if (_conn_stripped and '[' in ext_name
-                                        and fo4_state.bracket_uses_any_ident(ext_name, _conn_stripped)):
+                                        and (ext_name in _conn_ast_psym
+                                             or fo4_state.bracket_uses_any_ident(ext_name, _conn_stripped))):
                                     if is_input:
                                         fo4_state._PARAM_SYM_READS.add(ext_path)
                                     else:
@@ -647,6 +666,10 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                             continue
                     explicit_ports.add(port_name)
                     expr_ast = _fold_const_selects(conn['expr'], _conn_cm, _conn_pt)
+                    _conn_ast_psym = (
+                        set(_collect_select_ident_signals(expr_ast, _conn_stripped))
+                        if _conn_stripped else set()
+                    )
                     child_port_path = f"{child_path}.{port_name}"
                     direction = child_ports.get(port_name, "input")
                     # W21-FSPROBE: an OUTPUT connection's expr names sinks,
@@ -661,16 +684,22 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
 
                     crossing_node = {"kind": "PortCrossing", "port_name": port_name, "expr": prefixed_expr}
                     if direction == "input":
+                        for _fsn in _collect_folded_select_signals(expr_ast):
+                            if '[' in _fsn:
+                                fo4_state._FOLDED_SELECT_READS.add(f"{current_path}.{_fsn}")
                         if _conn_stripped:
                             for _sn in extract_signals(expr_ast):
-                                if '[' in _sn and fo4_state.bracket_uses_any_ident(_sn, _conn_stripped):
+                                if ('[' in _sn
+                                        and (_sn in _conn_ast_psym
+                                             or fo4_state.bracket_uses_any_ident(_sn, _conn_stripped))):
                                     fo4_state._PARAM_SYM_READS.add(f"{current_path}.{_sn}")
                         global_map[child_port_path] = crossing_node
                     else:
                         for parent_wire in extract_signals(expr_ast):
                             parent_wire_path = f"{current_path}.{parent_wire}"
                             if (_conn_stripped and '[' in parent_wire
-                                    and fo4_state.bracket_uses_any_ident(parent_wire, _conn_stripped)):
+                                    and (parent_wire in _conn_ast_psym
+                                         or fo4_state.bracket_uses_any_ident(parent_wire, _conn_stripped))):
                                 fo4_state._PARAM_SYM_KEYS.add(parent_wire_path)
                             rhs_json = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": child_port_path}}}
                             register_assignment(parent_wire_path, rhs_json, global_map)

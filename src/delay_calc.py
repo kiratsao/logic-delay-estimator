@@ -2336,7 +2336,7 @@ _W31_SG_KR = {}          # bucket key -> its selects' ranges (_w31_sg_overlap)
 _W31_SG_OV = {}          # (bucket, read tail) -> the keys it touches
 _W31_DT = {}             # signal -> D_out's edges (_w31_dtargets)
 _W31_DLEAF = {}          # signal -> D_out's leaf level (_w31_dtargets)
-_W31_SG_EXPR = ("PortCrossing", "ArtificialMux", "InlinedStructReturn")
+_W31_SG_EXPR = ("PortCrossing", "ArtificialMux", "InlinedStructReturn", "ArtificialCoverMax")
 _W31_SG_NAMES = ("IdentifierName", "IdentifierSelectName",
                  "MemberAccessExpression", "ElementSelectExpression",
                  "ScopedName")
@@ -3071,15 +3071,20 @@ def _w31_agg_walk(base, deeper_prefix, cand, deeper, ctx, _depth, m3ix,
                 _w31_still_capped("agg64", base, len(deeper))
                 break
             cw = worst_d
+        _k_start = len(_M3_STACK[-1][1]) if (m3ix is not None and _M3_STACK) else 0
         current_path.add(k)
         try:
             d, st = _w4_walk_signal(k, gmap[k], ctx, _depth + 1)
+            _k_win = _m3_kid() if (m3ix is not None and _M3_STACK and len(_M3_STACK[-1][1]) > _k_start) else None
+            if k in fo4_state._OPTIONAL_WRITE_KEYS and not k.endswith("_dpin"):
+                d, st, _k_win = _walk_optional_write_fallback_m3(k, ctx, _depth, d, st, _k_win)
         finally:
             current_path.discard(k)
-        if m3ix is not None: m3ix.append(_m3_kid())
+        if m3ix is not None and _M3_STACK:
+            m3ix.extend(range(_k_start, len(_M3_STACK[-1][1])))
         if d > worst_d:
             worst_d, worst_st = d, st
-            if m3ix is not None: m3w = _m3_kid()
+            if m3ix is not None: m3w = _k_win
             if agg_on:
                 agg_win = k
         if agg_on:
@@ -6198,6 +6203,26 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
         return (best_d, best_st)
 
+    if kind == "ArtificialCoverMax":
+        arms = node.get("arms") or ()
+        if not arms:
+            return (0.0, [_make_stage(0.0, "Const/Param", signal="0")])
+        best_d, best_st = -1.0, None
+        if _M3_ON: _m3w = None; _m3ix = []
+        for _arm in arms:
+            if not isinstance(_arm, dict):
+                continue
+            d, st = calculate_tree_delay(_arm, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if (best_st is None or d > best_d
+                    or (d == best_d and _is_const_only(best_st) and not _is_const_only(st))):
+                best_d, best_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
+        if best_st is None:
+            return (0.0, [_make_stage(0.0, "Const/Param", signal="0")])
+        if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+        return (best_d, best_st)
+
     # Concatenation `{a, b, c, ...}` and `MultipleConcatenation` `{N{x}}`.
     # Walk only the operand list and pick the worst chain. Without this,
     # the generic-children walker further down iterates the node's keys
@@ -6737,6 +6762,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                         _m3_keep(_base_kid)
                 elif '[' in lookup_name and not lookup_name.endswith("_dpin"):
                     sub_d, sub_st = _walk_sym_aliases(lookup_name, ctx, _depth, sub_d, sub_st, _base_kid)
+                if lookup_name in fo4_state._OPTIONAL_WRITE_KEYS and not lookup_name.endswith("_dpin"):
+                    sub_d, sub_st = _walk_optional_write_fallback(lookup_name, ctx, _depth, sub_d, sub_st)
             finally:
                 current_path.discard(name); current_path.discard(norm_name)
             result = (sub_d, _with_signal(sub_st, name))
@@ -6795,9 +6822,11 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             d, st = calculate_tree_delay(new_node, ctx, _depth + 1)
                         else:
                             d, st = _w4_walk_signal(prefix, target_node, ctx, _depth + 1)
+                        _p_kid = _m3_kid() if _M3_ON else None
                         if '[' in norm_name:
-                            _p_kid = _m3_kid() if _M3_ON else None
                             d, st = _walk_sym_aliases(norm_name, ctx, _depth, d, st, _p_kid)
+                        if prefix in fo4_state._OPTIONAL_WRITE_KEYS and not prefix.endswith("_dpin"):
+                            d, st = _walk_optional_write_fallback(prefix, ctx, _depth, d, st, base_kid=_p_kid)
                     finally:
                         current_path.discard(name); current_path.discard(prefix)
                     result = (d, _with_signal(st, name))
@@ -6869,6 +6898,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     d, st = _w4_walk_signal(base_arr_name, target_node, ctx, _depth + 1)
                     _a_kid = _m3_kid() if _M3_ON else None
                     d, st = _walk_sym_aliases(norm_name, ctx, _depth, d, st, _a_kid)
+                    if base_arr_name in fo4_state._OPTIONAL_WRITE_KEYS and not base_arr_name.endswith("_dpin"):
+                        d, st = _walk_optional_write_fallback(base_arr_name, ctx, _depth, d, st, base_kid=_a_kid)
                 finally:
                     current_path.discard(name); current_path.discard(base_arr_name)
                     if norm_name != name:
@@ -9422,6 +9453,8 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 if bw > best:
                     best = bw
             return best
+        if kind == "ArtificialCoverMax":
+            return max((probe(b) for b in (n.get("arms") or ())), default=0)
         # 1-bit-result short-circuit: comparisons, logical ops, and unary
         # reductions all produce a single-bit result no matter how wide
         # their operands are. Use AST kind first, then fall back to the
@@ -9878,6 +9911,13 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
         fo4_state._NODE_CONST_CACHE[nid] = True
         return True
 
+    if kind == "ArtificialCoverMax":
+        rv = all(
+            _node_is_const_subtree(a, elaborator_inst_map, _depth + 1)
+            for a in (node.get("arms") or ())
+        )
+        fo4_state._NODE_CONST_CACHE[nid] = rv
+        return rv
     if kind == "ParenthesizedExpression" or kind == "CastExpression":
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
         rv = _node_is_const_subtree(inner, elaborator_inst_map, _depth + 1)
@@ -10500,8 +10540,25 @@ def _aggregate_elem_max(base, ctx, _depth):
     return (max(0.0, worst_d), worst_st)
 
 
+def _is_folded_select_read(read_key):
+    """True iff read_key (or an indexed dot-prefix of it) was folded from a non-literal selector."""
+    freads = fo4_state._FOLDED_SELECT_READS
+    if not freads or not read_key or '[' not in read_key:
+        return False
+    if read_key in freads:
+        return True
+    cur = read_key
+    while '.' in cur:
+        cur = cur.rsplit('.', 1)[0]
+        if '[' not in cur:
+            break
+        if cur in freads:
+            return True
+    return False
+
+
 def _get_sym_alias_keys(read_key, global_signal_map):
-    """Return (candidate_keys, pool_len) for stripped-param symbolic aliases of `read_key`."""
+    """Return (candidate_keys, pool_len) for symbolic aliases of `read_key`."""
     if not read_key or '[' not in read_key or read_key.endswith("_dpin"):
         return ((), 0)
     if not fo4_state._ARRAY_BASE_INDEX:
@@ -10511,14 +10568,156 @@ def _get_sym_alias_keys(read_key, global_signal_map):
         read_key in fo4_state._PARAM_SYM_KEYS
         or read_key in fo4_state._PARAM_SYM_READS
     )
-    pool = (
-        fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
-        if read_is_param_sym
-        else fo4_state._ARRAY_PARAM_SYM_INDEX.get(pfx, ())
-    )
+    if read_is_param_sym:
+        pool = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
+    elif _is_folded_select_read(read_key):
+        pool = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
+    else:
+        pool = fo4_state._ARRAY_PARAM_SYM_INDEX.get(pfx, ())
     if not pool:
         return ((), 0)
     return ([k for k in pool if fo4_state.sym_key_may_alias(read_key, k)], len(pool))
+
+
+def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, win_kid, all_kids=None):
+    """Also walk ancestor defaults and deeper children for optional covering-loop writes."""
+    if not lookup_name or lookup_name not in fo4_state._OPTIONAL_WRITE_KEYS or lookup_name.endswith("_dpin"):
+        return (cur_d, cur_st, win_kid)
+    global_signal_map = ctx.signal_map
+    current_path = ctx.current_path
+    best_d, best_st = cur_d, cur_st
+    walked_ancs = set()
+
+    def _merge(fd, fst, kid=None):
+        nonlocal best_d, best_st, win_kid
+        if fd > best_d or (fd == best_d and _is_const_only(best_st) and not _is_const_only(fst)):
+            best_d, best_st = fd, fst
+            if _M3_ON and kid is not None:
+                win_kid = kid
+
+    # 1. Dot-prefix fallback (mirrors Site B).
+    if '.' in lookup_name:
+        parts = lookup_name.split('.')
+        for i in range(len(parts) - 1, 0, -1):
+            prefix = '.'.join(parts[:i])
+            if prefix not in global_signal_map:
+                continue
+            walked_ancs.add(prefix)
+            if prefix not in current_path:
+                suffix = '.'.join(parts[i:])
+                target_node = global_signal_map[prefix]
+                base_name = ""
+                if isinstance(target_node, dict):
+                    if target_node.get("kind") == "PortCrossing":
+                        base_name = extract_single_name(target_node.get("expr", {}))
+                    elif target_node.get("kind") in (
+                        "IdentifierName", "IdentifierSelectName",
+                        "MemberAccessExpression", "ElementSelectExpression", "ScopedName",
+                    ):
+                        base_name = extract_single_name(target_node)
+                _k0 = len(_M3_STACK[-1][1]) if (_M3_ON and _M3_STACK) else 0
+                current_path.add(prefix)
+                try:
+                    if base_name:
+                        new_node = {"kind": "IdentifierName", "identifier": {"text": f"{base_name}.{suffix}"}}
+                        fd, fst = calculate_tree_delay(new_node, ctx, _depth + 1)
+                        sub_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
+                        if all_kids is not None and _M3_ON and _M3_STACK:
+                            all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
+                    else:
+                        fd, fst = _w4_walk_signal(prefix, target_node, ctx, _depth + 1)
+                        sub_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
+                        if all_kids is not None and _M3_ON and _M3_STACK:
+                            all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
+                        if prefix in fo4_state._OPTIONAL_WRITE_KEYS:
+                            fd, fst, sub_win = _walk_optional_write_fallback_m3(
+                                prefix, ctx, _depth, fd, fst, sub_win, all_kids=all_kids
+                            )
+                finally:
+                    current_path.discard(prefix)
+                _merge(fd, fst, sub_win)
+            break
+
+    # 2. Bracket-strip and base-array fallback (mirrors Site C).
+    if '[' in lookup_name:
+        anc_cands = []
+        cand = lookup_name
+        while cand.endswith(']'):
+            nxt = _strip_trailing_bracket_group(cand)
+            if not nxt:
+                break
+            cand = nxt
+            anc_cands.append(cand)
+        base0 = lookup_name.split('[', 1)[0]
+        if base0:
+            anc_cands.append(base0)
+        for anc in anc_cands:
+            if anc in walked_ancs or anc not in global_signal_map or anc in current_path:
+                continue
+            walked_ancs.add(anc)
+            _k0 = len(_M3_STACK[-1][1]) if (_M3_ON and _M3_STACK) else 0
+            current_path.add(anc)
+            try:
+                fd, fst = _w4_walk_signal(anc, global_signal_map[anc], ctx, _depth + 1)
+                sub_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
+                if all_kids is not None and _M3_ON and _M3_STACK:
+                    all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
+                if anc in fo4_state._OPTIONAL_WRITE_KEYS:
+                    fd, fst, sub_win = _walk_optional_write_fallback_m3(
+                        anc, ctx, _depth, fd, fst, sub_win, all_kids=all_kids
+                    )
+            finally:
+                current_path.discard(anc)
+            _merge(fd, fst, sub_win)
+
+    # 3. Deeper array-element and struct-member children.
+    if fo4_state._ARRAY_BASE_INDEX.get(lookup_name.split('[', 1)[0] + "[", ()):
+        _k_before = len(_M3_STACK[-1][1]) if (_M3_ON and _M3_STACK) else 0
+        agg = _aggregate_elem_max(lookup_name, ctx, _depth)
+        if agg is not None:
+            _agg_win = None
+            if _M3_ON and _M3_STACK:
+                if all_kids is not None:
+                    all_kids.extend(range(_k_before, len(_M3_STACK[-1][1])))
+                _agg_win = _M3_STACK[-1][3][0] if _M3_STACK[-1][3] else None
+            _merge(agg[0], agg[1], _agg_win)
+    for ck in fo4_state._STRUCT_MEMBER_CHILDREN.get(lookup_name, ()):
+        if ck in current_path or ck not in global_signal_map:
+            continue
+        _k0 = len(_M3_STACK[-1][1]) if (_M3_ON and _M3_STACK) else 0
+        current_path.add(ck)
+        try:
+            fd, fst = _w4_walk_signal(ck, global_signal_map[ck], ctx, _depth + 1)
+            ck_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
+            if all_kids is not None and _M3_ON and _M3_STACK:
+                all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
+        finally:
+            current_path.discard(ck)
+        _merge(fd, fst, ck_win)
+
+    return (best_d, best_st, win_kid)
+
+
+def _walk_optional_write_fallback(lookup_name, ctx, _depth, cur_d, cur_st, base_kid=None):
+    """Also walk ancestor defaults and deeper children for optional covering-loop writes."""
+    if not lookup_name or lookup_name not in fo4_state._OPTIONAL_WRITE_KEYS or lookup_name.endswith("_dpin"):
+        return (cur_d, cur_st)
+    if _M3_ON and _M3_STACK:
+        win_kid = (
+            _M3_STACK[-1][3][0] if _M3_STACK[-1][3]
+            else (base_kid if base_kid is not None else (_m3_kid() if _M3_STACK[-1][1] else None))
+        )
+        all_kids = list(range(len(_M3_STACK[-1][1])))
+    else:
+        win_kid = None
+        all_kids = None
+    best_d, best_st, win_kid = _walk_optional_write_fallback_m3(
+        lookup_name, ctx, _depth, cur_d, cur_st, win_kid, all_kids=all_kids
+    )
+    if _M3_ON and _M3_STACK:
+        _m3_keep(win_kid)
+        _m3_keepB_from(all_kids, win_kid)
+    return (best_d, best_st)
 
 
 def _walk_sym_aliases(read_key, ctx, _depth, cur_d, cur_st, base_kid=None):
