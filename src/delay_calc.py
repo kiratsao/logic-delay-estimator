@@ -10669,6 +10669,26 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
             finally:
                 current_path.discard(anc)
             _merge(fd, fst, sub_win)
+        _pfx = lookup_name[:lookup_name.find('[') + 1]
+        _indexed = fo4_state._ARRAY_BASE_INDEX.get(_pfx, ())
+        for sib in fo4_state.opt_overlapping_siblings(lookup_name, _indexed):
+            if sib in walked_ancs or sib not in global_signal_map or sib in current_path:
+                continue
+            walked_ancs.add(sib)
+            _k0 = len(_M3_STACK[-1][1]) if (_M3_ON and _M3_STACK) else 0
+            current_path.add(sib)
+            try:
+                fd, fst = _w4_walk_signal(sib, global_signal_map[sib], ctx, _depth + 1)
+                sub_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
+                if all_kids is not None and _M3_ON and _M3_STACK:
+                    all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
+                if sib in fo4_state._OPTIONAL_WRITE_KEYS:
+                    fd, fst, sub_win = _walk_optional_write_fallback_m3(
+                        sib, ctx, _depth, fd, fst, sub_win, all_kids=all_kids
+                    )
+            finally:
+                current_path.discard(sib)
+            _merge(fd, fst, sub_win)
 
     # 3. Deeper array-element and struct-member children.
     if fo4_state._ARRAY_BASE_INDEX.get(lookup_name.split('[', 1)[0] + "[", ()):

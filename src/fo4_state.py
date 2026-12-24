@@ -1507,6 +1507,70 @@ def sym_key_may_alias(read_key, cand_key):
     return True
 
 
+_LIT_PART_SELECT_RE = re.compile(r"^\s*(-?\d+)\s*([+-]):\s*(-?\d+)\s*$")
+
+
+def _lit_bracket_range_ext(tok):
+    """Return inclusive (lo, hi) for literal int, int:int, or int[+-]:int bracket, else None."""
+    r = _lit_bracket_range(tok)
+    if r is not None:
+        return r
+    m = _LIT_PART_SELECT_RE.match(tok)
+    if not m:
+        return None
+    a = int(m.group(1))
+    op = m.group(2)
+    w = int(m.group(3))
+    if w < 1:
+        return None
+    return (a, a + w - 1) if op == "+" else (a - w + 1, a)
+
+
+def opt_overlapping_siblings(opt_key, candidates):
+    """Return sibling keys in `candidates` sharing base with `opt_key` that overlap via range or prefix."""
+    if not opt_key or '[' not in opt_key or not candidates:
+        return []
+    br = opt_key.find('[')
+    prefix = opt_key[:br] + "["
+    toks_o = _parse_select_tokens(opt_key[br:])
+    if not toks_o:
+        return []
+    parsed_o = [(k, _lit_bracket_range_ext(v) if k == "idx" else v) for k, v in toks_o]
+    is_point = all(k != "idx" or (':' not in raw_v and v is not None and v[0] == v[1]) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    has_opt_range = any(k == "idx" and (':' in raw_v or (v is not None and v[1] > v[0])) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    n_o = len(parsed_o)
+    out = []
+    for cand in candidates:
+        if cand == opt_key or not cand.startswith(prefix):
+            continue
+        tail_c = cand[br:]
+        if is_point and n_o == 1 and ':' not in tail_c:
+            continue
+        toks_c = _parse_select_tokens(tail_c)
+        if not toks_c:
+            continue
+        ok = True
+        any_range = False
+        for (ko, vo), (kc, vc) in zip(parsed_o, toks_c):
+            if ko != kc:
+                ok = False
+                break
+            if ko == "fld":
+                if vo != vc:
+                    ok = False
+                    break
+            else:
+                rc = _lit_bracket_range_ext(vc)
+                if vo is None or rc is None or vo[1] < rc[0] or rc[1] < vo[0]:
+                    ok = False
+                    break
+                if rc[1] > rc[0] or ':' in vc:
+                    any_range = True
+        if ok and (any_range or has_opt_range or len(toks_c) != n_o):
+            out.append(cand)
+    return out
+
+
 def index_partial_override_key(k):
     """Record all dot-member and nested-bracket ancestors of non-_dpin key `k`."""
     if not k or k.endswith("_dpin"):

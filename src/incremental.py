@@ -353,6 +353,22 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
             edges.append(("\x01arr:" + _ab_key, ok))
         if ok in fo4_state._STRUCT_MEMBER_CHILDREN:
             edges.append(("\x01st:" + ok, ok))
+    _opt_by_pfx = {}
+    for ok in fo4_state._OPTIONAL_WRITE_KEYS:
+        if ok.endswith("_dpin") or '[' not in ok:
+            continue
+        _opt_by_pfx.setdefault(ok[:ok.find('[') + 1], []).append(ok)
+    for _opfx, _oks in _opt_by_pfx.items():
+        _indexed = fo4_state._ARRAY_BASE_INDEX.get(_opfx, ())
+        if not _indexed:
+            continue
+        _plen = len(_opfx)
+        _range_sibs = [c for c in _indexed if ':' in c[_plen:]]
+        for ok in _oks:
+            _tail = ok[_plen:]
+            _cands = _indexed if (':' in _tail or '][' in _tail or '.' in _tail) else _range_sibs
+            for _sib in fo4_state.opt_overlapping_siblings(ok, _cands):
+                edges.append((_sib, ok))
     for xbase, keys in fo4_state._STRUCT_MEMBER_CHILDREN.items():
         tok = "\x01st:" + xbase
         for k in keys:

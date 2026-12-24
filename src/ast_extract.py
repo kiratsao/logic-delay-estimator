@@ -3237,8 +3237,10 @@ def _last_assign_rhs_to(items, target):
             if k == "FunctionDeclaration":
                 return  # don't cross into a nested function's body
             expr = node.get("expr") if k == "ExpressionStatement" else (
-                node if k == "AssignmentExpression" else None)
-            if isinstance(expr, dict) and expr.get("kind") == "AssignmentExpression":
+                node if (k == "AssignmentExpression" or k in _COMPOUND_ASSIGN_OPS) else None)
+            if isinstance(expr, dict) and (
+                    expr.get("kind") == "AssignmentExpression"
+                    or expr.get("kind") in _COMPOUND_ASSIGN_OPS):
                 if extract_single_name(expr.get("left", {})) == target:
                     result[0] = expr.get("right")  # keep the last one in body order
             for v in node.values(): walk(v)
@@ -3283,7 +3285,150 @@ def _find_func_return(items, fname=None):
 
 
 
-def _member_position_guard(node, var_map):
+_PLAIN_NAME_KINDS = frozenset((
+    "IdentifierName",
+    "IdentifierSelectName",
+    "ScopedName",
+    "MemberAccessExpression",
+    "ElementSelectExpression",
+))
+
+
+def _copy_dunders(src, dst):
+    """Return a dict copy of `dst` carrying `__`-prefixed keys from `src` without mutating either."""
+    if not isinstance(src, dict) or not isinstance(dst, dict):
+        return dst
+    dunders = {k: v for k, v in src.items() if k.startswith("__")}
+    if not dunders:
+        return dst
+    out = dict(dst)
+    out.update(dunders)
+    return out
+
+
+def _extract_nonconst_sel_exprs(node_or_list):
+    """Extract non-constant selector index expressions from AST selector nodes."""
+    out = []
+    stack = [node_or_list]
+    visited = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in reversed(cur):
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        ck = cur.get("kind", "")
+        if ck in ("ElementSelect", "BitSelect"):
+            inner = cur.get("expr") or cur.get("selector")
+            if isinstance(inner, dict):
+                ik = inner.get("kind", "")
+                if ik in ("BitSelect", "AscendingRangeSelect", "DescendingRangeSelect",
+                          "SimpleRangeSelect", "RangeSelect"):
+                    stack.append(inner)
+                elif _eval_const_int(inner) is None:
+                    out.append(inner)
+        elif ck in ("AscendingRangeSelect", "DescendingRangeSelect",
+                    "SimpleRangeSelect", "RangeSelect"):
+            for side in ("left", "right"):
+                ep = cur.get(side)
+                if isinstance(ep, dict) and _eval_const_int(ep) is None:
+                    out.append(ep)
+        elif ck == "IdentifierSelectName":
+            sels = cur.get("selectors")
+            if isinstance(sels, list):
+                stack.append(sels)
+        elif ck in ("ScopedName", "ClassScopedName"):
+            r = cur.get("right")
+            l = cur.get("left")
+            if isinstance(r, dict):
+                stack.append(r)
+            if isinstance(l, dict):
+                stack.append(l)
+        elif ck == "ElementSelectExpression":
+            sel = cur.get("selector")
+            if isinstance(sel, dict):
+                stack.append(sel)
+            base = cur.get("left") or cur.get("value") or cur.get("expr")
+            if isinstance(base, dict):
+                stack.append(base)
+    return out
+
+
+def _apply_select_to_expr(actual, subst_sels, template_node, share_refs):
+    """Apply substituted selectors to `actual` when replacing an IdentifierSelectName base."""
+    if not isinstance(actual, dict):
+        return actual
+    ak = actual.get("kind", "")
+    if ak == "IdentifierName":
+        actual_ident = actual.get("identifier", {})
+        actual_name = actual_ident.get("text", "") if isinstance(actual_ident, dict) else ""
+        if actual_name:
+            new_node = copy.deepcopy(template_node)
+            new_node["identifier"] = {"kind": "Identifier", "text": actual_name}
+            new_node["selectors"] = subst_sels
+            # W23-LOOPFORM round-4 fix 3: `new_node` is a deepcopy of
+            # the ORIGINAL select node (`node`), never of `actual` --
+            # any `__`-prefixed marker stamped on `actual` (e.g. the
+            # fn-inline unroller's `__capped=<site>`) was silently
+            # dropped here. Copy every dunder-prefixed key from
+            # `actual` onto the rebuilt node so a capped return value
+            # selected with `t[3:0]` keeps carrying its stamp.
+            for _dk, _dv in actual.items():
+                if _dk.startswith("__"):
+                    new_node[_dk] = _dv
+            return new_node
+    if ak == "ArtificialCoverMax":
+        new_arms = [
+            _apply_select_to_expr(arm, subst_sels, template_node, share_refs)
+            for arm in (actual.get("arms") or ())
+        ]
+        return _copy_dunders(actual, {"kind": "ArtificialCoverMax", "arms": new_arms})
+    base_val = actual if share_refs else copy.deepcopy(actual)
+    dyn = _extract_nonconst_sel_exprs(subst_sels)
+    if dyn:
+        return _copy_dunders(actual, {"kind": "ArtificialCoverMax", "arms": [base_val, *dyn]})
+    return base_val
+
+
+def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_member_access=False):
+    """Apply a member access to `new_left`, distributing over ArtificialCoverMax."""
+    if not isinstance(new_left, dict):
+        return new_left
+    lk = new_left.get("kind", "")
+    if lk in _PLAIN_NAME_KINDS:
+        if is_member_access:
+            out = dict(template_node)
+            for key in ("value", "expression", "expr", "left"):
+                if key in out:
+                    out[key] = new_left
+                    break
+            if isinstance(new_right, dict):
+                out["name"] = copy.deepcopy(new_right)
+            return out
+        out = dict(template_node)
+        out["left"] = new_left
+        out["right"] = new_right
+        return out
+    if lk == "ArtificialCoverMax":
+        new_arms = [
+            _apply_member_to_expr(arm, new_right, template_node, share_refs, is_member_access=is_member_access)
+            for arm in (new_left.get("arms") or ())
+        ]
+        return _copy_dunders(new_left, {"kind": "ArtificialCoverMax", "arms": new_arms})
+    dyn = _extract_nonconst_sel_exprs(new_right)
+    if dyn:
+        return _copy_dunders(new_left, {"kind": "ArtificialCoverMax", "arms": [new_left, *dyn]})
+    return new_left
+
+
+def _member_position_guard(node, var_map, share_refs=False, nonfold_ids=None):
     """W19 item 1 (ruled): a MEMBER-NAME position (the RIGHT leg of a
     ScopedName, the `name` of a MemberAccessExpression) names a field of
     the LEFT's type -- it is NEVER a reference to a function local or
@@ -3299,13 +3444,13 @@ def _member_position_guard(node, var_map):
         return copy.deepcopy(node)                      # member leaf: keep
     if k == "IdentifierSelectName":
         out = copy.deepcopy(node)                       # keep the identifier
-        out["selectors"] = [_substitute_idents(sel, var_map)
+        out["selectors"] = [_substitute_idents(sel, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
                             for sel in node.get("selectors", [])]
         return out
     # Anything else (nested ScopedName etc.): normal walk -- its own
     # member positions are protected by the ScopedName/MemberAccess
     # branches below.
-    return _substitute_idents(node, var_map)
+    return _substitute_idents(node, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
 
 
 def _has_sized_or_based_lit(node):
@@ -3332,70 +3477,188 @@ def _has_sized_or_based_lit(node):
     return False
 
 
-def _substitute_idents(node, var_map):
+_NEVER_FOLD_KINDS = frozenset((
+    "IdentifierName",
+    "IdentifierSelectName",
+    "ScopedName",
+    "ClassScopedName",
+    "MemberAccessExpression",
+    "ElementSelectExpression",
+    "ArtificialCoverMax",
+    "ArtificialMux",
+    "ConcatenationExpression",
+    "MultipleConcatenationExpression",
+    "AssignmentPatternExpression",
+    "StreamingConcatenationExpression",
+))
+
+_ALWAYS_NONCONST_KINDS = _NEVER_FOLD_KINDS - frozenset(("IdentifierName",))
+
+
+def _expr_proven_nonconst(node, cm_keys, nc_set):
+    """Iterative structural proof that `_eval_select_index(node, cm, ...)` must return None
+    for any `cm` whose key set is a subset of `cm_keys`. Caches proven nodes in `nc_set`."""
+    if not isinstance(node, dict):
+        return False
+    if id(node) in nc_set:
+        return True
+    frames = [(0, node)]
+    res_stack = []
+    seen = set()
+    while frames:
+        st, cur = frames.pop()
+        if st == 0:
+            if not isinstance(cur, dict):
+                res_stack.append(False)
+                continue
+            cid = id(cur)
+            if cid in nc_set:
+                res_stack.append(True)
+                continue
+            if cid in seen:
+                res_stack.append(False)
+                continue
+            seen.add(cid)
+            k = cur.get("kind", "")
+            if k in _ALWAYS_NONCONST_KINDS:
+                nc_set[cid] = cur
+                res_stack.append(True)
+                continue
+            if k == "IdentifierName":
+                ident = cur.get("identifier", {})
+                nm = ident.get("text", "") if isinstance(ident, dict) else ""
+                in_cm = nm in cm_keys or ("." in nm and nm.rsplit(".", 1)[-1] in cm_keys)
+                if not in_cm:
+                    nc_set[cid] = cur
+                    res_stack.append(True)
+                else:
+                    res_stack.append(False)
+                continue
+            if k in ("ParenthesizedExpression", "ConditionalPattern", "SimplePropertyExpr", "SimpleSequenceExpr"):
+                inner = cur.get("expression") or cur.get("expr")
+                frames.append((1, (cur, cid, "any", 1)))
+                frames.append((0, inner))
+            elif k == "CastExpression":
+                inner = cur.get("expression") or cur.get("expr") or cur.get("right")
+                frames.append((1, (cur, cid, "any", 1)))
+                frames.append((0, inner))
+            elif k == "SignedCastExpression":
+                inner = cur.get("inner") or cur.get("expression") or cur.get("expr")
+                frames.append((1, (cur, cid, "any", 1)))
+                frames.append((0, inner))
+            elif k == "ConditionalPredicate":
+                conds = cur.get("conditions") or ()
+                if len(conds) == 1 and isinstance(conds[0], dict):
+                    frames.append((1, (cur, cid, "any", 1)))
+                    frames.append((0, conds[0]))
+                else:
+                    res_stack.append(False)
+            elif k == "ConditionalExpression":
+                frames.append((1, (cur, cid, "cond", 3)))
+                frames.append((0, cur.get("right")))
+                frames.append((0, cur.get("left")))
+                frames.append((0, cur.get("predicate")))
+            elif isinstance(cur.get("operand"), dict) and cur.get("left") is None and cur.get("right") is None:
+                frames.append((1, (cur, cid, "any", 1)))
+                frames.append((0, cur.get("operand")))
+            elif isinstance(cur.get("left"), dict) and isinstance(cur.get("right"), dict):
+                l, r = cur.get("left"), cur.get("right")
+                if id(l) in nc_set or id(r) in nc_set:
+                    nc_set[cid] = cur
+                    res_stack.append(True)
+                else:
+                    frames.append((1, (cur, cid, "any", 2)))
+                    frames.append((0, r))
+                    frames.append((0, l))
+            else:
+                res_stack.append(False)
+        else:
+            cur, cid, mode, nch = cur
+            parts = res_stack[len(res_stack) - nch:]
+            del res_stack[len(res_stack) - nch:]
+            proved = (parts[0] or (parts[1] and parts[2])) if mode == "cond" else any(parts)
+            if proved:
+                nc_set[cid] = cur
+            res_stack.append(proved)
+    return bool(res_stack and res_stack[-1])
+
+
+def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
     """Deep-copy node with identifiers replaced when their text matches var_map.
     Handles IdentifierName as well as IdentifierSelectName (replaces base name, recurses into selectors).
-    W19: member-name positions are NEVER substituted (_member_position_guard)."""
+    W19: member-name positions are NEVER substituted (_member_position_guard).
+    When `share_refs=True`, replacement nodes from `var_map` are shared by reference
+    (callers must treat them as immutable) to avoid exponential copying in loops.
+    When `nonfold_ids` is a dict, records nodes proven non-foldable under const_map=None
+    so repeated loop iterations skip O(N) fold/cast/signed rescans in O(1)."""
     if not isinstance(node, dict): return node
+    def _is_nonfold(n):
+        return isinstance(n, dict) and (
+            n.get("kind", "") in _NEVER_FOLD_KINDS
+            or (nonfold_ids is not None and id(n) in nonfold_ids)
+        )
     kind = node.get("kind", "")
-    if kind == "ScopedName":
+    if kind in ("ScopedName", "ClassScopedName"):
+        sep_node = node.get("separator")
+        is_scope_res = (kind == "ClassScopedName") or (
+            isinstance(sep_node, dict) and (
+                sep_node.get("text") == "::" or sep_node.get("kind") == "DoubleColon"
+            )
+        )
         out = {}
         for k, v in node.items():
             if k == "right":
-                out[k] = _member_position_guard(v, var_map) if isinstance(v, dict) else v
+                out[k] = _member_position_guard(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(v, dict) else v
+            elif is_scope_res and k == "left":
+                out[k] = copy.deepcopy(v) if isinstance(v, dict) else v
             elif isinstance(v, dict):
-                out[k] = _substitute_idents(v, var_map)
+                out[k] = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
             elif isinstance(v, list):
-                out[k] = [_substitute_idents(i, var_map) if isinstance(i, dict) else i for i in v]
+                out[k] = [_substitute_idents(i, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(i, dict) else i for i in v]
             else:
                 out[k] = v
+        if not is_scope_res:
+            new_left = out.get("left")
+            if isinstance(new_left, dict) and new_left.get("kind") not in _PLAIN_NAME_KINDS:
+                return _apply_member_to_expr(new_left, out.get("right"), node, share_refs, is_member_access=False)
         return out
     if kind == "MemberAccessExpression":
         out = {}
+        base_key = None
         for k, v in node.items():
             if k == "name":
                 out[k] = copy.deepcopy(v)               # member position
             elif isinstance(v, dict):
-                out[k] = _substitute_idents(v, var_map)
+                if k in ("value", "expression", "expr", "left") and base_key is None:
+                    base_key = k
+                out[k] = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
             elif isinstance(v, list):
-                out[k] = [_substitute_idents(i, var_map) if isinstance(i, dict) else i for i in v]
+                out[k] = [_substitute_idents(i, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(i, dict) else i for i in v]
             else:
                 out[k] = v
+        if base_key is not None:
+            new_base = out.get(base_key)
+            if isinstance(new_base, dict) and new_base.get("kind") not in _PLAIN_NAME_KINDS:
+                return _apply_member_to_expr(new_base, out.get("name"), node, share_refs, is_member_access=True)
         return out
     if kind == "IdentifierName":
         ident = node.get("identifier", {})
         nm = ident.get("text", "") if isinstance(ident, dict) else ""
         if nm in var_map:
-            return copy.deepcopy(var_map[nm])
+            return var_map[nm] if share_refs else copy.deepcopy(var_map[nm])
     elif kind == "IdentifierSelectName":
         ident = node.get("identifier", {})
         nm = ident.get("text", "") if isinstance(ident, dict) else ""
         if nm in var_map:
-            actual = var_map[nm]
-            # If actual is a simple IdentifierName, swap the base name and keep our selectors
-            # (after recursively substituting indices inside them).
-            if isinstance(actual, dict) and actual.get("kind") == "IdentifierName":
-                actual_ident = actual.get("identifier", {})
-                actual_name = actual_ident.get("text", "") if isinstance(actual_ident, dict) else ""
-                if actual_name:
-                    new_node = copy.deepcopy(node)
-                    new_node["identifier"] = {"kind": "Identifier", "text": actual_name}
-                    new_node["selectors"] = [_substitute_idents(s, var_map) for s in new_node.get("selectors", [])]
-                    # W23-LOOPFORM round-4 fix 3: `new_node` is a deepcopy of
-                    # the ORIGINAL select node (`node`), never of `actual` --
-                    # any `__`-prefixed marker stamped on `actual` (e.g. the
-                    # fn-inline unroller's `__capped=<site>`) was silently
-                    # dropped here. Copy every dunder-prefixed key from
-                    # `actual` onto the rebuilt node so a capped return value
-                    # selected with `t[3:0]` keeps carrying its stamp.
-                    for _dk, _dv in actual.items():
-                        if _dk.startswith("__"):
-                            new_node[_dk] = _dv
-                    return new_node
+            subst_sels = [
+                _substitute_idents(s, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
+                for s in node.get("selectors", [])
+            ]
+            return _apply_select_to_expr(var_map[nm], subst_sels, node, share_refs)
     out = {}
     for k, v in node.items():
-        if isinstance(v, dict): out[k] = _substitute_idents(v, var_map)
-        elif isinstance(v, list): out[k] = [_substitute_idents(i, var_map) if isinstance(i, dict) else i for i in v]
+        if isinstance(v, dict): out[k] = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
+        elif isinstance(v, list): out[k] = [_substitute_idents(i, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(i, dict) else i for i in v]
         else: out[k] = v
     if kind == "BitSelect":
         _expr = out.get("expr")
@@ -3436,19 +3699,54 @@ def _substitute_idents(node, var_map):
     # NO const_map, so a surviving symbolic identifier (anything var_map
     # left untouched) makes the fold fail closed instead of guessing.
     # Never strip casts, signedness, or sized/based literals (context widths).
-    if (out.get("kind") != "CastExpression"
-            and isinstance(out.get("left"), dict)
-            and isinstance(out.get("right"), dict)
-            and not contains_cast_expression(out)
-            and not contains_signed_syntax(out)
-            and not _has_sized_or_based_lit(out)):
+    _okind = out.get("kind", "")
+    _oleft = out.get("left")
+    _oright = out.get("right")
+    if (_okind != "CastExpression"
+            and isinstance(_oleft, dict)
+            and isinstance(_oright, dict)):
+        if _okind == "ConditionalExpression":
+            _skip_fold = _is_nonfold(out.get("predicate")) or (
+                _is_nonfold(_oleft) and _is_nonfold(_oright)
+            )
+        else:
+            _skip_fold = _is_nonfold(_oleft) or _is_nonfold(_oright)
+        if _skip_fold:
+            if nonfold_ids is not None:
+                nonfold_ids[id(out)] = out
+            return out
+        _blocked = (
+            contains_cast_expression(out)
+            or contains_signed_syntax(out)
+            or _has_sized_or_based_lit(out)
+        )
+        if _blocked:
+            if nonfold_ids is not None:
+                nonfold_ids[id(out)] = out
+            return out
         _folded = _eval_const_int(out)
-        if _folded is not None and -(1 << 31) <= _folded < (1 << 31):
+        if _folded is None:
+            if nonfold_ids is not None:
+                nonfold_ids[id(out)] = out
+        elif -(1 << 31) <= _folded < (1 << 31):
             _lit = _int_literal_node(_folded)
             for _dk, _dv in out.items():          # preserve dunder stamps
                 if _dk.startswith("__"):
                     _lit[_dk] = _dv
             return _lit
+        return out
+    if nonfold_ids is not None:
+        if _okind in ("ParenthesizedExpression", "ConditionalPattern"):
+            _inner = out.get("expression") or out.get("expr")
+            if _is_nonfold(_inner):
+                nonfold_ids[id(out)] = out
+        elif isinstance(out.get("operand"), dict) and _oleft is None and _oright is None:
+            if _is_nonfold(out.get("operand")):
+                nonfold_ids[id(out)] = out
+        elif _okind == "ConditionalPredicate":
+            _conds = out.get("conditions") or ()
+            if len(_conds) == 1 and _is_nonfold(_conds[0]):
+                nonfold_ids[id(out)] = out
     return out
 
 
@@ -4813,7 +5111,80 @@ def _extract_predicate_expr(pred):
 
 
 
-def _merge_fn_snapshots(local_vars, snapshots, skip_names=()):
+_FN_INLINE_TREE_CAP = 8192
+
+
+def _expanded_tree_size(node, limit, size_memo=None):
+    """Iterative cycle-safe expanded dict-node count clamped at `limit + 1`."""
+    if not isinstance(node, (dict, list)):
+        return 0
+    frames = [(0, node)]
+    val_stack = []
+    in_progress = set()
+    cycle_flags = []
+    while frames:
+        state, cur = frames.pop()
+        if state == 0:
+            oid = id(cur)
+            if size_memo is not None and oid in size_memo:
+                _, m_sz, m_exact = size_memo[oid]
+                if m_exact or m_sz > limit:
+                    val_stack.append((m_sz if m_sz <= limit else limit + 1, m_exact and m_sz <= limit))
+                    continue
+            if oid in in_progress:
+                val_stack.append((0, False))
+                if cycle_flags:
+                    cycle_flags[-1] = True
+                continue
+            in_progress.add(oid)
+            cycle_flags.append(False)
+            if isinstance(cur, dict):
+                children = [v for v in cur.values() if isinstance(v, (dict, list))]
+            else:
+                children = [it for it in cur if isinstance(it, (dict, list))]
+            frames.append((1, (cur, oid, len(children), isinstance(cur, dict))))
+            for ch in reversed(children):
+                frames.append((0, ch))
+        else:
+            cur, oid, n_ch, is_dict = cur
+            in_progress.discard(oid)
+            hit_cycle = cycle_flags.pop()
+            if hit_cycle and cycle_flags:
+                cycle_flags[-1] = True
+            total = 1 if is_dict else 0
+            all_exact = not hit_cycle
+            if n_ch:
+                parts = val_stack[len(val_stack) - n_ch:]
+                del val_stack[len(val_stack) - n_ch:]
+                for c_sz, c_exact in parts:
+                    total += c_sz
+                    if not c_exact:
+                        all_exact = False
+            if total > limit:
+                sz = limit + 1
+                is_exact = False
+            else:
+                sz = total
+                is_exact = all_exact
+            if size_memo is not None and not hit_cycle:
+                prev = size_memo.get(oid)
+                if prev is None or (not prev[2] and (is_exact or sz > prev[1])):
+                    size_memo[oid] = (cur, sz, is_exact)
+            val_stack.append((sz, is_exact))
+    return val_stack[-1][0] if val_stack else 0
+
+
+def _fn_vars_exceed_cap(local_vars, prev_vars, cap, size_memo):
+    """True iff any variable rebound relative to `prev_vars` exceeds expanded tree size `cap`."""
+    for nm, val in local_vars.items():
+        if prev_vars.get(nm) is val:
+            continue
+        if _expanded_tree_size(val, cap, size_memo) > cap:
+            return True
+    return False
+
+
+def _merge_fn_snapshots(local_vars, snapshots, skip_names=(), size_memo=None):
     """Merge multiple post-loop function local_vars snapshots using ArtificialCoverMax."""
     skip = set(skip_names)
     keys = []
@@ -4823,6 +5194,7 @@ def _merge_fn_snapshots(local_vars, snapshots, skip_names=()):
             if nm not in skip and nm not in seen_k:
                 seen_k.add(nm)
                 keys.append(nm)
+    merge_cap = _FN_INLINE_TREE_CAP * 2
     for nm in keys:
         vals = []
         seen_ids = set()
@@ -4837,7 +5209,66 @@ def _merge_fn_snapshots(local_vars, snapshots, skip_names=()):
         if len(vals) == 1:
             local_vars[nm] = vals[0]
         elif len(vals) > 1:
+            if len(vals) > 2:
+                total_sz = 0
+                for v in vals:
+                    total_sz += _expanded_tree_size(v, merge_cap, size_memo)
+                    if total_sz > merge_cap:
+                        vals = [vals[0], vals[-1]]
+                        break
             local_vars[nm] = {"kind": "ArtificialCoverMax", "arms": vals}
+
+
+def _inline_single_walk_loop(body_stmt, local_vars, func_map, depth, scope,
+                             fn_const_map, fn_param_types, fn_unroll_const_map,
+                             size_memo, warn_key, warn_msg, loop_vars=(),
+                             nonfold_ids=None, no_inv_ids=None, nonconst_memo=None):
+    """Conservatively walk an unresolved or non-for loop body once and merge via ArtificialCoverMax."""
+    _psig_warn_once(warn_key, warn_msg)
+    lvars = tuple(lv for lv in loop_vars if lv)
+    saved = {lv: (lv in local_vars, local_vars.get(lv)) for lv in lvars}
+    try:
+        pre_vars = dict(local_vars)
+        once_vars = dict(local_vars)
+        for lv in lvars:
+            once_vars[lv] = {"kind": "IdentifierName", "identifier": {"text": lv}}
+        body_scope = [
+            _strip_shadow(scope[0], lvars) or {},
+            _strip_shadow(scope[1], lvars) or {},
+            _strip_shadow_unroll(scope[2], lvars),
+        ]
+        _process_stmt_inline(body_stmt, once_vars, func_map, depth,
+                             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                             fn_unroll_const_map=fn_unroll_const_map, scope=body_scope,
+                             size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                             nonconst_memo=nonconst_memo)
+        _merge_fn_snapshots(local_vars, (pre_vars, once_vars), skip_names=lvars, size_memo=size_memo)
+    finally:
+        for lv, (had, prev_v) in saved.items():
+            if had:
+                local_vars[lv] = prev_v
+            else:
+                local_vars.pop(lv, None)
+
+
+def _stamp_fn_loop_cap(local_vars, body_stmt, kind_tag, loop_var, init_val, stop_expr,
+                       bound, cmp_op, step, done_iters, size_capped, warn_key, warn_msg,
+                       nonfold_ids=None, no_inv_ids=None):
+    """Report a loop cap hit and stamp `__capped` non-mutatingly on touched locals."""
+    lhs_names = _loop_body_lhs_names(body_stmt)
+    site = _report_unroll_cap(kind_tag, loop_var, init_val, stop_expr,
+                              bound, cmp_op, step, done_iters, lhs_names)
+    for nm in lhs_names:
+        cur = local_vars.get(nm)
+        if isinstance(cur, dict):
+            prev_id = id(cur)
+            stamped = {**cur, "__capped": site}
+            if nonfold_ids is not None and prev_id in nonfold_ids:
+                nonfold_ids[id(stamped)] = stamped
+            if no_inv_ids is not None and prev_id in no_inv_ids:
+                no_inv_ids[id(stamped)] = stamped
+            local_vars[nm] = stamped
+    _psig_warn_once(warn_key, warn_msg)
 
 
 def _scope_update_param_decl(stmt, scope):
@@ -4891,11 +5322,20 @@ def _scope_update_param_decl(stmt, scope):
 
 
 def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None, fn_param_types=None,
-                         fn_unroll_const_map=None, scope=None):
+                         fn_unroll_const_map=None, scope=None, size_memo=None,
+                         nonfold_ids=None, no_inv_ids=None, nonconst_memo=None):
     if depth > 32: return
     if not isinstance(stmt, dict): return
     if scope is None:
         scope = [dict(fn_const_map or {}), dict(fn_param_types or {}), fn_unroll_const_map]
+    if size_memo is None:
+        size_memo = {}
+    if nonfold_ids is None:
+        nonfold_ids = {}
+    if no_inv_ids is None:
+        no_inv_ids = {}
+    if nonconst_memo is None:
+        nonconst_memo = {}
     k = stmt.get("kind", "")
     if k == "DataDeclaration":
         for d in stmt.get("declarators", []):
@@ -4907,10 +5347,11 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 if name:
                     if isinstance(init, dict):
                         local_vars[name] = inline_calls_in_tree(
-                            _substitute_idents(init, local_vars), func_map,
+                            _substitute_idents(init, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
                             caller_cm=scope[0], caller_pt=scope[1],
                             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                             caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+                            size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                         )
                     else:
                         local_vars[name] = {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}}
@@ -4936,10 +5377,11 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             lhs_name = extract_single_name(lhs)
             if lhs_name:
                 new_rhs = inline_calls_in_tree(
-                    _substitute_idents(rhs, local_vars), func_map,
+                    _substitute_idents(rhs, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
                     caller_cm=scope[0], caller_pt=scope[1],
                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                     caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+                    size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                 )
                 local_vars[lhs_name] = new_rhs
         elif ek in _COMPOUND_ASSIGN_OPS:
@@ -4956,10 +5398,11 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     "__compound_op": bin_op,
                 }
                 new_rhs = inline_calls_in_tree(
-                    _substitute_idents(synth_rhs, local_vars), func_map,
+                    _substitute_idents(synth_rhs, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
                     caller_cm=scope[0], caller_pt=scope[1],
                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                     caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+                    size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                 )
                 local_vars[lhs_name] = new_rhs
     elif k == "SequentialBlockStatement":
@@ -4967,13 +5410,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         for it in stmt.get("items", []):
             _process_stmt_inline(it, local_vars, func_map, depth + 1,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                 fn_unroll_const_map=fn_unroll_const_map, scope=_blk_scope)
+                                 fn_unroll_const_map=fn_unroll_const_map, scope=_blk_scope,
+                                 size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
     elif k == "ElseClause":
         _inner = stmt.get("clause") or stmt.get("statement")
         if isinstance(_inner, dict):
             _process_stmt_inline(_inner, local_vars, func_map, depth,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                 fn_unroll_const_map=fn_unroll_const_map, scope=scope)
+                                 fn_unroll_const_map=fn_unroll_const_map, scope=scope,
+                                 size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
     elif k == "ForLoopStatement":
         _hdr_decls = _for_header_decl_names(stmt)
         hdr_cm = _strip_shadow(scope[0], _hdr_decls) or {}
@@ -5002,8 +5447,9 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 body_scope = [dict(hdr_cm), dict(hdr_pt), hdr_ucm]
                 _process_stmt_inline(body_stmt, once_vars, func_map, depth + 1,
                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                     fn_unroll_const_map=fn_unroll_const_map, scope=body_scope)
-                _merge_fn_snapshots(local_vars, (pre_vars, once_vars), skip_names=_hdr_decls)
+                                     fn_unroll_const_map=fn_unroll_const_map, scope=body_scope,
+                                     size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
+                _merge_fn_snapshots(local_vars, (pre_vars, once_vars), skip_names=_hdr_decls, size_memo=size_memo)
                 return
 
             max_iter = fo4_state._UNROLL_CAP
@@ -5027,6 +5473,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         _seen_c.add(_vs)
                         distinct_cands.append(_vs)
 
+            _size_capped = False
+            _done_iters = 0
             if len(distinct_cands) > 1:
                 run_tuple = tuple(_run_vals)
                 if all(vs == run_tuple[:len(vs)] for vs in distinct_cands):
@@ -5035,6 +5483,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     if 0 in snap_lens:
                         snapshots.append(dict(local_vars))
                     for idx_n, i in enumerate(_run_vals, 1):
+                        pre_iter_vars = dict(local_vars)
                         local_vars[loop_var] = _int_literal_node(i)
                         iter_scope = [
                             {**hdr_cm, loop_var: i},
@@ -5043,10 +5492,19 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         ]
                         _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                             fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope)
+                                             fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
+                                             size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
+                        if _fn_vars_exceed_cap(local_vars, pre_iter_vars, _FN_INLINE_TREE_CAP, size_memo):
+                            local_vars.clear()
+                            local_vars.update(pre_iter_vars)
+                            _size_capped = True
+                            break
+                        _done_iters = idx_n
                         if idx_n in snap_lens:
                             snapshots.append(dict(local_vars))
-                    _merge_fn_snapshots(local_vars, snapshots, skip_names=_hdr_decls)
+                    if _size_capped or not snapshots:
+                        snapshots.append(dict(local_vars))
+                    _merge_fn_snapshots(local_vars, snapshots, skip_names=_hdr_decls, size_memo=size_memo)
                 else:
                     if len(distinct_cands) > 16:
                         min_c = min(distinct_cands, key=len)
@@ -5063,7 +5521,9 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     snapshots = []
                     for vs in distinct_cands:
                         cand_vars = dict(local_vars)
+                        cand_done = 0
                         for i in vs:
+                            pre_iter_vars = dict(cand_vars)
                             cand_vars[loop_var] = _int_literal_node(i)
                             iter_scope = [
                                 {**hdr_cm, loop_var: i},
@@ -5072,11 +5532,20 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             ]
                             _process_stmt_inline(body_stmt, cand_vars, func_map, depth + 1,
                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                                 fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope)
+                                                 fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
+                                                 size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
+                            if _fn_vars_exceed_cap(cand_vars, pre_iter_vars, _FN_INLINE_TREE_CAP, size_memo):
+                                cand_vars = pre_iter_vars
+                                _size_capped = True
+                                break
+                            cand_done += 1
+                        if cand_done > _done_iters:
+                            _done_iters = cand_done
                         snapshots.append(cand_vars)
-                    _merge_fn_snapshots(local_vars, snapshots, skip_names=_hdr_decls)
+                    _merge_fn_snapshots(local_vars, snapshots, skip_names=_hdr_decls, size_memo=size_memo)
             else:
-                for i in _run_vals:
+                for idx_n, i in enumerate(_run_vals, 1):
+                    pre_iter_vars = dict(local_vars)
                     local_vars[loop_var] = _int_literal_node(i)
                     iter_scope = [
                         {**hdr_cm, loop_var: i},
@@ -5085,8 +5554,25 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     ]
                     _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                         fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope)
-            if _run_capped:
+                                         fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
+                                         size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
+                    if _fn_vars_exceed_cap(local_vars, pre_iter_vars, _FN_INLINE_TREE_CAP, size_memo):
+                        local_vars.clear()
+                        local_vars.update(pre_iter_vars)
+                        _size_capped = True
+                        break
+                    _done_iters = idx_n
+            if _size_capped:
+                _stamp_fn_loop_cap(
+                    local_vars, body_stmt, "fn-inline-size", loop_var, init_val,
+                    stmt.get("stopExpr", {}).get("right"), bound, cmp_op, step,
+                    _done_iters, True,
+                    ("unroll-cap", "fn-inline-size", loop_var or "?"),
+                    "function-inline loop hit tree-size cap (%d nodes) -- remaining iterations capped"
+                    % _FN_INLINE_TREE_CAP,
+                    nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                )
+            elif _run_capped:
                 _lhs_names = _loop_body_lhs_names(body_stmt)
                 _site = _report_unroll_cap("fn-inline", loop_var, init_val,
                                            stmt.get("stopExpr", {}).get("right"),
@@ -5103,7 +5589,13 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 for _nm in _lhs_names:
                     _cur = local_vars.get(_nm)
                     if isinstance(_cur, dict):
-                        _cur["__capped"] = _site
+                        _prev_id = id(_cur)
+                        _stamped = {**_cur, "__capped": _site}
+                        if _prev_id in nonfold_ids:
+                            nonfold_ids[id(_stamped)] = _stamped
+                        if _prev_id in no_inv_ids:
+                            no_inv_ids[id(_stamped)] = _stamped
+                        local_vars[_nm] = _stamped
                 _psig_warn_once(("unroll-cap", "fn-inline-for", loop_var),
                                 "function-inline for-loop hit the %d cap -- "
                                 "iterations beyond the cap DROPPED (under-count)"
@@ -5114,6 +5606,137 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     local_vars[_dn] = _prev_v
                 else:
                     local_vars.pop(_dn, None)
+    elif k == "LoopStatement":
+        row_tok = stmt.get("repeatOrWhile")
+        row_txt = (row_tok.get("text", "") if isinstance(row_tok, dict) else "").lower()
+        body_stmt = stmt.get("statement", {})
+        if row_txt == "repeat":
+            cnt_expr = stmt.get("expr")
+            cnt_val = _eval_select_index(cnt_expr, scope[0], scope[1]) if isinstance(cnt_expr, dict) else None
+            ucm = scope[2]
+            _has_none_ucm = isinstance(ucm, tuple) and any(cm is None for cm in ucm)
+            _run_counts = None
+            if cnt_val is not None and cnt_val >= 0:
+                _run_counts = (cnt_val,)
+            elif isinstance(ucm, tuple) and ucm and not _has_none_ucm and isinstance(cnt_expr, dict):
+                _cands = []
+                _all_ok = True
+                for _cm in ucm:
+                    _cv = _eval_select_index(cnt_expr, _cm, None)
+                    if _cv is None or _cv < 0:
+                        _all_ok = False
+                        break
+                    _cands.append(_cv)
+                if _all_ok and _cands:
+                    _run_counts = tuple(sorted(set(_cands)))
+            if _run_counts is None:
+                _inline_single_walk_loop(
+                    body_stmt, local_vars, func_map, depth + 1, scope,
+                    fn_const_map, fn_param_types, fn_unroll_const_map, size_memo,
+                    ("fn-inline-loop", "repeat-unres"),
+                    "function-inline repeat-loop count unresolved -- using conservative single walk",
+                    nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
+                )
+                return
+            max_iter = fo4_state._UNROLL_CAP
+            _max_c = _run_counts[-1]
+            _limit = min(_max_c, max_iter)
+            _run_capped = _max_c > max_iter
+            _size_capped = False
+            _done_iters = 0
+            if len(_run_counts) > 1:
+                snap_set = {c for c in _run_counts if c <= _limit}
+                snapshots = []
+                if 0 in snap_set:
+                    snapshots.append(dict(local_vars))
+                for idx_n in range(1, _limit + 1):
+                    pre_iter_vars = dict(local_vars)
+                    iter_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
+                    _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
+                                         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                         fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
+                                         size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
+                    if _fn_vars_exceed_cap(local_vars, pre_iter_vars, _FN_INLINE_TREE_CAP, size_memo):
+                        local_vars.clear()
+                        local_vars.update(pre_iter_vars)
+                        _size_capped = True
+                        break
+                    _done_iters = idx_n
+                    if idx_n in snap_set:
+                        snapshots.append(dict(local_vars))
+                if _size_capped or not snapshots:
+                    snapshots.append(dict(local_vars))
+                _merge_fn_snapshots(local_vars, snapshots, size_memo=size_memo)
+            else:
+                for idx_n in range(1, _limit + 1):
+                    pre_iter_vars = dict(local_vars)
+                    iter_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
+                    _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
+                                         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                         fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
+                                         size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
+                    if _fn_vars_exceed_cap(local_vars, pre_iter_vars, _FN_INLINE_TREE_CAP, size_memo):
+                        local_vars.clear()
+                        local_vars.update(pre_iter_vars)
+                        _size_capped = True
+                        break
+                    _done_iters = idx_n
+            if _size_capped:
+                _stamp_fn_loop_cap(
+                    local_vars, body_stmt, "fn-inline-size", "repeat", 0, cnt_expr,
+                    _max_c, "<", 1, _done_iters, True,
+                    ("unroll-cap", "fn-inline-size", "repeat"),
+                    "function-inline loop hit tree-size cap (%d nodes) -- remaining iterations capped"
+                    % _FN_INLINE_TREE_CAP,
+                    nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                )
+            elif _run_capped:
+                _stamp_fn_loop_cap(
+                    local_vars, body_stmt, "fn-inline", "repeat", 0, cnt_expr,
+                    _max_c, "<", 1, _done_iters, False,
+                    ("unroll-cap", "fn-inline-repeat", "repeat"),
+                    "function-inline repeat-loop hit the %d cap -- iterations beyond the cap DROPPED (under-count)"
+                    % fo4_state._UNROLL_CAP,
+                    nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                )
+        else:
+            _inline_single_walk_loop(
+                body_stmt, local_vars, func_map, depth + 1, scope,
+                fn_const_map, fn_param_types, fn_unroll_const_map, size_memo,
+                ("fn-inline-loop", "while"),
+                "function-inline while-loop -- using conservative single walk",
+                nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
+            )
+    elif k == "DoWhileStatement":
+        _inline_single_walk_loop(
+            stmt.get("statement", {}), local_vars, func_map, depth + 1, scope,
+            fn_const_map, fn_param_types, fn_unroll_const_map, size_memo,
+            ("fn-inline-loop", "do-while"),
+            "function-inline do-while loop -- using conservative single walk",
+            nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
+        )
+    elif k == "ForeachLoopStatement":
+        _fe_vars = [
+            get_text_safe(lv.get("identifier"))
+            for lv in ((stmt.get("loopList") or {}).get("loopVariables") or ())
+            if isinstance(lv, dict) and lv.get("kind") == "IdentifierName"
+        ]
+        _inline_single_walk_loop(
+            stmt.get("statement", {}), local_vars, func_map, depth + 1, scope,
+            fn_const_map, fn_param_types, fn_unroll_const_map, size_memo,
+            ("fn-inline-loop", "foreach"),
+            "function-inline foreach-loop -- using conservative single walk",
+            loop_vars=_fe_vars,
+            nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
+        )
+    elif k == "ForeverStatement":
+        _inline_single_walk_loop(
+            stmt.get("statement", {}), local_vars, func_map, depth + 1, scope,
+            fn_const_map, fn_param_types, fn_unroll_const_map, size_memo,
+            ("fn-inline-loop", "forever"),
+            "function-inline forever-loop -- using conservative single walk",
+            nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
+        )
     elif k == "ConditionalStatement":
         # `if (p) lhs = e1; [else lhs = e2;]` inside a function body. Without
         # this branch the inliner used to silently drop the conditional --
@@ -5133,10 +5756,11 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         # out unresolved -- the walker would silently fold the comparator
         # tree to a Startpoint chain.
         pred_expr = inline_calls_in_tree(
-            _substitute_idents(pred_expr, local_vars), func_map,
+            _substitute_idents(pred_expr, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
             caller_cm=scope[0], caller_pt=scope[1],
             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
             caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+            size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
         )
         then_branch = stmt.get("statement")
         else_branch = stmt.get("elseClause")
@@ -5146,13 +5770,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             then_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
             _process_stmt_inline(then_branch, then_vars, func_map, depth + 1,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                 fn_unroll_const_map=fn_unroll_const_map, scope=then_scope)
+                                 fn_unroll_const_map=fn_unroll_const_map, scope=then_scope,
+                                 size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
         else_vars = dict(local_vars)
         if isinstance(else_branch, dict):
             else_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
             _process_stmt_inline(else_branch, else_vars, func_map, depth + 1,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                 fn_unroll_const_map=fn_unroll_const_map, scope=else_scope)
+                                 fn_unroll_const_map=fn_unroll_const_map, scope=else_scope,
+                                 size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
         # Find names whose value changed in either branch relative to
         # `prior`, then mux them. `is` identity-compare is enough because
         # _process_stmt_inline always rebinds via fresh dict entries.
@@ -5180,10 +5806,11 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         sel_expr = stmt.get("expr") or stmt.get("expression")
         if not isinstance(sel_expr, dict): return
         sel_expr = inline_calls_in_tree(
-            _substitute_idents(sel_expr, local_vars), func_map,
+            _substitute_idents(sel_expr, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
             caller_cm=scope[0], caller_pt=scope[1],
             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
             caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+            size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
         )
         prior = dict(local_vars)
         # Process the default arm first as the fallback; then iterate the
@@ -5200,7 +5827,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     def_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
                     _process_stmt_inline(body, default_vars, func_map, depth + 1,
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                         fn_unroll_const_map=fn_unroll_const_map, scope=def_scope)
+                                         fn_unroll_const_map=fn_unroll_const_map, scope=def_scope,
+                                         size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
             else:
                 # StandardCaseItem-style: extract the first selector value
                 # for the equality test. Multi-value items get folded under
@@ -5215,16 +5843,18 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         break
                 if first_sel is None or not isinstance(body, dict): continue
                 first_sel = inline_calls_in_tree(
-                    _substitute_idents(first_sel, local_vars), func_map,
+                    _substitute_idents(first_sel, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
                     caller_cm=scope[0], caller_pt=scope[1],
                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                     caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+                    size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                 )
                 arm_vars = dict(local_vars)
                 arm_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
                 _process_stmt_inline(body, arm_vars, func_map, depth + 1,
                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                     fn_unroll_const_map=fn_unroll_const_map, scope=arm_scope)
+                                     fn_unroll_const_map=fn_unroll_const_map, scope=arm_scope,
+                                     size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo)
                 arms.append((first_sel, arm_vars))
         touched = set()
         for _, av in arms:
@@ -5380,7 +6010,9 @@ def _unwrap_prop_seq(node):
 
 def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_pt=None,
                          fn_const_map=None, fn_param_types=None,
-                         caller_ucm=None, fn_unroll_const_map=None):
+                         caller_ucm=None, fn_unroll_const_map=None,
+                         size_memo=None, nonfold_ids=None, no_inv_ids=None,
+                         nonconst_memo=None):
     if depth > 8: return None
     if not isinstance(invocation, dict): return None
     fname = _extract_call_fname(invocation)
@@ -5499,6 +6131,10 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
     _formal_types = func.get("formal_types") or {}
     _fn_written_bases = _collect_proc_written_bases(func["items"], func_map=func_map)
 
+    _size_memo = size_memo if size_memo is not None else {}
+    _nonfold_ids = nonfold_ids if nonfold_ids is not None else {}
+    _no_inv_ids = no_inv_ids if no_inv_ids is not None else {}
+    _nonconst_memo = nonconst_memo if nonconst_memo is not None else {}
     local_vars = {}
     _pos_idx = 0
     _defaults = func.get("defaults", {}) or {}
@@ -5514,27 +6150,44 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                 caller_cm=caller_cm, caller_pt=caller_pt,
                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                 caller_ucm=caller_ucm, fn_unroll_const_map=fn_unroll_const_map,
+                size_memo=_size_memo, nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+                nonconst_memo=_nonconst_memo,
             )
             local_vars[f] = _act
             if f not in _fn_written_bases and f in _formal_types:
                 _ft_info = _param_decl_type_info(_formal_types[f], _base_cm)
                 if _ft_info is not None:
-                    _ev_cm, _ev_pt = (caller_cm, caller_pt) if _act == _raw_act else (None, None)
-                    _av = _eval_select_index(_act, _ev_cm, _ev_pt)
+                    _same_act = (_act is _raw_act) or (_act == _raw_act)
+                    _ev_cm, _ev_pt = (caller_cm, caller_pt) if _same_act else (None, None)
+                    _ev_keys = frozenset(_ev_cm.keys()) if isinstance(_ev_cm, dict) and _ev_cm else frozenset()
+                    if len(_nonconst_memo) > 32 and _ev_keys not in _nonconst_memo:
+                        _nonconst_memo.clear()
+                    _nc_set = _nonconst_memo.setdefault(_ev_keys, {})
+                    if _expr_proven_nonconst(_act, _ev_keys, _nc_set):
+                        _av = None
+                    else:
+                        _av = _eval_select_index(_act, _ev_cm, _ev_pt)
                     _tv = _apply_param_decl_type(_av, _formal_types[f], _base_cm)
                     if _tv is not None:
                         _callee_cm[f] = _tv
                         _callee_pt[f] = _ft_info
                         _callee_ucm = _merge_unroll_dict(_callee_ucm, {f: _tv})
-                    elif caller_ucm is not None and _act == _raw_act:
+                    elif caller_ucm is not None and _same_act:
                         _c_list = (caller_ucm,) if isinstance(caller_ucm, dict) else tuple(caller_ucm)
-                        _cand_vals = [
-                            _apply_param_decl_type(
-                                _eval_select_index(_raw_act, _cm, None),
-                                _formal_types[f], _base_cm,
-                            ) if isinstance(_cm, dict) else None
-                            for _cm in _c_list
-                        ]
+                        _ucm_keys = frozenset().union(*(cm.keys() for cm in _c_list if isinstance(cm, dict)))
+                        if len(_nonconst_memo) > 32 and _ucm_keys not in _nonconst_memo:
+                            _nonconst_memo.clear()
+                        _unc_set = _nonconst_memo.setdefault(_ucm_keys, {})
+                        if _expr_proven_nonconst(_raw_act, _ucm_keys, _unc_set):
+                            _cand_vals = ()
+                        else:
+                            _cand_vals = [
+                                _apply_param_decl_type(
+                                    _eval_select_index(_raw_act, _cm, None),
+                                    _formal_types[f], _base_cm,
+                                ) if isinstance(_cm, dict) else None
+                                for _cm in _c_list
+                            ]
                         if any(_cv is not None for _cv in _cand_vals):
                             if _callee_ucm is None:
                                 _callee_ucm = tuple(None if _cv is None else {**_def_base_cm, f: _cv} for _cv in _cand_vals)
@@ -5586,12 +6239,21 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         if isinstance(it, dict) and it.get("kind") == "ReturnStatement": break
         _process_stmt_inline(it, local_vars, func_map, depth + 1,
                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                             fn_unroll_const_map=fn_unroll_const_map, scope=_body_scope)
+                             fn_unroll_const_map=fn_unroll_const_map, scope=_body_scope,
+                             size_memo=_size_memo, nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+                             nonconst_memo=_nonconst_memo)
 
     if not _body_has_return_stmt(_folded_items) and fname in local_vars:
         subst_return = local_vars[fname]
     else:
-        subst_return = _substitute_idents(_folded_ret, local_vars)
+        subst_return = _substitute_idents(_folded_ret, local_vars, share_refs=True, nonfold_ids=_nonfold_ids)
+    if isinstance(subst_return, dict):
+        _prev_ret_id = id(subst_return)
+        subst_return = dict(subst_return)
+        if _prev_ret_id in _nonfold_ids:
+            _nonfold_ids[id(subst_return)] = subst_return
+        if _prev_ret_id in _no_inv_ids:
+            _no_inv_ids[id(subst_return)] = subst_return
 
     # Bounded diagnostic (max 3 hits): trace the body / local / return shape of
     # the hazard / queue-check helpers under investigation. Logic-free -- it
@@ -5641,6 +6303,8 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _v, func_map,
                         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                         fn_unroll_const_map=fn_unroll_const_map,
+                        size_memo=_size_memo, nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+                        nonconst_memo=_nonconst_memo,
                     )
         if _fields:
             return {"kind": "InlinedStructReturn", "base": _ret_base, "fields": _fields}
@@ -5649,49 +6313,115 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         subst_return, func_map,
         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
         fn_unroll_const_map=fn_unroll_const_map,
+        size_memo=_size_memo, nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+        nonconst_memo=_nonconst_memo,
     )
+
+
+def _tree_has_invocation(node, no_inv_ids=None):
+    """Iterative cycle-safe check for any non-system InvocationExpression in `node`."""
+    if not isinstance(node, (dict, list)):
+        return False
+    stack = [node]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, dict):
+            if no_inv_ids is not None and cid in no_inv_ids:
+                continue
+            if cur.get("kind") == "InvocationExpression":
+                left = cur.get("left")
+                left_kind = left.get("kind") if isinstance(left, dict) else None
+                if left_kind not in ("SystemName", "SystemSubroutineName"):
+                    return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        else:
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
 
 
 def inline_calls_in_tree(node, func_map, caller_cm=None, caller_pt=None,
                          fn_const_map=None, fn_param_types=None,
-                         caller_ucm=None, fn_unroll_const_map=None):
+                         caller_ucm=None, fn_unroll_const_map=None,
+                         size_memo=None, nonfold_ids=None, no_inv_ids=None,
+                         nonconst_memo=None):
     if not func_map: return node
     if not isinstance(node, dict): return node
+    nid = id(node)
+    if no_inv_ids is not None and nid in no_inv_ids:
+        return node
+    if not _tree_has_invocation(node, no_inv_ids=no_inv_ids):
+        if no_inv_ids is not None:
+            no_inv_ids[nid] = node
+        return node
     if node.get("kind") == "InvocationExpression":
         inlined = inline_function_call(
             node, func_map,
             caller_cm=caller_cm, caller_pt=caller_pt,
             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
             caller_ucm=caller_ucm, fn_unroll_const_map=fn_unroll_const_map,
+            size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+            nonconst_memo=nonconst_memo,
         )
         if inlined is not None:
             return inline_calls_in_tree(
                 inlined, func_map,
                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                 fn_unroll_const_map=fn_unroll_const_map,
+                size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                nonconst_memo=nonconst_memo,
             )
         return node
+    changed = False
     out = {}
     for k, v in node.items():
         if isinstance(v, dict):
-            out[k] = inline_calls_in_tree(
+            nv = inline_calls_in_tree(
                 v, func_map,
                 caller_cm=caller_cm, caller_pt=caller_pt,
                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                 caller_ucm=caller_ucm, fn_unroll_const_map=fn_unroll_const_map,
+                size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                nonconst_memo=nonconst_memo,
             )
+            if nv is not v:
+                changed = True
+            out[k] = nv
         elif isinstance(v, list):
-            out[k] = [
-                inline_calls_in_tree(
-                    i, func_map,
-                    caller_cm=caller_cm, caller_pt=caller_pt,
-                    fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                    caller_ucm=caller_ucm, fn_unroll_const_map=fn_unroll_const_map,
-                ) if isinstance(i, dict) else i
-                for i in v
-            ]
-        else: out[k] = v
-    return out
+            nlist = None
+            for idx, i in enumerate(v):
+                if isinstance(i, dict):
+                    ni = inline_calls_in_tree(
+                        i, func_map,
+                        caller_cm=caller_cm, caller_pt=caller_pt,
+                        fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                        caller_ucm=caller_ucm, fn_unroll_const_map=fn_unroll_const_map,
+                        size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                        nonconst_memo=nonconst_memo,
+                    )
+                    if ni is not i:
+                        if nlist is None:
+                            nlist = list(v[:idx])
+                        changed = True
+                    if nlist is not None:
+                        nlist.append(ni)
+                elif nlist is not None:
+                    nlist.append(i)
+            out[k] = nlist if nlist is not None else v
+        else:
+            out[k] = v
+    res = out if changed else node
+    if no_inv_ids is not None and not _tree_has_invocation(res, no_inv_ids=no_inv_ids):
+        no_inv_ids[id(res)] = res
+    return res
 
 # ---------------------------------------------------------
 # Control-Flow & AST Logic Mapper
