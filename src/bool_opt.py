@@ -153,12 +153,16 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None
 
 def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None, nocancel_pred=None):
     """Apply mod-2 leaf cancellation and const-0 elimination in appearance order."""
+    if _canon_memo is None:
+        _canon_memo = {}
     entries = {}
     order = []
     cancelled = []
     dropped_zero = False
+    had_raw = False
     for leaf in raw_leaves:
         if nocancel_pred is not None and nocancel_pred(leaf):
+            had_raw = True
             order.append(("raw", leaf))
             continue
         if _is_clean_zero(leaf, const_map):
@@ -190,6 +194,7 @@ def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None, nocancel_pr
         "surviving": surviving,
         "cancelled": cancelled,
         "had_cancellation": had_cancel,
+        "had_raw": had_raw,
     }
 
 

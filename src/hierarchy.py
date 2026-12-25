@@ -250,6 +250,8 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 fo4_state._OPTIONAL_WRITE_KEYS.add(f"{current_path}.{_ok}")
     _field_written = {}   # M4-P1: port base -> [field lhs...] written per-field
     if _sig_map is not None:
+        _inst_prefix_memo = {}
+        _inst_depth_memo = {}
         for lhs, rhs in _sig_map.items():
             prefixed_lhs = f"{current_path}.{lhs}"
             prefixed_rhs = prefix_identifiers(
@@ -262,7 +264,9 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 # 3/3). Fields carry the counts; the whole key never does.
                 count_reads=(not (isinstance(rhs, dict)
                                   and rhs.get("kind")
-                                  == "InlinedStructReturn")))
+                                  == "InlinedStructReturn")),
+                _shared_cloned=_inst_prefix_memo,
+                _shared_depth_memo=_inst_depth_memo)
             # module_map already contains both bus and indexed names; don't re-strip.
             register_assignment(prefixed_lhs, prefixed_rhs, global_map, skip_base_strip=True)
             if "." in lhs:

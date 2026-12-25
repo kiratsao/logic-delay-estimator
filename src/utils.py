@@ -269,9 +269,39 @@ def extract_signals(node, _depth=0, _visited=None):
     return [x for x in idents if not (x in seen or seen.add(x))]
 
 
+def _first_signal_name(node, _depth=0, _visited=None):
+    """Return the first signal name extract_signals(node) would emit, exiting early."""
+    if _depth > fo4_state._NAME_MAX_DEPTH:
+        return ""
+    if not isinstance(node, dict):
+        return ""
+    if _visited is None:
+        _visited = set()
+    nid = id(node)
+    if nid in _visited:
+        return ""
+    _visited.add(nid)
+    kind = node.get("kind", "")
+    if kind in ("IdentifierName", "IdentifierSelectName", "MemberAccessExpression", "ElementSelectExpression", "ElementSelect", "ScopedName"):
+        return get_node_name(node) or ""
+    for k, v in node.items():
+        if k in ("kind", "operator", "operatorToken", "attributes", "type", "selector", "name", "key", "port", "port_name"):
+            continue
+        if isinstance(v, dict):
+            res = _first_signal_name(v, _depth + 1, _visited)
+            if res:
+                return res
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, dict):
+                    res = _first_signal_name(item, _depth + 1, _visited)
+                    if res:
+                        return res
+    return ""
+
+
 def extract_single_name(node):
-    names = extract_signals(node)
-    return names[0] if names else ""
+    return _first_signal_name(node)
 
 
 def mux_trace_idents(node, cap=4000):
@@ -318,11 +348,11 @@ ASTDEPTH_FAIL = 65536
 _ASTDEPTH_VISIT_CAP = 5_000_000
 
 
-def _astdepth_measure(node):
+def _astdepth_measure(node, _shared_memo=None):
     """Iterative post-order DAG (max_depth, unique_visits) over a dict/list AST-JSON graph."""
     if not isinstance(node, (dict, list)):
         return 1, 1
-    memo = {}
+    memo = _shared_memo if _shared_memo is not None else {}
     in_progress = set()
     visits = 0
     frames = [(0, node)]
@@ -364,7 +394,7 @@ def _astdepth_measure(node):
     return (val_stack[-1] if val_stack else 0), visits
 
 
-def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
+def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_cloned=None, _shared_depth_memo=None):
     """Return a DEEP COPY of an expression AST-JSON subtree with every leaf
     identifier rewritten to '<prefix>.<name>' -- how a child instance's port
     expression is re-scoped into the parent during hierarchy composition.
@@ -399,7 +429,7 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
         _site = (prefix, (diag_ident or ("?", prefix, "?"))[2])
 
     # ---- depth guard + [ASTDEPTH] DIAG (always-on, numeric-neutral) ----
-    _depth, _visits = _astdepth_measure(node)
+    _depth, _visits = _astdepth_measure(node, _shared_memo=_shared_depth_memo)
     _mod, _hier, _lhs = (diag_ident or ("?", prefix, "?"))
     _ad = fo4_state._DIAG_ASTDEPTH
     if _depth > _ad["max"]: _ad["max"] = _depth
@@ -422,8 +452,19 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
             _mod, _hier, _lhs, node.get("kind", ""), _depth, ASTDEPTH_WARN)
 
     # ---- single-pass iterative copy + selective prefixing ----
-    root = {}
-    cloned = {(id(node), True, False): root} if _fan is None else None
+    if _fan is None:
+        cloned = _shared_cloned if _shared_cloned is not None else {}
+        if node.get("kind") != "ArtificialMux":
+            _root_ck = (id(node), True, False)
+            if _root_ck in cloned:
+                return cloned[_root_ck]
+            root = {}
+            cloned[_root_ck] = root
+        else:
+            root = {}
+    else:
+        cloned = None
+        root = {}
     # stack entries: (src_container, dst_container, prefix_active, is_ident_slot)
     stack = [(node, root, True, False)]
     while stack:

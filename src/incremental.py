@@ -316,7 +316,7 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
             if any(k == fk or k.startswith(fk + ".") or k.startswith(fk + "[") for fk in fks):
                 edges.append((ftok, k))
     for pfx, keys in fo4_state._ARRAY_BASE_INDEX.items():
-        sub_keys = [k for k in keys if k.count('[') >= 2]
+        sub_keys = [k for k in keys if k.count('[') >= 2 or '.' in k[len(pfx):]]
         if not sub_keys:
             continue
         sym_keys = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())

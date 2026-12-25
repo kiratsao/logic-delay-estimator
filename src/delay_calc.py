@@ -2280,7 +2280,8 @@ def _w31_parked_scan(gmap, em):
 
     sym2 = {}    # U2 candidates: array base -> (symbolic key, child scope)
     unres = {}   # array base -> the readers of an element resolving to no key
-    for key in sorted(gmap):
+    sorted_keys = sorted(gmap)
+    for key in sorted_keys:
         node = gmap[key]
         if not isinstance(node, dict):
             continue
@@ -2293,55 +2294,102 @@ def _w31_parked_scan(gmap, em):
                 and genvar_index(key[:key.find('[')].rsplit('.', 1)[0],
                                  m.group(1))):
             sym2[key[:key.find('[')]] = (key, src.rsplit('.', 1)[0] + '.')
+    dead_ids = set()
+    for key in sorted_keys:
+        node = gmap[key]
+        if not isinstance(node, dict):
+            continue
         kbase = key.split('[')[0]
-        todo = [node]
-        seen = set()
-        while todo:
-            n = todo.pop()
-            if isinstance(n, list):
+        local_hit = {}
+        in_progress = set()
+        val_stack = []
+        cycle_flags = []
+        frames = [(0, node)]
+        while frames:
+            st, n = frames.pop()
+            if st == 0:
                 nid = id(n)
-                if nid in seen:
+                if nid in dead_ids:
+                    val_stack.append(False)
                     continue
-                seen.add(nid)
-                todo.extend(n)
-                continue
-            if not isinstance(n, dict):
-                continue
-            nid = id(n)
-            if nid in seen:
-                continue
-            seen.add(nid)
-            k = n.get("kind")
-            if k == "IdentifierSelectName":
-                sels = [x for x in (n.get("selectors") or ())
-                        if isinstance(x, dict)]
-                nm = extract_single_name(n) or ""
-                if nm and nm not in gmap:
-                    unres.setdefault(nm.split('[')[0], []).append(key)
-                    for x in sels:
-                        sl = x.get("selector") or {}
-                        if (sl.get("kind") == "BitSelect"
-                                and (sl.get("expr") or {}).get("kind")
-                                == "ParenthesizedExpression" and '?' in nm):
-                            d = _W31_PARKED["U1"]
-                            d[nm] = d.get(nm, 0) + 1
-                            break
-                    if len(sels) == 2:
-                        sl = sels[0].get("selector") or {}
-                        lit = (sl.get("expr") or {}) if sl.get("kind") == \
-                            "BitSelect" else {}
-                        base = nm.split('[')[0]
-                        if (lit.get("kind") == "IntegerLiteralExpression"
-                                and (sels[1].get("selector") or {}).get("kind")
-                                == "BitSelect" and base != kbase
-                                and "%s[%s]" % (base, get_text_safe(
-                                    lit.get("literal"))) in gmap
-                                and unpacked(base)):
-                            d = _W31_PARKED["U3"]
-                            d[nm] = d.get(nm, 0) + 1
-            for kk, v in n.items():
-                if kk != "trivia" and isinstance(v, (dict, list)):
-                    todo.append(v)
+                if nid in local_hit:
+                    val_stack.append(local_hit[nid])
+                    continue
+                if nid in in_progress:
+                    val_stack.append(False)
+                    if cycle_flags:
+                        cycle_flags[-1] = True
+                    continue
+                self_hit = False
+                ch = []
+                if isinstance(n, list):
+                    for it in n:
+                        if isinstance(it, (dict, list)):
+                            ch.append(it)
+                elif isinstance(n, dict):
+                    k = n.get("kind")
+                    if k == "IdentifierSelectName":
+                        sels = [x for x in (n.get("selectors") or ())
+                                if isinstance(x, dict)]
+                        nm = extract_single_name(n) or ""
+                        if nm and nm not in gmap:
+                            base = nm.split('[')[0]
+                            unres.setdefault(base, []).append(key)
+                            if base in sym2:
+                                self_hit = True
+                            for x in sels:
+                                sl = x.get("selector") or {}
+                                if (sl.get("kind") == "BitSelect"
+                                        and (sl.get("expr") or {}).get("kind")
+                                        == "ParenthesizedExpression" and '?' in nm):
+                                    d = _W31_PARKED["U1"]
+                                    d[nm] = d.get(nm, 0) + 1
+                                    self_hit = True
+                                    break
+                            if len(sels) == 2:
+                                self_hit = True
+                                sl = sels[0].get("selector") or {}
+                                lit = (sl.get("expr") or {}) if sl.get("kind") == \
+                                    "BitSelect" else {}
+                                if (lit.get("kind") == "IntegerLiteralExpression"
+                                        and (sels[1].get("selector") or {}).get("kind")
+                                        == "BitSelect" and base != kbase
+                                        and "%s[%s]" % (base, get_text_safe(
+                                            lit.get("literal"))) in gmap
+                                        and unpacked(base)):
+                                    d = _W31_PARKED["U3"]
+                                    d[nm] = d.get(nm, 0) + 1
+                    for kk, v in n.items():
+                        if kk != "trivia" and isinstance(v, (dict, list)):
+                            ch.append(v)
+                else:
+                    val_stack.append(False)
+                    continue
+                if not ch:
+                    local_hit[nid] = self_hit
+                    if not self_hit:
+                        dead_ids.add(nid)
+                    val_stack.append(self_hit)
+                    continue
+                in_progress.add(nid)
+                cycle_flags.append(False)
+                frames.append((1, (nid, len(ch), self_hit)))
+                for it in reversed(ch):
+                    frames.append((0, it))
+            else:
+                nid, n_ch, self_hit = n
+                in_progress.discard(nid)
+                hit_cycle = cycle_flags.pop()
+                if hit_cycle and cycle_flags:
+                    cycle_flags[-1] = True
+                vals = val_stack[len(val_stack) - n_ch:]
+                del val_stack[len(val_stack) - n_ch:]
+                sub_hit = self_hit or any(vals)
+                if not hit_cycle:
+                    local_hit[nid] = sub_hit
+                    if not sub_hit:
+                        dead_ids.add(nid)
+                val_stack.append(sub_hit)
     for base, (key, scope) in sym2.items():
         n = sum(1 for r in unres.get(base, ()) if r.startswith(scope))
         if n:
@@ -2361,11 +2409,19 @@ _W31_SG_NAMES = ("IdentifierName", "IdentifierSelectName",
                  "ScopedName")
 
 
-def _w31_sg_refs(node):
+_W31_PURE_TOKEN_KEYS = frozenset((
+    "trivia", "operatorToken", "openBrace", "closeBrace",
+    "openParen", "closeParen", "openBracket", "closeBracket",
+    "comma", "question", "colon", "dot", "member_tag", "slot_tag",
+))
+
+
+def _w31_sg_refs(node, _sel_cache=None):
     """The names a driver expression reads, each with the walk levels it
     sits at: (name, e) with e = the number of expression nodes from the
-    driver's root (exclusive) to the name node (inclusive) -- iterative, so
-    a deep operator chain cannot overflow the interpreter stack. A name
+    driver's root (exclusive) to the name node (inclusive) -- iterative
+    O(|V|+|E|) topological DAG longest-path DP so shared DAGs never blow up
+    and deep operator chains cannot overflow the interpreter stack. A name
     node's own index expressions sit one level below it (a dynamic
     select's selector walk). Returns (names, deep): deep = the level of the
     deepest LEAF that is no name -- an expression node with no expression or
@@ -2376,64 +2432,126 @@ def _w31_sg_refs(node):
     their kind, when it reads a name (the walk enters a dynamic index one
     level below the name, _selector_is_runtime: a superset of it); an index
     of constants only is never walked, so its leaves do not count."""
-    out = []
-    leaves = []     # per expression node: [has an expression / name child, e]
-    groups = []     # per index expression: [reads a name, its leaves]
-    deep = -1
-    best_e = {}
-    todo = [(node, 0, None, None)]
-    while todo:
-        n, e, par, grp = todo.pop()
-        if isinstance(n, list):
-            todo.extend((x, e, par, grp) for x in reversed(n))
-            continue
-        if not isinstance(n, dict):
-            continue
-        k = n.get("kind")
-        if k in _W31_SG_NAMES:
-            if par is not None:
-                par[0] = True
-            if grp is not None:
-                grp[0] = True
+    if not isinstance(node, (dict, list)):
+        return [], -1
+
+    sel_cache = _sel_cache if _sel_cache is not None else {}
+    sel_active = set()
+
+    def _run_dag(root, in_sel_group=False):
+        rid = id(root)
+        if in_sel_group:
+            cached = sel_cache.get(rid)
+            if cached is not None:
+                return cached
+            if rid in sel_active:
+                return False, -1, {}
+            sel_active.add(rid)
+        nodes = {}
+        is_name = {}
+        step_of = {}
+        children = {}
+        postorder = []
+        in_progress = set()
+        frames = [(0, root)]
+        while frames:
+            st, cur = frames.pop()
+            if st == 0:
+                cid = id(cur)
+                if cid in step_of or cid in in_progress:
+                    continue
+                in_progress.add(cid)
+                nodes[cid] = cur
+                ch = []
+                if isinstance(cur, dict):
+                    k = cur.get("kind")
+                    if k in _W31_SG_NAMES:
+                        is_name[cid] = True
+                        step_of[cid] = 0
+                    else:
+                        is_name[cid] = False
+                        step_of[cid] = 1 if (
+                            isinstance(k, str)
+                            and (k.endswith("Expression") or k in _W31_SG_EXPR)
+                        ) else 0
+                        for key, v in cur.items():
+                            if key not in _W31_PURE_TOKEN_KEYS and isinstance(v, (dict, list)):
+                                ch.append(v)
+                else:
+                    is_name[cid] = False
+                    step_of[cid] = 0
+                    for x in cur:
+                        if isinstance(x, (dict, list)):
+                            ch.append(x)
+                children[cid] = [id(x) for x in ch]
+                if not ch:
+                    in_progress.discard(cid)
+                    postorder.append(cid)
+                    continue
+                frames.append((1, cid))
+                for x in reversed(ch):
+                    frames.append((0, x))
             else:
-                nid = id(n)
-                if e <= best_e.get(nid, -1):
+                in_progress.discard(cur)
+                postorder.append(cur)
+        has_en = {}
+        for u in postorder:
+            en = False
+            for vc in children[u]:
+                if vc not in step_of:
                     continue
-                best_e[nid] = e
-            nm = extract_single_name(n)
-            if nm:
-                out.append((nm, e))
-            elif e + 1 > deep:
-                deep = e + 1
-            for key in ("selectors", "select"):
-                v = n.get(key)
-                if isinstance(v, (dict, list)):
-                    g = [False, []]
-                    groups.append(g)
-                    todo.append((v, e + 1, None, g))
-            continue
-        step = 1 if (isinstance(k, str) and (k.endswith("Expression")
-                                             or k in _W31_SG_EXPR)) else 0
-        if step:
-            if par is not None:
-                par[0] = True
-            if grp is None:
-                nid = id(n)
-                if e <= best_e.get(nid, -1):
-                    continue
-                best_e[nid] = e
-            par = [False, e]
-            (leaves if grp is None else grp[1]).append(par)
-        for key, v in n.items():
-            if key != "trivia" and isinstance(v, (dict, list)):
-                todo.append((v, e + step, par, grp))
-    for g in groups:
-        if g[0]:
-            leaves.extend(g[1])
-    for has_child, e in leaves:
-        if not has_child and e > deep:
-            deep = e
-    return out, deep
+                if is_name[vc] or step_of[vc] == 1 or has_en.get(vc, False):
+                    en = True
+                    break
+            has_en[u] = en
+        max_e = {rid: 0}
+        topo = list(reversed(postorder))
+        for u in topo:
+            eu = max_e.get(u, -1)
+            if eu < 0:
+                continue
+            ne = eu + step_of[u]
+            for vc in children[u]:
+                if vc in step_of and ne > max_e.get(vc, -1):
+                    max_e[vc] = ne
+        local_deep = -1
+        saw_name = False
+        local_nm = {}
+        for u in topo:
+            eu = max_e.get(u, -1)
+            if eu < 0:
+                continue
+            if is_name[u]:
+                saw_name = True
+                nd = nodes[u]
+                nm = extract_single_name(nd)
+                if nm:
+                    if eu > local_nm.get(nm, -1):
+                        local_nm[nm] = eu
+                elif eu + 1 > local_deep:
+                    local_deep = eu + 1
+                for key in ("selectors", "select"):
+                    v = nd.get(key)
+                    if isinstance(v, (dict, list)):
+                        sg_has, sg_deep, sg_nm = _run_dag(v, in_sel_group=True)
+                        off = eu + 1
+                        for snm, se in sg_nm.items():
+                            nse = se + off
+                            if nse > local_nm.get(snm, -1):
+                                local_nm[snm] = nse
+                        if sg_has and sg_deep >= 0 and sg_deep + off > local_deep:
+                            local_deep = sg_deep + off
+            elif step_of[u] == 1 and not has_en[u]:
+                if eu > local_deep:
+                    local_deep = eu
+        res = (saw_name, local_deep, local_nm)
+        if in_sel_group:
+            sel_active.discard(rid)
+            sel_cache[rid] = res
+        return res
+
+    _, deep, best_nm = _run_dag(node, in_sel_group=False)
+    return list(best_nm.items()), deep
 
 
 def _w31_sg_resolve(name, gmap):
@@ -2500,7 +2618,7 @@ def _w31_sg_overlap(pfx, tail, keys):
     return out
 
 
-def _w31_refs(sig, gmap):
+def _w31_refs(sig, gmap, _sel_cache=None):
     """`sig`'s driver references, resolved as the walk resolves them:
     [(target, e)] with target (key, hops) or ("[", prefix, tail) -- built once
     per signal per run (_W31_SG_REFS), shared by the static R2 guard and
@@ -2515,7 +2633,7 @@ def _w31_refs(sig, gmap):
         r = []
         deep = -1
         if isinstance(node, dict):
-            names, deep = _w31_sg_refs(node)
+            names, deep = _w31_sg_refs(node, _sel_cache=_sel_cache)
             for nm, e in names:
                 res = _w31_sg_resolve(nm, gmap)
                 if not res and e + 1 > deep:
@@ -2615,9 +2733,10 @@ def _w31_r2_static(gmap):
     """_W31_R2_WD for the frozen map (the R2 census, see the block
     comment)."""
     cap = fo4_state._DELAY_MAX_DEPTH + 1
+    _r2_sel_cache = {}
 
     def refs(sig):
-        return _w31_refs(sig, gmap)
+        return _w31_refs(sig, gmap, _sel_cache=_r2_sel_cache)
 
     for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
         keys = fo4_state._ARRAY_BASE_INDEX[pfx]
@@ -5540,7 +5659,13 @@ def _is_proven_const_zero(expr, st, global_signal_map):
             and st[0].get("operator") == "Const/Param"
             and st[0].get("signal") == "[high-slice-0]"):
         return True
-    nm = extract_single_name(expr)
+    cur = _unwrap_parens_shallow(expr)
+    if not isinstance(cur, dict) or cur.get("kind") not in (
+        "IdentifierName", "IdentifierSelectName",
+        "MemberAccessExpression", "ElementSelectExpression", "ScopedName",
+    ):
+        return False
+    nm = get_node_name(cur)
     if nm and nm in global_signal_map:
         if _has_conflicting_signal_map_write(nm, global_signal_map):
             return False
@@ -5612,6 +5737,19 @@ def _has_incomplete_stop(st):
             return True
         stop = s.get("stop")
         if isinstance(stop, dict) and stop.get("cls") != "INPUT_PORT":
+            return True
+    return False
+
+
+def _has_loopbreak_or_trunc(st):
+    """True iff stage chain contains LoopBreak or TRUNCATION/LOOP_BREAK/TIMEOUT stop."""
+    for s in (st or ()):
+        if not isinstance(s, dict):
+            continue
+        if s.get("operator") == "LoopBreak":
+            return True
+        stop = s.get("stop")
+        if isinstance(stop, dict) and stop.get("cls") in ("TRUNCATION", "LOOP_BREAK", "TIMEOUT"):
             return True
     return False
 
@@ -5706,37 +5844,37 @@ def _is_lsb0_packed_vector(elaborator_inst_map, nm):
     """Return (True, width) iff nm resolves to a simple LSB-0 packed [W-1:0] vector."""
     if not nm or not elaborator_inst_map or "[" in nm or "." not in nm:
         return (False, 0)
+    _lkey = (id(elaborator_inst_map), fo4_state._W1_GENERATION[0], nm)
+    _lc = fo4_state._LSB0_VEC_CACHE.get(_lkey)
+    if _lc is not None and _lc[0] is elaborator_inst_map:
+        return _lc[1]
+    res = (False, 0)
     inst_path, sig = nm.rsplit(".", 1)
     body = elaborator_inst_map.get(inst_path)
-    if body is None:
-        return (False, 0)
-    try:
-        sym = body.find(sig)
-        if sym is None:
-            return (False, 0)
-        t = getattr(sym, "type", None)
-        if t is None:
-            return (False, 0)
-        if not (getattr(t, "isIntegral", False) and getattr(t, "isSimpleBitVector", False)):
-            return (False, 0)
-        fr = getattr(t, "fixedRange", None)
-        if fr is None:
-            return (False, 0)
-        left = getattr(fr, "left", None)
-        right = getattr(fr, "right", None)
-        lower = getattr(fr, "lower", None)
-        if (
-            isinstance(left, int)
-            and isinstance(right, int)
-            and isinstance(lower, int)
-            and right == 0
-            and lower == 0
-            and left >= 0
-        ):
-            return (True, left + 1)
-    except Exception:
-        return (False, 0)
-    return (False, 0)
+    if body is not None:
+        try:
+            sym = body.find(sig)
+            if sym is not None:
+                t = getattr(sym, "type", None)
+                if t is not None and getattr(t, "isIntegral", False) and getattr(t, "isSimpleBitVector", False):
+                    fr = getattr(t, "fixedRange", None)
+                    if fr is not None:
+                        left = getattr(fr, "left", None)
+                        right = getattr(fr, "right", None)
+                        lower = getattr(fr, "lower", None)
+                        if (
+                            isinstance(left, int)
+                            and isinstance(right, int)
+                            and isinstance(lower, int)
+                            and right == 0
+                            and lower == 0
+                            and left >= 0
+                        ):
+                            res = (True, left + 1)
+        except Exception:
+            res = (False, 0)
+    fo4_state._LSB0_VEC_CACHE[_lkey] = (elaborator_inst_map, res)
+    return res
 
 
 def _parse_static_bit_select(name):
@@ -5923,6 +6061,8 @@ def _try_gf2_xor(gf2_res, raw_d, ctx, _depth, sig, width):
     surv = gf2_res["surviving"]
     canc = gf2_res["cancelled"]
     had_cancel = gf2_res["had_cancellation"]
+    if gf2_res.get("had_raw"):
+        return None
     if not had_cancel and len(surv) < 3:
         return None
     for c_leaf in canc:
@@ -5935,6 +6075,8 @@ def _try_gf2_xor(gf2_res, raw_d, ctx, _depth, sig, width):
     worst_d, worst_st = -1.0, []
     for s_leaf in surv:
         sd, sst = calculate_tree_delay(s_leaf, ctx, _depth + 1)
+        if _has_loopbreak_or_trunc(sst):
+            return None
         sd = max(0.0, sd)
         surv_arrs.append(sd)
         if (sd > worst_d
@@ -7059,7 +7201,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             d, st = _w4_walk_signal(prefix, target_node, ctx, _depth + 1)
                         _p_kid = _m3_kid() if _M3_ON else None
                         if '[' in norm_name:
-                            _is_sub_b = ('[' in prefix and norm_name.endswith(']'))
+                            _is_sub_b = (
+                                '[' in prefix
+                                and (norm_name.endswith(']') or '.' in norm_name[len(prefix):])
+                            )
                             d, st = _walk_sym_aliases(
                                 norm_name, ctx, _depth, d, st, _p_kid,
                                 include_dyn_sym=_is_sub_b,
@@ -7875,7 +8020,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         per_layer = op_fo4(acc_op, width)
         _used_csa = False
         _csa_lv = 0
-        if acc_op in ("+", "-") and n >= 2:
+        if acc_op in ("+", "-") and n >= 2 and not node.get("no_csa"):
             _arrs = [max(0.0, d) for d, _ in pop_chains]
             _csa_tot, _csa_lv, _used_csa = dadda_csa_cpa_delay(_arrs, width, op_fo4("+", width))
         if _used_csa:
@@ -8139,6 +8284,23 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             if isinstance(it, dict) and _has_opposite_binop(it): return True
                 return False
 
+            _own_red = node.get("__key") or ""
+            while "[" in _own_red:
+                _lb = _own_red.find("[")
+                _rb = _own_red.find("]", _lb)
+                if _rb < 0:
+                    break
+                _own_red = _own_red[:_lb] + _own_red[_rb + 1:]
+
+            def _is_bare_self_red(n_):
+                u_ = _unwrap_parens_shallow(n_)
+                if not isinstance(u_, dict) or not _own_red:
+                    return False
+                if u_.get("kind") not in ("IdentifierName", "MemberAccessExpression", "ScopedName"):
+                    return False
+                nm_ = get_node_name(u_)
+                return bool(nm_ and (nm_ == _own_red or nm_.endswith("." + _own_red) or _own_red.endswith("." + nm_)))
+
             terms = []
             reduction_ok = True
             for b in branches[1:]:
@@ -8146,10 +8308,23 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     reduction_ok = False; break
                 if _binop_op_text(b) != compound_op:
                     reduction_ok = False; break
-                term = b.get("right", {})
-                if _has_opposite_binop(term):
-                    reduction_ok = False; break
-                terms.append(term)
+                b_terms = []
+                cur_b = b
+                while isinstance(cur_b, dict) and _binop_op_text(cur_b) == compound_op:
+                    b_terms.append(cur_b.get("right", {}))
+                    cur_b = _unwrap_parens_shallow(cur_b.get("left"))
+                b_terms.reverse()
+                if len(b_terms) >= 2 and not _is_bare_self_red(cur_b):
+                    for _ti, _tv in enumerate(b_terms):
+                        if _is_bare_self_red(_tv):
+                            b_terms[_ti] = cur_b
+                            break
+                for term in b_terms:
+                    if _has_opposite_binop(term):
+                        reduction_ok = False; break
+                if not reduction_ok:
+                    break
+                terms.extend(b_terms)
 
             if reduction_ok and terms:
                 # Identity-element init (1'b1 for AND, 1'b0 for OR) is the
@@ -8232,7 +8407,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 if compound_op == "^":
                     _gf2_res = flatten_gf2_xor_terms(
                         terms, const_map=_safe_param_map(), max_nodes=256,
-                        _canon_memo=ctx.canon_memo,
+                        _canon_memo=fo4_state._NODE_CANON_CACHE,
                         nocancel_pred=lambda _lf: _leaf_mentions_multi_write(_lf, global_signal_map),
                     )
                     _gf2_hit = _try_gf2_xor(
@@ -8451,7 +8626,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _acc_op = compound_op if _excl == "compound" else None
                 _terms, _shape_ok, _inits = [], True, 0
                 _full_lhs = ""
+                _carried_dep = False
                 for _b4 in branches:
+                    if isinstance(_b4, dict) and _b4.get("__concat_lhs"):
+                        _carried_dep = True
                     if not isinstance(_b4, dict) or (
                             _b4.get("left") is None or _b4.get("right") is None):
                         _inits += 1
@@ -8477,6 +8655,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             if _own and (_ib4 == _own
                                          or _ib4.endswith("." + _own)
                                          or _own.endswith("." + _ib4)):
+                                _sn_u = _unwrap_parens_shallow(_sn)
+                                if (not isinstance(_sn_u, dict)
+                                        or _sn_u.get("kind") not in ("IdentifierName", "MemberAccessExpression", "ScopedName")):
+                                    _carried_dep = True
                                 if not _full_lhs or ("." in _ib4 and len(_ib4) > len(_full_lhs)):
                                     _full_lhs = _ib4
                                 _side_term = _b4.get(_ot)
@@ -8484,6 +8666,16 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     if _side_term is None:
                         _inits += 1
                         continue
+                    if _own and isinstance(_side_term, dict):
+                        for _st_id in mux_trace_idents(_side_term):
+                            _stb = _st_id
+                            while "[" in _stb:
+                                _lb = _stb.find("["); _rb = _stb.find("]", _lb)
+                                if _rb < 0: break
+                                _stb = _stb[:_lb] + _stb[_rb + 1:]
+                            if _stb == _own or _stb.endswith("." + _own) or _own.endswith("." + _stb):
+                                _carried_dep = True
+                                break
                     _terms.append(_side_term)
                 if (_shape_ok and _acc_op in ("+", "-", "*")
                         and len(_terms) >= 2 and _inits <= 1):
@@ -8495,6 +8687,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                               "acc_op": _acc_op,
                               "lhs_ref": {"kind": "IdentifierName",
                                           "identifier": {"text": _full_lhs or _own}}}
+                    if _carried_dep:
+                        _synth["no_csa"] = True
                     if _mt: _mt("accum-tree:" + _acc_op, None, None)
                     if _M3_ON:
                         return _m3_new_kid_union(calculate_tree_delay(_synth, ctx, _depth + 1))
@@ -8754,9 +8948,21 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 # return that operand's chain with no added delay.
                 if len(operands) > 1:
                     deduped = []
-                    for _o in operands:
-                        if not any(_ast_equal(_o, _d) for _d in deduped):
-                            deduped.append(_o)
+                    if len(operands) > 8:
+                        _buckets = {}
+                        for _o in operands:
+                            _ck = _canonical_ast(_o, _memo=fo4_state._NODE_CANON_CACHE)
+                            _b = _buckets.get(_ck)
+                            if _b is None:
+                                _buckets[_ck] = [_o]
+                                deduped.append(_o)
+                            elif not any(_ast_equal(_o, _d) for _d in _b):
+                                _b.append(_o)
+                                deduped.append(_o)
+                    else:
+                        for _o in operands:
+                            if not any(_ast_equal(_o, _d) for _d in deduped):
+                                deduped.append(_o)
                     operands = deduped
                     if len(operands) == 1:
                         return calculate_tree_delay(
@@ -9123,7 +9329,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 return (max(0.0, l_d), _out)
             _gf2_res = flatten_gf2_xor(
                 node, const_map=_safe_param_map(), max_nodes=256,
-                _canon_memo=ctx.canon_memo,
+                _canon_memo=fo4_state._NODE_CANON_CACHE,
             )
             _gf2_raw = max(0.0, max(l_d, r_d)) + op_fo4("^", 1)
             _gf2_hit = _try_gf2_xor(_gf2_res, _gf2_raw, ctx, _depth, sig, None)
@@ -10673,6 +10879,16 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
     `_keying=True` to suppress this (for the few callers that use the result as
     a decision key, so their behaviour is provably unchanged by the display)."""
     if not isinstance(node, dict): return "..."
+    _sk = (id(node), _qualified, _keying, _cdepth)
+    _sc = fo4_state._NODE_SNIPPET_CACHE.get(_sk)
+    if _sc is not None and _sc[0] is node:
+        return _sc[1]
+    _res = _operand_snippet_body(node, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
+    fo4_state._NODE_SNIPPET_CACHE[_sk] = (node, _res)
+    return _res
+
+
+def _operand_snippet_body(node, _qualified=False, _keying=False, _cdepth=0):
     k = node.get("kind", "")
     if k == "ParenthesizedExpression":
         return _operand_snippet(node.get("expression") or {}, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth)
@@ -10695,6 +10911,10 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
             for it in lst:
                 if isinstance(it, dict) and it.get("kind") not in ("Comma", "Token"):
                     snips.append(_operand_snippet(it, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth))
+                    if len(snips) > 4:
+                        break
+            if len(snips) > 4:
+                break
         if not snips: return "{}"
         # Cap at 4 entries so a 32-bit concat doesn't blow the column.
         if len(snips) > 4:
@@ -10992,7 +11212,7 @@ def _selfref_accumulate_op(branches):
     branch loop-origin). GATE here (all required, else None):
       * every non-init branch is `X OP term` with OP in ('|','&','^');
       * OP is uniform across all non-init branches;
-      * all those `X` (branch.left) share ONE _canonical_ast == the self-ref
+      * all those `X` (leftmost spine root) share ONE _canonical_ast == the self-ref
         LHS (so it is a genuine accumulate, not `a|b`,`c|d` from distinct srcs).
     The init branch (branches[0]) is not inspected (handled by the AOI path)."""
     op_seen = None
@@ -11007,10 +11227,17 @@ def _selfref_accumulate_op(branches):
             op_seen = op
         elif op != op_seen:
             return None
-        left = b.get("left")
-        if not isinstance(left, dict):
+        root_l = b.get("left")
+        while isinstance(root_l, dict):
+            u_l = _unwrap_parens_shallow(root_l)
+            if isinstance(u_l, dict) and _node_binop_text(u_l) == op:
+                root_l = u_l.get("left")
+            else:
+                root_l = u_l
+                break
+        if not isinstance(root_l, dict):
             return None
-        sig = _canonical_ast(left)
+        sig = _canonical_ast(root_l)
         if left_sig is None:
             left_sig = sig
         elif sig != left_sig:

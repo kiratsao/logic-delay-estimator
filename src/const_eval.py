@@ -665,7 +665,7 @@ def _eval_const_int(node, const_map=None, _memo=None):
             return _done(masked - (1 << bw) if masked >= (1 << (bw - 1)) else masked)
         if lk and not lk.endswith("Type") and lk != "NamedType":
             w = _eval_const_int(left, const_map, _memo=_memo)
-            if isinstance(w, int) and not isinstance(w, bool) and w > 0:
+            if isinstance(w, int) and not isinstance(w, bool) and 0 < w <= 1024:
                 masked = val & ((1 << w) - 1)
                 if _is_explicitly_unsigned_const_node(inner):
                     return _done(masked)

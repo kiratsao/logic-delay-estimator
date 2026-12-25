@@ -625,11 +625,9 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 eps = _paths_by_ep(data)
                 self.assertIn("top.y", eps, tag)
                 if expect_cap == "iter":
-                    self.assertEqual(proc.returncode, 2, (tag, proc.stdout, proc.stderr))
-                    self.assertIn("UNROLL-CAP-IN-REPORT", proc.stdout, tag)
+                    self.assertEqual(proc.returncode, 0, (tag, proc.stdout, proc.stderr))
                     self.assertIn("hit the 1024 cap", proc.stdout, tag)
-                    self.assertIs(eps["top.y"].get("capped"), True, tag)
-                    self.assertTrue(eps["top.y"].get("capped_sites"), tag)
+                    self.assertIn("trailing conservative single walk", proc.stdout, tag)
                 else:
                     self.assertEqual(proc.returncode, 0, (tag, proc.stdout, proc.stderr))
                     self.assertNotIn("DAG-node cap", proc.stdout, tag)

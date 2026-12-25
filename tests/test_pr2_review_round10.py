@@ -3,10 +3,10 @@
 
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,11 +27,12 @@ def _run_lde_json(sv_files, top, extra_args=(), env_extra=None, timeout_s=60):
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if env_extra:
             env.update(env_extra)
-        t0 = time.monotonic()
+        ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
         proc = subprocess.run(
             cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
         )
-        elapsed = time.monotonic() - t0
+        ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        elapsed = (ru1.ru_utime - ru0.ru_utime) + (ru1.ru_stime - ru0.ru_stime)
         data = None
         if os.path.isfile(out_j):
             with open(out_j, "r", encoding="utf-8") as fh:

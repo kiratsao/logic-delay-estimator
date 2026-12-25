@@ -589,6 +589,9 @@ _NODE_WIDTH_CACHE = {}
 _NODE_MUX_CACHE = {}
 _NODE_PROBE_CACHE = {}
 _NODE_WIDE_SIG_CACHE = {}
+_NODE_SNIPPET_CACHE = {}
+_NODE_CANON_CACHE = {}
+_LSB0_VEC_CACHE = {}
 
 _MUX_DIAG   = {"hits": 0, "samples": []}
 _WIDTH_DIAG = {"hits": 0, "samples": []}
@@ -1347,6 +1350,7 @@ _SIGMAP_FOLDED_READS = {}
 _FOLDED_SELECT_READS = set()
 _OPT_WRITE_OUT = [None]
 _OPTIONAL_WRITE_DEPTH = [0]
+_COND_ELSE_DEPTH = [0]
 _SIGMAP_OPT_WRITES = {}
 _OPTIONAL_WRITE_KEYS = set()
 _DOT_CHILD_BASES = set()
@@ -1556,7 +1560,9 @@ def opt_overlapping_siblings(opt_key, candidates):
         any_range = False
         for (ko, vo), (kc, vc) in zip(parsed_o, toks_c):
             if ko != kc:
-                ok = False
+                # Packed struct field (`.f`) vs bit/range select (`[31:16]`/`[31]`)
+                # at the same post-index position can overlap the same packed bits.
+                any_range = True
                 break
             if ko == "fld":
                 if vo != vc:
@@ -1879,6 +1885,7 @@ def reset_global_state():
     _FOLDED_SELECT_READS.clear()
     _OPT_WRITE_OUT[0] = None
     _OPTIONAL_WRITE_DEPTH[0] = 0
+    _COND_ELSE_DEPTH[0] = 0
     _SIGMAP_OPT_WRITES.clear()
     _OPTIONAL_WRITE_KEYS.clear()
     _DOT_CHILD_BASES.clear()
@@ -1890,6 +1897,9 @@ def reset_global_state():
     _NODE_MUX_CACHE.clear()
     _NODE_PROBE_CACHE.clear()
     _NODE_WIDE_SIG_CACHE.clear()
+    _NODE_SNIPPET_CACHE.clear()
+    _NODE_CANON_CACHE.clear()
+    _LSB0_VEC_CACHE.clear()
 
     # W22 A1/A2/A3
     for _k22 in _W22:
@@ -2275,7 +2285,7 @@ _SHARD_SCAFFOLD = frozenset((
     "_W27_LIVE", "_W27_UNWOUND", "_W27_COST", "_DYN_TRACKER",
     "_PARAM_SYM_OUT", "_SIGMAP_PARAM_SYM",
     "_FOLDED_READS_OUT", "_SIGMAP_FOLDED_READS",
-    "_OPT_WRITE_OUT", "_OPTIONAL_WRITE_DEPTH", "_SIGMAP_OPT_WRITES",
+    "_OPT_WRITE_OUT", "_OPTIONAL_WRITE_DEPTH", "_COND_ELSE_DEPTH", "_SIGMAP_OPT_WRITES",
     "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY",
 ))
 
@@ -2597,6 +2607,7 @@ STATE_REGISTRY = MappingProxyType({
     '_CAPPED_LOOPS': StateSpec('_CAPPED_LOOPS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_CAPPED_TAINT': StateSpec('_CAPPED_TAINT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_CENSUS_REF_SCOPE_CACHE': StateSpec('_CENSUS_REF_SCOPE_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_COND_ELSE_DEPTH': StateSpec('_COND_ELSE_DEPTH', 'reset_per_run', 'transient_scaffold', 'frontend'),
     '_CUR_MODULE': StateSpec('_CUR_MODULE', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_CUR_ROOT': StateSpec('_CUR_ROOT', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_DEPTH_LIMIT_HITS': StateSpec('_DEPTH_LIMIT_HITS', 'clear_per_run', 'shard_merged', 'delay_walk'),
@@ -2704,6 +2715,7 @@ STATE_REGISTRY = MappingProxyType({
     '_LAST_WIDTH_DEFAULTED': StateSpec('_LAST_WIDTH_DEFAULTED', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_LAZY_FROZEN': StateSpec('_LAZY_FROZEN', 'clear_per_run', 'shard_merged', 'frontend'),
     '_LAZY_SITES': StateSpec('_LAZY_SITES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_LSB0_VEC_CACHE': StateSpec('_LSB0_VEC_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_LOOPFORM_DECLINED': StateSpec('_LOOPFORM_DECLINED', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_LOOPVAR_LEAVES': StateSpec('_LOOPVAR_LEAVES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_LOOP_LOCAL_FRAMES': StateSpec('_LOOP_LOCAL_FRAMES', 'clear_per_run', 'shard_merged', 'delay_walk'),
@@ -2714,9 +2726,11 @@ STATE_REGISTRY = MappingProxyType({
     '_MODULE_WALK_SPEC': StateSpec('_MODULE_WALK_SPEC', 'clear_per_run', 'shard_merged', 'frontend'),
     '_MUX_DIAG': StateSpec('_MUX_DIAG', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_NEXT_HEARTBEAT': StateSpec('_NEXT_HEARTBEAT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
+    '_NODE_CANON_CACHE': StateSpec('_NODE_CANON_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_CONST_CACHE': StateSpec('_NODE_CONST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_MUX_CACHE': StateSpec('_NODE_MUX_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_PROBE_CACHE': StateSpec('_NODE_PROBE_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_SNIPPET_CACHE': StateSpec('_NODE_SNIPPET_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDE_SIG_CACHE': StateSpec('_NODE_WIDE_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NONPARAM_LEAF_NAMES': StateSpec('_NONPARAM_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),

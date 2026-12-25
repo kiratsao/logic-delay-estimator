@@ -2657,6 +2657,7 @@ def _main_impl():
     fo4_state._FOLDED_SELECT_READS.clear()
     fo4_state._OPT_WRITE_OUT[0] = None
     fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+    fo4_state._COND_ELSE_DEPTH[0] = 0
     fo4_state._SIGMAP_OPT_WRITES.clear()
     fo4_state._OPTIONAL_WRITE_KEYS.clear()
     fo4_state._PSIG_ACTIVE_DEFS.clear()
@@ -3275,6 +3276,7 @@ def _main_impl():
                     _saved_freads = fo4_state._FOLDED_READS_OUT[0]
                     _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
                     _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+                    _saved_cedepth = fo4_state._COND_ELSE_DEPTH[0]
                     _sym_lhs = set()
                     _sym_reads = set()
                     _sym_inst = {}
@@ -3284,6 +3286,7 @@ def _main_impl():
                     fo4_state._FOLDED_READS_OUT[0] = _fold_reads
                     fo4_state._OPT_WRITE_OUT[0] = _opt_writes
                     fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+                    fo4_state._COND_ELSE_DEPTH[0] = 0
                     try:
                         walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
                                                   const_map=_def_cm, param_types=_def_pt,
@@ -3293,6 +3296,7 @@ def _main_impl():
                         fo4_state._FOLDED_READS_OUT[0] = _saved_freads
                         fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
                         fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
+                        fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth
                     if _def_ucm is not None:
                         _mod_stripped = frozenset(ast_extract._active_stripped_params(_def_cm, _def_ucm))
                         if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:
@@ -3339,11 +3343,13 @@ def _main_impl():
                             _saved_freads_p = fo4_state._FOLDED_READS_OUT[0]
                             _saved_owrite_p = fo4_state._OPT_WRITE_OUT[0]
                             _saved_owdepth_p = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+                            _saved_cedepth_p = fo4_state._COND_ELSE_DEPTH[0]
                             _fold_reads_p = set()
                             _opt_writes_p = set()
                             fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
                             fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
                             fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+                            fo4_state._COND_ELSE_DEPTH[0] = 0
                             try:
                                 _pm = {}
                                 walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm, param_types=_pt)
@@ -3357,6 +3363,7 @@ def _main_impl():
                                 fo4_state._FOLDED_READS_OUT[0] = _saved_freads_p
                                 fo4_state._OPT_WRITE_OUT[0] = _saved_owrite_p
                                 fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth_p
+                                fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth_p
                         fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
                         fo4_state._PSIG_STATS[0] += 1
                         fo4_state._PSIG_STATS[1] += len(_by_psig)
