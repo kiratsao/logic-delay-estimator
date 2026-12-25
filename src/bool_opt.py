@@ -80,15 +80,15 @@ def _eval_safe_unsigned_const(node, const_map=None):
     return eval_safe_unsigned_leaf_int(node, const_map)
 
 
-def _canonical_leaf_key(node):
+def _canonical_leaf_key(node, _canon_memo=None):
     """Deterministic structural key for a leaf AST expression."""
     try:
-        return _canonical_ast(_unparen(node))
+        return _canonical_ast(_unparen(node), _memo=_canon_memo)
     except Exception:
         return None
 
 
-def flatten_gf2_xor(node, const_map=None, max_nodes=256):
+def flatten_gf2_xor(node, const_map=None, max_nodes=256, _canon_memo=None):
     """Flatten a pure XOR tree and cancel even-multiplicity identical leaves.
 
     Does NOT expand ~x into x ^ 1 (avoids width-extension traps); (~x) ^ (~x)
@@ -117,10 +117,10 @@ def flatten_gf2_xor(node, const_map=None, max_nodes=256):
     _walk(node)
     if aborted[0] or len(raw_leaves) < 2:
         return None
-    return _cancel_gf2_leaves(raw_leaves, const_map=const_map)
+    return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo)
 
 
-def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256):
+def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None):
     """Flatten a list of XOR terms (e.g. Tree Xor) and cancel even multiplicities."""
     if not terms or not isinstance(max_nodes, int) or max_nodes < 1:
         return None
@@ -148,10 +148,10 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256):
             return None
     if len(raw_leaves) < 2:
         return None
-    return _cancel_gf2_leaves(raw_leaves, const_map=const_map)
+    return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo)
 
 
-def _cancel_gf2_leaves(raw_leaves, const_map=None):
+def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None):
     """Apply mod-2 leaf cancellation and const-0 elimination in appearance order."""
     entries = {}
     order = []
@@ -162,7 +162,7 @@ def _cancel_gf2_leaves(raw_leaves, const_map=None):
             cancelled.append(leaf)
             dropped_zero = True
             continue
-        key = _canonical_leaf_key(leaf)
+        key = _canonical_leaf_key(leaf, _canon_memo=_canon_memo)
         if key is None:
             return None
         if key not in entries:

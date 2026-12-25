@@ -588,14 +588,42 @@ def _sized_literal_width(node):
     return None
 
 
-def _eval_const_int(node, const_map=None):
+_CONST_IN_PROGRESS = object()
+
+
+def _eval_const_int(node, const_map=None, _memo=None):
     """Best-effort constant-int evaluator for loop bounds and substituted indices.
     `const_map` lets IdentifierName references resolve via known module parameters."""
     if not isinstance(node, dict):
         return None
-    node = _unwrap_prop_seq_expr(node)
+    if _memo is None:
+        _memo = {}
+    orig_node = node
+    orig_id = id(orig_node)
+    cached = _memo.get(orig_id)
+    if cached is not None and cached[0] is orig_node:
+        return None if cached[1] is _CONST_IN_PROGRESS else cached[1]
+    node = _unwrap_prop_seq_expr(orig_node)
     if not isinstance(node, dict):
+        _memo[orig_id] = (orig_node, None)
         return None
+    nid = id(node)
+    cached = _memo.get(nid)
+    if cached is not None and cached[0] is node:
+        res = None if cached[1] is _CONST_IN_PROGRESS else cached[1]
+        if orig_id != nid:
+            _memo[orig_id] = (orig_node, res)
+        return res
+    _memo[nid] = (node, _CONST_IN_PROGRESS)
+    if orig_id != nid:
+        _memo[orig_id] = (orig_node, _CONST_IN_PROGRESS)
+
+    def _done(val):
+        _memo[nid] = (node, val)
+        if orig_id != nid:
+            _memo[orig_id] = (orig_node, val)
+        return val
+
     k = node.get("kind", "")
     if k == "IdentifierName":
         if const_map:
@@ -603,19 +631,19 @@ def _eval_const_int(node, const_map=None):
             nm = ident.get("text", "") if isinstance(ident, dict) else ""
             if nm in const_map:
                 v = const_map[nm]
-                return v if isinstance(v, int) and not isinstance(v, bool) else None
+                return _done(v if isinstance(v, int) and not isinstance(v, bool) else None)
             if '.' in nm:
                 leaf = nm.rsplit('.', 1)[-1]
                 if leaf in const_map:
                     v = const_map[leaf]
-                    return v if isinstance(v, int) and not isinstance(v, bool) else None
-        return None
+                    return _done(v if isinstance(v, int) and not isinstance(v, bool) else None)
+        return _done(None)
     if k == "CastExpression":
         left = node.get("left")
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
-        val = _eval_const_int(inner, const_map)
+        val = _eval_const_int(inner, const_map, _memo=_memo)
         if val is None or not isinstance(left, dict):
-            return None
+            return _done(None)
         lk = left.get("kind", "")
         builtin_widths = {
             "IntType": (32, True),
@@ -626,74 +654,74 @@ def _eval_const_int(node, const_map=None):
         }
         if lk in builtin_widths:
             if left.get("dimensions"):
-                return None
+                return _done(None)
             bw, def_signed = builtin_widths[lk]
             signing = left.get("signing", {})
             stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
             is_signed = (stxt == "signed") if stxt in ("signed", "unsigned") else def_signed
             masked = val & ((1 << bw) - 1)
             if not is_signed:
-                return masked
-            return masked - (1 << bw) if masked >= (1 << (bw - 1)) else masked
+                return _done(masked)
+            return _done(masked - (1 << bw) if masked >= (1 << (bw - 1)) else masked)
         if lk and not lk.endswith("Type") and lk != "NamedType":
-            w = _eval_const_int(left, const_map)
+            w = _eval_const_int(left, const_map, _memo=_memo)
             if isinstance(w, int) and not isinstance(w, bool) and w > 0:
                 masked = val & ((1 << w) - 1)
                 if _is_explicitly_unsigned_const_node(inner):
-                    return masked
+                    return _done(masked)
                 if 0 <= masked < (1 << (w - 1)):
-                    return masked
-        return None
+                    return _done(masked)
+        return _done(None)
     if k == "SignedCastExpression":
         inner = node.get("inner") or node.get("expression") or node.get("expr") or {}
-        val = _eval_const_int(inner, const_map)
+        val = _eval_const_int(inner, const_map, _memo=_memo)
         if val is None:
-            return None
+            return _done(None)
         signing = node.get("signing", {})
         stxt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
         if stxt not in ("signed", "unsigned"):
-            return None
+            return _done(None)
         if stxt == "unsigned":
-            return None if val < 0 else val
+            return _done(None if val < 0 else val)
         if val < 0:
-            return val
+            return _done(val)
         if _is_explicitly_unsigned_const_node(inner):
             sw = _sized_literal_width(inner)
             if sw is not None:
                 v = val & ((1 << sw) - 1)
-                return v - (1 << sw) if v >= (1 << (sw - 1)) else v
-            return None
-        return val
+                return _done(v - (1 << sw) if v >= (1 << (sw - 1)) else v)
+            return _done(None)
+        return _done(val)
     if k == "InvocationExpression":
-        return _eval_const_sysfunc(node, const_map)
+        return _done(_eval_const_sysfunc(node, const_map))
     if k == "ConditionalExpression":
         pred = node.get("predicate")
-        cv = _eval_const_int(pred, const_map)
+        cv = _eval_const_int(pred, const_map, _memo=_memo)
         if cv is None:
-            return None
+            return _done(None)
         branch = node.get("left") if cv else node.get("right")
-        res = _eval_const_int(branch, const_map)
+        res = _eval_const_int(branch, const_map, _memo=_memo)
         if res is not None and res < 0 and _is_explicitly_unsigned_const_node(node):
-            return None
-        return res
+            return _done(None)
+        return _done(res)
     if k == "ConditionalPredicate":
         conds = node.get("conditions") or []
         if len(conds) == 1 and isinstance(conds[0], dict):
             c0 = conds[0]
             if c0.get("kind") not in ("", "ConditionalPattern"):
-                return None
+                return _done(None)
             if c0.get("matchesClause") is not None or not (set(c0.keys()) <= {"kind", "expr"}):
-                return None
-            return _eval_const_int(c0.get("expr"), const_map)
-        return None
+                return _done(None)
+            return _done(_eval_const_int(c0.get("expr"), const_map, _memo=_memo))
+        return _done(None)
     if k == "UnbasedUnsizedLiteralExpression":
         lit = node.get("literal", {})
         text = (lit.get("text", "") if isinstance(lit, dict) else "").strip()
         if text == "'0":
-            return 0
+            return _done(0)
         if text == "'1":
-            return 1
-        return None
+            return _done(1)
+        return _done(None)
     if k == "IntegerVectorExpression":
         val_node = node.get("value", {})
         base_node = node.get("base", {})
@@ -708,22 +736,22 @@ def _eval_const_int(node, const_map=None):
             elif base == 'h': v = int(digits, 16)
             elif base == 'b': v = int(digits, 2)
             elif base == 'o': v = int(digits, 8)
-            else: return None
+            else: return _done(None)
         except Exception:
-            return None
+            return _done(None)
         if size_text:
             try:
                 sw = int(size_text)
             except ValueError:
-                return None
+                return _done(None)
             if sw <= 0 or sw > 1024:
-                return None
+                return _done(None)
             v &= (1 << sw) - 1
             if is_signed_lit and v >= (1 << (sw - 1)):
                 v -= (1 << sw)
         elif is_signed_lit:
-            return None
-        return v
+            return _done(None)
+        return _done(v)
     if k == "IntegerLiteralExpression":
         lit = node.get("literal", {})
         text = lit.get("text", "") if isinstance(lit, dict) else str(lit)
@@ -739,42 +767,42 @@ def _eval_const_int(node, const_map=None):
                 elif base == 'h': v = int(digits, 16)
                 elif base == 'b': v = int(digits, 2)
                 elif base == 'o': v = int(digits, 8)
-                else: return None
+                else: return _done(None)
                 if size_text:
                     sw = int(size_text)
                     if sw <= 0 or sw > 1024:
-                        return None
+                        return _done(None)
                     v &= (1 << sw) - 1
                     if is_signed_lit and v >= (1 << (sw - 1)):
                         v -= (1 << sw)
                 elif is_signed_lit:
-                    return None
-                return v
+                    return _done(None)
+                return _done(v)
             except Exception:
-                return None
+                return _done(None)
         try:
-            return int(text)
+            return _done(int(text))
         except Exception:
-            return None
+            return _done(None)
     # Constant unary ops (prefix).
     operand = node.get("operand")
     if isinstance(operand, dict) and node.get("left") is None and node.get("right") is None:
         op_tok = node.get("operatorToken", {})
         op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if op_text in ("-", "+", "!", "~", "|", "&", "^"):
-            ov = _eval_const_int(operand, const_map)
+            ov = _eval_const_int(operand, const_map, _memo=_memo)
             if ov is None:
-                return None
+                return _done(None)
             if op_text == "-":
                 if ov > 0 and _is_explicitly_unsigned_const_node(operand):
-                    return None
-                return -ov
-            if op_text == "+": return ov
-            if op_text == "!": return int(not ov)
-            if op_text == "~": return None  # width unknown; cannot invert safely
-            if op_text == "|": return int(ov != 0)
-            if op_text == "&": return 0 if ov == 0 else None  # width unknown
-            if op_text == "^": return (ov.bit_count() & 1) if ov >= 0 else None
+                    return _done(None)
+                return _done(-ov)
+            if op_text == "+": return _done(ov)
+            if op_text == "!": return _done(int(not ov))
+            if op_text == "~": return _done(None)  # width unknown; cannot invert safely
+            if op_text == "|": return _done(int(ov != 0))
+            if op_text == "&": return _done(0 if ov == 0 else None)  # width unknown
+            if op_text == "^": return _done((ov.bit_count() & 1) if ov >= 0 else None)
     # Constant binary ops (including PowerExpression, comparisons, bitwise, logical).
     left = node.get("left")
     right = node.get("right")
@@ -783,31 +811,31 @@ def _eval_const_int(node, const_map=None):
         op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if k == "PowerExpression" and not op_text:
             op_text = "**"
-        lv = _eval_const_int(left, const_map)
-        rv = _eval_const_int(right, const_map)
+        lv = _eval_const_int(left, const_map, _memo=_memo)
+        rv = _eval_const_int(right, const_map, _memo=_memo)
         if lv is None or rv is None:
-            return None
+            return _done(None)
         l_uns = _is_explicitly_unsigned_const_node(left)
         r_uns = _is_explicitly_unsigned_const_node(right)
         if op_text in ("+", "-", "*", "/", "%", "&", "|", "^"):
             if (lv < 0 and r_uns) or (rv < 0 and l_uns):
-                return None
+                return _done(None)
             if (lv < 0 and l_uns) or (rv < 0 and r_uns):
-                return None
+                return _done(None)
             if op_text == "+": res = lv + rv
             elif op_text == "-": res = lv - rv
             elif op_text == "*": res = lv * rv
             elif op_text == "/":
-                if rv == 0: return None
+                if rv == 0: return _done(None)
                 res = _trunc_div(lv, rv)
             elif op_text == "%":
-                if rv == 0: return None
+                if rv == 0: return _done(None)
                 res = _trunc_mod(lv, rv)
             elif op_text == "&": res = lv & rv
             elif op_text == "|": res = lv | rv
             else: res = lv ^ rv
             if res < 0 and (l_uns or r_uns):
-                return None
+                return _done(None)
             if op_text in ("+", "-", "*"):
                 _lw = _const_node_explicit_width(left, const_map)
                 _rw = _const_node_explicit_width(right, const_map)
@@ -816,49 +844,49 @@ def _eval_const_int(node, const_map=None):
                     if _mw > 0:
                         if l_uns or r_uns:
                             if res < 0 or res >= (1 << _mw):
-                                return None
+                                return _done(None)
                         elif res < -(1 << (_mw - 1)) or res >= (1 << (_mw - 1)):
-                            return None
-            return res
+                            return _done(None)
+            return _done(res)
         if op_text == "**":
             if lv < 0 and l_uns:
-                return None
+                return _done(None)
             if 0 <= rv <= 64 and abs(lv) <= (1 << 64):
                 try:
-                    return lv ** rv
+                    return _done(lv ** rv)
                 except OverflowError:
-                    return None
-            return None
+                    return _done(None)
+            return _done(None)
         if op_text in ("<<", "<<<") and 0 <= rv <= 128:
             if lv < 0 and l_uns:
-                return None
+                return _done(None)
             res = lv << rv
             _lw = _const_node_explicit_width(left, const_map)
             if _lw is not None and _lw > 0:
                 if l_uns:
                     if res < 0 or res >= (1 << _lw):
-                        return None
+                        return _done(None)
                 elif res < -(1 << (_lw - 1)) or res >= (1 << (_lw - 1)):
-                    return None
-            return res
+                    return _done(None)
+            return _done(res)
         if op_text == ">>>" and 0 <= rv <= 128:
-            return None if (lv < 0 and l_uns) else (lv >> rv)
+            return _done(None if (lv < 0 and l_uns) else (lv >> rv))
         if op_text == ">>" and 0 <= rv <= 128:
-            return (lv >> rv) if lv >= 0 else None
+            return _done((lv >> rv) if lv >= 0 else None)
         if op_text in ("==", "!=", "<", "<=", ">", ">="):
             if ((lv < 0 and (l_uns or r_uns))
                     or (rv < 0 and (l_uns or r_uns))):
-                return None
-            if op_text == "==": return int(lv == rv)
-            if op_text == "!=": return int(lv != rv)
-            if op_text == "<": return int(lv < rv)
-            if op_text == "<=": return int(lv <= rv)
-            if op_text == ">": return int(lv > rv)
-            if op_text == ">=": return int(lv >= rv)
-        if op_text == "&&": return int(bool(lv and rv))
-        if op_text == "||": return int(bool(lv or rv))
-        return None
-    return None
+                return _done(None)
+            if op_text == "==": return _done(int(lv == rv))
+            if op_text == "!=": return _done(int(lv != rv))
+            if op_text == "<": return _done(int(lv < rv))
+            if op_text == "<=": return _done(int(lv <= rv))
+            if op_text == ">": return _done(int(lv > rv))
+            if op_text == ">=": return _done(int(lv >= rv))
+        if op_text == "&&": return _done(int(bool(lv and rv)))
+        if op_text == "||": return _done(int(bool(lv or rv)))
+        return _done(None)
+    return _done(None)
 
 
 def _const_node_explicit_width(node, const_map=None):
@@ -895,9 +923,14 @@ def _mask_sv_val(val, width, is_signed):
 
 def _node_has_risky_sv_op_or_unsigned(node, param_types):
     stack = [node]
+    seen = set()
     while stack:
         cur = stack.pop()
         if isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
             k = cur.get("kind", "")
             if k in ("CastExpression", "SignedCastExpression"):
                 return True
@@ -920,6 +953,10 @@ def _node_has_risky_sv_op_or_unsigned(node, param_types):
                 if isinstance(v, (dict, list)):
                     stack.append(v)
         elif isinstance(cur, list):
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
             for it in cur:
                 if isinstance(it, (dict, list)):
                     stack.append(it)

@@ -98,7 +98,10 @@ def _is_range_selector(sel):
     return "RangeSelect" in sk or "Slice" in sk
 
 
-def infer_signedness(node, type_lookup=None, signed_lookup=None):
+_SIGN_IN_PROGRESS = object()
+
+
+def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
     """Infer expression signedness under IEEE 1800-2017 sec 11.8.1.
 
     Parameters
@@ -110,7 +113,15 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None):
     signed_lookup:
         Optional callable(node_or_name) -> Signedness for signal/symbol lookups.
     """
-    n = node
+    if _memo is None:
+        _memo = {}
+    orig_node = node
+    orig_id = id(orig_node) if isinstance(orig_node, dict) else None
+    if orig_id is not None:
+        cached = _memo.get(orig_id)
+        if cached is not None and cached[0] is orig_node:
+            return Signedness.UNKNOWN if cached[1] is _SIGN_IN_PROGRESS else cached[1]
+    n = orig_node
     for _ in range(8):
         n = _unwrap_prop_seq_expr(n)
         if isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression":
@@ -120,84 +131,121 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None):
                 continue
         break
     if not isinstance(n, dict):
+        if orig_id is not None:
+            _memo[orig_id] = (orig_node, Signedness.UNKNOWN)
         return Signedness.UNKNOWN
+    nid = id(n)
+    cached = _memo.get(nid)
+    if cached is not None and cached[0] is n:
+        res = Signedness.UNKNOWN if cached[1] is _SIGN_IN_PROGRESS else cached[1]
+        if orig_id is not None and orig_id != nid:
+            _memo[orig_id] = (orig_node, res)
+        return res
+    _memo[nid] = (n, _SIGN_IN_PROGRESS)
+    if orig_id is not None and orig_id != nid:
+        _memo[orig_id] = (orig_node, _SIGN_IN_PROGRESS)
+
+    def _finish(val):
+        _memo[nid] = (n, val)
+        if orig_id is not None and orig_id != nid:
+            _memo[orig_id] = (orig_node, val)
+        return val
+
     k = n.get("kind", "")
 
     if k in ("IntegerVectorExpression", "IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression"):
-        return _literal_signedness(n)
+        return _finish(_literal_signedness(n))
 
     if k in ("ConcatenationExpression", "MultipleConcatenation", "MultipleConcatenationExpression"):
-        return Signedness.UNSIGNED
+        return _finish(Signedness.UNSIGNED)
 
     if k == "SignedCastExpression":
         signing = n.get("signing", {})
         txt = (signing.get("text", "") if isinstance(signing, dict) else str(signing)).strip().lower()
         if txt == "signed":
-            return Signedness.SIGNED
+            return _finish(Signedness.SIGNED)
         if txt == "unsigned":
-            return Signedness.UNSIGNED
-        return Signedness.UNKNOWN
+            return _finish(Signedness.UNSIGNED)
+        return _finish(Signedness.UNKNOWN)
 
     if k == "CastExpression":
         inner = n.get("expression") or n.get("expr") or n.get("right") or {}
         cname = _cast_name_text(n)
         if cname == "__numeric_size_cast__":
-            return infer_signedness(inner, type_lookup=type_lookup, signed_lookup=signed_lookup)
+            return _finish(infer_signedness(inner, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo))
         if cname and type_lookup is not None:
             info = type_lookup(cname)
             if isinstance(info, tuple) and len(info) == 2:
                 ckind, csig = info
                 if ckind == "size":
-                    return infer_signedness(inner, type_lookup=type_lookup, signed_lookup=signed_lookup)
+                    return _finish(infer_signedness(inner, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo))
                 if ckind == "type" and isinstance(csig, Signedness):
-                    return csig
-        return Signedness.UNKNOWN
+                    return _finish(csig)
+        return _finish(Signedness.UNKNOWN)
 
     if k in ("IdentifierSelectName", "ElementSelectExpression"):
         # Per IEEE 1800 sec 11.8.1, any range/part-select yields unsigned regardless
         # of the base vector's signedness.
         sels = n.get("selectors") or []
         if any(_is_range_selector(s) for s in sels):
-            return Signedness.UNSIGNED
+            return _finish(Signedness.UNSIGNED)
         # Single-element select: query signed_lookup for unpacked element signedness;
         # fail closed to UNKNOWN when unknown rather than guessing.
         if signed_lookup is not None:
             res = signed_lookup(n)
             if isinstance(res, Signedness):
-                return res
-        return Signedness.UNKNOWN
+                return _finish(res)
+        return _finish(Signedness.UNKNOWN)
+
+    if k == "ArtificialExprSelect":
+        sels = n.get("selectors") or ()
+        if any(_is_range_selector(s) for s in sels):
+            return _finish(Signedness.UNSIGNED)
+        return _finish(Signedness.UNKNOWN)
+
+    if k == "ArtificialExprMember":
+        return _finish(Signedness.UNKNOWN)
+
+    if k == "ArtificialCoverMax":
+        arms = n.get("arms") or ()
+        if not arms:
+            return _finish(Signedness.UNKNOWN)
+        return _finish(_combine_operand_signedness(*(
+            infer_signedness(a, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo)
+            for a in arms
+        )))
 
     if k in ("IdentifierName", "ScopedName", "MemberAccessExpression"):
         if signed_lookup is not None:
             res = signed_lookup(n)
             if isinstance(res, Signedness):
-                return res
-        return Signedness.UNKNOWN
+                return _finish(res)
+        return _finish(Signedness.UNKNOWN)
 
     if k == "InvocationExpression":
         fn = _extract_sys_name(n.get("left"))
         if fn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0"):
-            return Signedness.UNSIGNED
+            return _finish(Signedness.UNSIGNED)
         if fn == "$signed":
-            return Signedness.SIGNED
+            return _finish(Signedness.SIGNED)
         if fn == "$unsigned":
-            return Signedness.UNSIGNED
-        return Signedness.UNKNOWN
+            return _finish(Signedness.UNSIGNED)
+        return _finish(Signedness.UNKNOWN)
 
     if k == "ConditionalExpression":
-        ls = infer_signedness(n.get("left"), type_lookup=type_lookup, signed_lookup=signed_lookup)
-        rs = infer_signedness(n.get("right"), type_lookup=type_lookup, signed_lookup=signed_lookup)
-        return _combine_operand_signedness(ls, rs)
+        ls = infer_signedness(n.get("left"), type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo)
+        rs = infer_signedness(n.get("right"), type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo)
+        return _finish(_combine_operand_signedness(ls, rs))
 
     operand = n.get("operand")
     if isinstance(operand, dict) and n.get("left") is None and n.get("right") is None:
         op_tok = n.get("operatorToken", {})
         op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if op in _REDUCTION_UNOPS:
-            return Signedness.UNSIGNED
+            return _finish(Signedness.UNSIGNED)
         if op in ("+", "-", "~"):
-            return infer_signedness(operand, type_lookup=type_lookup, signed_lookup=signed_lookup)
-        return Signedness.UNKNOWN
+            return _finish(infer_signedness(operand, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo))
+        return _finish(Signedness.UNKNOWN)
 
     left = n.get("left")
     right = n.get("right")
@@ -205,16 +253,16 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None):
         op_tok = n.get("operatorToken", {})
         op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if k == "PowerExpression" or op == "**":
-            return infer_signedness(left, type_lookup=type_lookup, signed_lookup=signed_lookup)
+            return _finish(infer_signedness(left, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo))
         if op in _ALWAYS_UNSIGNED_BINOPS:
-            return Signedness.UNSIGNED
+            return _finish(Signedness.UNSIGNED)
         if op in _SHIFT_BINOPS:
-            return infer_signedness(left, type_lookup=type_lookup, signed_lookup=signed_lookup)
+            return _finish(infer_signedness(left, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo))
         if op in _ARITH_BIT_BINOPS:
-            ls = infer_signedness(left, type_lookup=type_lookup, signed_lookup=signed_lookup)
-            rs = infer_signedness(right, type_lookup=type_lookup, signed_lookup=signed_lookup)
-            return _combine_operand_signedness(ls, rs)
-    return Signedness.UNKNOWN
+            ls = infer_signedness(left, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo)
+            rs = infer_signedness(right, type_lookup=type_lookup, signed_lookup=signed_lookup, _memo=_memo)
+            return _finish(_combine_operand_signedness(ls, rs))
+    return _finish(Signedness.UNKNOWN)
 
 
 def interval_from_width(width, signedness):

@@ -7,6 +7,7 @@ import logging
 import copy
 import csv
 import functools
+import hashlib
 import fo4_state
 
 _EMPTY_BRACKETS_RE = re.compile(r'\[\]')
@@ -314,22 +315,49 @@ _ASTDEPTH_VISIT_CAP = 5_000_000
 
 
 def _astdepth_measure(node):
-    """Iterative (max_depth, total_visits) over a dict/list AST-JSON tree."""
-    mx, visits = 0, 0
-    stack = [(node, 1)]
-    while stack:
-        n, d = stack.pop()
-        visits += 1
-        if visits > _ASTDEPTH_VISIT_CAP:
-            return mx, visits
-        if d > mx: mx = d
-        if isinstance(n, dict):
-            for v in n.values():
-                if isinstance(v, (dict, list)): stack.append((v, d + 1))
-        elif isinstance(n, list):
-            for v in n:
-                if isinstance(v, (dict, list)): stack.append((v, d + 1))
-    return mx, visits
+    """Iterative post-order DAG (max_depth, unique_visits) over a dict/list AST-JSON graph."""
+    if not isinstance(node, (dict, list)):
+        return 1, 1
+    memo = {}
+    in_progress = set()
+    visits = 0
+    frames = [(0, node)]
+    val_stack = []
+    while frames:
+        state, cur = frames.pop()
+        if state == 0:
+            if not isinstance(cur, (dict, list)):
+                val_stack.append(0)
+                continue
+            cid = id(cur)
+            if cid in memo:
+                val_stack.append(memo[cid])
+                continue
+            if cid in in_progress:
+                return ASTDEPTH_FAIL, _ASTDEPTH_VISIT_CAP + 1
+            visits += 1
+            if visits > _ASTDEPTH_VISIT_CAP:
+                return max(memo.values(), default=0), visits
+            in_progress.add(cid)
+            if isinstance(cur, dict):
+                children = [v for v in cur.values() if isinstance(v, (dict, list))]
+            else:
+                children = [v for v in cur if isinstance(v, (dict, list))]
+            frames.append((1, (cid, len(children))))
+            for ch in reversed(children):
+                frames.append((0, ch))
+        else:
+            cid, n_ch = cur
+            in_progress.discard(cid)
+            if n_ch:
+                heights = val_stack[len(val_stack) - n_ch:]
+                del val_stack[len(val_stack) - n_ch:]
+                h = 1 + max(heights)
+            else:
+                h = 1
+            memo[cid] = h
+            val_stack.append(h)
+    return (val_stack[-1] if val_stack else 0), visits
 
 
 def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
@@ -391,6 +419,7 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
 
     # ---- single-pass iterative copy + selective prefixing ----
     root = {}
+    cloned = {(id(node), True, False): root} if _fan is None else None
     # stack entries: (src_container, dst_container, prefix_active, is_ident_slot)
     stack = [(node, root, True, False)]
     while stack:
@@ -401,15 +430,31 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
                                                       "IdentifierSelectName")
             for k, v in src.items():
                 if isinstance(v, dict):
-                    nd = {}
+                    a = (active and k == "left") if kind == "ScopedName" else active
+                    ci = _is_identifier_node and k == "identifier"
+                    if cloned is not None:
+                        ck = (id(v), a, ci)
+                        if ck in cloned:
+                            dst[k] = cloned[ck]
+                            continue
+                        nd = {}
+                        cloned[ck] = nd
+                    else:
+                        nd = {}
                     dst[k] = nd
-                    a = (active and k == "left") if kind == "ScopedName" else active
-                    stack.append((v, nd, a,
-                                  _is_identifier_node and k == "identifier"))
+                    stack.append((v, nd, a, ci))
                 elif isinstance(v, list):
-                    nl = []
-                    dst[k] = nl
                     a = (active and k == "left") if kind == "ScopedName" else active
+                    if cloned is not None:
+                        ck = (id(v), a)
+                        if ck in cloned:
+                            dst[k] = cloned[ck]
+                            continue
+                        nl = []
+                        cloned[ck] = nl
+                    else:
+                        nl = []
+                    dst[k] = nl
                     stack.append((v, nl, a, False))
                 else:
                     dst[k] = v
@@ -430,11 +475,27 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
         else:  # list
             for v in src:
                 if isinstance(v, dict):
-                    nd = {}
+                    if cloned is not None:
+                        ck = (id(v), active, False)
+                        if ck in cloned:
+                            dst.append(cloned[ck])
+                            continue
+                        nd = {}
+                        cloned[ck] = nd
+                    else:
+                        nd = {}
                     dst.append(nd)
                     stack.append((v, nd, active, False))
                 elif isinstance(v, list):
-                    nl = []
+                    if cloned is not None:
+                        ck = (id(v), active)
+                        if ck in cloned:
+                            dst.append(cloned[ck])
+                            continue
+                        nl = []
+                        cloned[ck] = nl
+                    else:
+                        nl = []
                     dst.append(nl)
                     stack.append((v, nl, active, False))
                 else:
@@ -713,7 +774,7 @@ def export_report(paths, output_format, output_file, top_name, logger, detail=Fa
 
 
 
-def _canonical_ast(node):
+def _canonical_ast(node, _memo=None):
     """Deterministic STRUCTURAL serialization of an AST subtree, used as a
     branch-dedup key for the ArtificialMux identical-branch collapse. Replaces
     the old first-leaf `extract_single_name` key, which collapsed N distinct
@@ -729,24 +790,95 @@ def _canonical_ast(node):
                selectors / call args).
       other -> ""  (bare scalars carry no structural identity).
 
+    Subtrees serialized past 256 bytes are deterministically compressed with
+    a 128-bit blake2b digest (#H:/#L:) so shared DAGs stay O(|V|+|E|) time and
+    O(1) output size per node while preserving equal-subtree equality.
+
     Determinism: sorted keys + trivia skipped + text-only scalars => the same
     AST serializes byte-identically on every call and across re-parses. NOT for
     display."""
-    if isinstance(node, dict):
-        kind = node.get("kind", "")
-        parts = []
-        for key in sorted(node.keys()):
-            if key == "trivia":
+    if not isinstance(node, (dict, list)):
+        return ""
+    memo = _memo if _memo is not None else {}
+    in_progress = set()
+    frames = [(0, node)]
+    val_stack = []
+    cycle_flags = []
+    while frames:
+        state, cur = frames.pop()
+        if state == 0:
+            if not isinstance(cur, (dict, list)):
+                val_stack.append("")
                 continue
-            v = node[key]
-            if isinstance(v, (dict, list)):
-                parts.append(f"{key}:{_canonical_ast(v)}")
-            elif key == "text":
-                parts.append(f"text:{v}")
-        return kind + "{" + ",".join(parts) + "}"
-    if isinstance(node, list):
-        return "[" + ",".join(_canonical_ast(x) for x in node) + "]"
-    return ""
+            oid = id(cur)
+            cached = memo.get(oid)
+            if cached is not None and cached[0] is cur:
+                val_stack.append(cached[1])
+                continue
+            if oid in in_progress:
+                val_stack.append("<CYCLE>")
+                if cycle_flags:
+                    cycle_flags[-1] = True
+                continue
+            in_progress.add(oid)
+            cycle_flags.append(False)
+            if isinstance(cur, dict):
+                kind = cur.get("kind", "")
+                plan = []
+                children = []
+                for key in sorted(cur.keys()):
+                    if key == "trivia":
+                        continue
+                    v = cur[key]
+                    if isinstance(v, (dict, list)):
+                        plan.append((True, key))
+                        children.append(v)
+                    elif key == "text":
+                        plan.append((False, f"text:{v}"))
+                    elif key in ("__mux_width", "__array_dims") and isinstance(v, int) and not isinstance(v, bool):
+                        plan.append((False, f"{key}:{v}"))
+                frames.append((1, (oid, cur, True, kind, plan, len(children))))
+                for ch in reversed(children):
+                    frames.append((0, ch))
+            else:
+                frames.append((1, (oid, cur, False, "", None, len(cur))))
+                for ch in reversed(cur):
+                    frames.append((0, ch))
+        else:
+            oid, cur, is_dict, kind, plan, n_ch = cur
+            in_progress.discard(oid)
+            hit_cycle = cycle_flags.pop()
+            if hit_cycle and cycle_flags:
+                cycle_flags[-1] = True
+            if n_ch:
+                child_vals = val_stack[len(val_stack) - n_ch:]
+                del val_stack[len(val_stack) - n_ch:]
+            else:
+                child_vals = ()
+            if is_dict:
+                parts = []
+                ci = 0
+                for is_child, payload in plan:
+                    if is_child:
+                        parts.append(f"{payload}:{child_vals[ci]}")
+                        ci += 1
+                    else:
+                        parts.append(payload)
+                s = kind + "{" + ",".join(parts) + "}"
+                if len(s) > 256:
+                    s = "#H:" + hashlib.blake2b(
+                        s.encode("utf-8", errors="surrogateescape"), digest_size=16
+                    ).hexdigest()
+            else:
+                s = "[" + ",".join(child_vals) + "]"
+                if len(s) > 256:
+                    s = "#L:" + hashlib.blake2b(
+                        s.encode("utf-8", errors="surrogateescape"), digest_size=16
+                    ).hexdigest()
+            if not hit_cycle:
+                memo[oid] = (cur, s)
+            val_stack.append(s)
+    return val_stack[-1] if val_stack else ""
 
 
 class LazySignalError(RuntimeError):

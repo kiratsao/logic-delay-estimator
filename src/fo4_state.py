@@ -586,6 +586,9 @@ def _census_record_ref_node(bucket, site, module, node, failed):
 
 _BRACKET_RE = re.compile(r'\[([^\[\]]*)\]')
 _NODE_WIDTH_CACHE = {}
+_NODE_MUX_CACHE = {}
+_NODE_PROBE_CACHE = {}
+_NODE_WIDE_SIG_CACHE = {}
 
 _MUX_DIAG   = {"hits": 0, "samples": []}
 _WIDTH_DIAG = {"hits": 0, "samples": []}
@@ -1884,6 +1887,9 @@ def reset_global_state():
     _SCAN_CACHE.clear()                   # SCANCACHE (ledger 50.54)
     _SCAN_CACHE_STAT[0] = _SCAN_CACHE_STAT[1] = 0
     _NODE_WIDTH_CACHE.clear()
+    _NODE_MUX_CACHE.clear()
+    _NODE_PROBE_CACHE.clear()
+    _NODE_WIDE_SIG_CACHE.clear()
 
     # W22 A1/A2/A3
     for _k22 in _W22:
@@ -2322,21 +2328,29 @@ def _shard_capturable():
 # and marked them opaque, which quietly dropped nine censuses on a 2-shard
 # run and seventeen on a 4-shard run. They are TAGGED instead, so the
 # round trip is exact and the shard file stays plain readable JSON.
-def _shard_enc(v):
+class _ShardTooBigError(Exception):
+    pass
+
+
+def _shard_enc(v, _budget=None):
+    if _budget is not None:
+        _budget[0] += 1
+        if _budget[0] > 150000:
+            raise _ShardTooBigError("node-budget")
     if isinstance(v, dict):
         if all(isinstance(_k, str) for _k in v):
-            return {_k: _shard_enc(_x) for _k, _x in v.items()}
-        return {"__tk__": [[_shard_enc(_k), _shard_enc(_x)]
+            return {_k: _shard_enc(_x, _budget) for _k, _x in v.items()}
+        return {"__tk__": [[_shard_enc(_k, _budget), _shard_enc(_x, _budget)]
                            for _k, _x in v.items()]}
     if isinstance(v, tuple):
-        return {"__t__": [_shard_enc(_x) for _x in v]}
+        return {"__t__": [_shard_enc(_x, _budget) for _x in v]}
     if isinstance(v, (set, frozenset)):
         # sorted by repr so the encoding is deterministic run to run; the
         # decoded value is a set again, so order carries no meaning.
-        return {"__s__": sorted((_shard_enc(_x) for _x in v), key=repr),
+        return {"__s__": sorted((_shard_enc(_x, _budget) for _x in v), key=repr),
                 "__frozen__": isinstance(v, frozenset)}
     if isinstance(v, list):
-        return [_shard_enc(_x) for _x in v]
+        return [_shard_enc(_x, _budget) for _x in v]
     if v is None or isinstance(v, (str, bool, int, float)):
         return v
     raise TypeError(type(v).__name__)
@@ -2369,7 +2383,10 @@ def _shard_snapshot():
     for _n in _shard_capturable():
         _v = getattr(_self, _n)
         try:
-            _txt = _json.dumps(_shard_enc(_v))
+            _txt = _json.dumps(_shard_enc(_v, [0]))
+        except _ShardTooBigError:
+            snap[_n] = "_SHARD_TOOBIG"
+            continue
         except (TypeError, ValueError, RecursionError):
             snap[_n] = "_SHARD_OPAQUE"
             continue
@@ -2698,6 +2715,9 @@ STATE_REGISTRY = MappingProxyType({
     '_MUX_DIAG': StateSpec('_MUX_DIAG', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_NEXT_HEARTBEAT': StateSpec('_NEXT_HEARTBEAT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_NODE_CONST_CACHE': StateSpec('_NODE_CONST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_MUX_CACHE': StateSpec('_NODE_MUX_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_PROBE_CACHE': StateSpec('_NODE_PROBE_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_WIDE_SIG_CACHE': StateSpec('_NODE_WIDE_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NONPARAM_LEAF_NAMES': StateSpec('_NONPARAM_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_O1_MEMO_ON': StateSpec('_O1_MEMO_ON', 'clear_per_run', 'worker_private', 'delay_walk'),

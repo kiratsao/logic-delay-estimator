@@ -509,20 +509,17 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 eps = _paths_by_ep(data)
                 self.assertIn("top.y", eps)
                 crc_vals[n_val] = eps["top.y"]["comb_fo4"]
-                if n_val in (16, 32):
-                    self.assertEqual(proc.returncode, 2, (n_val, proc.stdout, proc.stderr))
-                    self.assertIn("UNROLL-CAP-IN-REPORT", proc.stdout)
-                    self.assertIn("tree-size cap", proc.stdout)
-                else:
-                    self.assertEqual(proc.returncode, 0, (n_val, proc.stdout, proc.stderr))
-                    self.assertNotIn("tree-size cap", proc.stdout)
+                self.assertEqual(proc.returncode, 0, (n_val, proc.stdout, proc.stderr))
+                self.assertNotIn("tree-size cap", proc.stdout)
+                self.assertNotIn("DAG-node cap", proc.stdout)
+                self.assertNotIn("capped", eps["top.y"])
             self.assertLess(crc_vals[1], crc_vals[4])
-            self.assertLessEqual(crc_vals[4], crc_vals[16])
-            self.assertAlmostEqual(crc_vals[16], crc_vals[32], places=2)
+            self.assertLess(crc_vals[4], crc_vals[16])
+            self.assertLess(crc_vals[16], crc_vals[32])
 
             # Literal-bound CRC, conditional xor-accumulate, rotate, divergent covering CRC, and linear N=64.
             sv_cases = [
-                ("lit_crc20", True,
+                ("lit_crc20", False,
                  "module top(input logic [31:0] a, d, output logic [31:0] y);\n"
                  "  function automatic logic [31:0] crc(input logic [31:0] x);\n"
                  "    logic [31:0] c; c = x;\n"
@@ -531,7 +528,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                  "  endfunction\n"
                  "  assign y = crc(a ^ d);\n"
                  "endmodule\n"),
-                ("if_xor_20", True,
+                ("if_xor_20", False,
                  "module top #(parameter int N=20)(input logic [31:0] x, z, output logic [31:0] y);\n"
                  "  function automatic logic [31:0] f(input logic [31:0] a, b);\n"
                  "    logic [31:0] r; r = a;\n"
@@ -540,7 +537,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                  "  endfunction\n"
                  "  assign y = f(x, z);\n"
                  "endmodule\n"),
-                ("if_xor_32", True,
+                ("if_xor_32", False,
                  "module top #(parameter int N=32)(input logic [31:0] x, z, output logic [31:0] y);\n"
                  "  function automatic logic [31:0] f(input logic [31:0] a, b);\n"
                  "    logic [31:0] r; r = a;\n"
@@ -549,7 +546,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                  "  endfunction\n"
                  "  assign y = f(x, z);\n"
                  "endmodule\n"),
-                ("rot_20", True,
+                ("rot_20", False,
                  "module top #(parameter int N=20)(input logic [31:0] a, b, output logic [31:0] y);\n"
                  "  logic [31:0] m; assign m = a * b;\n"
                  "  function automatic logic [31:0] f(input logic [31:0] x);\n"
@@ -559,7 +556,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                  "  endfunction\n"
                  "  assign y = f(m);\n"
                  "endmodule\n"),
-                ("div_crc", True,
+                ("div_crc", False,
                  "module ch #(parameter int N=1)(input logic [31:0] a, d, output logic [31:0] y);\n"
                  "  function automatic logic [31:0] crc(input logic [31:0] x);\n"
                  "    logic [31:0] c; c = x;\n"
@@ -625,19 +622,18 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 sv = _write_file(os.path.join(td, f"{tag}.sv"), src)
                 proc, data, elapsed = _run_lde_json([sv], "top", timeout_s=15)
                 self.assertLess(elapsed, 5.0, (tag, elapsed))
+                eps = _paths_by_ep(data)
+                self.assertIn("top.y", eps, tag)
                 if expect_cap == "iter":
                     self.assertEqual(proc.returncode, 2, (tag, proc.stdout, proc.stderr))
                     self.assertIn("UNROLL-CAP-IN-REPORT", proc.stdout, tag)
                     self.assertIn("hit the 1024 cap", proc.stdout, tag)
-                elif expect_cap:
-                    self.assertEqual(proc.returncode, 2, (tag, proc.stdout, proc.stderr))
-                    self.assertIn("UNROLL-CAP-IN-REPORT", proc.stdout, tag)
-                    self.assertIn("tree-size cap", proc.stdout, tag)
+                    self.assertIs(eps["top.y"].get("capped"), True, tag)
+                    self.assertTrue(eps["top.y"].get("capped_sites"), tag)
                 else:
                     self.assertEqual(proc.returncode, 0, (tag, proc.stdout, proc.stderr))
-                    self.assertNotIn("tree-size cap", proc.stdout, tag)
-                eps = _paths_by_ep(data)
-                self.assertIn("top.y", eps, tag)
+                    self.assertNotIn("DAG-node cap", proc.stdout, tag)
+                    self.assertNotIn("capped", eps["top.y"], tag)
                 if tag == "rot_20":
                     self.assertAlmostEqual(eps["top.y"]["comb_fo4"], 20.0, places=2)
                 elif tag == "linear_64":
@@ -790,7 +786,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 "endmodule\n",
             )
             p_ref, d_ref, _ = _run_lde_json([sv], "top", ("--workers", "1"), {"PYTHONHASHSEED": "0"})
-            self.assertEqual(p_ref.returncode, 2, p_ref.stderr)
+            self.assertEqual(p_ref.returncode, 0, p_ref.stderr)
             ref = json.dumps(d_ref["paths"], sort_keys=True)
             for args, env_ex in (
                 (("--workers", "2"), {"PYTHONHASHSEED": "1"}),
@@ -799,7 +795,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 (("--workers", "1"), {"LDE_O1_MEMO": "1"}),
             ):
                 p_r, d_r, _ = _run_lde_json([sv], "top", args, env_ex)
-                self.assertEqual(p_r.returncode, 2, p_r.stderr)
+                self.assertEqual(p_r.returncode, 0, p_r.stderr)
                 self.assertEqual(ref, json.dumps(d_r["paths"], sort_keys=True), (args, env_ex))
 
 

@@ -1727,22 +1727,28 @@ def _build_filtered_report(
     _capped_hit_paths = []
     for p in filtered:
         _ep = p.get("endpoint", "")
+        _p_sites = set()
         _stamp_site = None
         for st in p.get("stages", []):
             _cs = st.get("_capped")
             if _cs:
-                _stamp_site = _cs
-                break
+                _p_sites.add(_cs)
+                if _stamp_site is None:
+                    _stamp_site = _cs
         if _stamp_site is not None:
             _capped_report_sites.add(_stamp_site)
             _capped_hit_paths.append((_ep, _stamp_site, "stamp"))
         _taint = _ct_by_root.get(_ep)
         if _taint:
             for _site in sorted(_taint):
+                _p_sites.add(_site)
                 if _site == _stamp_site:
                     continue
                 _capped_report_sites.add(_site)
                 _capped_hit_paths.append((_ep, _site, "taint"))
+        if _p_sites:
+            p["capped"] = True
+            p["capped_sites"] = sorted(_p_sites)
     if _capped_report_sites:
         _k_capped = len(_capped_hit_paths)
         fo4_state._RUN_FAILURES.append("unroll-cap-in-report")

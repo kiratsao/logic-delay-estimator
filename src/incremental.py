@@ -294,6 +294,16 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
             continue
         _folded_by_pfx.setdefault(fk[:fk.find('[') + 1], []).append(fk)
     for pfx, fks in _folded_by_pfx.items():
+        _indexed_f = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
+        if _indexed_f:
+            for fk in fks:
+                _fk_brk = fk + "["
+                _fk_dot = fk + "."
+                for k in _indexed_f:
+                    if k.startswith(_fk_brk) or k.startswith(_fk_dot):
+                        edges.append((k, fk))
+                for _sib in fo4_state.opt_overlapping_siblings(fk, _indexed_f):
+                    edges.append((_sib, fk))
         sym_keys = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
         if not sym_keys:
             continue
