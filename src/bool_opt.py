@@ -88,7 +88,7 @@ def _canonical_leaf_key(node, _canon_memo=None):
         return None
 
 
-def flatten_gf2_xor(node, const_map=None, max_nodes=256, _canon_memo=None):
+def flatten_gf2_xor(node, const_map=None, max_nodes=256, _canon_memo=None, nocancel_pred=None):
     """Flatten a pure XOR tree and cancel even-multiplicity identical leaves.
 
     Does NOT expand ~x into x ^ 1 (avoids width-extension traps); (~x) ^ (~x)
@@ -117,10 +117,10 @@ def flatten_gf2_xor(node, const_map=None, max_nodes=256, _canon_memo=None):
     _walk(node)
     if aborted[0] or len(raw_leaves) < 2:
         return None
-    return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo)
+    return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo, nocancel_pred=nocancel_pred)
 
 
-def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None):
+def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None, nocancel_pred=None):
     """Flatten a list of XOR terms (e.g. Tree Xor) and cancel even multiplicities."""
     if not terms or not isinstance(max_nodes, int) or max_nodes < 1:
         return None
@@ -148,16 +148,19 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None
             return None
     if len(raw_leaves) < 2:
         return None
-    return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo)
+    return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo, nocancel_pred=nocancel_pred)
 
 
-def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None):
+def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None, nocancel_pred=None):
     """Apply mod-2 leaf cancellation and const-0 elimination in appearance order."""
     entries = {}
     order = []
     cancelled = []
     dropped_zero = False
     for leaf in raw_leaves:
+        if nocancel_pred is not None and nocancel_pred(leaf):
+            order.append(("raw", leaf))
+            continue
         if _is_clean_zero(leaf, const_map):
             cancelled.append(leaf)
             dropped_zero = True
@@ -167,14 +170,17 @@ def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None):
             return None
         if key not in entries:
             entries[key] = [leaf, 1]
-            order.append(key)
+            order.append(("key", key))
         else:
             entries[key][1] += 1
 
     surviving = []
     had_cancel = dropped_zero
-    for key in order:
-        leaf, cnt = entries[key]
+    for kind, item in order:
+        if kind == "raw":
+            surviving.append(item)
+            continue
+        leaf, cnt = entries[item]
         if cnt >= 2:
             had_cancel = True
             cancelled.append(leaf)

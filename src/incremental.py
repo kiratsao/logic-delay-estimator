@@ -315,6 +315,20 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
         for k in fo4_state._ARRAY_BASE_INDEX.get(pfx, ()):
             if any(k == fk or k.startswith(fk + ".") or k.startswith(fk + "[") for fk in fks):
                 edges.append((ftok, k))
+    for pfx, keys in fo4_state._ARRAY_BASE_INDEX.items():
+        sub_keys = [k for k in keys if k.count('[') >= 2]
+        if not sub_keys:
+            continue
+        sym_keys = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
+        if sym_keys:
+            stok = "\x01arrsym_sub:" + pfx
+            for sk in sym_keys:
+                edges.append((sk, stok))
+            for k in sub_keys:
+                edges.append((stok, k))
+        for k in sub_keys:
+            for _sib in fo4_state.opt_overlapping_siblings(k, keys):
+                edges.append((_sib, k))
     for ok in fo4_state._OPTIONAL_WRITE_KEYS:
         if ok.endswith("_dpin"):
             continue

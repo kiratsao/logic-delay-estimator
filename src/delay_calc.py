@@ -6983,9 +6983,18 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     elif _M3_ON:
                         _m3_keep(_base_kid)
                 elif '[' in lookup_name and not lookup_name.endswith("_dpin"):
-                    sub_d, sub_st = _walk_sym_aliases(lookup_name, ctx, _depth, sub_d, sub_st, _base_kid)
+                    sub_d, sub_st = _walk_sym_aliases(
+                        lookup_name, ctx, _depth, sub_d, sub_st, _base_kid,
+                        include_dyn_sym=(lookup_name.count('[') >= 2),
+                    )
                     if _is_folded_select_read(lookup_name):
                         sub_d, sub_st = _walk_deeper_partial_children(lookup_name, ctx, _depth, sub_d, sub_st, _base_kid)
+                    elif lookup_name.count('[') >= 2:
+                        sub_d, sub_st = _walk_partial_agg_enclosing(
+                            lookup_name, ctx, _depth, sub_d, sub_st,
+                            base_kid=_base_kid, skip_key=lookup_name,
+                            include_deeper=False, include_ancestors=False,
+                        )
                 if lookup_name in fo4_state._OPTIONAL_WRITE_KEYS and not lookup_name.endswith("_dpin"):
                     sub_d, sub_st = _walk_optional_write_fallback(lookup_name, ctx, _depth, sub_d, sub_st)
             finally:
@@ -7050,9 +7059,19 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             d, st = _w4_walk_signal(prefix, target_node, ctx, _depth + 1)
                         _p_kid = _m3_kid() if _M3_ON else None
                         if '[' in norm_name:
-                            d, st = _walk_sym_aliases(norm_name, ctx, _depth, d, st, _p_kid)
+                            _is_sub_b = ('[' in prefix and norm_name.endswith(']'))
+                            d, st = _walk_sym_aliases(
+                                norm_name, ctx, _depth, d, st, _p_kid,
+                                include_dyn_sym=_is_sub_b,
+                            )
                             if _is_folded_select_read(norm_name):
                                 d, st = _walk_deeper_partial_children(norm_name, ctx, _depth, d, st, _p_kid)
+                            elif _is_sub_b:
+                                d, st = _walk_partial_agg_enclosing(
+                                    norm_name, ctx, _depth, d, st,
+                                    base_kid=_p_kid, skip_key=prefix,
+                                    include_deeper=False, include_ancestors=False,
+                                )
                         if prefix in fo4_state._OPTIONAL_WRITE_KEYS and not prefix.endswith("_dpin"):
                             d, st = _walk_optional_write_fallback(prefix, ctx, _depth, d, st, base_kid=_p_kid)
                     finally:
@@ -7132,12 +7151,22 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     d, st = _w4_walk_signal(base_arr_name, target_node, ctx, _depth + 1)
                     _base_d0 = d
                     _a_kid = _m3_kid() if _M3_ON else None
-                    d, st = _walk_sym_aliases(norm_name, ctx, _depth, d, st, _a_kid)
+                    _is_sub_c = ('[' in base_arr_name)
+                    d, st = _walk_sym_aliases(
+                        norm_name, ctx, _depth, d, st, _a_kid,
+                        include_dyn_sym=_is_sub_c,
+                    )
                     if _is_folded_select_read(norm_name):
                         d, st = _walk_partial_agg_enclosing(
                             norm_name, ctx, _depth, d, st,
                             base_kid=_a_kid, skip_key=base_arr_name,
                             include_deeper=True, include_ancestors=False,
+                        )
+                    elif _is_sub_c:
+                        d, st = _walk_partial_agg_enclosing(
+                            norm_name, ctx, _depth, d, st,
+                            base_kid=_a_kid, skip_key=base_arr_name,
+                            include_deeper=False, include_ancestors=False,
                         )
                     if base_arr_name in fo4_state._OPTIONAL_WRITE_KEYS and not base_arr_name.endswith("_dpin"):
                         d, st = _walk_optional_write_fallback(base_arr_name, ctx, _depth, d, st, base_kid=_a_kid)
@@ -8204,6 +8233,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     _gf2_res = flatten_gf2_xor_terms(
                         terms, const_map=_safe_param_map(), max_nodes=256,
                         _canon_memo=ctx.canon_memo,
+                        nocancel_pred=lambda _lf: _leaf_mentions_multi_write(_lf, global_signal_map),
                     )
                     _gf2_hit = _try_gf2_xor(
                         _gf2_res, _raw_red_d, ctx, _depth,
@@ -10070,6 +10100,8 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         if kind == "ArtificialExprSelect":
             arr_dims = n.get("__array_dims") or 0
             sels = n.get("selectors") or ()
+            if not sels:
+                return probe(n.get("expr"))
             if arr_dims > 0 and len(sels) > arr_dims:
                 tail = {"kind": "ArtificialExprSelect", "selectors": sels[arr_dims:]}
                 ps_w = _part_select_width(tail)
@@ -11195,6 +11227,67 @@ def _aggregate_elem_max(base, ctx, _depth):
     return (max(0.0, worst_d), worst_st)
 
 
+def _is_multi_write_entry(v):
+    """True iff signal-map entry `v` represents a multi-write procedural variable."""
+    return isinstance(v, dict) and (
+        (v.get("kind") == "ArtificialMux" and len(v.get("branches") or ()) > 1)
+        or bool(v.get("__multi_write"))
+    )
+
+
+def _leaf_mentions_multi_write(leaf, global_signal_map):
+    """Bounded cycle-safe check for whether XOR leaf references a multi-write variable."""
+    if not isinstance(leaf, (dict, list)) or not global_signal_map:
+        return False
+    _REF_KS = (
+        "IdentifierName", "IdentifierSelectName", "ScopedName",
+        "MemberAccessExpression", "ElementSelectExpression",
+    )
+    _SKIP_KS = ("trivia", "operatorToken", "type", "attributes")
+    stack = [leaf]
+    seen = set()
+    visited_cnt = 0
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, (dict, list)):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        visited_cnt += 1
+        if visited_cnt > 256:
+            return False
+        if isinstance(cur, dict):
+            if cur.get("kind") in _REF_KS:
+                nm = get_node_name(cur)
+                if nm:
+                    if _is_multi_write_entry(global_signal_map.get(nm)):
+                        return True
+                    base = nm.split('[', 1)[0]
+                    if base != nm and _is_multi_write_entry(global_signal_map.get(base)):
+                        return True
+                    if '[' not in nm:
+                        for ak in fo4_state._ARRAY_BASE_INDEX.get(nm + "[", ())[:64]:
+                            if _is_multi_write_entry(global_signal_map.get(ak)):
+                                return True
+                    if nm in fo4_state._DOT_CHILD_BASES:
+                        smc = fo4_state._STRUCT_MEMBER_CHILDREN.get(nm, ())
+                        if any(_is_multi_write_entry(global_signal_map.get(sk)) for sk in smc):
+                            return True
+                        p_dot = nm + "."
+                        if any(k.startswith(p_dot) and _is_multi_write_entry(global_signal_map[k]) for k in global_signal_map):
+                            return True
+            for kk, vv in cur.items():
+                if kk not in _SKIP_KS and isinstance(vv, (dict, list)):
+                    stack.append(vv)
+        else:
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
 def _is_folded_select_read(read_key):
     """True iff read_key (or an indexed dot-prefix of it) was folded from a non-literal selector."""
     freads = fo4_state._FOLDED_SELECT_READS
@@ -11212,7 +11305,7 @@ def _is_folded_select_read(read_key):
     return False
 
 
-def _get_sym_alias_keys(read_key, global_signal_map):
+def _get_sym_alias_keys(read_key, global_signal_map, include_dyn_sym=False):
     """Return (candidate_keys, pool_len) for symbolic aliases of `read_key`."""
     if not read_key or '[' not in read_key or read_key.endswith("_dpin"):
         return ((), 0)
@@ -11225,7 +11318,7 @@ def _get_sym_alias_keys(read_key, global_signal_map):
     )
     if read_is_param_sym:
         pool = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
-    elif _is_folded_select_read(read_key):
+    elif include_dyn_sym or _is_folded_select_read(read_key):
         pool = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
     else:
         pool = fo4_state._ARRAY_PARAM_SYM_INDEX.get(pfx, ())
@@ -11550,9 +11643,9 @@ def _walk_partial_agg_enclosing(read_key, ctx, _depth, cur_d, cur_st,
     return (best_d, best_st)
 
 
-def _walk_sym_aliases(read_key, ctx, _depth, cur_d, cur_st, base_kid=None):
+def _walk_sym_aliases(read_key, ctx, _depth, cur_d, cur_st, base_kid=None, include_dyn_sym=False):
     """Merge worst delay across stripped-param symbolic/literal sibling writes aliasing `read_key`."""
-    cands, pool_len = _get_sym_alias_keys(read_key, ctx.signal_map)
+    cands, pool_len = _get_sym_alias_keys(read_key, ctx.signal_map, include_dyn_sym=include_dyn_sym)
     if not cands:
         return (cur_d, cur_st)
     current_path = ctx.current_path

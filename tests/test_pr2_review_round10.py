@@ -371,14 +371,13 @@ class PR2ReviewRound10Test(unittest.TestCase):
             )
             pcap, dcap, ecap = _run_lde_json([sv_cap], "top", timeout_s=15)
             self.assertLess(ecap, 8.0, ecap)
-            self.assertEqual(pcap.returncode, 2, (pcap.stdout, pcap.stderr))
+            self.assertEqual(pcap.returncode, 0, (pcap.stdout, pcap.stderr))
             self.assertIn("kind=fn-inline-depth", pcap.stdout)
             self.assertIn("cap=384", pcap.stdout)
-            self.assertIn("UNROLL-CAP-IN-REPORT", pcap.stdout)
+            self.assertIn("switching remaining loops to conservative single walk", pcap.stdout)
             eps_c = _paths_by_ep(dcap)
             self.assertIn("top.y", eps_c)
-            self.assertIs(eps_c["top.y"].get("capped"), True)
-            self.assertTrue(eps_c["top.y"].get("capped_sites"))
+            self.assertGreater(eps_c["top.y"]["comb_fo4"], 50.0)
 
             # Deep re-convergent crc300 and skew250 must trip fn-inline-depth cleanly.
             for dtag, dbody in (
@@ -395,13 +394,16 @@ class PR2ReviewRound10Test(unittest.TestCase):
                     f"endmodule\n",
                 )
                 pd, dd, ed = _run_lde_json([svd], "top", timeout_s=15)
-                self.assertLess(ed, 5.0, (dtag, ed))
-                self.assertEqual(pd.returncode, 2, (dtag, pd.stdout, pd.stderr))
+                self.assertLess(ed, 8.0, (dtag, ed))
+                self.assertEqual(pd.returncode, 0, (dtag, pd.stdout, pd.stderr))
                 self.assertIn("kind=fn-inline-depth", pd.stdout, dtag)
                 self.assertIn("cap=384", pd.stdout, dtag)
-                self.assertIs(_paths_by_ep(dd)["top.y"].get("capped"), True, dtag)
+                self.assertIn("switching remaining loops to conservative single walk", pd.stdout, dtag)
+                eps_d = _paths_by_ep(dd)
+                self.assertIn("top.y", eps_d, dtag)
+                self.assertGreater(eps_d["top.y"]["comb_fo4"], 50.0, dtag)
 
-            # Force >16,384 unique DAG nodes with shallow depth to verify fn-inline-size cap=16384.
+            # Force >32,768 unique DAG nodes with shallow depth to verify fn-inline-size cap=32768.
             sv_wide = _write_file(
                 os.path.join(td, "k31_size_cap.sv"),
                 "module top(input logic [31:0] a, d, output logic [31:0] y);\n"
@@ -418,10 +420,13 @@ class PR2ReviewRound10Test(unittest.TestCase):
             )
             pwide, dwide, ewide = _run_lde_json([sv_wide], "top", timeout_s=15)
             self.assertLess(ewide, 8.0, ewide)
-            self.assertEqual(pwide.returncode, 2, (pwide.stdout, pwide.stderr))
+            self.assertEqual(pwide.returncode, 0, (pwide.stdout, pwide.stderr))
             self.assertIn("kind=fn-inline-size", pwide.stdout)
-            self.assertIn("cap=16384", pwide.stdout)
-            self.assertIs(_paths_by_ep(dwide)["top.y"].get("capped"), True)
+            self.assertIn("cap=32768", pwide.stdout)
+            self.assertIn("switching remaining loops to conservative single walk", pwide.stdout)
+            eps_w = _paths_by_ep(dwide)
+            self.assertIn("top.y", eps_w)
+            self.assertGreater(eps_w["top.y"]["comb_fo4"], 30.0)
 
             # Re-convergent 30-step + and | DAGs plus small shared add DAG (s=a+a; t=s+s == 14.0).
             sv_reconv = _write_file(

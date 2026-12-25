@@ -79,6 +79,8 @@ def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
     if use_orig and isinstance(expr.get("__orig_src"), str) and expr["__orig_src"]:
         return expr["__orig_src"]
     kind = expr.get("kind", "")
+    if kind == "ArtificialExprSelect" and not expr.get("selectors") and isinstance(expr.get("expr"), dict):
+        return _selector_idx_text(expr["expr"], _depth + 1, _visited, use_orig=use_orig)
 
     # Range-select wrappers (when called directly on these as the top expr).
     if kind in ("SimpleRangeSelect", "RangeSelect"):
@@ -137,6 +139,8 @@ def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     if nid in _visited: return ""
     _visited.add(nid)
     kind = node.get("kind", "")
+    if kind == "ArtificialExprSelect" and not node.get("selectors") and isinstance(node.get("expr"), dict):
+        return get_node_name(node["expr"], _depth + 1, _visited, use_orig=use_orig)
 
     if kind == "IdentifierName":
         return get_text_safe(node.get("identifier", node))

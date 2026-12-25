@@ -1523,7 +1523,8 @@ class PR2ReviewRound4Test(unittest.TestCase):
             )
             _hb_sigs = sorted(ast_extract.extract_signals(_hb_lm.get("y", {})))
             self.assertNotIn("t[0]", _hb_sigs, _hb_lm)
-            self.assertIn("t[K]", _hb_sigs, _hb_lm)
+            self.assertNotIn("t[1]", _hb_sigs, _hb_lm)
+            self.assertIn("t[K+1]", _hb_sigs, _hb_lm)
 
     def test_06_verifier_r3_generate_and_concat_soundness(self):
         # Verifier R3 BLOCKING-1: GenerateBlock & unrollable-False LoopGenerate shadow stripping.
@@ -1742,8 +1743,9 @@ class PR2ReviewRound4Test(unittest.TestCase):
             _nc_lm = {}
             ast_extract.walk_json_for_assignments(_nc_rj, _nc_lm, func_map=_nc_fmap, const_map={"K": 0})
             _nc_sigs = sorted(ast_extract.extract_signals(_nc_lm.get("y", {})))
-            self.assertIn("t[K]", _nc_sigs, (_label, _nc_sigs, _nc_lm))
+            self.assertIn("t[K+1]", _nc_sigs, (_label, _nc_sigs, _nc_lm))
             self.assertNotIn("t[0]", _nc_sigs, (_label, _nc_sigs, _nc_lm))
+            self.assertNotIn("t[1]", _nc_sigs, (_label, _nc_sigs, _nc_lm))
 
     def test_07_verifier_r4_streaming_and_call_mutation_soundness(self):
         with tempfile.TemporaryDirectory(prefix="lde_r4_r4_") as td:
