@@ -707,10 +707,20 @@ class PR2ReviewRound9Test(unittest.TestCase):
             self.assertLessEqual(counts["sgn"], 2, counts)
             self.assertLessEqual(counts["esi"], 2, counts)
             cur = sigs_hb["y"]
+            ssa_env = {}
             adds = 0
             while isinstance(cur, dict):
                 ck = cur.get("kind", "")
-                if ck == "AddExpression":
+                if ck == "ArtificialSeqGraph":
+                    for b in cur.get("bindings") or []:
+                        sid = (b.get("slot_tag") or {}).get("text", "")
+                        if sid:
+                            ssa_env[sid] = b.get("expr")
+                    cur = cur.get("result")
+                elif ck == "ArtificialSsaSlot":
+                    sid = (cur.get("slot_tag") or {}).get("text", "")
+                    cur = ssa_env.pop(sid, None)
+                elif ck == "AddExpression":
                     adds += 1
                     cur = cur.get("left")
                 elif ck == "BinaryXorExpression":

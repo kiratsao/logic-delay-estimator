@@ -2403,7 +2403,7 @@ _W31_SG_OV = {}          # (bucket, read tail) -> the keys it touches
 _W31_DT = {}             # signal -> D_out's edges (_w31_dtargets)
 _W31_DLEAF = {}          # signal -> D_out's leaf level (_w31_dtargets)
 _W31_SG_EXPR = ("PortCrossing", "ArtificialMux", "InlinedStructReturn", "ArtificialCoverMax",
-                 "ArtificialExprSelect", "ArtificialExprMember")
+                 "ArtificialExprSelect", "ArtificialExprMember", "ArtificialSeqGraph", "ArtificialSsaSlot")
 _W31_SG_NAMES = ("IdentifierName", "IdentifierSelectName",
                  "MemberAccessExpression", "ElementSelectExpression",
                  "ScopedName")
@@ -6096,6 +6096,35 @@ def _try_gf2_xor(gf2_res, raw_d, ctx, _depth, sig, width):
     return (worst_d + step_d, out)
 
 
+def _subtree_contains_obj(root, target):
+    """Iterative identity check: True iff exact dict `target` appears anywhere inside `root`."""
+    if root is target:
+        return True
+    if not isinstance(root, (dict, list)) or not isinstance(target, dict):
+        return False
+    stack = [root]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, dict):
+            if cur is target:
+                return True
+            if cur.get("kind") in ("ArtificialSsaSlot", "IdentifierName"):
+                continue
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        else:
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
 def _flatten_priority_ternary(node, is_self_q_fn):
     """Flatten a right-nested ConditionalExpression chain with no inner self-Q.
 
@@ -6123,6 +6152,9 @@ def _flatten_priority_ternary(node, is_self_q_fn):
             return None
         if is_self_q_fn(left) or is_self_q_fn(right):
             return None
+        if isinstance(right, dict) and right.get("kind") == "ConditionalExpression":
+            if _subtree_contains_obj(left, right):
+                return None
         sels.append(pred)
         datas.append(left)
         cur = right
@@ -6140,6 +6172,7 @@ _DAG_MEMO_SKIP_KINDS = frozenset((
     "IntegerLiteralExpression", "IntegerVectorExpression",
     "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
     "TimeLiteralExpression", "StringLiteralExpression",
+    "ArtificialSsaSlot",
 ))
 _DAG_MEMO_CAP = 4
 
@@ -6538,29 +6571,105 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         out.append(_make_stage(0.0, "Wire", signal=f"-> .{port_name}"))
         return (d, out)
 
+    if kind == "ArtificialSeqGraph":
+        _val_env = {}
+        _wid_env = {}
+        if _M3_ON:
+            _m3ix = []
+        fo4_state._SSA_VAL_STACK.append(_val_env)
+        fo4_state._SSA_WIDTH_STACK.append(_wid_env)
+        try:
+            for _bnd in (node.get("bindings") or ()):
+                if not isinstance(_bnd, dict):
+                    continue
+                _sid = (_bnd.get("slot_tag") or {}).get("text", "")
+                _bexpr = _bnd.get("expr")
+                if not _sid or not isinstance(_bexpr, dict):
+                    continue
+                fo4_state._TAINT_STACK.append([set(), set(), False, 0])
+                try:
+                    _bd, _bst = calculate_tree_delay(_bexpr, ctx, _depth + 1)
+                    if _M3_ON:
+                        _m3ix.append(_m3_kid())
+                finally:
+                    _bf = fo4_state._TAINT_STACK.pop()
+                    if fo4_state._TAINT_STACK:
+                        _pt = fo4_state._TAINT_STACK[-1]
+                        _pt[0] |= _bf[0]
+                        _pt[1] |= _bf[1]
+                        if _bf[2]:
+                            _pt[2] = True
+                        if _bf[3] > _pt[3]:
+                            _pt[3] = _bf[3]
+                _val_env[_sid] = (
+                    _bd, _bst, frozenset(_bf[0]), frozenset(_bf[1]), bool(_bf[2])
+                )
+                _bw = _decl_node_width(_bnd) or _node_width(
+                    _bexpr, global_signal_map, elaborator_inst_map
+                )
+                _wid_env[_sid] = _bw
+            _rd, _rst = calculate_tree_delay(
+                node.get("result"), ctx, _depth + 1, _ctx_signed=_eff_ctx_signed
+            )
+            if _M3_ON:
+                _rk = _m3_kid()
+                _m3ix.append(_rk)
+                _m3_keep(_rk)
+                _m3_keepB_from(_m3ix, _rk, union=True)
+            return (_rd, _rst)
+        finally:
+            fo4_state._SSA_WIDTH_STACK.pop()
+            fo4_state._SSA_VAL_STACK.pop()
+
+    if kind == "ArtificialSsaSlot":
+        _sid = (node.get("slot_tag") or {}).get("text", "")
+        _slot_ent = None
+        for _env in reversed(fo4_state._SSA_VAL_STACK):
+            if _sid in _env:
+                _slot_ent = _env[_sid]
+                break
+        if _slot_ent is not None:
+            _sd, _sst, _staint, _stested, _strunc = _slot_ent
+            if _staint:
+                fo4_state._CAPPED_TAINT |= _staint
+            if fo4_state._TAINT_STACK:
+                _fr = fo4_state._TAINT_STACK[-1]
+                if _staint:
+                    _fr[0] |= _staint
+                if _stested:
+                    _fr[1] |= _stested
+                if _strunc:
+                    _fr[2] = True
+            return (_sd, _sst)
+        return (0.0, [_make_stage(0.0, "Const/Param", signal="[ssa-missing]")])
+
     if kind == "InlinedStructReturn":
         # Whole-struct read of a struct field-return inline result (B): the
         # struct's critical timing is its deepest field. Field reads resolve
         # directly via the per-field keys registered at assignment time; this
         # branch handles a read of the whole struct value.
         fields = node.get("fields", {})
-        best_d, best_st = 0.0, [_make_stage(0.0, "Startpoint", signal=node.get("base", "struct"),
-                                            stop={"cls": "TRUNCATION",
-                                                  "raw": node.get("base", "struct")})]
+        best_d, best_st = -1.0, None
         if _M3_ON: _m3w = None; _m3ix = []
         _base_expr = node.get("base_expr")
         if isinstance(_base_expr, dict):
             d, st = calculate_tree_delay(_base_expr, ctx, _depth + 1)
             if _M3_ON: _m3ix.append(_m3_kid())
-            if d > best_d:
+            if (best_st is None or d > best_d
+                    or (d == best_d and _is_const_only(best_st) and not _is_const_only(st))):
                 best_d, best_st = d, st
                 if _M3_ON: _m3w = _m3_kid()
         for _fnode in fields.values():
             d, st = calculate_tree_delay(_fnode, ctx, _depth + 1)
             if _M3_ON: _m3ix.append(_m3_kid())
-            if d > best_d:
+            if (best_st is None or d > best_d
+                    or (d == best_d and _is_const_only(best_st) and not _is_const_only(st))):
                 best_d, best_st = d, st
                 if _M3_ON: _m3w = _m3_kid()
+        if best_st is None:
+            best_d, best_st = 0.0, [_make_stage(0.0, "Startpoint", signal=node.get("base", "struct"),
+                                                stop={"cls": "TRUNCATION",
+                                                      "raw": node.get("base", "struct")})]
         if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
         return (best_d, best_st)
 
@@ -6586,6 +6695,37 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
 
     if kind in ("ArtificialExprSelect", "ArtificialExprMember"):
         inner = node.get("expr")
+        if (kind == "ArtificialExprMember"
+                and isinstance(inner, dict)
+                and inner.get("kind") in ("IdentifierName", "IdentifierSelectName", "ScopedName", "MemberAccessExpression")):
+            _m_tag_chk = (node.get("member_tag") or {}).get("text", "")
+            _inner_nm = get_node_name(inner) if _m_tag_chk else ""
+            _cand_mem = f"{_inner_nm}.{_m_tag_chk}" if _inner_nm else ""
+            if _cand_mem:
+                _cand_norm = _normalize_brackets(_cand_mem)
+                _is_real_mem = (
+                    _cand_mem in global_signal_map
+                    or _cand_norm in global_signal_map
+                    or (_cand_mem + "_dpin") in global_signal_map
+                    or (_cand_norm + "_dpin") in global_signal_map
+                    or _cand_mem in fo4_state._STRUCT_MEMBER_CHILDREN
+                    or _cand_norm in fo4_state._STRUCT_MEMBER_CHILDREN
+                    or _member_width_from_expr(inner, _m_tag_chk, elaborator_inst_map, bare_fallback=False) > 0
+                )
+                if _is_real_mem:
+                    _sels_m = node.get("selectors")
+                    if _sels_m:
+                        _m_node = {
+                            "kind": "IdentifierSelectName",
+                            "identifier": {"kind": "Identifier", "text": _cand_mem},
+                            "selectors": _sels_m,
+                        }
+                    else:
+                        _m_node = {
+                            "kind": "IdentifierName",
+                            "identifier": {"kind": "Identifier", "text": _cand_mem},
+                        }
+                    return calculate_tree_delay(_m_node, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
         if _M3_ON: _m3w = None; _m3s = None; _m3ix = []
         if isinstance(inner, dict):
             base_d, base_st = calculate_tree_delay(inner, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
@@ -6606,7 +6746,11 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         _mw_hint = node.get("__mux_width")
         if kind == "ArtificialExprMember" and not (isinstance(_mw_hint, int) and _mw_hint > 1):
             _m_tag = (node.get("member_tag") or {}).get("text", "")
-            _mw = _member_width_from_expr(inner, _m_tag, elaborator_inst_map) if _m_tag else 0
+            _mw = (
+                (_member_width_from_expr(inner, _m_tag, elaborator_inst_map, bare_fallback=False) if _m_tag else 0)
+                or _decl_field_width(node, _m_tag)
+                or (_member_width_from_expr(inner, _m_tag, elaborator_inst_map, bare_fallback=True) if _m_tag else 0)
+            )
             if _mw > 1:
                 base_width = _mw
             else:
@@ -7996,6 +8140,14 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     or (d == worst_d and _is_const_only(worst_st) and not _is_const_only(st))):
                 worst_d, worst_st = d, st
                 if _M3_ON: _m3w = _m3_kid()
+        for _gc in (node.get("guard_conds") or ()):
+            if isinstance(_gc, dict):
+                _gd, _gst = calculate_tree_delay(_gc, ctx, _depth + 1)
+                if _M3_ON: _m3ix.append(_m3_kid())
+                if (_gd > worst_d
+                        or (_gd == worst_d and _is_const_only(worst_st) and not _is_const_only(_gst))):
+                    worst_d, worst_st = _gd, _gst
+                    if _M3_ON: _m3w = _m3_kid()
         worst_d = max(0.0, worst_d)
         if not worst_st:
             worst_st = [_make_stage(0.0, "Empty", signal="[empty popcount]")]
@@ -8032,7 +8184,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _pl = f"Accum CSA({_csa_lv})+CPA {n}-op (-)"
                 _ps = f"accum({lhs_name})"
         else:
-            layers = max(1, _log2_ceil(n)) if n >= 2 else 1
+            if node.get("serial_acc") and n >= 2:
+                layers = n - 1
+            else:
+                layers = max(1, _log2_ceil(n)) if n >= 2 else 1
             layer_delay = layers * per_layer
             if acc_op == "+":
                 _pl = f"Popcount Tree {n}-op"
@@ -8162,6 +8317,18 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if d > worst_d:
                 worst_d, worst_st = d, st
                 if _M3_ON: _m3w = _m3_kid()
+        _seen_sel_ids = {id(op) for op in selects}
+        for op in (node.get("__loop_jump_conds") or ()):
+            if not isinstance(op, dict) or id(op) in _seen_sel_ids:
+                continue
+            _seen_sel_ids.add(id(op))
+            d, st = calculate_tree_delay(op, ctx, _depth + 1, _ctx_signed=False)
+            all_chains.append((d, st))
+            if _M3_ON: _m3ix.append(_m3_kid())
+            if (d > worst_d
+                    or (d == worst_d and _is_const_only(worst_st) and not _is_const_only(st))):
+                worst_d, worst_st = d, st
+                if _M3_ON: _m3w = _m3_kid()
         worst_d = max(0.0, worst_d)
         if not worst_st:
             worst_st = [_make_stage(0.0, "Empty", signal="[empty mux]")]
@@ -8239,7 +8406,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         # loop_branches (>=2 loop-origin); the `|=` path already has compound_op
         # set, so `is None` keeps that path byte-identical.
         if compound_op is None and loop_branches:
-            compound_op = _selfref_accumulate_op(branches)
+            compound_op = _selfref_accumulate_op(branches, own_key=node.get("__key") or "")
         if compound_op in ("|", "&", "^") and len(branches) >= 2:
             # W5-C2 (ruled, sec 7.4): '^' joins the whitelist -- a parity fold
             # (`out ^= in[i]` / `out = out ^ in[i]`) is a balanced XOR tree,
@@ -8284,7 +8451,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             if isinstance(it, dict) and _has_opposite_binop(it): return True
                 return False
 
-            _own_red = node.get("__key") or ""
+            _own_raw = node.get("__key") or ""
+            _own_has_brk = "[" in _own_raw
+            _own_red = _own_raw
             while "[" in _own_red:
                 _lb = _own_red.find("[")
                 _rb = _own_red.find("]", _lb)
@@ -8296,10 +8465,33 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 u_ = _unwrap_parens_shallow(n_)
                 if not isinstance(u_, dict) or not _own_red:
                     return False
-                if u_.get("kind") not in ("IdentifierName", "MemberAccessExpression", "ScopedName"):
+                uk_ = u_.get("kind")
+                if _own_has_brk:
+                    if uk_ not in ("IdentifierSelectName", "IdentifierName", "MemberAccessExpression", "ScopedName"):
+                        return False
+                    nm_ = get_node_name(u_)
+                    return bool(nm_ and (nm_ == _own_raw or nm_.endswith("." + _own_raw) or _own_raw.endswith("." + nm_)))
+                if uk_ not in ("IdentifierName", "MemberAccessExpression", "ScopedName"):
                     return False
                 nm_ = get_node_name(u_)
                 return bool(nm_ and (nm_ == _own_red or nm_.endswith("." + _own_red) or _own_red.endswith("." + nm_)))
+
+            def _mentions_own_red(n_):
+                if not _own_red or not isinstance(n_, dict):
+                    return False
+                for _idt in mux_trace_idents(n_):
+                    if _idt == "<ident-walk-cap>":
+                        return True
+                    _ib = _idt
+                    while "[" in _ib:
+                        _lb = _ib.find("[")
+                        _rb = _ib.find("]", _lb)
+                        if _rb < 0:
+                            break
+                        _ib = _ib[:_lb] + _ib[_rb + 1:]
+                    if _ib == _own_red or _ib.endswith("." + _own_red) or _own_red.endswith("." + _ib):
+                        return True
+                return False
 
             terms = []
             reduction_ok = True
@@ -8314,13 +8506,21 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     b_terms.append(cur_b.get("right", {}))
                     cur_b = _unwrap_parens_shallow(cur_b.get("left"))
                 b_terms.reverse()
-                if len(b_terms) >= 2 and not _is_bare_self_red(cur_b):
-                    for _ti, _tv in enumerate(b_terms):
-                        if _is_bare_self_red(_tv):
-                            b_terms[_ti] = cur_b
-                            break
+                _found_self = _is_bare_self_red(cur_b)
+                if not _found_self:
+                    _self_hits = [
+                        _ti for _ti, _tv in enumerate(b_terms)
+                        if _is_bare_self_red(_tv)
+                    ]
+                    if len(_self_hits) == 1:
+                        b_terms[_self_hits[0]] = cur_b
+                        _found_self = True
+                if not _found_self:
+                    reduction_ok = False; break
                 for term in b_terms:
                     if _has_opposite_binop(term):
+                        reduction_ok = False; break
+                    if compound_op == "^" and _mentions_own_red(term):
                         reduction_ok = False; break
                 if not reduction_ok:
                     break
@@ -8387,14 +8587,24 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             or (d == red_worst_d and _is_const_only(red_worst_st) and not _is_const_only(st))):
                         red_worst_d, red_worst_st = d, st
                         if _M3_ON: _m3w = _m3_kid()
+                _red_guards = node.get("__loop_jump_conds") or ()
+                for _gc in _red_guards:
+                    if isinstance(_gc, dict):
+                        _gd, _gst = calculate_tree_delay(_gc, ctx, _depth + 1)
+                        if _M3_ON: _m3ix.append(_m3_kid())
+                        if (_gd > red_worst_d
+                                or (_gd == red_worst_d and _is_const_only(red_worst_st) and not _is_const_only(_gst))):
+                            red_worst_d, red_worst_st = _gd, _gst
+                            if _M3_ON: _m3w = _m3_kid()
                 if compound_op in ("^", "|"):
-                    if not _live_terms:
+                    if not _live_terms and not _red_guards:
                         return (0.0, [_make_stage(0.0, "Const/Param", signal=f"[const-{compound_op}-0]")])
-                    if len(_live_terms) == 1:
+                    if len(_live_terms) == 1 and not _red_guards:
                         _ld, _lst = _live_terms[0]
                         return (max(0.0, _ld), list(_lst))
-                    terms = _live_exprs
-                    n_inputs = len(_live_terms)
+                    if _live_exprs:
+                        terms = _live_exprs
+                        n_inputs = len(_live_terms)
                 red_worst_d = max(0.0, red_worst_d)
                 if not red_worst_st:
                     red_worst_st = [_make_stage(0.0, "Empty", signal="[empty reduction]")]
@@ -8404,7 +8614,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 label_op = {"&": "And", "|": "Or", "^": "Xor"}[compound_op]
                 label = f"Tree {label_op} {n_inputs}-op"
                 _raw_red_d = red_worst_d + layer_delay
-                if compound_op == "^":
+                if compound_op == "^" and not _red_guards:
                     _gf2_res = flatten_gf2_xor_terms(
                         terms, const_map=_safe_param_map(), max_nodes=256,
                         _canon_memo=fo4_state._NODE_CANON_CACHE,
@@ -8592,7 +8802,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     _excl = "loopbrk"
                     if _row is not None and _row not in _mg["excluded_sites"]                             and len(_mg["excluded_sites"]) < 10:
                         _mg["excluded_sites"].append(_row)
-                else:
+                elif not node.get("__loop_jump_conds"):
                     _mg["fired"] += 1
                     if _row is not None and _row not in _mg["fired_sites"]                             and len(_mg["fired_sites"]) < 10:
                         _mg["fired_sites"].append(_row)
@@ -8687,8 +8897,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                               "acc_op": _acc_op,
                               "lhs_ref": {"kind": "IdentifierName",
                                           "identifier": {"text": _full_lhs or _own}}}
-                    if _carried_dep:
+                    if node.get("__no_csa") or _carried_dep:
                         _synth["no_csa"] = True
+                    if node.get("__serial_acc"):
+                        _synth["serial_acc"] = True
+                    if node.get("__loop_jump_conds"):
+                        _synth["guard_conds"] = list(node["__loop_jump_conds"])
                     if _mt: _mt("accum-tree:" + _acc_op, None, None)
                     if _M3_ON:
                         return _m3_new_kid_union(calculate_tree_delay(_synth, ctx, _depth + 1))
@@ -9917,7 +10131,51 @@ fo4_state._PLAIN_REACHABLE = set()
 
 
 
-def _member_width_from_expr(expr, m_tag, elaborator_inst_map):
+def _decl_node_width(n):
+    """Return declared packed bit-width stamped on AST dict `n`, or 0 when absent/unresolved."""
+    if not isinstance(n, dict):
+        return 0
+    dw = n.get("__decl_width")
+    if isinstance(dw, int) and not isinstance(dw, bool) and dw > 0:
+        return dw
+    dt = n.get("__decl_type")
+    if isinstance(dt, tuple) and len(dt) == 3:
+        mod, tname, mult = dt
+        tw = _r3_type_width(tname, mod)
+        if isinstance(tw, int) and tw > 0 and isinstance(mult, int) and mult > 0:
+            return tw * mult
+    return 0
+
+
+def _decl_field_width(n, m_tag):
+    """Resolve bit-width of dotted field `m_tag` from `__decl_type` via _R3_TYPES, else 0."""
+    if not m_tag or not isinstance(n, dict):
+        return 0
+    dt = n.get("__decl_type")
+    if not (isinstance(dt, tuple) and len(dt) == 3):
+        return 0
+    mod, tname, _ = dt
+    cur_t = _r3_lookup_type(tname, mod)
+    if cur_t is None:
+        return 0
+    segs = [s for s in m_tag.split(".") if s]
+    for idx, seg in enumerate(segs):
+        if cur_t is None or cur_t.get("k") not in ("struct", "union"):
+            return 0
+        me = (cur_t.get("members") or {}).get(seg)
+        if me is None:
+            return 0
+        if idx == len(segs) - 1:
+            mw = _r3_entry_width(me, mod)
+            return mw if isinstance(mw, int) and mw > 0 else 0
+        _, upd, next_tn = me
+        if upd > 0 or not next_tn:
+            return 0
+        cur_t = _r3_lookup_type(next_tn, mod)
+    return 0
+
+
+def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True):
     """Resolve bit width of dotted member `m_tag` on `expr` via elaborated symbol types.
 
     Returns exact bitWidth >= 1 (including 1 for 1-bit fields) on elaborated hit,
@@ -10036,7 +10294,7 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map):
                                 return bw
                 except Exception:
                     continue
-    if get_bit_width_from_elaborator is not None:
+    if bare_fallback and get_bit_width_from_elaborator is not None:
         w = get_bit_width_from_elaborator(elaborator_inst_map, m_tag.rsplit(".", 1)[-1])
         if isinstance(w, int) and w > 1:
             return w
@@ -10049,9 +10307,11 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     Cached by id(node): the result is a pure function of the AST subtree shape
     and the (per-run-constant) elaborator state, so memoising by id is safe
     for the lifetime of a delay-calc pass."""
+    _is_ssa_slot = isinstance(node, dict) and node.get("kind") == "ArtificialSsaSlot"
     nid = id(node)
-    cached = fo4_state._NODE_WIDTH_CACHE.get(nid)
-    if cached is not None: return cached
+    if not _is_ssa_slot:
+        cached = fo4_state._NODE_WIDTH_CACHE.get(nid)
+        if cached is not None: return cached
     # W22 A1 (log-only instrument): a real (first-visit) width probe.
     fo4_state._W22["width_probes"] += 1
 
@@ -10125,7 +10385,11 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 in_progress.add(cid)
                 cycle_flags.append(False)
                 if isinstance(cur, dict):
-                    if cur.get("kind", "") in ("ConditionalExpression", "ArtificialMux"):
+                    if cur.get("kind", "") in (
+                        "ConditionalExpression", "ArtificialMux",
+                        "ArtificialCoverMax", "InlinedStructReturn",
+                        "ArtificialSeqGraph", "ArtificialSsaSlot",
+                    ):
                         in_progress.discard(cid)
                         cycle_flags.pop()
                         mux_memo[cid] = (cur, True)
@@ -10243,6 +10507,12 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     def probe(n):
         if not isinstance(n, dict):
             return 0
+        if n.get("kind") == "ArtificialSsaSlot":
+            _sid = (n.get("slot_tag") or {}).get("text", "")
+            for _wenv in reversed(fo4_state._SSA_WIDTH_STACK):
+                if _sid in _wenv:
+                    return _wenv[_sid]
+            return _decl_node_width(n)
         pnid = id(n)
         gen_entry = fo4_state._W1_GENERATION[0]
         pk = (pnid, elab_id, gen_entry)
@@ -10285,19 +10555,40 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 return 1
             if _sfn in ("$clog2", "$bits", "$countones"):
                 return 32
+        if kind == "ArtificialSeqGraph":
+            _wmap = {}
+            fo4_state._SSA_WIDTH_STACK.append(_wmap)
+            try:
+                for _bnd in (n.get("bindings") or ()):
+                    if not isinstance(_bnd, dict):
+                        continue
+                    _sid = (_bnd.get("slot_tag") or {}).get("text", "")
+                    if _sid:
+                        _wmap[_sid] = _decl_node_width(_bnd) or probe(_bnd.get("expr"))
+                return _decl_node_width(n) or probe(n.get("result"))
+            finally:
+                fo4_state._SSA_WIDTH_STACK.pop()
+        if kind == "ArtificialSsaSlot":
+            _sid = (n.get("slot_tag") or {}).get("text", "")
+            for _wenv in reversed(fo4_state._SSA_WIDTH_STACK):
+                if _sid in _wenv:
+                    return _wenv[_sid]
+            return _decl_node_width(n)
         if kind == "ConditionalExpression":
-            return max(probe(n.get("left")), probe(n.get("right")))
+            return max(_decl_node_width(n), probe(n.get("left")), probe(n.get("right")))
         if kind == "ArtificialMux":
-            best = 0
+            best = _decl_node_width(n)
             for b in n.get("branches") or ():
                 bw = probe(b)
                 if bw > best:
                     best = bw
             return best
         if kind == "ArtificialCoverMax":
-            return max((probe(b) for b in (n.get("arms") or ())), default=0)
+            return max(_decl_node_width(n), max((probe(b) for b in (n.get("arms") or ())), default=0))
         if kind == "InlinedStructReturn":
-            best = probe(n.get("base_expr")) if isinstance(n.get("base_expr"), dict) else 0
+            best = _decl_node_width(n)
+            if isinstance(n.get("base_expr"), dict):
+                best = max(best, probe(n.get("base_expr")))
             for fv in (n.get("fields") or {}).values():
                 fw = probe(fv)
                 if fw > best:
@@ -10331,12 +10622,21 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             m_tag = (n.get("member_tag") or {}).get("text", "")
             if n.get("selectors"):
                 if _has_part_select(n):
-                    mw = _member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map) if m_tag else 0
+                    mw = (
+                        (_member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map, bare_fallback=False) if m_tag else 0)
+                        or _decl_field_width(n, m_tag)
+                        or (_member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map, bare_fallback=True) if m_tag else 0)
+                    )
                     return mw if mw > 0 else probe(n.get("expr"))
                 return 1
             if m_tag:
-                return _member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map)
-            return 0
+                mw = (
+                    _member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map, bare_fallback=False)
+                    or _decl_field_width(n, m_tag)
+                    or _member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map, bare_fallback=True)
+                )
+                return mw if mw > 0 else probe(n.get("expr"))
+            return probe(n.get("expr"))
         # 1-bit-result short-circuit: comparisons, logical ops, and unary
         # reductions all produce a single-bit result no matter how wide
         # their operands are. Use AST kind first, then fall back to the
@@ -10442,7 +10742,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             if (kind in _SHIFT_KINDS
                     or (op_text in _SHIFT_OPS and n.get("left") is not None and n.get("right") is not None)):
                 return probe(n.get("left"))
-            best = 0
+            best = _decl_node_width(n)
             for k, v in n.items():
                 if k in _SKIP_META_KEYS: continue
                 if isinstance(v, dict):
@@ -10477,7 +10777,8 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = (w <= 0)
     if w <= 0:
         fo4_state._DIAG_WIDTH_UNRES["nodewidth_default"] += 1
-    fo4_state._NODE_WIDTH_CACHE[nid] = result
+    if not _is_ssa_slot:
+        fo4_state._NODE_WIDTH_CACHE[nid] = result
     return result
 
 fo4_state._OP_LABELS = {
@@ -10778,13 +11079,19 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
     Bounded recursion (12) keeps pathological trees safe."""
     if _depth > 12 or not isinstance(node, dict): return False
 
+    kind = node.get("kind", "")
+    if kind == "ArtificialSsaSlot":
+        return False
+
     # id()-keyed memoisation. Pure syntactic check -- no current_path / signal_map
     # dependency, so the answer for a given subtree is invariant across callers.
     nid = id(node)
     cached = fo4_state._NODE_CONST_CACHE.get(nid)
     if cached is not None: return cached
 
-    kind = node.get("kind", "")
+    if kind == "ArtificialSeqGraph":
+        fo4_state._NODE_CONST_CACHE[nid] = False
+        return False
 
     if kind in ("IntegerLiteralExpression", "IntegerVectorExpression",
                 "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
@@ -11201,7 +11508,7 @@ def _node_binop_text(n):
     return ""
 
 
-def _selfref_accumulate_op(branches):
+def _selfref_accumulate_op(branches, own_key=""):
     """OP in ('|','&','^') when the branches are an explicit self-referential
     accumulate `lhs = lhs OP term` per loop iteration (the idiom slang does NOT
     tag with __compound_op, unlike `|=`/`&=`); else None. Lets such a mux take
@@ -11213,10 +11520,19 @@ def _selfref_accumulate_op(branches):
       * every non-init branch is `X OP term` with OP in ('|','&','^');
       * OP is uniform across all non-init branches;
       * all those `X` (leftmost spine root) share ONE _canonical_ast == the self-ref
-        LHS (so it is a genuine accumulate, not `a|b`,`c|d` from distinct srcs).
+        LHS (so it is a genuine accumulate, not `a|b`,`c|d` from distinct srcs)
+        and are bare references matching `own_key` when given.
     The init branch (branches[0]) is not inspected (handled by the AOI path)."""
     op_seen = None
     left_sig = None
+    own_has_brk = "[" in (own_key or "")
+    own_bare = own_key or ""
+    while "[" in own_bare:
+        _lb = own_bare.find("[")
+        _rb = own_bare.find("]", _lb)
+        if _rb < 0:
+            break
+        own_bare = own_bare[:_lb] + own_bare[_rb + 1:]
     for b in branches[1:]:
         if not isinstance(b, dict):
             return None
@@ -11236,6 +11552,22 @@ def _selfref_accumulate_op(branches):
                 root_l = u_l
                 break
         if not isinstance(root_l, dict):
+            return None
+        rk = root_l.get("kind", "")
+        if own_key:
+            if own_has_brk:
+                if rk not in ("IdentifierSelectName", "IdentifierName", "MemberAccessExpression", "ScopedName"):
+                    return None
+                rnm = get_node_name(root_l)
+                if not (rnm and (rnm == own_key or rnm.endswith("." + own_key) or own_key.endswith("." + rnm))):
+                    return None
+            else:
+                if rk not in ("IdentifierName", "MemberAccessExpression", "ScopedName"):
+                    return None
+                rnm = get_node_name(root_l)
+                if not (rnm and (rnm == own_bare or rnm.endswith("." + own_bare) or own_bare.endswith("." + rnm))):
+                    return None
+        elif rk not in ("IdentifierName", "IdentifierSelectName", "MemberAccessExpression", "ScopedName"):
             return None
         sig = _canonical_ast(root_l)
         if left_sig is None:

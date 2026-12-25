@@ -4766,7 +4766,7 @@ def _main_impl():
                 # 50.57): every sibling is seeded, as before W31; the arrays
                 # R2 would narrow are named by [W31-SEED] r2_withdrawn=.
                 seed = {signal_name}
-                if '[' in signal_name:
+                if '[' in signal_name and not signal_name.endswith("_dpin"):
                     _pfx = signal_name[:signal_name.find('[') + 1]
                     seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
                     # W31(c): the root's own key is an ANCESTOR of its walk.

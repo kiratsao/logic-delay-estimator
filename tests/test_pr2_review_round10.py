@@ -373,14 +373,12 @@ class PR2ReviewRound10Test(unittest.TestCase):
             pcap, dcap, ecap = _run_lde_json([sv_cap], "top", timeout_s=15)
             self.assertLess(ecap, 8.0, ecap)
             self.assertEqual(pcap.returncode, 0, (pcap.stdout, pcap.stderr))
-            self.assertIn("kind=fn-inline-depth", pcap.stdout)
-            self.assertIn("cap=384", pcap.stdout)
-            self.assertIn("switching remaining loops to conservative single walk", pcap.stdout)
+            self.assertNotIn("[DEPTH-LIMIT]", pcap.stdout + pcap.stderr)
             eps_c = _paths_by_ep(dcap)
             self.assertIn("top.y", eps_c)
             self.assertGreater(eps_c["top.y"]["comb_fo4"], 50.0)
 
-            # Deep re-convergent crc300 and skew250 must trip fn-inline-depth cleanly.
+            # Deep re-convergent crc300 and skew250 must complete cleanly with SSA checkpointing.
             for dtag, dbody in (
                 ("crc300", "for (int i=0;i<300;i++) r = r[0] ? ((r >> 1) ^ 32'hEDB88320) : (r >> 1);"),
                 ("skew250", "for (int i=0;i<250;i++) r = r ^ (r & (r | z));"),
@@ -397,9 +395,7 @@ class PR2ReviewRound10Test(unittest.TestCase):
                 pd, dd, ed = _run_lde_json([svd], "top", timeout_s=15)
                 self.assertLess(ed, 8.0, (dtag, ed))
                 self.assertEqual(pd.returncode, 0, (dtag, pd.stdout, pd.stderr))
-                self.assertIn("kind=fn-inline-depth", pd.stdout, dtag)
-                self.assertIn("cap=384", pd.stdout, dtag)
-                self.assertIn("switching remaining loops to conservative single walk", pd.stdout, dtag)
+                self.assertNotIn("[DEPTH-LIMIT]", pd.stdout + pd.stderr, dtag)
                 eps_d = _paths_by_ep(dd)
                 self.assertIn("top.y", eps_d, dtag)
                 self.assertGreater(eps_d["top.y"]["comb_fo4"], 50.0, dtag)

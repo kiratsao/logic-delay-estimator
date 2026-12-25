@@ -181,6 +181,8 @@ _O1_MEMO_ON = [True]
 
 _FOR_LOOP_DEPTH = [0]
 _LOOP_LOCAL_FRAMES = []
+_LOOP_JUMP_STACK = []
+_LOOP_ACC_FLAGS_STACK = []
 # W21b (ledger 43.4): every successfully-parsed loop-induction name --
 # procedural for and genvar alike -- collected at the two bounds-extractor
 # chokepoints. Consumed ONLY by the fanout dump flush (is_loopvar marking,
@@ -592,6 +594,12 @@ _NODE_WIDE_SIG_CACHE = {}
 _NODE_SNIPPET_CACHE = {}
 _NODE_CANON_CACHE = {}
 _LSB0_VEC_CACHE = {}
+_FILL1_CACHE = {}
+_CAST_CACHE = {}
+_SIGNED_SYNTAX_CACHE = {}
+_SSA_VAL_STACK = []
+_SSA_WIDTH_STACK = []
+_SSA_NEXT_ID = [0]
 
 _MUX_DIAG   = {"hits": 0, "samples": []}
 _WIDTH_DIAG = {"hits": 0, "samples": []}
@@ -1900,6 +1908,14 @@ def reset_global_state():
     _NODE_SNIPPET_CACHE.clear()
     _NODE_CANON_CACHE.clear()
     _LSB0_VEC_CACHE.clear()
+    _FILL1_CACHE.clear()
+    _CAST_CACHE.clear()
+    _SIGNED_SYNTAX_CACHE.clear()
+    del _SSA_VAL_STACK[:]
+    del _SSA_WIDTH_STACK[:]
+    _SSA_NEXT_ID[0] = 0
+    del _LOOP_JUMP_STACK[:]
+    del _LOOP_ACC_FLAGS_STACK[:]
 
     # W22 A1/A2/A3
     for _k22 in _W22:
@@ -2606,6 +2622,7 @@ STATE_REGISTRY = MappingProxyType({
     '_BIT_WIDTH_CACHE': StateSpec('_BIT_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_CAPPED_LOOPS': StateSpec('_CAPPED_LOOPS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_CAPPED_TAINT': StateSpec('_CAPPED_TAINT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
+    '_CAST_CACHE': StateSpec('_CAST_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_CENSUS_REF_SCOPE_CACHE': StateSpec('_CENSUS_REF_SCOPE_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_COND_ELSE_DEPTH': StateSpec('_COND_ELSE_DEPTH', 'reset_per_run', 'transient_scaffold', 'frontend'),
     '_CUR_MODULE': StateSpec('_CUR_MODULE', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
@@ -2685,6 +2702,7 @@ STATE_REGISTRY = MappingProxyType({
     '_ENUM_MEMBER_W': StateSpec('_ENUM_MEMBER_W', 'clear_per_run', 'shard_merged', 'frontend'),
     '_FANOUT_READS': StateSpec('_FANOUT_READS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_FEATAB_FROM': StateSpec('_FEATAB_FROM', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
+    '_FILL1_CACHE': StateSpec('_FILL1_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_FOLDED_READS_OUT': StateSpec('_FOLDED_READS_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
     '_FOLDED_SELECT_READS': StateSpec('_FOLDED_SELECT_READS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_FOR_LOOP_DEPTH': StateSpec('_FOR_LOOP_DEPTH', 'clear_per_run', 'shard_merged', 'cross_phase'),
@@ -2718,6 +2736,8 @@ STATE_REGISTRY = MappingProxyType({
     '_LSB0_VEC_CACHE': StateSpec('_LSB0_VEC_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_LOOPFORM_DECLINED': StateSpec('_LOOPFORM_DECLINED', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_LOOPVAR_LEAVES': StateSpec('_LOOPVAR_LEAVES', 'clear_per_run', 'shard_merged', 'delay_walk'),
+    '_LOOP_ACC_FLAGS_STACK': StateSpec('_LOOP_ACC_FLAGS_STACK', 'clear_per_run', 'worker_private', 'frontend'),
+    '_LOOP_JUMP_STACK': StateSpec('_LOOP_JUMP_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_LOOP_LOCAL_FRAMES': StateSpec('_LOOP_LOCAL_FRAMES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_MAP_LEAF_INDEX': StateSpec('_MAP_LEAF_INDEX', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_MAP_ROW_PARENTS': StateSpec('_MAP_ROW_PARENTS', 'clear_per_run', 'shard_merged', 'cross_phase'),
@@ -2792,11 +2812,15 @@ STATE_REGISTRY = MappingProxyType({
     '_SIGMAP_FOLDED_READS': StateSpec('_SIGMAP_FOLDED_READS', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_SIGMAP_OPT_WRITES': StateSpec('_SIGMAP_OPT_WRITES', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_SIGMAP_PARAM_SYM': StateSpec('_SIGMAP_PARAM_SYM', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    '_SIGNED_SYNTAX_CACHE': StateSpec('_SIGNED_SYNTAX_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SIGNAL_DEADLINE': StateSpec('_SIGNAL_DEADLINE', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_SIGNAL_LEAF_NAMES': StateSpec('_SIGNAL_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_SITEFOLD_ALT_BODIES': StateSpec('_SITEFOLD_ALT_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_SITE_OCC': StateSpec('_SITE_OCC', 'clear_per_run', 'shard_merged', 'frontend'),
     '_SITE_SELTYPE': StateSpec('_SITE_SELTYPE', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_SSA_NEXT_ID': StateSpec('_SSA_NEXT_ID', 'reset_per_run', 'worker_private', 'frontend'),
+    '_SSA_VAL_STACK': StateSpec('_SSA_VAL_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_STACK': StateSpec('_SSA_WIDTH_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_STRUCT_MEMBER_CHILDREN': StateSpec('_STRUCT_MEMBER_CHILDREN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_TAINT_STACK': StateSpec('_TAINT_STACK', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_TERMINAL_T0': StateSpec('_TERMINAL_T0', 'reset_per_run', 'transient_scaffold', 'cross_phase'),

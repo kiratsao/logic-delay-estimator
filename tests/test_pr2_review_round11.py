@@ -88,8 +88,7 @@ class PR2ReviewRound11Test(unittest.TestCase):
             pa, da, ea = _run_lde_json([sv_after], "top", timeout_s=15)
             self.assertEqual(pa.returncode, 0, (pa.stdout, pa.stderr))
             self.assertLess(ea, 8.0, ea)
-            self.assertIn("kind=fn-inline-depth", pa.stdout)
-            self.assertIn("cap=384", pa.stdout)
+            self.assertNotIn("[DEPTH-LIMIT]", pa.stdout + pa.stderr)
             self.assertAlmostEqual(_paths_by_ep(da)["top.y"]["comb_fo4"], 21.6, places=2)
 
             # 2. W=64 CRC-32 returning r itself (must keep rc=0 and > 150 FO4).

@@ -2,6 +2,7 @@
 
 import re
 
+import fo4_state
 from utils import get_text_safe
 
 # W31 constant evaluator (item (b)'s generate-scope localparams, ast_extract;
@@ -68,90 +69,111 @@ def is_unsized_fill_one(node):
     return text == "'1"
 
 
+def _cached_dag_any(node, cache, pred_fn):
+    """Iterative post-order DAG OR-predicate with identity-validated caching on immutable dicts."""
+    if not isinstance(node, (dict, list)):
+        return False
+    if isinstance(node, dict):
+        if node.get("kind") == "ArtificialSsaSlot":
+            return False
+        ent = cache.get(id(node))
+        if ent is not None and ent[0] is node:
+            return ent[1]
+    in_progress = set()
+    frames = [(0, node)]
+    val_stack = []
+    cycle_flags = []
+    while frames:
+        st, cur = frames.pop()
+        if st == 0:
+            if not isinstance(cur, (dict, list)):
+                val_stack.append(False)
+                continue
+            cid = id(cur)
+            if isinstance(cur, dict):
+                ck = cur.get("kind", "")
+                if ck == "ArtificialSsaSlot":
+                    val_stack.append(False)
+                    continue
+                if ck != "ArtificialMux":
+                    ent = cache.get(cid)
+                    if ent is not None and ent[0] is cur:
+                        val_stack.append(ent[1])
+                        continue
+            if cid in in_progress:
+                val_stack.append(False)
+                if cycle_flags:
+                    cycle_flags[-1] = True
+                continue
+            if isinstance(cur, dict):
+                if pred_fn(cur):
+                    if cur.get("kind") != "ArtificialMux":
+                        cache[cid] = (cur, True)
+                    val_stack.append(True)
+                    continue
+                children = [v for v in cur.values() if isinstance(v, (dict, list))]
+                can_cache = cur.get("kind") != "ArtificialMux"
+            else:
+                children = [it for it in cur if isinstance(it, (dict, list))]
+                can_cache = False
+            if not children:
+                if can_cache:
+                    cache[cid] = (cur, False)
+                val_stack.append(False)
+                continue
+            in_progress.add(cid)
+            cycle_flags.append(False)
+            frames.append((1, (cid, cur, can_cache, len(children))))
+            for ch in reversed(children):
+                frames.append((0, ch))
+        else:
+            cid, cur, can_cache, n_ch = cur
+            in_progress.discard(cid)
+            hit_cycle = cycle_flags.pop()
+            if hit_cycle and cycle_flags:
+                cycle_flags[-1] = True
+            vals = val_stack[len(val_stack) - n_ch:]
+            del val_stack[len(val_stack) - n_ch:]
+            res = any(vals)
+            if can_cache and not hit_cycle:
+                cache[cid] = (cur, res)
+            val_stack.append(res)
+    return bool(val_stack and val_stack[-1])
+
+
+def _is_signed_syntax_node(cur):
+    k = cur.get("kind", "")
+    if k == "SignedCastExpression":
+        return True
+    if k == "IntegerVectorExpression":
+        base_node = cur.get("base")
+        btxt = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
+        if "s" in btxt:
+            return True
+    elif k == "IntegerLiteralExpression":
+        lit = cur.get("literal")
+        ltxt = (lit.get("text", "") if isinstance(lit, dict) else "").strip().lower()
+        if "'" in ltxt and ltxt.split("'", 1)[1][:1] == "s":
+            return True
+    elif k == "InvocationExpression":
+        if _extract_sys_name(cur.get("left")) == "$signed":
+            return True
+    return False
+
+
 def contains_unsized_fill_one(node):
     """Return True iff node or any descendant is an unsized fill literal `'1`."""
-    stack = [node]
-    seen = set()
-    while stack:
-        cur = stack.pop()
-        cid = id(cur)
-        if cid in seen:
-            continue
-        if isinstance(cur, dict):
-            seen.add(cid)
-            if is_unsized_fill_one(cur):
-                return True
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            seen.add(cid)
-            for it in cur:
-                if isinstance(it, (dict, list)):
-                    stack.append(it)
-    return False
+    return _cached_dag_any(node, fo4_state._FILL1_CACHE, is_unsized_fill_one)
 
 
 def contains_cast_expression(node):
     """Return True iff node or any descendant is a CastExpression node."""
-    stack = [node]
-    seen = set()
-    while stack:
-        cur = stack.pop()
-        cid = id(cur)
-        if cid in seen:
-            continue
-        if isinstance(cur, dict):
-            seen.add(cid)
-            if cur.get("kind") == "CastExpression":
-                return True
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            seen.add(cid)
-            for it in cur:
-                if isinstance(it, (dict, list)):
-                    stack.append(it)
-    return False
+    return _cached_dag_any(node, fo4_state._CAST_CACHE, lambda cur: cur.get("kind") == "CastExpression")
 
 
 def contains_signed_syntax(node):
     """Return True iff node or any descendant contains explicit signed syntax."""
-    stack = [node]
-    seen = set()
-    while stack:
-        cur = stack.pop()
-        cid = id(cur)
-        if cid in seen:
-            continue
-        if isinstance(cur, dict):
-            seen.add(cid)
-            k = cur.get("kind", "")
-            if k == "SignedCastExpression":
-                return True
-            if k == "IntegerVectorExpression":
-                base_node = cur.get("base")
-                btxt = (base_node.get("text", "") if isinstance(base_node, dict) else "").strip().lower()
-                if "s" in btxt:
-                    return True
-            elif k == "IntegerLiteralExpression":
-                lit = cur.get("literal")
-                ltxt = (lit.get("text", "") if isinstance(lit, dict) else "").strip().lower()
-                if "'" in ltxt and ltxt.split("'", 1)[1][:1] == "s":
-                    return True
-            elif k == "InvocationExpression":
-                if _extract_sys_name(cur.get("left")) == "$signed":
-                    return True
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(cur, list):
-            seen.add(cid)
-            for it in cur:
-                if isinstance(it, (dict, list)):
-                    stack.append(it)
-    return False
+    return _cached_dag_any(node, fo4_state._SIGNED_SYNTAX_CACHE, _is_signed_syntax_node)
 
 
 _SAFE_UNSIGNED_LEAF_KINDS = frozenset({

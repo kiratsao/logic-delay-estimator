@@ -267,7 +267,7 @@ class PR2ReviewRound4Test(unittest.TestCase):
                     "  end\n"
                     "endmodule\n",
                     None,
-                    21.6,
+                    23.3,
                 ),
                 (
                     "const_if_1_tK_outside_read.sv",
