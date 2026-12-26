@@ -64,7 +64,7 @@ def _has_param_for_loop(mod_json):
         cur = stack.pop()
         if isinstance(cur, dict):
             k = cur.get("kind", "")
-            if k == "ForLoopStatement":
+            if k in ("ForLoopStatement", "LoopStatement", "DoWhileStatement"):
                 has_for = True
             elif k in ("ParameterDeclaration", "ParameterPortList", "TypeParameterDeclaration"):
                 has_param = True
@@ -277,8 +277,10 @@ _CONST_FOR_INC_DEC_KINDS = (
 
 
 def _block_has_const_for_features(node):
-    """True iff node contains a ForLoopStatement alongside ++/--, **, or SignedCast."""
+    """True iff node contains a ForLoopStatement alongside ++/--, **, or SignedCast, or a while/repeat/do-while with local decls or those features."""
     has_for = False
+    has_while = False
+    has_decl = False
     has_feat = False
     stack = [node]
     while stack:
@@ -287,9 +289,13 @@ def _block_has_const_for_features(node):
             k = cur.get("kind", "")
             if k == "ForLoopStatement":
                 has_for = True
+            elif k in ("LoopStatement", "DoWhileStatement"):
+                has_while = True
+            elif k == "DataDeclaration":
+                has_decl = True
             elif k in _CONST_FOR_INC_DEC_KINDS or k in ("PowerExpression", "SignedCastExpression"):
                 has_feat = True
-            if has_for and has_feat:
+            if (has_for and has_feat) or (has_while and (has_feat or has_decl)):
                 return True
             for v in cur.values():
                 if isinstance(v, (dict, list)):
@@ -1213,6 +1219,8 @@ def _collect_proc_reassignment_info(node):
     has_task_call = False
     _loop_kinds = (
         "ForLoopStatement",
+        "LoopStatement",
+        "DoWhileStatement",
         "WhileLoopStatement",
         "DoWhileLoopStatement",
         "RepeatLoopStatement",
@@ -1786,6 +1794,189 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             return
         finally:
             _restore_scalar_locals(for_hdr_saved, scalar_env, scalar_decls, scalar_ptypes)
+    if k in ("LoopStatement", "DoWhileStatement"):
+        _is_dw = (k == "DoWhileStatement")
+        _rw_tok = item.get("repeatOrWhile")
+        _rw_txt = (_rw_tok.get("text", "") if isinstance(_rw_tok, dict) else "").lower()
+        _eff_cm = dict(_strip_shadow(const_map, shadow_decls) or {})
+        _eff_pt = dict(_strip_shadow(param_types, shadow_decls) or {})
+        _scalar_ints = {sn: sv for sn, sv in scalar_env.items() if isinstance(sv, int)}
+        for sn, sv in _scalar_ints.items():
+            _eff_cm[sn] = sv
+            if sn in scalar_ptypes:
+                _eff_pt[sn] = scalar_ptypes[sn]
+        _eff_ucm = _merge_unroll_dict(_strip_shadow_unroll(unroll_const_map, shadow_decls), _scalar_ints)
+        _lbody = item.get("statement", {})
+        _wl_cm = (
+            {**_eff_ucm, **(_eff_cm or {})}
+            if isinstance(_eff_ucm, dict) and _eff_ucm
+            else _eff_cm
+        )
+        if not _is_dw and _rw_txt == "repeat":
+            _cnt_v = _eval_const_int(item.get("expr"), _wl_cm)
+            if _cnt_v is not None and _cnt_v >= 0:
+                _limit = min(_cnt_v, fo4_state._UNROLL_CAP)
+                _run_capped = _cnt_v > fo4_state._UNROLL_CAP
+                _b_decls = _loop_body_decl_names(_lbody)
+                if (_stmt_can_use_while_ssa(_lbody)
+                        and not any(_stmt_writes_var(_lbody, _sn) for _sn in scalar_decls)):
+                    _sm = {
+                        _sn: _typed_int_literal_node(_sv, scalar_ptypes.get(_sn))
+                        for _sn, _sv in _scalar_ints.items()
+                    }
+                    _rep_body = _substitute_idents(_lbody, _sm) if _sm else _lbody
+                    _ssa_ok = _unroll_while_via_ssa(
+                        [_rep_body] * _limit, local_map, active_conds, func_map,
+                        _eff_cm, _eff_pt, _eff_ucm,
+                        fn_const_map, fn_param_types, fn_unroll_const_map,
+                        _b_decls,
+                    )
+                    if _ssa_ok:
+                        if _run_capped:
+                            _lhs_names = _loop_body_lhs_names(_lbody)
+                            _site = _report_unroll_cap("behavioral-repeat", "repeat", 0,
+                                                       item.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
+                            _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                            for _mk, _mv in local_map.items():
+                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    _mv["__capped"] = _site
+                        return
+                fo4_state._FOR_LOOP_DEPTH[0] += 1
+                fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
+                fo4_state._LOOP_JUMP_STACK.append([[], []])
+                try:
+                    for _ in range(_limit):
+                        fo4_state._LOOP_JUMP_STACK[-1][0].clear()
+                        _iter_saved = {}
+                        _walk_const_for_item(
+                            _lbody, local_map, active_conds, func_map, _eff_cm, scalar_env, scalar_decls,
+                            param_types=_eff_pt, scalar_ptypes=scalar_ptypes,
+                            shadow_decls=set(shadow_decls), block_saved=_iter_saved,
+                            fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                            unroll_const_map=_eff_ucm, fn_unroll_const_map=fn_unroll_const_map,
+                        )
+                        _restore_scalar_locals(_iter_saved, scalar_env, scalar_decls, scalar_ptypes)
+                    if _run_capped:
+                        _lhs_names = _loop_body_lhs_names(_lbody)
+                        _site = _report_unroll_cap("behavioral-repeat", "repeat", 0,
+                                                   item.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
+                        _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                        for _mk, _mv in local_map.items():
+                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                _mv["__capped"] = _site
+                finally:
+                    fo4_state._LOOP_JUMP_STACK.pop()
+                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
+                    fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                return
+        else:
+            def _cf_wl_init(lv):
+                if lv in scalar_env and isinstance(scalar_env[lv], int):
+                    return scalar_env[lv]
+                if lv in scalar_decls:
+                    return None
+                _lv_v = local_map.get(lv)
+                if not isinstance(_lv_v, dict) or _lv_v.get("__uninit_decl"):
+                    return None
+                if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
+                    return None
+                return _eval_const_int(_lv_v, _wl_cm)
+            _wlv, _winit, _wbnd, _wcmp, _wstep, _wsi, _wrsn = _extract_while_bounds(
+                item, _cf_wl_init, _wl_cm, is_do_while=_is_dw,
+            )
+            if _wlv is not None and _winit is not None and _wbnd is not None and _wstep is not None and _wrsn is None:
+                _wvals, _wcapped, _wfinal = _compute_while_run_vals(
+                    _winit, _wbnd, _wcmp, _wstep, fo4_state._UNROLL_CAP, is_do_while=_is_dw,
+                )
+                _wtype = scalar_ptypes.get(_wlv)
+                _b_decls = _loop_body_decl_names(_lbody)
+                if (_stmt_can_use_while_ssa(_lbody)
+                        and not any(_stmt_writes_var(_lbody, _sn) for _sn in scalar_decls if _sn != _wlv)):
+                    _sm = {
+                        _sn: _typed_int_literal_node(_sv, scalar_ptypes.get(_sn))
+                        for _sn, _sv in _scalar_ints.items()
+                        if _sn != _wlv
+                    }
+                    _sub_body = _substitute_idents(_lbody, _sm) if _sm else _lbody
+                    _iter_stmts = [
+                        _build_while_iter_stmt(_sub_body, _wlv, _wi, _wstep, _wsi, _wtype)
+                        for _wi in _wvals
+                    ]
+                    _ssa_ok = _unroll_while_via_ssa(
+                        _iter_stmts, local_map, active_conds, func_map,
+                        _eff_cm, _eff_pt, _eff_ucm,
+                        fn_const_map, fn_param_types, fn_unroll_const_map,
+                        _b_decls, loop_var=_wlv,
+                    )
+                    if _ssa_ok:
+                        if not _wcapped:
+                            if _wlv in scalar_decls:
+                                scalar_env[_wlv] = _wfinal
+                            elif not active_conds:
+                                local_map[_wlv] = _typed_int_literal_node(_wfinal, _wtype)
+                            else:
+                                register_assignment(_wlv, _typed_int_literal_node(_wfinal, _wtype), local_map, active_conds)
+                        else:
+                            if _wlv in scalar_decls:
+                                scalar_env[_wlv] = None
+                            _lhs_names = _loop_body_lhs_names(_lbody)
+                            _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
+                                                       item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                            _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                            for _mk, _mv in local_map.items():
+                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    _mv["__capped"] = _site
+                        return
+                _saw_brk = False
+                fo4_state._FOR_LOOP_DEPTH[0] += 1
+                fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
+                fo4_state._LOOP_JUMP_STACK.append([[], []])
+                try:
+                    for _wi in _wvals:
+                        fo4_state._LOOP_JUMP_STACK[-1][0].clear()
+                        _wb_sub = _build_while_iter_stmt(_lbody, _wlv, _wi, _wstep, _wsi, _wtype)
+                        _iter_cm = dict(_eff_cm)
+                        _iter_cm[_wlv] = _wi
+                        _iter_ucm = _bind_unroll_var(_eff_ucm, _wlv, _wi)
+                        _iter_saved = {}
+                        _walk_const_for_item(
+                            _wb_sub, local_map, active_conds, func_map, _iter_cm, scalar_env, scalar_decls,
+                            param_types=_eff_pt, scalar_ptypes=scalar_ptypes,
+                            shadow_decls=set(shadow_decls), block_saved=_iter_saved,
+                            fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                            unroll_const_map=_iter_ucm, fn_unroll_const_map=fn_unroll_const_map,
+                        )
+                        if fo4_state._LOOP_JUMP_STACK[-1][1]:
+                            _saw_brk = True
+                        _restore_scalar_locals(_iter_saved, scalar_env, scalar_decls, scalar_ptypes)
+                    if not _saw_brk and not _wcapped:
+                        if _wlv in scalar_decls:
+                            scalar_env[_wlv] = _wfinal
+                        elif not active_conds:
+                            local_map[_wlv] = _typed_int_literal_node(_wfinal, _wtype)
+                        else:
+                            register_assignment(_wlv, _typed_int_literal_node(_wfinal, _wtype), local_map, active_conds)
+                    else:
+                        if _wlv in scalar_decls:
+                            scalar_env[_wlv] = None
+                    if _wcapped:
+                        _lhs_names = _loop_body_lhs_names(_lbody)
+                        _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
+                                                   item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                        _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                        for _mk, _mv in local_map.items():
+                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                _mv["__capped"] = _site
+                finally:
+                    fo4_state._LOOP_JUMP_STACK.pop()
+                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
+                    fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                return
+        _poison_modified_scalars(item, scalar_env, func_map=func_map)
+        walk_json_for_assignments(item, local_map, active_conds, func_map, _eff_cm, param_types=_eff_pt,
+                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                  fn_unroll_const_map=fn_unroll_const_map, unroll_const_map=_eff_ucm)
+        return
     if k in ("AssignmentExpression", "NonblockingAssignmentExpression") or k in _COMPOUND_ASSIGN_OPS:
         lhs_base = _scalar_base_name(extract_single_name(item.get("left")))
         eff_cm = dict(_strip_shadow(const_map, shadow_decls) or {})
@@ -2371,6 +2562,170 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     walk_json_for_assignments(v, local_map, active_conds, func_map, for_cm, param_types=for_pt,
                                               fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                               unroll_const_map=for_ucm)
+        finally:
+            fo4_state._LOOP_LOCAL_FRAMES.pop()
+        return
+
+    if kind in ("LoopStatement", "DoWhileStatement"):
+        _is_dw = (kind == "DoWhileStatement")
+        _rw_tok = json_node.get("repeatOrWhile")
+        _rw_txt = (_rw_tok.get("text", "") if isinstance(_rw_tok, dict) else "").lower()
+        _lbody = json_node.get("statement", {})
+        _wl_cm = (
+            {**unroll_const_map, **(const_map or {})}
+            if isinstance(unroll_const_map, dict) and unroll_const_map
+            else const_map
+        )
+        if not _is_dw and _rw_txt == "repeat":
+            _cnt_v = _eval_const_int(json_node.get("expr"), _wl_cm)
+            if _cnt_v is not None and _cnt_v >= 0:
+                _limit = min(_cnt_v, fo4_state._UNROLL_CAP)
+                _run_capped = _cnt_v > fo4_state._UNROLL_CAP
+                _b_decls = _loop_body_decl_names(_lbody)
+                if _stmt_can_use_while_ssa(_lbody):
+                    _ssa_ok = _unroll_while_via_ssa(
+                        [_lbody] * _limit, local_map, active_conds, func_map,
+                        const_map, param_types, unroll_const_map,
+                        fn_const_map, fn_param_types, fn_unroll_const_map,
+                        _b_decls,
+                    )
+                    if _ssa_ok:
+                        if _run_capped:
+                            _lhs_names = _loop_body_lhs_names(_lbody)
+                            _site = _report_unroll_cap("behavioral-repeat", "repeat", 0,
+                                                       json_node.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
+                            _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                            for _mk, _mv in local_map.items():
+                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    _mv["__capped"] = _site
+                        return
+                fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+                fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
+                fo4_state._LOOP_JUMP_STACK.append([[], []])
+                try:
+                    for _ in range(_limit):
+                        fo4_state._LOOP_JUMP_STACK[-1][0].clear()
+                        fo4_state._FOR_LOOP_DEPTH[0] += 1
+                        try:
+                            walk_json_for_assignments(
+                                _lbody, local_map, active_conds, func_map, const_map,
+                                param_types=param_types, fn_const_map=fn_const_map,
+                                fn_param_types=fn_param_types, unroll_const_map=unroll_const_map,
+                                fn_unroll_const_map=fn_unroll_const_map,
+                            )
+                        finally:
+                            fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                    if _run_capped:
+                        _lhs_names = _loop_body_lhs_names(_lbody)
+                        _site = _report_unroll_cap("behavioral-repeat", "repeat", 0,
+                                                   json_node.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
+                        _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                        for _mk, _mv in local_map.items():
+                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                _mv["__capped"] = _site
+                finally:
+                    fo4_state._LOOP_JUMP_STACK.pop()
+                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
+                    fo4_state._LOOP_LOCAL_FRAMES.pop()
+                return
+            _psig_warn_once(
+                ("unroll-cap", "behavioral-repeat", "repeat"),
+                "behavioral repeat-loop count unresolved -- walking body once",
+            )
+        else:
+            def _wl_init(lv):
+                _lv_v = local_map.get(lv)
+                if not isinstance(_lv_v, dict) or _lv_v.get("__uninit_decl"):
+                    return None
+                if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
+                    return None
+                return _eval_const_int(_lv_v, _wl_cm)
+            _wlv, _winit, _wbnd, _wcmp, _wstep, _wsi, _wrsn = _extract_while_bounds(
+                json_node, _wl_init, _wl_cm, is_do_while=_is_dw,
+            )
+            if _wlv is not None and _winit is not None and _wbnd is not None and _wstep is not None and _wrsn is None:
+                _wvals, _wcapped, _wfinal = _compute_while_run_vals(
+                    _winit, _wbnd, _wcmp, _wstep, fo4_state._UNROLL_CAP, is_do_while=_is_dw,
+                )
+                _b_decls = _loop_body_decl_names(_lbody)
+                if _stmt_can_use_while_ssa(_lbody):
+                    _iter_stmts = [
+                        _build_while_iter_stmt(_lbody, _wlv, _wi, _wstep, _wsi)
+                        for _wi in _wvals
+                    ]
+                    _ssa_ok = _unroll_while_via_ssa(
+                        _iter_stmts, local_map, active_conds, func_map,
+                        const_map, param_types, unroll_const_map,
+                        fn_const_map, fn_param_types, fn_unroll_const_map,
+                        _b_decls, loop_var=_wlv,
+                    )
+                    if _ssa_ok:
+                        if not _wcapped:
+                            if not active_conds:
+                                local_map[_wlv] = _int_literal_node(_wfinal)
+                            else:
+                                register_assignment(_wlv, _int_literal_node(_wfinal), local_map, active_conds)
+                        if _wcapped:
+                            _lhs_names = _loop_body_lhs_names(_lbody)
+                            _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
+                                                       json_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                            _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                            for _mk, _mv in local_map.items():
+                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    _mv["__capped"] = _site
+                        return
+                _saw_brk = False
+                fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+                fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
+                fo4_state._LOOP_JUMP_STACK.append([[], []])
+                try:
+                    for _wi in _wvals:
+                        fo4_state._LOOP_JUMP_STACK[-1][0].clear()
+                        _wb_sub = _build_while_iter_stmt(_lbody, _wlv, _wi, _wstep, _wsi)
+                        fo4_state._FOR_LOOP_DEPTH[0] += 1
+                        try:
+                            walk_json_for_assignments(
+                                _wb_sub, local_map, active_conds, func_map, const_map,
+                                param_types=param_types, fn_const_map=fn_const_map,
+                                fn_param_types=fn_param_types, unroll_const_map=unroll_const_map,
+                                fn_unroll_const_map=fn_unroll_const_map,
+                            )
+                        finally:
+                            fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                        if fo4_state._LOOP_JUMP_STACK[-1][1]:
+                            _saw_brk = True
+                    if not _saw_brk and not _wcapped:
+                        if not active_conds:
+                            local_map[_wlv] = _int_literal_node(_wfinal)
+                        else:
+                            register_assignment(_wlv, _int_literal_node(_wfinal), local_map, active_conds)
+                    if _wcapped:
+                        _lhs_names = _loop_body_lhs_names(_lbody)
+                        _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
+                                                   json_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                        _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                        for _mk, _mv in local_map.items():
+                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                _mv["__capped"] = _site
+                finally:
+                    fo4_state._LOOP_JUMP_STACK.pop()
+                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
+                    fo4_state._LOOP_LOCAL_FRAMES.pop()
+                return
+            _psig_warn_once(
+                ("unroll-cap", "behavioral-while", _wlv or "?"),
+                "behavioral %s-loop bounds unresolved -- walking body once"
+                % ("do-while" if _is_dw else "while"),
+            )
+        fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(_lbody))
+        try:
+            for k, v in json_node.items():
+                if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                    walk_json_for_assignments(v, local_map, active_conds, func_map, const_map,
+                                              param_types=param_types, fn_const_map=fn_const_map,
+                                              fn_param_types=fn_param_types,
+                                              fn_unroll_const_map=fn_unroll_const_map,
+                                              unroll_const_map=unroll_const_map)
         finally:
             fo4_state._LOOP_LOCAL_FRAMES.pop()
         return
@@ -3481,6 +3836,40 @@ def _packed_dims_product(dims_node, const_map):
     return mult
 
 
+def _named_type_packed_selectors(type_node):
+    """Return packed selector AST nodes embedded inside a NamedType's IdentifierSelectName."""
+    if not isinstance(type_node, dict) or type_node.get("kind") != "NamedType":
+        return []
+    nm = type_node.get("name")
+    while isinstance(nm, dict) and nm.get("kind") in ("ScopedName", "ClassScopedName"):
+        nm = nm.get("right")
+    if isinstance(nm, dict) and nm.get("kind") == "IdentifierSelectName":
+        return [s for s in (nm.get("selectors") or ()) if isinstance(s, dict)]
+    return []
+
+
+def _packed_selectors_product(selectors, const_map):
+    """Return product of packed ElementSelect SimpleRangeSelect/RangeSelect widths, or None."""
+    if not selectors:
+        return 1
+    mult = 1
+    for s in selectors:
+        sel = s.get("selector") if s.get("kind") == "ElementSelect" else s
+        if not isinstance(sel, dict) or sel.get("kind") not in ("SimpleRangeSelect", "RangeSelect"):
+            return None
+        hi = _eval_const_int(sel.get("left"), const_map)
+        lo = _eval_const_int(sel.get("right"), const_map)
+        if hi is None or lo is None:
+            return None
+        w = abs(hi - lo) + 1
+        if w <= 0 or w > 4096:
+            return None
+        mult *= w
+        if mult > 65536:
+            return None
+    return mult
+
+
 def _extract_decl_packed_meta(type_node, const_map=None, _depth=0):
     """Return (decl_width_int_or_None, decl_type_tuple_or_None) for a packed SV type."""
     if _depth > 8 or not isinstance(type_node, dict):
@@ -3505,8 +3894,9 @@ def _extract_decl_packed_meta(type_node, const_map=None, _depth=0):
     if tk == "NamedType":
         tname = _r3_type_name(type_node)
         mult = _packed_dims_product(dims, const_map)
-        if tname and mult is not None and mult > 0:
-            return (None, (fo4_state._CUR_MODULE[0] or "", tname, mult))
+        smult = _packed_selectors_product(_named_type_packed_selectors(type_node), const_map)
+        if tname and mult is not None and mult > 0 and smult is not None and smult > 0:
+            return (None, (fo4_state._CUR_MODULE[0] or "", tname, mult * smult))
         return (None, None)
     if tk in ("StructType", "UnionType"):
         mult = _packed_dims_product(dims, const_map)
@@ -3778,7 +4168,7 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
         out["left"] = new_left
         out["right"] = new_right
         return out
-    if lk == "ArtificialCoverMax":
+    if lk == "ArtificialCoverMax" and not _is_union_node(new_left):
         new_arms = [
             _apply_member_to_expr(
                 arm, new_right, template_node, share_refs,
@@ -4288,26 +4678,142 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
     return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
 
 
+def _r3_lookup_type_raw(tname, mod):
+    """Look up raw `_R3_TYPES` entry for `tname` (module scope then `<packages>`) without unwrapping aliases."""
+    if not tname:
+        return None
+    for sc in (mod, "<packages>"):
+        if not sc:
+            continue
+        cand = fo4_state._R3_TYPES.get(sc, {}).get(tname)
+        if cand is not None:
+            return cand
+    return None
+
+
+def _split_access_steps(suffix):
+    """Parse a suffix like `[1].w` or `.u[0].b[1]` into `[('.', name) | ('[', idx_txt), ...]`."""
+    steps = []
+    i = 0
+    n = len(suffix)
+    while i < n:
+        ch = suffix[i]
+        if ch == ".":
+            i += 1
+            j = i
+            while j < n and suffix[j] not in (".", "["):
+                j += 1
+            if j > i:
+                steps.append((".", suffix[i:j]))
+            i = j
+        elif ch == "[":
+            depth = 0
+            j = i
+            while j < n:
+                if suffix[j] == "[":
+                    depth += 1
+                elif suffix[j] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= n or suffix[j] != "]":
+                break
+            steps.append(("[", suffix[i + 1:j]))
+            i = j + 1
+        else:
+            break
+    return steps
+
+
+def _r3_peel_one_array_dim(cur_t, cur_dims, _depth=0):
+    """Peel one array index dimension from `(cur_t, cur_dims)` -> `(next_t, next_dims)`."""
+    if _depth > 8 or not (isinstance(cur_t, tuple) and len(cur_t) == 3):
+        return (None, None)
+    mod, tname, mult = cur_t
+    if cur_dims is None:
+        raw = _r3_lookup_type_raw(tname, mod)
+        if raw is None:
+            return ((mod, tname, 1), ()) if mult > 1 else (None, None)
+        rk = raw.get("k")
+        rdims = raw.get("dims") or ()
+        if rk == "alias":
+            if mult > 1:
+                return ((mod, tname, 1), tuple(rdims))
+            if len(rdims) > 1:
+                return ((mod, tname, 1), tuple(rdims[1:]))
+            if len(rdims) == 1:
+                base = raw.get("base")
+                return ((mod, base, 1), None) if base else (None, None)
+            base = raw.get("base")
+            if base:
+                return _r3_peel_one_array_dim((mod, base, 1), None, _depth + 1)
+            return (None, None)
+        if rk in ("struct", "union"):
+            if mult > 1:
+                return ((mod, tname, 1), tuple(rdims))
+            if len(rdims) >= 1:
+                return ((mod, tname, 1), tuple(rdims[1:]))
+            return ((mod, tname, 1), ())
+        return (None, None)
+    if len(cur_dims) > 1:
+        return (cur_t, tuple(cur_dims[1:]))
+    if len(cur_dims) == 1:
+        raw = _r3_lookup_type_raw(tname, mod)
+        if raw is not None and raw.get("k") == "alias" and raw.get("base"):
+            return ((mod, raw["base"], 1), None)
+        return ((mod, tname, 1), ())
+    return ((mod, tname, 1), ())
+
+
 def _resolve_union_scoped_read(full_key, sub_right, node, var_map, share_refs):
-    """Preserve sibling member writes when reading a field of a local union or struct-nested union."""
+    """Preserve sibling member writes when reading a field of a local union or array/struct-nested union."""
     for p_nm in _parent_prefixes(full_key):
-        if p_nm not in var_map or not full_key.startswith(p_nm + "."):
+        if p_nm not in var_map:
+            continue
+        if not (full_key.startswith(p_nm + ".") or full_key.startswith(p_nm + "[")):
             continue
         p_val = var_map[p_nm]
         if not isinstance(p_val, dict):
             continue
+        steps = _split_access_steps(full_key[len(p_nm):])
+        if not steps:
+            continue
+        cur_pref = p_nm
+        cur_t = p_val.get("__decl_type") or p_val.get("__decl_elem_type")
+        cur_w = p_val.get("__decl_width") if p_val.get("__decl_type") else None
+        cur_is_u = _is_union_node(p_val)
+        cur_dims = None
+        rel_steps = []
         candidates = []
-        if _is_union_node(p_val):
-            candidates.append((p_nm, "", (p_val.get("__decl_width"), p_val.get("__decl_type"), True)))
-        suffix = full_key[len(p_nm) + 1:]
-        segs = suffix.split(".")
-        if len(segs) > 1:
-            for idx in range(1, len(segs)):
-                rel = ".".join(segs[:idx])
-                _mw, _mt, _mu = _r3_member_decl_meta(p_val.get("__decl_type"), rel)
-                if _mu:
-                    candidates.append((f"{p_nm}.{rel}", rel, (_mw, _mt, True)))
-        for u_pref, rel_from_p, u_meta in candidates:
+        for sk, sval in steps:
+            if sk == ".":
+                if cur_is_u:
+                    candidates.append((
+                        cur_pref,
+                        tuple(rel_steps),
+                        (None if cur_t is not None else cur_w, cur_t, True),
+                    ))
+                cur_pref = f"{cur_pref}.{sval}"
+                rel_steps.append((sk, sval))
+                if cur_t is not None:
+                    cur_w, cur_t, cur_is_u = _r3_member_decl_meta(cur_t, sval)
+                else:
+                    cur_w, cur_t, cur_is_u = (None, None, False)
+                cur_dims = None
+            else:
+                cur_pref = f"{cur_pref}[{sval}]"
+                rel_steps.append((sk, sval))
+                if cur_t is not None:
+                    cur_t, cur_dims = _r3_peel_one_array_dim(cur_t, cur_dims)
+                    if cur_t is not None:
+                        cur_is_u = _r3_type_is_union(cur_t)
+                else:
+                    cur_dims = None
+                cur_w = None
+        for u_pref, r_steps, u_meta in reversed(candidates):
+            if not full_key.startswith(u_pref + "."):
+                continue
             up_dot = u_pref + "."
             up_brk = u_pref + "["
             fk_dot = full_key + "."
@@ -4321,7 +4827,7 @@ def _resolve_union_scoped_read(full_key, sub_right, node, var_map, share_refs):
             )
             if not has_sib:
                 continue
-            if rel_from_p == "":
+            if not r_steps:
                 u_base = p_val
             elif p_val.get("__uninit_decl"):
                 u_base = _replace_decl_dunders(
@@ -4333,10 +4839,19 @@ def _resolve_union_scoped_read(full_key, sub_right, node, var_map, share_refs):
                     *u_meta,
                 )
             else:
-                u_base = _replace_decl_dunders(
-                    _project_dotted_member(p_val, rel_from_p, share_refs),
-                    *u_meta,
-                )
+                proj = p_val
+                for rsk, rsval in r_steps:
+                    if rsk == ".":
+                        proj = _project_dotted_member(proj, rsval, share_refs)
+                    elif rsk == "[":
+                        _idx_node = {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": rsval}}
+                        proj = _apply_select_to_expr(
+                            proj,
+                            [{"kind": "ElementSelect", "selector": {"kind": "BitSelect", "expr": _idx_node}}],
+                            node,
+                            share_refs,
+                        )
+                u_base = _replace_decl_dunders(proj, *u_meta)
             u_val = _with_newer_sub_keys(u_pref, u_base, var_map, share_refs)
             rem_rel = full_key[len(u_pref) + 1:]
             rem_segs = [s for s in rem_rel.split(".") if s]
@@ -4525,6 +5040,8 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                             rem_tag = full_r_tag[len(rem):]
                             if not _has_shadow_prefix(k, rem_tag, var_map):
                                 arms.append(_project_dotted_member(var_map[k], rem_tag, share_refs))
+                        elif _is_union_node(b_val) and rem.startswith("."):
+                            arms.append(var_map[k] if share_refs else copy.deepcopy(var_map[k]))
                     if arms:
                         cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
                         res = _copy_dunders(b_val, {
@@ -4537,6 +5054,23 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                             res["__mux_width"] = mux_w
                         if arr_dims >= 1:
                             res["__array_dims"] = arr_dims
+                        _elem_t = b_val.get("__decl_type") or b_val.get("__decl_elem_type")
+                        _elem_dims = None
+                        if _elem_t is not None:
+                            for _ in range(len(b_sels)):
+                                _elem_t, _elem_dims = _r3_peel_one_array_dim(_elem_t, _elem_dims)
+                                if _elem_t is None:
+                                    break
+                        if full_r_tag and _elem_t is not None and (r_sels or _is_union_node(b_val)):
+                            _mnode = {
+                                "kind": "ArtificialExprMember",
+                                "expr": res,
+                                "member_tag": {"kind": "Identifier", "text": full_r_tag},
+                                "__decl_type": _elem_t,
+                            }
+                            if r_sels:
+                                _mnode["selectors"] = list(r_sels)
+                            return _mnode
                         if r_sels:
                             return _apply_select_to_expr(res, r_sels, sub_right, share_refs)
                         return res
@@ -5661,6 +6195,303 @@ def _typed_int_literal_node(val, type_info=None):
         return {"kind": "IntegerLiteralExpression",
                 "literal": {"kind": "IntegerLiteral", "text": f"{bw}'{suf}{mag}"}}
     return _int_literal_node(val)
+
+
+def _stmt_writes_var(node, var_name):
+    """True iff AST subtree `node` mutates identifier `var_name` (assign, compound-assign, ++/--)."""
+    if not isinstance(node, (dict, list)) or not var_name:
+        return False
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        ck = cur.get("kind", "")
+        if ck in ("AssignmentExpression", "NonblockingAssignmentExpression") or ck in _COMPOUND_ASSIGN_OPS:
+            lhs = cur.get("left")
+            if isinstance(lhs, dict):
+                base_nm = _scalar_base_name(extract_single_name(lhs))
+                if base_nm == var_name or any(_scalar_base_name(s) == var_name for s in extract_signals(lhs)):
+                    return True
+        elif ck in (
+            "PostincrementExpression", "UnaryPreincrementExpression",
+            "PostdecrementExpression", "UnaryPredecrementExpression",
+        ):
+            op = cur.get("operand")
+            if isinstance(op, dict) and get_base_name(op) == var_name:
+                return True
+        for kk, vv in cur.items():
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                stack.append(vv)
+    return False
+
+
+def _extract_while_bounds(stmt, init_lookup, const_map=None, record_census=True, is_do_while=False):
+    """Extract (loop_var, init_val, bound, cmp_op, step, step_idx, reason) for a bounded while/do-while loop."""
+    if not isinstance(stmt, dict):
+        return (None, None, None, None, None, None, None)
+    cond = stmt.get("expr")
+    while isinstance(cond, dict) and cond.get("kind") == "ParenthesizedExpression":
+        nxt = cond.get("expression") or cond.get("expr")
+        if not isinstance(nxt, dict):
+            break
+        cond = nxt
+    if not isinstance(cond, dict):
+        return (None, None, None, None, None, None, None)
+    ck = cond.get("kind", "")
+    cmp_op = None
+    if "LessThanEqual" in ck:
+        cmp_op = "<="
+    elif "Less" in ck:
+        cmp_op = "<"
+    elif "GreaterThanEqual" in ck:
+        cmp_op = ">="
+    elif "Greater" in ck:
+        cmp_op = ">"
+    elif "Inequality" in ck:
+        cmp_op = "!="
+    if cmp_op is None:
+        return (None, None, None, None, None, None, None)
+    left = cond.get("left")
+    right = cond.get("right")
+    while isinstance(left, dict) and left.get("kind") == "ParenthesizedExpression":
+        left = left.get("expression") or left.get("expr")
+    while isinstance(right, dict) and right.get("kind") == "ParenthesizedExpression":
+        right = right.get("expression") or right.get("expr")
+    _flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "!=": "!="}
+    loop_var = get_base_name(left) if isinstance(left, dict) else None
+    if loop_var and _eval_const_int(left, const_map) is not None and _eval_const_int(right, const_map) is None:
+        loop_var = None
+    bound_node = right
+    if not loop_var:
+        r_var = get_base_name(right) if isinstance(right, dict) else None
+        if r_var and _eval_const_int(left, const_map) is not None:
+            loop_var = r_var
+            bound_node = left
+            cmp_op = _flip[cmp_op]
+    if not loop_var:
+        return (None, None, None, None, None, None, None)
+    if record_census:
+        fo4_state._LOOPVAR_LEAVES.add(loop_var)
+    bound = _eval_const_int(bound_node, const_map)
+    if bound is None:
+        return (loop_var, None, None, cmp_op, None, None, None)
+    init_val = init_lookup(loop_var) if callable(init_lookup) else None
+    if init_val is None or not isinstance(init_val, int) or isinstance(init_val, bool):
+        return (loop_var, None, bound, cmp_op, None, None, None)
+    body = stmt.get("statement", {})
+    if not isinstance(body, dict):
+        return (loop_var, init_val, bound, cmp_op, None, None, None)
+    items = body.get("items") or () if body.get("kind") == "SequentialBlockStatement" else (body,)
+    step_hits = []
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        if it.get("kind") == "ExpressionStatement" and isinstance(it.get("expr"), dict):
+            ex = it["expr"]
+            if _stmt_writes_var(ex, loop_var):
+                sv = _extract_step_value(ex, loop_var, const_map)
+                if sv is None or sv == 0:
+                    return (loop_var, init_val, bound, cmp_op, None, None, "unrecognised-step")
+                step_hits.append((idx, sv))
+        elif _stmt_writes_var(it, loop_var):
+            return (loop_var, init_val, bound, cmp_op, None, None, "unrecognised-step")
+    if len(step_hits) != 1:
+        return (loop_var, init_val, bound, cmp_op, None, None, "unrecognised-step")
+    step_idx, step = step_hits[0]
+    if is_do_while:
+        nxt_i = init_val + step
+        if _loop_continues(nxt_i, bound, cmp_op):
+            reason = _step_reaches_bound(step, nxt_i, bound, cmp_op)
+        else:
+            reason = None
+    else:
+        reason = _step_reaches_bound(step, init_val, bound, cmp_op)
+    if reason is not None:
+        return (loop_var, init_val, bound, cmp_op, None, None, reason)
+    return (loop_var, init_val, bound, cmp_op, step, step_idx, None)
+
+
+def _build_while_iter_stmt(body, loop_var, i_val, step, step_idx, lv_type=None):
+    """Build one unrolled while/do-while iteration substituting loop_var before/after step_idx."""
+    if not isinstance(body, dict):
+        return body
+    lit_before = _typed_int_literal_node(i_val, lv_type)
+    lit_after = _typed_int_literal_node(i_val + step, lv_type)
+    if body.get("kind") == "SequentialBlockStatement":
+        new_items = []
+        for idx, it in enumerate(body.get("items") or ()):
+            if idx == step_idx:
+                continue
+            if idx < step_idx:
+                new_items.append(_substitute_idents(it, {loop_var: lit_before}))
+            else:
+                new_items.append(_substitute_idents(it, {loop_var: lit_after}))
+        return {"kind": "SequentialBlockStatement", "items": new_items}
+    return {"kind": "SequentialBlockStatement", "items": []}
+
+
+def _compute_while_run_vals(init_val, bound, cmp_op, step, max_iter, is_do_while=False):
+    """Return (run_vals, run_capped, final_i) for a validated while/do-while loop."""
+    vals = []
+    cur_i = init_val
+    n = 0
+    if is_do_while:
+        while n < max_iter:
+            vals.append(cur_i)
+            cur_i += step
+            n += 1
+            if not _loop_continues(cur_i, bound, cmp_op):
+                break
+        capped = bool(n >= max_iter and _loop_continues(cur_i, bound, cmp_op))
+    else:
+        while n < max_iter and _loop_continues(cur_i, bound, cmp_op):
+            vals.append(cur_i)
+            cur_i += step
+            n += 1
+        capped = bool(n >= max_iter and _loop_continues(cur_i, bound, cmp_op))
+    return vals, capped, cur_i
+
+
+_WHILE_SSA_BLOCKER_KINDS = frozenset((
+    "BreakStatement", "ContinueStatement", "ReturnStatement",
+    "NonblockingAssignmentExpression", "LoopStatement", "DoWhileStatement",
+    "ForeachLoopStatement", "ForeverStatement",
+))
+
+
+def _stmt_can_use_while_ssa(body):
+    """Iterative check: True iff loop body is safe for loop-carried SSA unrolling."""
+    if not isinstance(body, dict):
+        return False
+    stack = [body]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ck = cur.get("kind", "")
+        if ck == "FunctionDeclaration":
+            continue
+        if ck in _WHILE_SSA_BLOCKER_KINDS:
+            return False
+        if ck == "ExpressionStatement":
+            ex = cur.get("expr")
+            if isinstance(ex, dict) and ex.get("kind") == "InvocationExpression":
+                return False
+        for kk, vv in cur.items():
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                stack.append(vv)
+    return True
+
+
+def _while_ssa_decl_meta(lhs_bases):
+    """Build decl_meta dict from module-level _R3_DECL entries for `lhs_bases`."""
+    cur_mod = fo4_state._CUR_MODULE[0] or ""
+    r3_tab = fo4_state._R3_DECL.get(cur_mod, {}) if cur_mod else {}
+    out = {}
+    for bn in lhs_bases:
+        ent = r3_tab.get(bn)
+        if not (isinstance(ent, tuple) and len(ent) == 3):
+            continue
+        dims, upd, tname = ent
+        if upd != 0 or dims is None:
+            continue
+        prod = 1
+        ok = True
+        for dm in dims:
+            if not (isinstance(dm, int) and dm > 0):
+                ok = False
+                break
+            prod *= dm
+        if not ok:
+            continue
+        if tname:
+            out[bn] = (None, (cur_mod, tname, prod))
+        elif dims:
+            out[bn] = (prod, None)
+    return out
+
+
+def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_map,
+                          param_types, unroll_const_map, fn_const_map, fn_param_types,
+                          fn_unroll_const_map, body_decls, loop_var=None):
+    """Unroll bounded while/do-while/repeat iterations via _process_stmt_inline + _wrap_ssa_graph.
+
+    Returns True on success, or False to fail closed to the multi-driver loop walker.
+    """
+    if not iter_stmts:
+        return True
+    _skip_names = set(body_decls or ())
+    if loop_var:
+        _skip_names.add(loop_var)
+    _lhs_bases = {
+        _nm.split("[", 1)[0].split(".", 1)[0]
+        for _s in iter_stmts
+        for _nm in _loop_body_lhs_names(_s)
+    } - _skip_names
+    ssa_vars = {}
+    seeded_scalars = set()
+    for _k, _v in local_map.items():
+        if not isinstance(_v, dict) or _k in _skip_names or _v.get("__uninit_decl"):
+            continue
+        if _k.split("[", 1)[0].split(".", 1)[0] in _lhs_bases:
+            ssa_vars[_k] = _v
+            if not active_conds and "[" not in _k and "." not in _k:
+                seeded_scalars.add(_k)
+    _before_ids = {_k: id(_v) for _k, _v in ssa_vars.items()}
+    _scope = [dict(const_map or {}), dict(param_types or {}), unroll_const_map]
+    _size_memo = {}
+    _nonfold_ids = {}
+    _no_inv_ids = {}
+    _nonconst_memo = {}
+    _dag_budget = _make_dag_budget()
+    _ssa_bindings = []
+    _decl_meta = _while_ssa_decl_meta(_lhs_bases)
+    for _istmt in iter_stmts:
+        _folded = _fold_const_selects(_istmt, _scope[0], _scope[1])
+        _process_stmt_inline(
+            _folded, ssa_vars, func_map, depth=1,
+            fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+            fn_unroll_const_map=fn_unroll_const_map, scope=_scope,
+            size_memo=_size_memo, nonfold_ids=_nonfold_ids,
+            no_inv_ids=_no_inv_ids, nonconst_memo=_nonconst_memo,
+            dag_budget=_dag_budget, ssa_bindings=_ssa_bindings,
+            decl_meta=_decl_meta,
+        )
+        if _dag_budget[2] is not None:
+            return False
+    _changed = [
+        (_k, _v) for _k, _v in ssa_vars.items()
+        if (isinstance(_v, dict)
+            and id(_v) != _before_ids.get(_k)
+            and _k not in _skip_names
+            and not _v.get("__uninit_decl"))
+    ]
+    if not _changed:
+        return False
+    _slot_memo = {}
+    for _k, _v in _changed:
+        _wrapped = _wrap_ssa_graph(_v, _ssa_bindings, _slot_memo=_slot_memo)
+        if not active_conds and _k in seeded_scalars and not _is_loop_local_name(_k):
+            local_map[_k] = _wrapped
+        else:
+            register_assignment(_k, _wrapped, local_map, active_conds)
+    return True
 
 
 
@@ -7194,6 +8025,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         _decl_dims.append(_dv if (isinstance(_dv, int) and _dv > 0) else None)
                     _dmeta = None
                     _is_decl_union = False
+                    _decl_elem_type = None
                     if isinstance(_decl_type_node, dict):
                         _dtk = _decl_type_node.get("kind", "")
                         if _dtk == "UnionType":
@@ -7201,7 +8033,10 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         elif _decl_dims and _dtk == "NamedType":
                             _tn_u = _r3_type_name(_decl_type_node)
                             if _tn_u:
-                                _is_decl_union = _r3_type_is_union((fo4_state._CUR_MODULE[0] or "", _tn_u, 1))
+                                _cand_ut = (fo4_state._CUR_MODULE[0] or "", _tn_u, 1)
+                                _is_decl_union = _r3_type_is_union(_cand_ut)
+                                if _is_decl_union:
+                                    _decl_elem_type = _cand_ut
                     if not _decl_dims:
                         _dm_cand = _extract_decl_packed_meta(_decl_type_node, scope[0])
                         if _dm_cand[0] is not None or _dm_cand[1] is not None:
@@ -7252,6 +8087,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                 _new_d["__decl_dims"] = tuple(_decl_dims)
                             if _is_decl_union:
                                 _new_d["__decl_is_union"] = True
+                            if _decl_elem_type is not None:
+                                _new_d["__decl_elem_type"] = _decl_elem_type
                             _old_id = id(_old_d)
                             if _old_id in nonfold_ids:
                                 nonfold_ids[id(_new_d)] = _new_d
@@ -7276,6 +8113,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             _uninit_d["__decl_dims"] = tuple(_decl_dims)
                         if _is_decl_union:
                             _uninit_d["__decl_is_union"] = True
+                        if _decl_elem_type is not None:
+                            _uninit_d["__decl_elem_type"] = _decl_elem_type
                         local_vars[name] = _uninit_d
         _dn = _direct_block_decl_names(stmt)
         if _dn:
@@ -8500,18 +9339,23 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
             if _tpl_cnt >= 2:
                 _tpl_ent = fo4_state._FN_INLINE_TEMPLATE_CACHE.get(_tpl_key)
                 if _tpl_ent is None or _tpl_ent[0] is not func or _tpl_ent[1] is not func_map:
-                    _tpl_uid = len(fo4_state._FN_INLINE_TEMPLATE_CACHE) + 1
+                    fo4_state._SSA_NEXT_ID[0] += 1
+                    _tpl_uid = fo4_state._SSA_NEXT_ID[0]
                     _arg_spec = []
                     _tpl_local_vars = {}
                     for _j, _f in enumerate(formals):
                         _tag = f"__fnarg_{_tpl_uid}_{_j}"
                         _wj = _decl_meta[_f][0]
                         _arg_spec.append((_f, _tag, _wj))
-                        _tpl_local_vars[_f] = {
+                        _slot_d = {
                             "kind": "ArtificialSsaSlot",
                             "slot_tag": {"kind": "Identifier", "text": _tag},
                             "__decl_width": _wj,
                         }
+                        _ft_info = _param_decl_type_info(_formal_types.get(_f), _def_base_cm)
+                        if _ft_info is not None:
+                            _slot_d["__decl_signed"] = bool(_ft_info[1])
+                        _tpl_local_vars[_f] = _slot_d
                     _tpl_budget = _make_dag_budget()
                     _tpl_ssa_bindings = []
                     _tpl_size_memo = {}
@@ -9751,8 +10595,13 @@ def _r3_dims_of(type_node, pmap, expr_flag=None, mod_name=None):
     _eval_const_int does not) and the one plug points miss entirely."""
     import re as _re
     dims = []
+    _dim_sels = []
     for d in (type_node or {}).get("dimensions", []) or []:
-        sel = ((d.get("specifier") or {}).get("selector")) or {}
+        _dim_sels.append(((d.get("specifier") or {}).get("selector")) or {})
+    if isinstance(type_node, dict) and type_node.get("kind") == "NamedType":
+        for s in _named_type_packed_selectors(type_node):
+            _dim_sels.append((s.get("selector") if s.get("kind") == "ElementSelect" else s) or {})
+    for sel in _dim_sels:
         if sel.get("kind") not in ("SimpleRangeSelect", "RangeSelect"):
             return None
         lt = _r3_expr_text(sel.get("left"))
@@ -9775,16 +10624,25 @@ def _r3_dims_of(type_node, pmap, expr_flag=None, mod_name=None):
 
 def _r3_type_name(type_node):
     """LAST identifier text of a NamedType's name (handles pkg::t scoped
-    names), else None."""
-    if (type_node or {}).get("kind") != "NamedType":
+    names and skips packed selector bounds), else None."""
+    if not isinstance(type_node, dict) or type_node.get("kind") != "NamedType":
         return None
+    nm = type_node.get("name")
+    while isinstance(nm, dict) and nm.get("kind") in ("ScopedName", "ClassScopedName"):
+        nm = nm.get("right")
+    if isinstance(nm, dict) and nm.get("kind") in ("IdentifierName", "IdentifierSelectName"):
+        ident = nm.get("identifier")
+        if isinstance(ident, dict) and ident.get("text"):
+            return ident["text"]
     last = [None]
 
     def walk(n):
         if isinstance(n, dict):
             if n.get("kind") == "Identifier" and n.get("text"):
                 last[0] = n["text"]
-            for v in n.values():
+            for k, v in n.items():
+                if k == "selectors":
+                    continue
                 if isinstance(v, (dict, list)):
                     walk(v)
         elif isinstance(n, list):
@@ -9825,7 +10683,7 @@ def _w19_collect_param_leaves(mod_json):
     walk(mod_json)
 
 
-def extract_decl_widths(mod_json, mod_name, pmap):
+def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
     """Populate the R3 width tables for one module/package.
 
     R3b (coverage fix, ruled after the ~1% real-design acceptance): the
@@ -9844,7 +10702,7 @@ def extract_decl_widths(mod_json, mod_name, pmap):
     skipped; a same-scope re-declaration at a different shape poisons
     the leaf to "__CONFLICT__"."""
     _w19_collect_param_leaves(mod_json)
-    pm2 = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+    pm2 = dict(fo4_state._R3_PARAMS.get("<packages>", {})) if use_pkg_params else {}
     pm2.update(pmap or {})
     # R3b: parameters whose defaults _eval_const_int could not fold
     # ($clog2 chains and friends -- deliberately NOT extended, it feeds
@@ -9949,6 +10807,8 @@ def extract_decl_widths(mod_json, mod_name, pmap):
                                        mtname)
             val = {"k": "struct" if k == "StructType" else "union",
                    "members": members}
+            if ty.get("dimensions"):
+                val["dims"] = _r3_dims_of(ty, pm2, mod_name=mod_name)
         elif k == "EnumType":
             base = ty.get("baseType") or {}
             bk = base.get("kind", "")

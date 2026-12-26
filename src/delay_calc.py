@@ -96,7 +96,7 @@ class RunCtx:
         "in_icg_en", "dag_memo", "canon_memo", "const_int_memo", "signed_memo",
         "signed_gen", "gf2_skip_ids", "ssa_bind_memo", "ssa_frame_ids", "ssa_frame_seq",
         "sg_target_memo", "ast_has_sg_memo", "gf2_flatten_memo", "dag_memo_ctx",
-        "signed_path_memo", "ssa_env_ids",
+        "signed_path_memo", "ssa_env_ids", "signed_ssa_memo",
     )
 
     def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False):
@@ -122,6 +122,7 @@ class RunCtx:
         self.dag_memo_ctx = None
         self.signed_path_memo = {}
         self.ssa_env_ids = {}
+        self.signed_ssa_memo = {}
 
 
 class DepSet(set):
@@ -4656,7 +4657,14 @@ def _r3_type_width(tname, mod, depth=0):
                 return None
             total += mw
             mx = max(mx, mw)
-        return mx if k == "union" else total
+        base_w = mx if k == "union" else total
+        if "dims" in t:
+            dims = t["dims"]
+            if dims is None:
+                return None
+            for x in dims:
+                base_w *= x
+        return base_w
     return None                    # "conflict" sentinel
 
 
@@ -5449,7 +5457,7 @@ def _bill_power_op(left_node, l_d, l_st, r_d, r_st, width, sig):
     return (max(l_d, r_d) + op_delay, out)
 
 
-def _make_signed_lookup(elaborator_inst_map, path_cache=None):
+def _make_signed_lookup(elaborator_inst_map, path_cache=None, ssa_memo=None):
     """Build a fail-closed IEEE 1800 signedness lookup from elaborated symbols."""
     def _compute(path):
         cleaned = path
@@ -5523,7 +5531,32 @@ def _make_signed_lookup(elaborator_inst_map, path_cache=None):
                 return Signedness.UNKNOWN
         return Signedness.UNKNOWN
 
+    _active_sids = set()
+
     def _lookup(node_or_name):
+        if isinstance(node_or_name, dict) and node_or_name.get("kind") == "ArtificialSsaSlot":
+            _sid = (node_or_name.get("slot_tag") or {}).get("text", "")
+            if _sid and ssa_memo is not None:
+                _sc = ssa_memo.get(("__slot__", _sid))
+                if _sc is not None:
+                    return _sc
+            if _sid and _sid not in _active_sids:
+                for _env in reversed(fo4_state._SSA_EXPR_STACK):
+                    if _sid in _env:
+                        _active_sids.add(_sid)
+                        try:
+                            _sres = infer_signedness(_env[_sid], signed_lookup=_lookup, _memo=ssa_memo)
+                        finally:
+                            _active_sids.discard(_sid)
+                        if ssa_memo is not None and len(ssa_memo) < 4096:
+                            ssa_memo[("__slot__", _sid)] = _sres
+                        return _sres
+            _ds = node_or_name.get("__decl_signed")
+            if _ds is True:
+                return Signedness.SIGNED
+            if _ds is False:
+                return Signedness.UNSIGNED
+            return Signedness.UNKNOWN
         path = node_or_name if isinstance(node_or_name, str) else extract_single_name(node_or_name)
         if not path or "[?]" in path or not elaborator_inst_map:
             return Signedness.UNKNOWN
@@ -6210,6 +6243,23 @@ def _lookup_ssa_expr(sid):
     return None
 
 
+def _ssa_width_sig_update(parent_sig, fnarg_items):
+    """Update top entry of fo4_state._SSA_WIDTH_SIG from parent_sig and __fnarg_ bindings."""
+    if not fo4_state._SSA_WIDTH_SIG or not fnarg_items:
+        return
+    if len(fnarg_items) <= 32 and len(fo4_state._SSA_WIDTH_CANON) < 4096:
+        ckey = (parent_sig, fnarg_items)
+        sig = fo4_state._SSA_WIDTH_CANON.get(ckey)
+        if sig is None:
+            fo4_state._SSA_WIDTH_SEQ[0] += 1
+            sig = fo4_state._SSA_WIDTH_SEQ[0]
+            fo4_state._SSA_WIDTH_CANON[ckey] = sig
+    else:
+        fo4_state._SSA_WIDTH_SEQ[0] += 1
+        sig = fo4_state._SSA_WIDTH_SEQ[0]
+    fo4_state._SSA_WIDTH_SIG[-1] = sig
+
+
 def _subtrees_use_ssa_slot(roots, target_sid):
     """Iterative check: True iff any root reaches `ArtificialSsaSlot(target_sid)`."""
     if not target_sid or not roots:
@@ -6566,6 +6616,7 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
         if ctx.dag_memo_ctx != _cur_dm_ctx:
             ctx.dag_memo.clear()
             ctx.ssa_env_ids.clear()
+            ctx.ssa_bind_memo.clear()
             ctx.gf2_flatten_memo.clear()
             ctx.sg_target_memo.clear()
             ctx.ast_has_sg_memo.clear()
@@ -6578,6 +6629,9 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
         if ctx.signed_gen != fo4_state._W1_GENERATION[0] or len(ctx.signed_memo) > 16384:
             ctx.signed_memo.clear()
             ctx.signed_path_memo.clear()
+            ctx.signed_ssa_memo.clear()
+        elif len(ctx.signed_ssa_memo) > 256:
+            ctx.signed_ssa_memo.clear()
         ctx.gf2_skip_ids.clear()
         ctx.ssa_frame_ids.clear()
         ctx.signed_gen = fo4_state._W1_GENERATION[0]
@@ -6917,10 +6971,14 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             _m3ix = []
         ctx.ssa_frame_seq += 1
         ctx.ssa_frame_ids.append(ctx.ssa_frame_seq)
+        _parent_wsig = fo4_state._SSA_WIDTH_SIG[-1] if fo4_state._SSA_WIDTH_SIG else 0
+        _fnarg_w = []
         fo4_state._SSA_VAL_STACK.append(_val_env)
         fo4_state._SSA_WIDTH_STACK.append(_wid_env)
+        fo4_state._SSA_WIDTH_SIG.append(_parent_wsig)
         fo4_state._SSA_EXPR_STACK.append(_expr_env)
         try:
+            _any_btrunc = False
             for _bnd in _bindings:
                 if not isinstance(_bnd, dict):
                     continue
@@ -6932,8 +6990,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _sb_hit = False
                 _sb_key = None
                 _bw = 0
+                _bnd_dw = _decl_node_width(_bnd)
                 if _use_sb_memo and len(_prev_sig) <= 64:
-                    _sb_key = (id(_bexpr), _prev_sig, ctx.in_icg_en, _r3_sc, _w1_gen, _ab_f)
+                    _sb_key = (id(_bexpr), _prev_sig, _bnd_dw, ctx.in_icg_en, _r3_sc, _w1_gen, _ab_f)
                     _sb_ents = ctx.ssa_bind_memo.get(_sb_key)
                     if _sb_ents:
                         _cur_p = ctx.current_path
@@ -6978,10 +7037,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     _btaint = frozenset(_bf[0])
                     _btested = frozenset(_bf[1])
                     _btrunc = bool(_bf[2])
+                    if _btrunc:
+                        _any_btrunc = True
                     _val_env[_sid] = (_bd, _bst, _btaint, _btested, _btrunc)
-                    _bw = _decl_node_width(_bnd) or _node_width(
+                    _bw = max(_bnd_dw, _node_width(
                         _bexpr, global_signal_map, elaborator_inst_map
-                    )
+                    ))
                     if (_sb_key is not None and not _btrunc
                             and len(_btested) <= _O1_TESTED_CAP
                             and len(ctx.ssa_bind_memo) < 4096):
@@ -6998,10 +7059,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             if len(_sb_lst) > _DAG_MEMO_CAP:
                                 del _sb_lst[0]
                 if _use_sb_memo:
-                    _prev_sig = _prev_sig + ((id(_bexpr), _sid),)
+                    _prev_sig = _prev_sig + ((id(_bexpr), _sid, _bw),)
                     _prev_refs.append(_bexpr)
                 _wid_env[_sid] = _bw
-            if (_use_sb_memo and len(_prev_sig) <= 64
+                if _sid.startswith("__fnarg_"):
+                    _fnarg_w.append((_sid, _bw))
+                    _ssa_width_sig_update(_parent_wsig, tuple(_fnarg_w))
+            if (_use_sb_memo and not _any_btrunc and len(_prev_sig) <= 64
                     and not _W30_IN[0] and _W30_PI[0] is None):
                 _se_ent = ctx.ssa_env_ids.get(_prev_sig)
                 if (_se_ent is not None
@@ -7020,6 +7084,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             return (_rd, _rst)
         finally:
             fo4_state._SSA_EXPR_STACK.pop()
+            fo4_state._SSA_WIDTH_SIG.pop()
             fo4_state._SSA_WIDTH_STACK.pop()
             fo4_state._SSA_VAL_STACK.pop()
             ctx.ssa_frame_ids.pop()
@@ -8290,7 +8355,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if _tchain is not None:
                 _sel_nodes, _data_nodes = _tchain
                 _n_arms = len(_data_nodes)
-                _c_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
+                _c_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+                _c_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_c_ssa_m)
                 _tchain_sgn = _eff_ctx_signed and all(
                     infer_signedness(_d, signed_lookup=_c_sgn_lu) is Signedness.SIGNED
                     for _d in _data_nodes
@@ -8341,7 +8407,11 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     for _i, (_cd, _cst) in enumerate(_sel_chains):
                         if not _is_const_only(_cst):
                             _cd0 = max(0.0, _cd)
-                            _pen = ((_i + 1) * fo4_state.MUX_DELAY) if _mode == "priority" else _env_g_pen
+                            _pen = (
+                                ((_i + 1) * fo4_state.MUX_DELAY)
+                                if _mode == "priority"
+                                else max(_env_g_pen, (_i + 1) * fo4_state.MUX_DELAY)
+                            )
                             _hit = 1 if abs((_cd0 + _pen) - _tot_d) <= 1e-9 else 0
                             _nc_cands.append((_hit, 1, _cd0 + _pen, _cd0, -_i, _cst))
                     for _i, (_cd, _cst) in enumerate(_data_chains):
@@ -8360,7 +8430,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                                        signal=LazySignal(_sig_ternary, node)))
                 return (_bd + _sd, out)
 
-        _t_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
+        _t_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+        _t_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_t_ssa_m)
         _t_sgn = _eff_ctx_signed and (
             infer_signedness(node.get("left"), signed_lookup=_t_sgn_lu) is Signedness.SIGNED
             and infer_signedness(node.get("right"), signed_lookup=_t_sgn_lu) is Signedness.SIGNED
@@ -9747,14 +9818,24 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
 
             _nary_sgn = False
             if op in ("+", "-", "&", "|", "^", "~^", "^~"):
-                _n_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
+                _ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+                _eff_sgn_memo = _ssa_m if _ssa_m is not None else ctx.signed_memo
+                _n_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_ssa_m)
                 _sgn_ops = _raw_operands if op in ("+", "-") else operands
                 if ctx.signed_gen != fo4_state._W1_GENERATION[0]:
                     ctx.signed_memo.clear()
                     ctx.signed_path_memo.clear()
+                    ctx.signed_ssa_memo.clear()
                     ctx.signed_gen = fo4_state._W1_GENERATION[0]
+                    _ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+                    _eff_sgn_memo = _ssa_m if _ssa_m is not None else ctx.signed_memo
+                    _n_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_ssa_m)
                 _nary_sgn = _eff_ctx_signed and all(
-                    infer_signedness(_o, signed_lookup=_n_sgn_lu, _memo=ctx.signed_memo) is Signedness.SIGNED
+                    infer_signedness(
+                        _o,
+                        signed_lookup=_n_sgn_lu,
+                        _memo=_eff_sgn_memo,
+                    ) is Signedness.SIGNED
                     for _o in _sgn_ops
                 )
             op_chains = []
@@ -9971,25 +10052,47 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         _b_r_sgn = False
         if op in ("+", "-", "*", "/", "%", "&", "|", "^", "~^", "^~"):
             if _eff_ctx_signed:
-                _b_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
                 if ctx.signed_gen != fo4_state._W1_GENERATION[0]:
                     ctx.signed_memo.clear()
                     ctx.signed_path_memo.clear()
+                    ctx.signed_ssa_memo.clear()
                     ctx.signed_gen = fo4_state._W1_GENERATION[0]
+                _b_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+                _b_eff_memo = _b_ssa_m if _b_ssa_m is not None else ctx.signed_memo
+                _b_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_b_ssa_m)
                 _b_l_sgn = (
-                    infer_signedness(node.get("left"), signed_lookup=_b_sgn_lu, _memo=ctx.signed_memo) is Signedness.SIGNED
-                    and infer_signedness(node.get("right"), signed_lookup=_b_sgn_lu, _memo=ctx.signed_memo) is Signedness.SIGNED
+                    infer_signedness(
+                        node.get("left"),
+                        signed_lookup=_b_sgn_lu,
+                        _memo=_b_eff_memo,
+                    ) is Signedness.SIGNED
+                    and infer_signedness(
+                        node.get("right"),
+                        signed_lookup=_b_sgn_lu,
+                        _memo=_b_eff_memo,
+                    ) is Signedness.SIGNED
                 )
             _b_r_sgn = _b_l_sgn
         elif op in ("==", "!=", "===", "!==", "==?", "!=?", "<", "<=", ">", ">="):
-            _b_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
             if ctx.signed_gen != fo4_state._W1_GENERATION[0]:
                 ctx.signed_memo.clear()
                 ctx.signed_path_memo.clear()
+                ctx.signed_ssa_memo.clear()
                 ctx.signed_gen = fo4_state._W1_GENERATION[0]
+            _b_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+            _b_eff_memo = _b_ssa_m if _b_ssa_m is not None else ctx.signed_memo
+            _b_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_b_ssa_m)
             _b_l_sgn = (
-                infer_signedness(node.get("left"), signed_lookup=_b_sgn_lu, _memo=ctx.signed_memo) is Signedness.SIGNED
-                and infer_signedness(node.get("right"), signed_lookup=_b_sgn_lu, _memo=ctx.signed_memo) is Signedness.SIGNED
+                infer_signedness(
+                    node.get("left"),
+                    signed_lookup=_b_sgn_lu,
+                    _memo=_b_eff_memo,
+                ) is Signedness.SIGNED
+                and infer_signedness(
+                    node.get("right"),
+                    signed_lookup=_b_sgn_lu,
+                    _memo=_b_eff_memo,
+                ) is Signedness.SIGNED
             )
             _b_r_sgn = _b_l_sgn
         elif op in ("<<", ">>", "<<<", ">>>"):
@@ -10303,7 +10406,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _out = list(_bst)
                 _out.append(_make_stage(0.0, "MulPow2 (const)", bit_width=width, signal=sig))
                 return (_bd, _out)
-            _sgn_fn = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
+            _m_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+            _sgn_fn = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_m_ssa_m)
             _is_u1_l = (not l_const and ((l_w == 1 and not _l_wdef) or _is_proven_1b(node.get("left"), elaborator_inst_map))
                         and infer_signedness(node.get("left"), signed_lookup=_sgn_fn) is Signedness.UNSIGNED)
             _is_u1_r = (not r_const and ((r_w == 1 and not _r_wdef) or _is_proven_1b(node.get("right"), elaborator_inst_map))
@@ -10326,7 +10430,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         if op in ("/", "%"):
             _r_cv = _safe_const_int(node.get("right"))
             if _r_cv is not None and _r_cv > 0:
-                _sgn_fn = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
+                _d_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+                _sgn_fn = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_d_ssa_m)
                 if infer_signedness(node, signed_lookup=_sgn_fn) is Signedness.UNSIGNED:
                     if (_r_cv & (_r_cv - 1)) == 0:
                         _bd = max(0.0, l_d)
@@ -10359,7 +10464,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                             _out.append(_make_stage(_opt_d, _lbl, bit_width=width, signal=sig))
                             return (_bd + _opt_d, _out)
         if op in ("<<", ">>", "<<<", ">>>"):
-            _sgn_fn = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
+            _s_ssa_m = ctx.signed_ssa_memo.setdefault(ctx.ssa_frame_ids[-1], {}) if ctx.ssa_frame_ids else None
+            _sgn_fn = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo, ssa_memo=_s_ssa_m)
             _data_sgn = infer_signedness(node.get("left"), signed_lookup=_sgn_fn)
             _bs_dw = 1 if (not l_const and _is_proven_1b(node.get("left"), elaborator_inst_map)) else width
             _eff_sgn = _data_sgn if (_eff_ctx_signed or (_bs_dw is not None and _bs_dw > 1)) else Signedness.UNSIGNED
@@ -10711,6 +10817,57 @@ def _decl_field_width(n, m_tag):
     return 0
 
 
+def _decl_field_select_width(n, m_tag, n_sels):
+    """Resolve bit-width of indexed member `m_tag[...]` after peeling `n_sels` dims, else 0."""
+    if not m_tag or n_sels <= 0 or not isinstance(n, dict):
+        return 0
+    dt = n.get("__decl_type")
+    if not (isinstance(dt, tuple) and len(dt) == 3):
+        return 0
+    mod, tname, _ = dt
+    cur_t = _r3_lookup_type(tname, mod)
+    if cur_t is None:
+        return 0
+    segs = [s for s in m_tag.split(".") if s]
+    for idx, seg in enumerate(segs):
+        if cur_t is None or cur_t.get("k") not in ("struct", "union"):
+            return 0
+        me = (cur_t.get("members") or {}).get(seg)
+        if me is None:
+            return 0
+        dims, upd, next_tn = me
+        if idx == len(segs) - 1:
+            if dims is None or upd > 0:
+                return 0
+            all_dims = list(dims)
+            cur_tn = next_tn
+            _d = 0
+            while cur_tn and _d < 8:
+                nt = _r3_lookup_type(cur_tn, mod)
+                if nt is None or nt.get("k") != "alias":
+                    break
+                if nt.get("dims") is None or nt.get("upd"):
+                    return 0
+                all_dims.extend(nt.get("dims") or ())
+                cur_tn = nt.get("base")
+                _d += 1
+            if n_sels <= len(all_dims):
+                rem_w = 1
+                if cur_tn:
+                    tw = _r3_type_width(cur_tn, mod)
+                    if not (isinstance(tw, int) and tw > 0):
+                        return 0
+                    rem_w = tw
+                for dm in all_dims[n_sels:]:
+                    rem_w *= dm
+                return rem_w if rem_w > 0 else 0
+            return 1
+        if upd > 0 or not next_tn:
+            return 0
+        cur_t = _r3_lookup_type(next_tn, mod)
+    return 0
+
+
 def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True):
     """Resolve bit width of dotted member `m_tag` on `expr` via elaborated symbol types.
 
@@ -10844,9 +11001,15 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     and the (per-run-constant) elaborator state, so memoising by id is safe
     for the lifetime of a delay-calc pass."""
     _is_ssa_slot = isinstance(node, dict) and node.get("kind") == "ArtificialSsaSlot"
+    _wsig = fo4_state._SSA_WIDTH_SIG[-1] if fo4_state._SSA_WIDTH_SIG else 0
     nid = id(node)
+    if _wsig != 0 and not _is_ssa_slot:
+        _cm = fo4_state._NODE_MUX_CACHE.get(nid)
+        if _cm is not None and _cm[0] is node and not _cm[1]:
+            _wsig = 0
+    _wkey = nid if _wsig == 0 else (nid, _wsig)
     if not _is_ssa_slot:
-        cached = fo4_state._NODE_WIDTH_CACHE.get(nid)
+        cached = fo4_state._NODE_WIDTH_CACHE.get(_wkey)
         if cached is not None: return cached
     # W22 A1 (log-only instrument): a real (first-visit) width probe.
     fo4_state._W22["width_probes"] += 1
@@ -11052,11 +11215,14 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             _sid = (n.get("slot_tag") or {}).get("text", "")
             for _wenv in reversed(fo4_state._SSA_WIDTH_STACK):
                 if _sid in _wenv:
-                    return _wenv[_sid]
+                    return max(_decl_node_width(n), _wenv[_sid])
             return _decl_node_width(n)
         pnid = id(n)
         gen_entry = fo4_state._W1_GENERATION[0]
-        pk = (pnid, elab_id, gen_entry)
+        _p_wsig = fo4_state._SSA_WIDTH_SIG[-1] if fo4_state._SSA_WIDTH_SIG else 0
+        if _p_wsig != 0 and not _contains_mux_expr(n):
+            _p_wsig = 0
+        pk = (pnid, elab_id, gen_entry) if _p_wsig == 0 else (pnid, elab_id, gen_entry, _p_wsig)
         cached_p = p_memo.get(pk)
         if cached_p is not None and cached_p[0] is n and cached_p[1] is elaborator_inst_map:
             return cached_p[2]
@@ -11073,8 +11239,9 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             hit_c = p_cycles.pop()
         if hit_c and p_cycles:
             p_cycles[-1] = True
-        if not hit_c and fo4_state._W1_GENERATION[0] == gen_entry:
-            p_memo[(pnid, elab_id, gen_entry)] = (n, elaborator_inst_map, res)
+        if (not hit_c and fo4_state._W1_GENERATION[0] == gen_entry
+                and (_p_wsig == 0 or len(p_memo) < 65536)):
+            p_memo[pk] = (n, elaborator_inst_map, res)
         return res
 
     def _probe_body(n):
@@ -11098,22 +11265,30 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 return 32
         if kind == "ArtificialSeqGraph":
             _wmap = {}
+            _parent_wsig = fo4_state._SSA_WIDTH_SIG[-1] if fo4_state._SSA_WIDTH_SIG else 0
+            _fnarg_w = []
             fo4_state._SSA_WIDTH_STACK.append(_wmap)
+            fo4_state._SSA_WIDTH_SIG.append(_parent_wsig)
             try:
                 for _bnd in (n.get("bindings") or ()):
                     if not isinstance(_bnd, dict):
                         continue
                     _sid = (_bnd.get("slot_tag") or {}).get("text", "")
                     if _sid:
-                        _wmap[_sid] = _decl_node_width(_bnd) or probe(_bnd.get("expr"))
-                return _decl_node_width(n) or probe(n.get("result"))
+                        _bw = max(_decl_node_width(_bnd), probe(_bnd.get("expr")))
+                        _wmap[_sid] = _bw
+                        if _sid.startswith("__fnarg_"):
+                            _fnarg_w.append((_sid, _bw))
+                            _ssa_width_sig_update(_parent_wsig, tuple(_fnarg_w))
+                return max(_decl_node_width(n), probe(n.get("result")))
             finally:
+                fo4_state._SSA_WIDTH_SIG.pop()
                 fo4_state._SSA_WIDTH_STACK.pop()
         if kind == "ArtificialSsaSlot":
             _sid = (n.get("slot_tag") or {}).get("text", "")
             for _wenv in reversed(fo4_state._SSA_WIDTH_STACK):
                 if _sid in _wenv:
-                    return _wenv[_sid]
+                    return max(_decl_node_width(n), _wenv[_sid])
             return _decl_node_width(n)
         if kind == "ConditionalExpression":
             return max(_decl_node_width(n), probe(n.get("left")), probe(n.get("right")))
@@ -11172,6 +11347,10 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                         or (_member_width_from_expr(n.get("expr"), m_tag, elaborator_inst_map, bare_fallback=True) if m_tag else 0)
                     )
                     return mw if mw > 0 else probe(n.get("expr"))
+                if m_tag:
+                    _sw = _decl_field_select_width(n, m_tag, len(n["selectors"]))
+                    if _sw > 0:
+                        return _sw
                 return 1
             if m_tag:
                 mw = (
@@ -11278,14 +11457,15 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 if w > 1: return w
             return 0
         if kind == "IdentifierName":
+            best = _decl_node_width(n)
             for nm in extract_signals(n):
                 w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
-                if w > 1: return w
-            return 0
+                if w > best: best = w
+            return best if best > 1 else 0
         if _contains_mux_expr(n):
             if (kind in _SHIFT_KINDS
                     or (op_text in _SHIFT_OPS and n.get("left") is not None and n.get("right") is not None)):
-                return probe(n.get("left"))
+                return max(_decl_node_width(n), probe(n.get("left")))
             best = _decl_node_width(n)
             for k, v in n.items():
                 if k in _SKIP_META_KEYS: continue
@@ -11298,8 +11478,10 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                             bw = probe(it)
                             if bw > best: best = bw
             return best
+        _dw = _decl_node_width(n)
         _fw = _first_wide_sig(n)
-        if _fw > 1: return _fw
+        if _dw > 1 or _fw > 1:
+            return max(_dw, _fw)
         for k, v in n.items():
             if k in _SKIP_META_KEYS: continue
             if isinstance(v, dict):
@@ -11321,8 +11503,8 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = (w <= 0)
     if w <= 0:
         fo4_state._DIAG_WIDTH_UNRES["nodewidth_default"] += 1
-    if not _is_ssa_slot:
-        fo4_state._NODE_WIDTH_CACHE[nid] = result
+    if not _is_ssa_slot and (_wsig == 0 or len(fo4_state._NODE_WIDTH_CACHE) < 65536):
+        fo4_state._NODE_WIDTH_CACHE[_wkey] = result
     return result
 
 fo4_state._OP_LABELS = {

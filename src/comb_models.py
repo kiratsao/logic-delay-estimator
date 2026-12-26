@@ -203,7 +203,7 @@ def priority_mux_envelope(sel_arrivals, data_arrivals, mux_delay=1.7, gate_delay
     g_levels = max(1, (max(2, m) - 1).bit_length())
     m_levels = max(1, (n - 1).bit_length())
     grant_pen = g_levels * gate_d + m_levels * mux_d
-    proxy_terms.extend((s + grant_pen, True, j) for j, s in enumerate(s_arrs))
+    proxy_terms.extend((s + max(grant_pen, (j + 1) * mux_d), True, j) for j, s in enumerate(s_arrs))
     proxy_win = _pick_max(proxy_terms)
 
     if lin_win[0] <= proxy_win[0]:

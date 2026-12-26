@@ -3009,7 +3009,21 @@ def _main_impl():
     _pkg_imports = {}
     _pkg_exports = {}
     _pkg_export_all = set()
-    for _tree in comp.getSyntaxTrees():
+    _pkg_own_params = {}
+    _pkg_r3_params = {}
+    _tree_cu_scope = {}
+
+    def _apply_two_pass_pkg_imports(dst, imp_pairs, pkg_r3_params):
+        for _ipkg, _inm in imp_pairs:
+            if _inm == "*":
+                dst.update(pkg_r3_params.get(_ipkg) or {})
+        for _ipkg, _inm in imp_pairs:
+            if _inm != "*":
+                _ipmap = pkg_r3_params.get(_ipkg) or {}
+                if _inm in _ipmap:
+                    dst[_inm] = _ipmap[_inm]
+    _syntax_trees = tuple(comp.getSyntaxTrees())
+    for _tree in _syntax_trees:
         def _collect_pkg_funcs(node):
             if node is None: return
             _k = get_safe(node.kind, "name", str(getattr(node, "kind", "")))
@@ -3065,9 +3079,31 @@ def _main_impl():
                     # values cannot see into; diagnostic-only, does not
                     # touch _pkg_pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
                     _census_scan_wrapper_params(pkg_json, "package", _pkg_pmap)
-                    _acc = fo4_state._R3_PARAMS.setdefault("<packages>", {})
+                    _pkg_prev = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+                    _pkg_own_names = set(_pkg_pmap.keys())
+                    for _pm_it in (pkg_json.get("members") or ()):
+                        if not isinstance(_pm_it, dict):
+                            continue
+                        _pd_n = _pm_it.get("parameter") if _pm_it.get("kind") == "ParameterDeclarationStatement" else _pm_it
+                        if isinstance(_pd_n, dict) and _pd_n.get("kind") == "ParameterDeclaration":
+                            for _d in (_pd_n.get("declarators") or ()):
+                                if isinstance(_d, dict):
+                                    _dn = ((_d.get("name") or {}).get("text")) or ""
+                                    if _dn:
+                                        _pkg_own_names.add(_dn)
+                    fo4_state._R3_PARAMS["<packages>"] = {k: v for k, v in _pkg_prev.items() if k not in _pkg_own_names}
                     extract_decl_widths(pkg_json, "<packages>", _pkg_pmap)
-                    _acc.update(_pkg_pmap)
+                    _pkg_after = fo4_state._R3_PARAMS.get("<packages>", {})
+                    if _pkg_name != "<packages>":
+                        _pkg_own = {k: v for k, v in _pkg_after.items() if k in _pkg_own_names}
+                        _pkg_own_params[_pkg_name] = _pkg_own
+                        _pkg_r3_params[_pkg_name] = dict(_pkg_own)
+                    _merged_pkg = dict(_pkg_prev)
+                    _merged_pkg.update(_pkg_pmap)
+                    for _kn in _pkg_own_names:
+                        if _kn in _pkg_after:
+                            _merged_pkg[_kn] = _pkg_after[_kn]
+                    fo4_state._R3_PARAMS["<packages>"] = _merged_pkg
                     if _pkg_name != "<packages>":
                         _pdir = _pkg_direct.setdefault(_pkg_name, set())
                         _pimp = _pkg_imports.setdefault(_pkg_name, [])
@@ -3131,36 +3167,6 @@ def _main_impl():
             if _members:
                 for _m in list(_members): _collect_pkg_funcs(_m)
         _collect_pkg_funcs(_tree.root)
-        _cu_members = get_safe(_tree.root, "members")
-        if _cu_members:
-            _cu_typedefs = []
-            _cu_params = []
-            for _cm_node in list(_cu_members):
-                _cmk = get_safe(_cm_node.kind, "name", str(getattr(_cm_node, "kind", "")))
-                if _cmk == "TypedefDeclaration":
-                    try:
-                        _cu_typedefs.append(json.loads(_cm_node.to_json()))
-                    except Exception:
-                        pass
-                elif _cmk in ("ParameterDeclarationStatement", "ParameterDeclaration"):
-                    try:
-                        _cu_params.append(json.loads(_cm_node.to_json()))
-                    except Exception:
-                        pass
-            if _cu_typedefs:
-                _prev_mod = fo4_state._CUR_MODULE[0]
-                _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
-                try:
-                    _cu_pmap = dict(_prev_r3_pkg)
-                    if _cu_params:
-                        _cu_pmap.update(extract_param_values({"kind": "CompilationUnit", "members": _cu_params}))
-                    extract_decl_widths({"kind": "CompilationUnit", "members": _cu_typedefs}, "<packages>", _cu_pmap)
-                finally:
-                    fo4_state._CUR_MODULE[0] = _prev_mod
-                    if _prev_r3_pkg:
-                        fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
-                    else:
-                        fo4_state._R3_PARAMS.pop("<packages>", None)
     for _pkg in fo4_state._PACKAGE_BODIES:
         _pn = getattr(_pkg, "name", "") or ""
         if not _pn:
@@ -3203,17 +3209,164 @@ def _main_impl():
             break
     for _p, _names in _resolved_pkgs.items():
         fo4_state._PKG_EXPORT_NAMES[_p] = frozenset(_names)
+    if _pkg_r3_params or _pkg_own_params:
+        for _ in range(len(_all_pkgs) + 2):
+            _p_changed = False
+            for _p in _all_pkgs:
+                _old_pm = _pkg_r3_params.get(_p) or {}
+                _new_pm = {}
+                _p_imps = _pkg_imports.get(_p, ())
+                _exp_wild_pkgs = {_ep for _ep, _ei in _pkg_exports.get(_p, ()) if _ei == "*"}
+                _export_all_p = _p in _pkg_export_all
+                # Layer 1 (lowest): wildcard imports exported via export pkg::* or export *::*
+                for _ip, _ii in _p_imps:
+                    if _ii == "*" and (_export_all_p or _ip in _exp_wild_pkgs):
+                        for _ik, _iv in (_pkg_r3_params.get(_ip) or {}).items():
+                            if _ik not in _new_pm:
+                                _new_pm[_ik] = _iv
+                # Layer 2 (middle): explicit exports and explicit imports exported via export pkg::* or export *::*
+                _expl_pm = {}
+                for _ep, _ei in _pkg_exports.get(_p, ()):
+                    if _ei != "*":
+                        _ep_pm = _pkg_r3_params.get(_ep) or {}
+                        if _ei in _ep_pm and _ei not in _expl_pm:
+                            _expl_pm[_ei] = _ep_pm[_ei]
+                for _ip, _ii in _p_imps:
+                    if _ii != "*" and (_export_all_p or _ip in _exp_wild_pkgs):
+                        _ip_pm = _pkg_r3_params.get(_ip) or {}
+                        if _ii in _ip_pm and _ii not in _expl_pm:
+                            _expl_pm[_ii] = _ip_pm[_ii]
+                _new_pm.update(_expl_pm)
+                # Layer 3 (highest): package's own declared parameters override all re-exports
+                _new_pm.update(_pkg_own_params.get(_p) or {})
+                if _new_pm != _old_pm:
+                    _pkg_r3_params[_p] = _new_pm
+                    _p_changed = True
+            if not _p_changed:
+                break
+
+    def _build_cu_scope(wild_pkgs, direct_map):
+        _sc = {}
+        for _wp in wild_pkgs:
+            for _wk, _wv in (_pkg_r3_params.get(_wp) or {}).items():
+                if _wk not in _sc:
+                    _sc[_wk] = _wv
+        _sc.update(direct_map)
+        return _sc
+
+    for _t_idx, _tree in enumerate(_syntax_trees):
+        _t_cu_wild = []
+        _t_cu_direct = {}
+        _cu_members = get_safe(_tree.root, "members")
+        if _cu_members:
+            for _cm_node in list(_cu_members):
+                _cmk = get_safe(_cm_node.kind, "name", str(getattr(_cm_node, "kind", "")))
+                if _cmk == "PackageImportDeclaration":
+                    try:
+                        _ci_d = json.loads(_cm_node.to_json())
+                        for _it in (_ci_d.get("items") or ()):
+                            if not isinstance(_it, dict) or _it.get("kind") != "PackageImportItem":
+                                continue
+                            _ipkg = get_text_safe(_it.get("package"))
+                            _iit = _it.get("item")
+                            if isinstance(_iit, dict) and _ipkg:
+                                _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
+                                if _inm == "*":
+                                    _t_cu_wild.append(_ipkg)
+                                elif _inm and _inm not in _t_cu_direct:
+                                    _ipmap = _pkg_r3_params.get(_ipkg) or {}
+                                    if _inm in _ipmap:
+                                        _t_cu_direct[_inm] = _ipmap[_inm]
+                    except Exception:
+                        pass
+                elif _cmk in ("ParameterDeclarationStatement", "ParameterDeclaration"):
+                    try:
+                        _cp_d = json.loads(_cm_node.to_json())
+                        if (isinstance(_cp_d, dict)
+                                and _cp_d.get("kind") == "ParameterDeclarationStatement"
+                                and isinstance(_cp_d.get("parameter"), dict)):
+                            _cp_d = _cp_d["parameter"]
+                    except Exception:
+                        _cp_d = None
+                    if isinstance(_cp_d, dict):
+                        _decl_names = []
+                        for _d in (_cp_d.get("declarators") or ()):
+                            if isinstance(_d, dict):
+                                _dn = ((_d.get("name") or {}).get("text")) or ""
+                                if _dn:
+                                    _decl_names.append(_dn)
+                        _eval_scope = _build_cu_scope(_t_cu_wild, _t_cu_direct)
+                        for _dn in _decl_names:
+                            if _dn not in _t_cu_direct:
+                                _eval_scope.pop(_dn, None)
+                        _prev_mod = fo4_state._CUR_MODULE[0]
+                        _had_r3_pkg = "<packages>" in fo4_state._R3_PARAMS
+                        _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+                        try:
+                            fo4_state._R3_PARAMS["<packages>"] = {}
+                            extract_decl_widths(
+                                {"kind": "CompilationUnit", "members": [_cp_d]},
+                                "<packages>",
+                                _eval_scope,
+                                use_pkg_params=False,
+                            )
+                            _after_cu = fo4_state._R3_PARAMS.get("<packages>", {})
+                            for _dn in _decl_names:
+                                if _dn not in _t_cu_direct and _dn in _after_cu:
+                                    _t_cu_direct[_dn] = _after_cu[_dn]
+                            if any(_dn not in _t_cu_direct for _dn in _decl_names):
+                                _fb_scope = dict(_eval_scope)
+                                for _dn in _decl_names:
+                                    if _dn in _t_cu_direct:
+                                        _fb_scope[_dn] = _t_cu_direct[_dn]
+                                _fb_pm = extract_param_values(
+                                    {"kind": "CompilationUnit", "members": [_cp_d]},
+                                    overrides=_fb_scope,
+                                )
+                                for _dn in _decl_names:
+                                    if _dn not in _t_cu_direct and _dn in _fb_pm:
+                                        _t_cu_direct[_dn] = _fb_pm[_dn]
+                        finally:
+                            fo4_state._CUR_MODULE[0] = _prev_mod
+                            if _had_r3_pkg:
+                                fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
+                            else:
+                                fo4_state._R3_PARAMS.pop("<packages>", None)
+                elif _cmk == "TypedefDeclaration":
+                    try:
+                        _td_d = json.loads(_cm_node.to_json())
+                    except Exception:
+                        _td_d = None
+                    if isinstance(_td_d, dict):
+                        _prev_mod = fo4_state._CUR_MODULE[0]
+                        _had_r3_pkg = "<packages>" in fo4_state._R3_PARAMS
+                        _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+                        try:
+                            fo4_state._R3_PARAMS["<packages>"] = {}
+                            extract_decl_widths(
+                                {"kind": "CompilationUnit", "members": [_td_d]},
+                                "<packages>",
+                                _build_cu_scope(_t_cu_wild, _t_cu_direct),
+                                use_pkg_params=False,
+                            )
+                        finally:
+                            fo4_state._CUR_MODULE[0] = _prev_mod
+                            if _had_r3_pkg:
+                                fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
+                            else:
+                                fo4_state._R3_PARAMS.pop("<packages>", None)
+        _tree_cu_scope[_t_idx] = _build_cu_scope(_t_cu_wild, _t_cu_direct)
     if package_func_map:
         logger.debug("[PKG-FUNC] registered %d package function(s): %s",
                      len(package_func_map), sorted(package_func_map.keys())[:8])
 
     # P-2 (ledger 50.36): the module walks locate a dropped generate-for
     # body on these trees (the AST JSON has no source locations).
-    ast_extract._GEN_NOBLOCK_TREES[0] = tuple(comp.getSyntaxTrees())
+    ast_extract._GEN_NOBLOCK_TREES[0] = _syntax_trees
     # Printed by the process that writes the report (unsharded, or the
     # merge), never by a --shard-out worker.
     ast_extract._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
-    for tree in comp.getSyntaxTrees():
+    for _t_idx, tree in enumerate(_syntax_trees):
         def extract_nodes(node):
             if node is None: return
             kind = get_safe(node.kind, "name", str(getattr(node, "kind", "")))
@@ -3254,7 +3407,49 @@ def _main_impl():
                     # values cannot see into; diagnostic-only, does not
                     # touch pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
                     _census_scan_wrapper_params(mod_json, "body", pmap)
-                    extract_decl_widths(mod_json, mod_name, pmap)  # W8 R3
+                    _cur_mod_cu_scope = _tree_cu_scope.get(_t_idx) or {}
+                    if not (_pkg_r3_params or _cur_mod_cu_scope):
+                        extract_decl_widths(mod_json, mod_name, pmap)  # W8 R3
+                    else:
+                        _edw_pmap = dict(_cur_mod_cu_scope)
+                        _imp_nodes = list((mod_json.get("header") or {}).get("imports") or ())
+                        _imp_nodes.extend(mod_json.get("members") or ())
+                        _mod_imports = []
+                        for _in in _imp_nodes:
+                            if not isinstance(_in, dict) or _in.get("kind") != "PackageImportDeclaration":
+                                continue
+                            for _it in (_in.get("items") or ()):
+                                if not isinstance(_it, dict) or _it.get("kind") != "PackageImportItem":
+                                    continue
+                                _ipkg = get_text_safe(_it.get("package"))
+                                _iit = _it.get("item")
+                                if not isinstance(_iit, dict) or not _ipkg:
+                                    continue
+                                _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
+                                if _inm:
+                                    _mod_imports.append((_ipkg, _inm))
+                        _apply_two_pass_pkg_imports(_edw_pmap, _mod_imports, _pkg_r3_params)
+                        _mod_unres_pnames = set()
+                        _hdr_params = (mod_json.get("header") or {}).get("parameters")
+                        _p_sources = []
+                        if isinstance(_hdr_params, dict):
+                            _p_sources.extend(_hdr_params.get("declarations") or ())
+                            _p_sources.extend(_hdr_params.get("parameters") or ())
+                        _p_sources.extend(mod_json.get("members") or ())
+                        for _ps in _p_sources:
+                            if not isinstance(_ps, dict):
+                                continue
+                            _pd = _ps.get("parameter") if _ps.get("kind") == "ParameterDeclarationStatement" else _ps
+                            if isinstance(_pd, dict) and _pd.get("kind") == "ParameterDeclaration":
+                                for _d in (_pd.get("declarators") or ()):
+                                    if isinstance(_d, dict):
+                                        _dn = ((_d.get("name") or {}).get("text")) or ""
+                                        if _dn and _dn not in pmap:
+                                            _mod_unres_pnames.add(_dn)
+                        for _un_p in _mod_unres_pnames:
+                            _edw_pmap.pop(_un_p, None)
+                        _edw_pmap.update(pmap)
+                        extract_decl_widths(mod_json, mod_name, _edw_pmap, use_pkg_params=False)  # W8 R3
                     if fo4_state._WIDTH_DUMP is not None:   # R2e sidecar
                         fo4_state._WDUMP_PARAMS[mod_name] = dict(pmap)
                     if fo4_state._MUX_TRACE:           # W8 LDE_MUX_TRACE

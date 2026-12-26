@@ -203,7 +203,19 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
             return _finish(Signedness.UNSIGNED)
         return _finish(Signedness.UNKNOWN)
 
-    if k in ("ArtificialExprMember", "ArtificialSeqGraph", "ArtificialSsaSlot"):
+    if k == "ArtificialSsaSlot":
+        if signed_lookup is not None:
+            res = signed_lookup(n)
+            if isinstance(res, Signedness) and res is not Signedness.UNKNOWN:
+                return _finish(res)
+        ds = n.get("__decl_signed")
+        if ds is True:
+            return _finish(Signedness.SIGNED)
+        if ds is False:
+            return _finish(Signedness.UNSIGNED)
+        return _finish(Signedness.UNKNOWN)
+
+    if k in ("ArtificialExprMember", "ArtificialSeqGraph"):
         return _finish(Signedness.UNKNOWN)
 
     if k == "ArtificialCoverMax":

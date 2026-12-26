@@ -599,6 +599,9 @@ _CAST_CACHE = {}
 _SIGNED_SYNTAX_CACHE = {}
 _SSA_VAL_STACK = []
 _SSA_WIDTH_STACK = []
+_SSA_WIDTH_SIG = []
+_SSA_WIDTH_SEQ = [0]
+_SSA_WIDTH_CANON = {}
 _SSA_EXPR_STACK = []
 _SSA_NEXT_ID = [0]
 _FN_INLINE_CALL_COUNTS = {}
@@ -1916,6 +1919,9 @@ def reset_global_state():
     _SIGNED_SYNTAX_CACHE.clear()
     del _SSA_VAL_STACK[:]
     del _SSA_WIDTH_STACK[:]
+    del _SSA_WIDTH_SIG[:]
+    _SSA_WIDTH_SEQ[0] = 0
+    _SSA_WIDTH_CANON.clear()
     del _SSA_EXPR_STACK[:]
     _SSA_NEXT_ID[0] = 0
     _FN_INLINE_CALL_COUNTS.clear()
@@ -2829,6 +2835,9 @@ STATE_REGISTRY = MappingProxyType({
     '_SSA_EXPR_STACK': StateSpec('_SSA_EXPR_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SSA_NEXT_ID': StateSpec('_SSA_NEXT_ID', 'reset_per_run', 'worker_private', 'frontend'),
     '_SSA_VAL_STACK': StateSpec('_SSA_VAL_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_CANON': StateSpec('_SSA_WIDTH_CANON', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_SEQ': StateSpec('_SSA_WIDTH_SEQ', 'reset_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_SIG': StateSpec('_SSA_WIDTH_SIG', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SSA_WIDTH_STACK': StateSpec('_SSA_WIDTH_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_STRUCT_MEMBER_CHILDREN': StateSpec('_STRUCT_MEMBER_CHILDREN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_TAINT_STACK': StateSpec('_TAINT_STACK', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
