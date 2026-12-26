@@ -537,7 +537,7 @@ def _collect_select_signals_where(node, pred, descend_selectors=False, _depth=0,
     return out
 
 
-def _collect_select_ident_signals(node, names):
+def _collect_select_ident_signals(node, names, _visited=None):
     """Collect signal keys whose selector AST references any identifier in `names`."""
     if not names or not isinstance(node, dict):
         return []
@@ -545,10 +545,11 @@ def _collect_select_ident_signals(node, names):
         node,
         lambda sn: _signal_node_selectors_use_any_ident(sn, names),
         descend_selectors=True,
+        _visited=_visited,
     )
 
 
-def _collect_folded_select_signals(node):
+def _collect_folded_select_signals(node, _visited=None):
     """Collect signal keys whose selector AST carries any folded identifier-bearing literal."""
     if not isinstance(node, dict):
         return []
@@ -556,6 +557,7 @@ def _collect_folded_select_signals(node):
         node,
         _ast_node_has_folded_sym_select,
         descend_selectors=True,
+        _visited=_visited,
     )
 
 
@@ -792,21 +794,21 @@ def _active_stripped_params(const_map, unroll_const_map):
     return stripped
 
 
-def _record_folded_select_reads(node):
+def _record_folded_select_reads(node, _visited=None):
     """Record read signal keys whose selector AST carries a folded identifier-bearing literal."""
     fout = fo4_state._FOLDED_READS_OUT[0]
     if fout is None or not isinstance(node, dict):
         return
-    for sn in _collect_folded_select_signals(node):
+    for sn in _collect_folded_select_signals(node, _visited=_visited):
         if '[' in sn and not sn.endswith("_dpin"):
             fout.add(sn)
 
 
-def _record_param_sym_reads(node, const_map, unroll_const_map):
+def _record_param_sym_reads(node, const_map, unroll_const_map, _visited_fold=None, _visited_ident=None, _visited_sig=None):
     """Record folded-select reads and stripped-param symbolic reads from `node`."""
     if not isinstance(node, dict):
         return
-    _record_folded_select_reads(node)
+    _record_folded_select_reads(node, _visited=_visited_fold)
     out_slot = fo4_state._PARAM_SYM_OUT[0]
     if out_slot is None or unroll_const_map is None:
         return
@@ -814,10 +816,10 @@ def _record_param_sym_reads(node, const_map, unroll_const_map):
     if not stripped:
         return
     read_set = out_slot[1]
-    for sn in _collect_select_ident_signals(node, stripped):
+    for sn in _collect_select_ident_signals(node, stripped, _visited=_visited_ident):
         if '[' in sn:
             read_set.add(sn)
-    for sn in extract_signals(node):
+    for sn in extract_signals(node, _visited=_visited_sig):
         if '[' in sn and fo4_state.bracket_uses_any_ident(sn, stripped):
             read_set.add(sn)
 
@@ -826,8 +828,14 @@ def _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=Fals
     """Record stripped-param symbolic LHS writes (non-FF) and RHS reads (always)."""
     is_struct_ret = isinstance(rhs, dict) and rhs.get("kind") == "InlinedStructReturn"
     if is_struct_ret:
+        _vf = set()
+        _vi = set()
+        _vs = set()
         for _fn in rhs.get("fields", {}).values():
-            _record_param_sym_reads(_fn, const_map, unroll_const_map)
+            _record_param_sym_reads(
+                _fn, const_map, unroll_const_map,
+                _visited_fold=_vf, _visited_ident=_vi, _visited_sig=_vs,
+            )
     else:
         _record_param_sym_reads(rhs, const_map, unroll_const_map)
     out_slot = fo4_state._PARAM_SYM_OUT[0]
@@ -3022,13 +3030,22 @@ def extract_function_decls(mod_json):
                 defaults = {}
                 formal_types = {}
                 cur_dir = "input"
+                cur_dt = None
                 has_mut_port = False
                 ports = proto.get("portList", {}) or {}
                 for p in ports.get("ports", []) if isinstance(ports, dict) else []:
                     if isinstance(p, dict):
                         _dir = get_text_safe(p.get("direction", "")).strip().lower()
+                        _dt = p.get("dataType")
+                        _is_explicit_dt = isinstance(_dt, dict) and not (
+                            _dt.get("kind") == "ImplicitType" and not (_dt.get("dimensions") or [])
+                        )
                         if _dir:
                             cur_dir = _dir
+                            cur_dt = _dt if _is_explicit_dt else None
+                        elif _is_explicit_dt:
+                            cur_dt = _dt
+                        _eff_dt = _dt if _is_explicit_dt else cur_dt
                         decl = p.get("declarator", {})
                         if isinstance(decl, dict):
                             nm = get_text_safe(decl.get("name"))
@@ -3036,14 +3053,12 @@ def extract_function_decls(mod_json):
                                 formals.append(nm)
                                 if cur_dir in ("output", "inout", "ref"):
                                     has_mut_port = True
-                                _dt = p.get("dataType")
                                 if (
                                     cur_dir == "input"
                                     and not decl.get("dimensions")
-                                    and isinstance(_dt, dict)
-                                    and not (_dt.get("kind") == "ImplicitType" and not (_dt.get("dimensions") or []))
+                                    and isinstance(_eff_dt, dict)
                                 ):
-                                    formal_types[nm] = _dt
+                                    formal_types[nm] = _eff_dt
                                 _ini = decl.get("initializer")
                                 if isinstance(_ini, dict) and _ini.get("kind") == "EqualsValueClause":
                                     _ini = _ini.get("expr", {})
@@ -3552,6 +3567,86 @@ def _stamp_decl_meta_on_node(node, meta, nonfold_ids=None, no_inv_ids=None, dag_
     return out
 
 
+def _r3_lookup_type_ast(tname, mod):
+    """Look up `_R3_TYPES` entry for `tname` (module scope then `<packages>`), following aliases."""
+    cur_name = tname
+    for _ in range(9):
+        if not cur_name:
+            return None
+        entry = None
+        for sc in (mod, "<packages>"):
+            if not sc:
+                continue
+            cand = fo4_state._R3_TYPES.get(sc, {}).get(cur_name)
+            if cand is not None:
+                entry = cand
+                break
+        if entry is None:
+            return None
+        if entry.get("k") != "alias":
+            return entry
+        nxt = entry.get("base")
+        if not nxt:
+            return entry
+        cur_name = nxt
+    return None
+
+
+def _r3_type_is_union(decl_type):
+    """True iff `decl_type = (mod, tname, mult)` resolves to a union in `_R3_TYPES`."""
+    if not (isinstance(decl_type, tuple) and len(decl_type) == 3):
+        return False
+    mod, tname, _ = decl_type
+    entry = _r3_lookup_type_ast(tname, mod)
+    return bool(entry is not None and entry.get("k") == "union")
+
+
+def _r3_member_decl_meta(decl_type, m_tag):
+    """Resolve `(decl_width, decl_type_tuple, is_union)` for dotted member `m_tag`."""
+    if not m_tag or not (isinstance(decl_type, tuple) and len(decl_type) == 3):
+        return (None, None, False)
+    mod, tname, _ = decl_type
+    cur_t = _r3_lookup_type_ast(tname, mod)
+    if cur_t is None:
+        return (None, None, False)
+    segs = [s for s in m_tag.split(".") if s]
+    for idx, seg in enumerate(segs):
+        if cur_t is None or cur_t.get("k") not in ("struct", "union"):
+            return (None, None, False)
+        me = (cur_t.get("members") or {}).get(seg)
+        if me is None:
+            return (None, None, False)
+        dims, upd, next_tn = me
+        if upd > 0:
+            return (None, None, False)
+        mult = None
+        if dims is not None:
+            mult = 1
+            for d in dims:
+                try:
+                    mult *= int(d)
+                except Exception:
+                    mult = None
+                    break
+        if idx == len(segs) - 1:
+            if next_tn:
+                nt = _r3_lookup_type_ast(next_tn, mod)
+                is_u = bool(nt is not None and nt.get("k") == "union")
+                return (None, (mod, next_tn, mult if (mult is not None and mult > 0) else 1), is_u)
+            return (mult if (mult is not None and mult > 0) else None, None, False)
+        if not next_tn:
+            return (None, None, False)
+        cur_t = _r3_lookup_type_ast(next_tn, mod)
+    return (None, None, False)
+
+
+def _is_union_node(node):
+    """True iff AST dict `node` carries union type metadata."""
+    return isinstance(node, dict) and (
+        bool(node.get("__decl_is_union")) or _r3_type_is_union(node.get("__decl_type"))
+    )
+
+
 def _extract_nonconst_sel_exprs(node_or_list):
     """Extract non-constant selector index expressions from AST selector nodes."""
     out = []
@@ -3696,46 +3791,71 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
         m_tag, m_sels = _extract_member_tag_and_sels(new_right)
         fields = new_left.get("fields") or {}
         full_m = get_node_name(new_right) if isinstance(new_right, dict) else ""
-        if full_m and full_m in fields:
-            fval = fields[full_m]
-            return _copy_dunders(new_left, fval if share_refs else copy.deepcopy(fval))
-        if m_tag in fields:
-            fval = fields[m_tag]
-            if m_sels:
-                return _copy_dunders(new_left, _apply_select_to_expr(fval, m_sels, new_right, share_refs))
-            return _copy_dunders(new_left, fval if share_refs else copy.deepcopy(fval))
-        if m_tag:
-            p_dot = m_tag + "."
-            p_brk = m_tag + "["
-            sub_dot = {
-                fk[len(p_dot):]: (fv if share_refs else copy.deepcopy(fv))
-                for fk, fv in fields.items()
-                if fk.startswith(p_dot)
-            }
-            sub_brk = [fk for fk in fields if fk.startswith(p_brk)]
-            base_e = new_left.get("base_expr")
-            if sub_dot and not m_sels and not sub_brk:
-                sub_isr = {
-                    "kind": "InlinedStructReturn",
-                    "base": f"{new_left.get('base', '')}.{m_tag}",
-                    "fields": sub_dot,
+        _is_union = _is_union_node(new_left)
+        _has_u_sibling = False
+        if _is_union and m_tag and fields:
+            _p_dot = m_tag + "."
+            _p_brk = m_tag + "["
+            _has_u_sibling = any(
+                fk != full_m and fk != m_tag
+                and not fk.startswith(_p_dot) and not fk.startswith(_p_brk)
+                for fk in fields
+            )
+        if not _has_u_sibling:
+            if full_m and full_m in fields:
+                fval = fields[full_m]
+                return _copy_dunders(new_left, fval if share_refs else copy.deepcopy(fval))
+            if m_tag in fields:
+                fval = fields[m_tag]
+                if m_sels:
+                    return _copy_dunders(new_left, _apply_select_to_expr(fval, m_sels, new_right, share_refs))
+                return _copy_dunders(new_left, fval if share_refs else copy.deepcopy(fval))
+            if m_tag:
+                p_dot = m_tag + "."
+                p_brk = m_tag + "["
+                sub_dot = {
+                    fk[len(p_dot):]: (fv if share_refs else copy.deepcopy(fv))
+                    for fk, fv in fields.items()
+                    if fk.startswith(p_dot)
                 }
-                if isinstance(base_e, dict):
-                    sub_isr["base_expr"] = _project_dotted_member(base_e, m_tag, share_refs)
-                return _copy_dunders(new_left, sub_isr)
-            if not sub_dot and not sub_brk:
-                if isinstance(base_e, dict):
-                    return _copy_dunders(
-                        new_left,
-                        _apply_member_to_expr(
-                            base_e, new_right, template_node, share_refs,
-                            is_member_access=is_member_access, allow_plain_scoped=allow_plain_scoped,
-                        ),
-                    )
-                return _copy_dunders(
-                    new_left,
-                    {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}},
-                )
+                sub_brk = [fk for fk in fields if fk.startswith(p_brk)]
+                base_e = new_left.get("base_expr")
+                if sub_dot and not m_sels and not sub_brk:
+                    sub_isr = {
+                        "kind": "InlinedStructReturn",
+                        "base": f"{new_left.get('base', '')}.{m_tag}",
+                        "fields": sub_dot,
+                    }
+                    if isinstance(base_e, dict):
+                        sub_isr["base_expr"] = _project_dotted_member(base_e, m_tag, share_refs)
+                    out_sub = _copy_dunders(new_left, sub_isr)
+                    if out_sub is sub_isr:
+                        out_sub = dict(sub_isr)
+                    out_sub.pop("__decl_width", None)
+                    out_sub.pop("__decl_type", None)
+                    out_sub.pop("__decl_is_union", None)
+                    _mw, _mt, _mu = _r3_member_decl_meta(new_left.get("__decl_type"), m_tag)
+                    if _mw is not None:
+                        out_sub["__decl_width"] = _mw
+                    if _mt is not None:
+                        out_sub["__decl_type"] = _mt
+                    if _mu:
+                        out_sub["__decl_is_union"] = True
+                    return out_sub
+                if not sub_dot and not sub_brk:
+                    if not (_is_union and fields):
+                        if isinstance(base_e, dict):
+                            return _copy_dunders(
+                                new_left,
+                                _apply_member_to_expr(
+                                    base_e, new_right, template_node, share_refs,
+                                    is_member_access=is_member_access, allow_plain_scoped=allow_plain_scoped,
+                                ),
+                            )
+                        return _copy_dunders(
+                            new_left,
+                            {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}},
+                        )
     if lk == "AssignmentPatternExpression":
         m_tag, m_sels = _extract_member_tag_and_sels(new_right)
         pat = new_left.get("pattern")
@@ -4114,6 +4234,21 @@ def _array_select_mux_info(keys, subst_sels, decl_dims=()):
     return (decl_prod if decl_prod > 0 else tuple_cnt, arr_dims)
 
 
+def _replace_decl_dunders(node, mw, mt, mu):
+    """Return a shallow copy of `node` with stale __decl_* keys replaced by `(mw, mt, mu)`."""
+    out = dict(node)
+    out.pop("__decl_width", None)
+    out.pop("__decl_type", None)
+    out.pop("__decl_is_union", None)
+    if mw is not None:
+        out["__decl_width"] = mw
+    if mt is not None:
+        out["__decl_type"] = mt
+    if mu:
+        out["__decl_is_union"] = True
+    return out
+
+
 def _with_newer_sub_keys(key, val, var_map, share_refs):
     """Combine `val` with any field/element sub-keys written under `key`."""
     p_dot = key + "."
@@ -4122,6 +4257,13 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
     brk_keys = sorted(k for k in var_map if k.startswith(p_brk))
     if not dot_keys and not brk_keys:
         return val if share_refs else copy.deepcopy(val)
+    _mem_meta = None
+    if isinstance(val, dict) and val.get("kind") == "ArtificialExprMember" and not val.get("selectors"):
+        _mt_tag = (val.get("member_tag") or {}).get("text", "")
+        if _mt_tag:
+            _cand_meta = _r3_member_decl_meta(val.get("__decl_type"), _mt_tag)
+            if _cand_meta[0] is not None or _cand_meta[1] is not None or _cand_meta[2]:
+                _mem_meta = _cand_meta
     if dot_keys and not brk_keys:
         fields = {
             sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
@@ -4130,7 +4272,8 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
         isr = {"kind": "InlinedStructReturn", "base": key, "fields": fields}
         if isinstance(val, dict) and not val.get("__uninit_decl"):
             isr["base_expr"] = val if share_refs else copy.deepcopy(val)
-        return _copy_dunders(val, isr)
+        res = _copy_dunders(val, isr)
+        return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
     sub_vals = [
         var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
         for sk in sorted(dot_keys + brk_keys)
@@ -4138,9 +4281,73 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
     if isinstance(val, dict) and val.get("__uninit_decl"):
         if len(sub_vals) == 1:
             return _copy_dunders(val, sub_vals[0])
-        return _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": sub_vals})
+        res = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": sub_vals})
+        return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
     base = val if share_refs else copy.deepcopy(val)
-    return _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base] + sub_vals})
+    res = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base] + sub_vals})
+    return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
+
+
+def _resolve_union_scoped_read(full_key, sub_right, node, var_map, share_refs):
+    """Preserve sibling member writes when reading a field of a local union or struct-nested union."""
+    for p_nm in _parent_prefixes(full_key):
+        if p_nm not in var_map or not full_key.startswith(p_nm + "."):
+            continue
+        p_val = var_map[p_nm]
+        if not isinstance(p_val, dict):
+            continue
+        candidates = []
+        if _is_union_node(p_val):
+            candidates.append((p_nm, "", (p_val.get("__decl_width"), p_val.get("__decl_type"), True)))
+        suffix = full_key[len(p_nm) + 1:]
+        segs = suffix.split(".")
+        if len(segs) > 1:
+            for idx in range(1, len(segs)):
+                rel = ".".join(segs[:idx])
+                _mw, _mt, _mu = _r3_member_decl_meta(p_val.get("__decl_type"), rel)
+                if _mu:
+                    candidates.append((f"{p_nm}.{rel}", rel, (_mw, _mt, True)))
+        for u_pref, rel_from_p, u_meta in candidates:
+            up_dot = u_pref + "."
+            up_brk = u_pref + "["
+            fk_dot = full_key + "."
+            fk_brk = full_key + "["
+            has_sib = any(
+                (sk.startswith(up_dot) or sk.startswith(up_brk))
+                and sk != full_key
+                and not sk.startswith(fk_dot)
+                and not sk.startswith(fk_brk)
+                for sk in var_map
+            )
+            if not has_sib:
+                continue
+            if rel_from_p == "":
+                u_base = p_val
+            elif p_val.get("__uninit_decl"):
+                u_base = _replace_decl_dunders(
+                    {
+                        "kind": "IntegerLiteralExpression",
+                        "literal": {"kind": "IntegerLiteral", "text": "0"},
+                        "__uninit_decl": True,
+                    },
+                    *u_meta,
+                )
+            else:
+                u_base = _replace_decl_dunders(
+                    _project_dotted_member(p_val, rel_from_p, share_refs),
+                    *u_meta,
+                )
+            u_val = _with_newer_sub_keys(u_pref, u_base, var_map, share_refs)
+            rem_rel = full_key[len(u_pref) + 1:]
+            rem_segs = [s for s in rem_rel.split(".") if s]
+            cur = u_val
+            if len(rem_segs) > 1:
+                cur = _project_dotted_member(cur, ".".join(rem_segs[:-1]), share_refs)
+            return _apply_member_to_expr(
+                cur, sub_right, node, share_refs,
+                is_member_access=False, allow_plain_scoped=(not share_refs),
+            )
+    return None
 
 
 def _merge_local_sibling_writes(cand, base_nm, val, var_map, share_refs):
@@ -4150,17 +4357,23 @@ def _merge_local_sibling_writes(cand, base_nm, val, var_map, share_refs):
     p_brk = cand + "["
     p_dot = cand + "."
     cand_has_brk = "[" in cand
+    _p_len = len(p_base)
+    _cand_simple = cand_has_brk and cand.endswith("]") and cand[_p_len:-1].isdigit()
     sib_keys = []
-    for sk in sorted(var_map):
+    for sk in var_map:
         if sk == cand or not sk.startswith(p_base):
             continue
         if sk.startswith(p_brk) or sk.startswith(p_dot):
+            continue
+        if _cand_simple and sk.endswith("]") and sk[_p_len:-1].isdigit():
             continue
         if ((fo4_state.has_symbolic_bracket(sk) and fo4_state.sym_key_may_alias(cand, sk))
                 or (cand_has_brk and fo4_state.opt_overlapping_siblings(cand, (sk,)))):
             sib_keys.append(sk)
     if not sib_keys:
         return base_expr
+    if len(sib_keys) > 1:
+        sib_keys.sort()
     sib_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sib_keys]
     return _copy_dunders(val, {
         "kind": "ArtificialCoverMax",
@@ -4217,6 +4430,10 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
             lhs_view = _resolve_lhs_target(node["left"], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
             full_key = get_node_name({"kind": "ScopedName", "left": lhs_view, "right": sub_right})
             left_key = get_node_name(lhs_view)
+            if full_key and not _extract_nonconst_sel_exprs(lhs_view):
+                _u_res = _resolve_union_scoped_read(full_key, sub_right, node, var_map, share_refs)
+                if _u_res is not None:
+                    return _u_res
             if full_key and full_key in var_map:
                 return _merge_scoped_local_siblings(full_key, left_key, var_map[full_key], var_map, share_refs)
             if isinstance(sub_right, dict) and sub_right.get("kind") == "IdentifierSelectName":
@@ -4363,7 +4580,13 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                                 sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
                                 for sk in dot_subs
                             }
-                            return _copy_dunders(p_val, {"kind": "InlinedStructReturn", "base": full_key, "fields": fields})
+                            res_isr = _copy_dunders(p_val, {"kind": "InlinedStructReturn", "base": full_key, "fields": fields})
+                            if full_key.startswith(p_nm + "."):
+                                _rel = full_key[len(p_nm) + 1:]
+                                _rm = _r3_member_decl_meta(p_val.get("__decl_type"), _rel)
+                                if _rm[0] is not None or _rm[1] is not None or _rm[2]:
+                                    res_isr = _replace_decl_dunders(res_isr, *_rm)
+                            return res_isr
                         if dot_subs or brk_subs:
                             arms = [
                                 var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
@@ -6578,7 +6801,7 @@ def _collect_ssa_slot_ids(node, out_ids, seen):
                     stack.append(it)
 
 
-def _wrap_ssa_graph(expr, ssa_bindings):
+def _wrap_ssa_graph(expr, ssa_bindings, _slot_memo=None):
     """Wrap `expr` with reachable bindings from `ssa_bindings` in an `ArtificialSeqGraph`."""
     if not ssa_bindings or not isinstance(expr, dict):
         return expr
@@ -6596,8 +6819,20 @@ def _wrap_ssa_graph(expr, ssa_bindings):
     keep = set(work)
     while work:
         sid = work.pop()
-        sub = set()
-        _collect_ssa_slot_ids(by_id[sid].get("expr"), sub, seen)
+        b_expr = by_id[sid].get("expr")
+        if _slot_memo is not None and isinstance(b_expr, dict):
+            bid = id(b_expr)
+            ent = _slot_memo.get(bid)
+            if ent is not None and ent[0] is b_expr:
+                sub = ent[1]
+            else:
+                tmp = set()
+                _collect_ssa_slot_ids(b_expr, tmp, set())
+                sub = frozenset(tmp)
+                _slot_memo[bid] = (b_expr, sub)
+        else:
+            sub = set()
+            _collect_ssa_slot_ids(b_expr, sub, seen)
         for dep in sub:
             if dep in by_id and dep not in keep:
                 keep.add(dep)
@@ -6958,14 +7193,35 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                     _dv = abs(_lv - _rv) + 1
                         _decl_dims.append(_dv if (isinstance(_dv, int) and _dv > 0) else None)
                     _dmeta = None
+                    _is_decl_union = False
+                    if isinstance(_decl_type_node, dict):
+                        _dtk = _decl_type_node.get("kind", "")
+                        if _dtk == "UnionType":
+                            _is_decl_union = True
+                        elif _decl_dims and _dtk == "NamedType":
+                            _tn_u = _r3_type_name(_decl_type_node)
+                            if _tn_u:
+                                _is_decl_union = _r3_type_is_union((fo4_state._CUR_MODULE[0] or "", _tn_u, 1))
                     if not _decl_dims:
                         _dm_cand = _extract_decl_packed_meta(_decl_type_node, scope[0])
                         if _dm_cand[0] is not None or _dm_cand[1] is not None:
                             _dmeta = _dm_cand
                             if decl_meta is not None:
                                 decl_meta[name] = _dmeta
+                        elif isinstance(_decl_type_node, dict) and _decl_type_node.get("kind") in ("StructType", "UnionType"):
+                            _cur_mod = fo4_state._CUR_MODULE[0] or ""
+                            _anon_key = f"<anon:{_cur_mod}.{name}>"
+                            if _anon_key in fo4_state._R3_TYPES.get(_cur_mod, {}):
+                                _amult = _packed_dims_product(_decl_type_node.get("dimensions") or [], scope[0]) or 1
+                                _dmeta = (None, (_cur_mod, _anon_key, _amult))
+                                if decl_meta is not None:
+                                    decl_meta[name] = _dmeta
+                            elif decl_meta is not None:
+                                decl_meta.pop(name, None)
                         elif decl_meta is not None:
                             decl_meta.pop(name, None)
+                        if _dmeta is not None and not _is_decl_union and _r3_type_is_union(_dmeta[1]):
+                            _is_decl_union = True
                     elif decl_meta is not None:
                         decl_meta.pop(name, None)
                     if isinstance(init, dict):
@@ -6989,9 +7245,13 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         _new_d = _maybe_checkpoint_ssa(
                             _new_d, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
                         )
-                        if _decl_dims and isinstance(_new_d, dict):
+                        if (_decl_dims or _is_decl_union) and isinstance(_new_d, dict):
                             _old_d = _new_d
-                            _new_d = {**_old_d, "__decl_dims": tuple(_decl_dims)}
+                            _new_d = dict(_old_d)
+                            if _decl_dims:
+                                _new_d["__decl_dims"] = tuple(_decl_dims)
+                            if _is_decl_union:
+                                _new_d["__decl_is_union"] = True
                             _old_id = id(_old_d)
                             if _old_id in nonfold_ids:
                                 nonfold_ids[id(_new_d)] = _new_d
@@ -7014,6 +7274,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             )
                         if _decl_dims:
                             _uninit_d["__decl_dims"] = tuple(_decl_dims)
+                        if _is_decl_union:
+                            _uninit_d["__decl_is_union"] = True
                         local_vars[name] = _uninit_d
         _dn = _direct_block_decl_names(stmt)
         if _dn:
@@ -7886,6 +8148,51 @@ def _unwrap_prop_seq(node):
     return node
 
 
+_LOOP_STMT_KINDS = frozenset((
+    "ForLoopStatement", "LoopStatement", "ForeachLoopStatement",
+    "RepeatLoopStatement", "DoWhileLoopStatement",
+))
+
+
+def _func_has_loop(items):
+    """Iterative read-only check for loop statements in a function body."""
+    if not items:
+        return False
+    stack = list(items)
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, dict):
+            k = cur.get("kind", "")
+            if k == "FunctionDeclaration":
+                continue
+            if k in _LOOP_STMT_KINDS:
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+_SCALAR_FORMAL_KINDS = frozenset((
+    "LogicType", "BitType", "RegType", "ImplicitType",
+    "IntType", "IntegerType", "ShortIntType", "LongIntType", "ByteType",
+))
+_DISALLOWED_TPL_ACTUAL_KINDS = frozenset((
+    "InlinedStructReturn", "ArtificialCoverMax",
+    "IntegerLiteralExpression", "IntegerVectorExpression",
+    "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
+))
+
+
 def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_pt=None,
                          fn_const_map=None, fn_param_types=None,
                          caller_ucm=None, fn_unroll_const_map=None,
@@ -8138,6 +8445,209 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                 return {"kind": "ArtificialCoverMax", "arms": _args_list}
             return {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}}
 
+    # Call #2+ SSA template reuse for loop-bearing scalar-argument functions.
+    # Keeps Call #1 on the normal path and skips aliased/constant/struct/mutated
+    # calls so GF(2) cancellation and const-folding stay exact.
+    if (not _dag_budget[8]
+            and formals
+            and _base_ucm is None
+            and _callee_ucm is None
+            and not func.get("has_mut_port")
+            and _func_has_loop(func["items"])):
+        _tpl_ok = True
+        for _f in formals:
+            _lv = local_vars.get(_f)
+            if not isinstance(_lv, dict):
+                _tpl_ok = False
+                break
+            if _f in _callee_cm:
+                _tpl_ok = False
+                break
+            _ft = _formal_types.get(_f)
+            if not isinstance(_ft, dict) or _ft.get("kind") not in _SCALAR_FORMAL_KINDS:
+                _tpl_ok = False
+                break
+            _dm = _decl_meta.get(_f)
+            if not _dm or _dm[0] is None or _dm[0] <= 0 or _dm[1] is not None:
+                _tpl_ok = False
+                break
+            if _lv.get("kind") in _DISALLOWED_TPL_ACTUAL_KINDS:
+                _tpl_ok = False
+                break
+            if _eval_select_index(_lv, None, None) is not None:
+                _tpl_ok = False
+                break
+        if _tpl_ok and len(formals) >= 2:
+            _seen_act_ck = set()
+            for _f in formals:
+                _ack = _canonical_ast(local_vars[_f], _memo=fo4_state._NODE_CANON_CACHE)
+                if _ack in _seen_act_ck:
+                    _tpl_ok = False
+                    break
+                _seen_act_ck.add(_ack)
+        _tpl_key = None
+        if _tpl_ok:
+            try:
+                _cm_items = tuple(sorted(_def_base_cm.items()))
+                _pt_items = tuple(sorted((_def_base_pt or {}).items()))
+                _tpl_key = (fo4_state._CUR_MODULE[0] or "", fname, id(func), id(func_map), _cm_items, _pt_items)
+                hash(_tpl_key)
+            except TypeError:
+                _tpl_key = None
+        if _tpl_key is not None:
+            _tpl_cnt = fo4_state._FN_INLINE_CALL_COUNTS.get(_tpl_key, 0) + 1
+            fo4_state._FN_INLINE_CALL_COUNTS[_tpl_key] = _tpl_cnt
+            if _tpl_cnt >= 2:
+                _tpl_ent = fo4_state._FN_INLINE_TEMPLATE_CACHE.get(_tpl_key)
+                if _tpl_ent is None or _tpl_ent[0] is not func or _tpl_ent[1] is not func_map:
+                    _tpl_uid = len(fo4_state._FN_INLINE_TEMPLATE_CACHE) + 1
+                    _arg_spec = []
+                    _tpl_local_vars = {}
+                    for _j, _f in enumerate(formals):
+                        _tag = f"__fnarg_{_tpl_uid}_{_j}"
+                        _wj = _decl_meta[_f][0]
+                        _arg_spec.append((_f, _tag, _wj))
+                        _tpl_local_vars[_f] = {
+                            "kind": "ArtificialSsaSlot",
+                            "slot_tag": {"kind": "Identifier", "text": _tag},
+                            "__decl_width": _wj,
+                        }
+                    _tpl_budget = _make_dag_budget()
+                    _tpl_ssa_bindings = []
+                    _tpl_size_memo = {}
+                    _tpl_nonfold_ids = {}
+                    _tpl_no_inv_ids = {}
+                    _tpl_nonconst_memo = {}
+                    _tpl_folded_items = []
+                    _tcm = _def_base_cm
+                    _tpt = _def_base_pt
+                    for _fit in func["items"]:
+                        if isinstance(_fit, dict):
+                            _dn = _direct_block_decl_names(_fit)
+                            if _dn:
+                                _tcm = _strip_shadow(_tcm, _dn) or {}
+                                _tpt = _strip_shadow(_tpt, _dn)
+                        _tpl_folded_items.append(_fold_const_selects(_fit, _tcm, _tpt))
+                    _tpl_folded_ret = _find_func_return(_tpl_folded_items, fname)
+                    if _tpl_folded_ret is None:
+                        _tpl_folded_ret = _fold_const_selects(return_expr, _tcm, _tpt)
+                    _tpl_scope = [dict(_def_base_cm), dict(_def_base_pt or {}), None]
+                    for _it in _tpl_folded_items:
+                        if isinstance(_it, dict) and _it.get("kind") == "ReturnStatement":
+                            break
+                        _process_stmt_inline(
+                            _it, _tpl_local_vars, func_map, depth + 1,
+                            fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                            fn_unroll_const_map=fn_unroll_const_map, scope=_tpl_scope,
+                            size_memo=_tpl_size_memo, nonfold_ids=_tpl_nonfold_ids,
+                            no_inv_ids=_tpl_no_inv_ids, nonconst_memo=_tpl_nonconst_memo,
+                            dag_budget=_tpl_budget, ssa_bindings=_tpl_ssa_bindings,
+                            decl_meta=_decl_meta,
+                        )
+                        if _tpl_budget[8] and _tpl_budget[2] is not None:
+                            break
+                    if not _body_has_return_stmt(_tpl_folded_items) and fname in _tpl_local_vars:
+                        _tpl_subst_ret = _tpl_local_vars[fname]
+                    else:
+                        _tpl_subst_ret = _substitute_idents(
+                            _tpl_folded_ret, _tpl_local_vars,
+                            share_refs=True, nonfold_ids=_tpl_nonfold_ids,
+                        )
+                    _tpl_ret_base = ""
+                    if isinstance(return_expr, dict) and return_expr.get("kind") == "IdentifierName":
+                        _tri = return_expr.get("identifier", {})
+                        _tpl_ret_base = _tri.get("text", "") if isinstance(_tri, dict) else ""
+                    _tpl_is_struct_ret = bool(
+                        _tpl_ret_base
+                        and any(
+                            _k != _tpl_ret_base
+                            and (_k.startswith(_tpl_ret_base + ".") or _k.startswith(_tpl_ret_base + "["))
+                            for _k in _tpl_local_vars
+                        )
+                    )
+                    _tpl_data = None
+                    if (not _tpl_is_struct_ret
+                            and _tpl_budget[2] is None
+                            and isinstance(_tpl_subst_ret, dict)
+                            and _tpl_subst_ret.get("kind") != "InlinedStructReturn"):
+                        _tpl_inlined_ret = inline_calls_in_tree(
+                            _tpl_subst_ret, func_map,
+                            fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                            fn_unroll_const_map=fn_unroll_const_map,
+                            size_memo=_tpl_size_memo, nonfold_ids=_tpl_nonfold_ids,
+                            no_inv_ids=_tpl_no_inv_ids, nonconst_memo=_tpl_nonconst_memo,
+                            dag_budget=_tpl_budget,
+                        )
+                        _tpl_inlined_bindings = []
+                        for _tb in _tpl_ssa_bindings:
+                            _tbe = _tb.get("expr")
+                            _tbe_new = inline_calls_in_tree(
+                                _tbe, func_map,
+                                fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                fn_unroll_const_map=fn_unroll_const_map,
+                                size_memo=_tpl_size_memo, nonfold_ids=_tpl_nonfold_ids,
+                                no_inv_ids=_tpl_no_inv_ids, nonconst_memo=_tpl_nonconst_memo,
+                                dag_budget=_tpl_budget,
+                            )
+                            if _tbe_new is not _tbe:
+                                _tb = dict(_tb)
+                                _tb["expr"] = _tbe_new
+                            _tpl_inlined_bindings.append(_tb)
+                        if (_tpl_budget[2] is None
+                                and isinstance(_tpl_inlined_ret, dict)
+                                and _tpl_inlined_ret.get("kind") != "InlinedStructReturn"):
+                            _wrapped = _wrap_ssa_graph(_tpl_inlined_ret, _tpl_inlined_bindings)
+                            if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
+                                _tpl_inner_bindings = tuple(_wrapped.get("bindings") or ())
+                                _tpl_result = _wrapped.get("result")
+                            else:
+                                _tpl_inner_bindings = ()
+                                _tpl_result = _wrapped
+                            _used_tags = set()
+                            _seen_u = set()
+                            _collect_ssa_slot_ids(_tpl_result, _used_tags, _seen_u)
+                            for _tb in _tpl_inner_bindings:
+                                _collect_ssa_slot_ids(_tb.get("expr"), _used_tags, _seen_u)
+                            _used_arg_spec = tuple(
+                                _sp for _sp in _arg_spec if _sp[1] in _used_tags
+                            )
+                            _ret_dunders = {
+                                _dk: _dv for _dk, _dv in _wrapped.items()
+                                if isinstance(_dk, str) and _dk.startswith("__")
+                            }
+                            _tpl_data = (_used_arg_spec, _tpl_inner_bindings, _tpl_result, _ret_dunders)
+                    _tpl_ent = (func, func_map, _tpl_data)
+                    fo4_state._FN_INLINE_TEMPLATE_CACHE[_tpl_key] = _tpl_ent
+                _tpl_data = _tpl_ent[2]
+                if _tpl_data is not None:
+                    _used_arg_spec, _tpl_inner_bindings, _tpl_result, _ret_dunders = _tpl_data
+                    _arg_bindings = [
+                        {
+                            "kind": "ArtificialSsaBind",
+                            "slot_tag": {"kind": "Identifier", "text": _tag_j},
+                            "expr": local_vars[_fj],
+                            "__decl_width": _wj,
+                        }
+                        for _fj, _tag_j, _wj in _used_arg_spec
+                    ]
+                    _all_bindings = _arg_bindings + list(_tpl_inner_bindings)
+                    if _all_bindings:
+                        _out_sg = {
+                            "kind": "ArtificialSeqGraph",
+                            "bindings": _all_bindings,
+                            "result": _tpl_result,
+                        }
+                    else:
+                        _out_sg = dict(_tpl_result)
+                    for _dk, _dv in _ret_dunders.items():
+                        _out_sg[_dk] = _dv
+                    if _dag_budget[2] is None and _dag_budget_account(_out_sg, _dag_budget):
+                        _dag_budget_trip(_dag_budget, fname, [fname])
+                    if (_no_inv_ids is not None
+                            and not _tree_has_invocation(_out_sg, no_inv_ids=_no_inv_ids, func_map=func_map)):
+                        _no_inv_ids[id(_out_sg)] = _out_sg
+                    return _out_sg
+
     # Stage A: fold callee body in its own declaration scope BEFORE substituting
     # caller actual arguments so caller locals/loop vars never leak into callee.
     _folded_items = []
@@ -8227,6 +8737,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         # _process_stmt_inline, which must NOT block the field reconstruction
         # (else the return folds to that 0 and the whole struct vanishes).
         _fields = {}
+        _wrap_slot_memo = {}
         for _k, _v in local_vars.items():
             if _k == _ret_base:
                 continue
@@ -8242,6 +8753,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                             nonconst_memo=_nonconst_memo, dag_budget=_dag_budget,
                         ),
                         _ssa_bindings,
+                        _slot_memo=_wrap_slot_memo,
                     )
         if _fields:
             _isr = {"kind": "InlinedStructReturn", "base": _ret_base, "fields": _fields}
@@ -8257,6 +8769,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         nonconst_memo=_nonconst_memo, dag_budget=_dag_budget,
                     ),
                     _ssa_bindings,
+                    _slot_memo=_wrap_slot_memo,
                 )
             if isinstance(_bv, dict):
                 _isr = _copy_dunders(_bv, _isr)
@@ -8280,6 +8793,7 @@ def _tree_has_invocation(node, no_inv_ids=None, func_map=None):
         return False
     stack = [node]
     seen = set()
+    seen_dicts = {} if no_inv_ids is not None else None
     while stack:
         cur = stack.pop()
         cid = id(cur)
@@ -8289,6 +8803,8 @@ def _tree_has_invocation(node, no_inv_ids=None, func_map=None):
         if isinstance(cur, dict):
             if no_inv_ids is not None and cid in no_inv_ids:
                 continue
+            if seen_dicts is not None:
+                seen_dicts[cid] = cur
             if cur.get("kind") == "InvocationExpression":
                 left = cur.get("left")
                 left_kind = left.get("kind") if isinstance(left, dict) else None
@@ -8302,6 +8818,8 @@ def _tree_has_invocation(node, no_inv_ids=None, func_map=None):
             for it in cur:
                 if isinstance(it, (dict, list)):
                     stack.append(it)
+    if seen_dicts:
+        no_inv_ids.update(seen_dicts)
     return False
 
 

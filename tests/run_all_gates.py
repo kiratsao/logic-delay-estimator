@@ -38,21 +38,24 @@ MODULES = (
     "test_pr2_review_round11",
     "test_pr2_review_round12",
     "test_pr2_review_round13",
+    "test_pr2_review_round14",
 )
 
 PART1_MODULES = MODULES[:9]
 PART2_MODULES = MODULES[9:14]
-PART3_MODULES = MODULES[14:]
+PART3_MODULES = MODULES[14:20]
+PART4_MODULES = MODULES[20:]
 
 
 def main():
     ap = argparse.ArgumentParser(description="Run LDE gate suites.")
-    ap.add_argument("--part", choices=("1", "2", "3", "all"), default="all")
+    ap.add_argument("--part", choices=("1", "2", "3", "4", "all"), default="all")
     args = ap.parse_args()
     selected = (
         PART1_MODULES if args.part == "1"
         else PART2_MODULES if args.part == "2"
         else PART3_MODULES if args.part == "3"
+        else PART4_MODULES if args.part == "4"
         else MODULES
     )
     t0 = time.monotonic()

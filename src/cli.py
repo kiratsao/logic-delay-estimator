@@ -3131,6 +3131,36 @@ def _main_impl():
             if _members:
                 for _m in list(_members): _collect_pkg_funcs(_m)
         _collect_pkg_funcs(_tree.root)
+        _cu_members = get_safe(_tree.root, "members")
+        if _cu_members:
+            _cu_typedefs = []
+            _cu_params = []
+            for _cm_node in list(_cu_members):
+                _cmk = get_safe(_cm_node.kind, "name", str(getattr(_cm_node, "kind", "")))
+                if _cmk == "TypedefDeclaration":
+                    try:
+                        _cu_typedefs.append(json.loads(_cm_node.to_json()))
+                    except Exception:
+                        pass
+                elif _cmk in ("ParameterDeclarationStatement", "ParameterDeclaration"):
+                    try:
+                        _cu_params.append(json.loads(_cm_node.to_json()))
+                    except Exception:
+                        pass
+            if _cu_typedefs:
+                _prev_mod = fo4_state._CUR_MODULE[0]
+                _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+                try:
+                    _cu_pmap = dict(_prev_r3_pkg)
+                    if _cu_params:
+                        _cu_pmap.update(extract_param_values({"kind": "CompilationUnit", "members": _cu_params}))
+                    extract_decl_widths({"kind": "CompilationUnit", "members": _cu_typedefs}, "<packages>", _cu_pmap)
+                finally:
+                    fo4_state._CUR_MODULE[0] = _prev_mod
+                    if _prev_r3_pkg:
+                        fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
+                    else:
+                        fo4_state._R3_PARAMS.pop("<packages>", None)
     for _pkg in fo4_state._PACKAGE_BODIES:
         _pn = getattr(_pkg, "name", "") or ""
         if not _pn:

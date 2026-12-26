@@ -151,23 +151,77 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None
     return _cancel_gf2_leaves(raw_leaves, const_map=const_map, _canon_memo=_canon_memo, nocancel_pred=nocancel_pred)
 
 
+def _shallow_leaf_sig(leaf):
+    """Cheap shallow signature guaranteed equal for any two structurally identical leaves."""
+    n = _unparen(leaf)
+    if not isinstance(n, dict):
+        return ("__other__", str(n))
+    k = n.get("kind", "")
+    if k == "IdentifierName":
+        ident = n.get("identifier")
+        return (k, ident.get("text", "") if isinstance(ident, dict) else "")
+    if k == "IdentifierSelectName":
+        ident = n.get("identifier")
+        nm = ident.get("text", "") if isinstance(ident, dict) else ""
+        sels = n.get("selectors")
+        if isinstance(sels, list):
+            if len(sels) == 1 and isinstance(sels[0], dict):
+                sel = sels[0].get("selector")
+                ex = _unparen(sel.get("expr") if isinstance(sel, dict) else sels[0].get("expr"))
+                if isinstance(ex, dict) and ex.get("kind") == "IntegerLiteralExpression":
+                    lit = ex.get("literal")
+                    if isinstance(lit, dict):
+                        return (k, nm, 1, lit.get("text", ""))
+            return (k, nm, len(sels))
+        return (k, nm)
+    if k in ("IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression", "RealLiteralExpression"):
+        lit = n.get("literal")
+        return (k, lit.get("text", "") if isinstance(lit, dict) else "")
+    if k == "IntegerVectorExpression":
+        sz = n.get("size")
+        val = n.get("value")
+        return (
+            k,
+            sz.get("text", "") if isinstance(sz, dict) else "",
+            val.get("text", "") if isinstance(val, dict) else "",
+        )
+    return (k,)
+
+
 def _cancel_gf2_leaves(raw_leaves, const_map=None, _canon_memo=None, nocancel_pred=None):
     """Apply mod-2 leaf cancellation and const-0 elimination in appearance order."""
     if _canon_memo is None:
         _canon_memo = {}
-    entries = {}
-    order = []
+    items = []
+    buckets = {}
     cancelled = []
     dropped_zero = False
     had_raw = False
-    for leaf in raw_leaves:
+    for idx, leaf in enumerate(raw_leaves):
         if nocancel_pred is not None and nocancel_pred(leaf):
             had_raw = True
-            order.append(("raw", leaf))
+            items.append(("raw", leaf, None))
             continue
         if _is_clean_zero(leaf, const_map):
             cancelled.append(leaf)
             dropped_zero = True
+            continue
+        sig = _shallow_leaf_sig(leaf)
+        buckets.setdefault(sig, []).append(idx)
+        items.append(("cand", leaf, sig))
+
+    entries = {}
+    order = []
+    for idx, (ikind, leaf, sig) in enumerate(items):
+        if ikind == "raw":
+            order.append(("raw", leaf))
+            continue
+        if ikind != "cand":
+            continue
+        if len(buckets[sig]) == 1:
+            key = ("__solo__", idx)
+            entries[key] = [leaf, 1]
+            order.append(("key", key))
             continue
         key = _canonical_leaf_key(leaf, _canon_memo=_canon_memo)
         if key is None:

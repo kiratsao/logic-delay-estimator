@@ -599,7 +599,10 @@ _CAST_CACHE = {}
 _SIGNED_SYNTAX_CACHE = {}
 _SSA_VAL_STACK = []
 _SSA_WIDTH_STACK = []
+_SSA_EXPR_STACK = []
 _SSA_NEXT_ID = [0]
+_FN_INLINE_CALL_COUNTS = {}
+_FN_INLINE_TEMPLATE_CACHE = {}
 
 _MUX_DIAG   = {"hits": 0, "samples": []}
 _WIDTH_DIAG = {"hits": 0, "samples": []}
@@ -1913,7 +1916,10 @@ def reset_global_state():
     _SIGNED_SYNTAX_CACHE.clear()
     del _SSA_VAL_STACK[:]
     del _SSA_WIDTH_STACK[:]
+    del _SSA_EXPR_STACK[:]
     _SSA_NEXT_ID[0] = 0
+    _FN_INLINE_CALL_COUNTS.clear()
+    _FN_INLINE_TEMPLATE_CACHE.clear()
     del _LOOP_JUMP_STACK[:]
     del _LOOP_ACC_FLAGS_STACK[:]
 
@@ -2703,6 +2709,8 @@ STATE_REGISTRY = MappingProxyType({
     '_FANOUT_READS': StateSpec('_FANOUT_READS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_FEATAB_FROM': StateSpec('_FEATAB_FROM', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_FILL1_CACHE': StateSpec('_FILL1_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_FN_INLINE_CALL_COUNTS': StateSpec('_FN_INLINE_CALL_COUNTS', 'clear_per_run', 'worker_private', 'frontend'),
+    '_FN_INLINE_TEMPLATE_CACHE': StateSpec('_FN_INLINE_TEMPLATE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),
     '_FOLDED_READS_OUT': StateSpec('_FOLDED_READS_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
     '_FOLDED_SELECT_READS': StateSpec('_FOLDED_SELECT_READS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_FOR_LOOP_DEPTH': StateSpec('_FOR_LOOP_DEPTH', 'clear_per_run', 'shard_merged', 'cross_phase'),
@@ -2818,6 +2826,7 @@ STATE_REGISTRY = MappingProxyType({
     '_SITEFOLD_ALT_BODIES': StateSpec('_SITEFOLD_ALT_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_SITE_OCC': StateSpec('_SITE_OCC', 'clear_per_run', 'shard_merged', 'frontend'),
     '_SITE_SELTYPE': StateSpec('_SITE_SELTYPE', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_SSA_EXPR_STACK': StateSpec('_SSA_EXPR_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SSA_NEXT_ID': StateSpec('_SSA_NEXT_ID', 'reset_per_run', 'worker_private', 'frontend'),
     '_SSA_VAL_STACK': StateSpec('_SSA_VAL_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_SSA_WIDTH_STACK': StateSpec('_SSA_WIDTH_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),

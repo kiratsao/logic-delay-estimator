@@ -688,6 +688,7 @@ def _build_path_records(final_delays):
     """Sort by total_delay desc and build path dicts with normalized stages + summary fields."""
     sorted_items = sorted(final_delays.items(), key=lambda x: x[1]["total_delay"], reverse=True)
     paths = []
+    _san_cache = {}
     for rank, (sig, d) in enumerate(sorted_items, start=1):
         stages = _stages_with_endpoint(d.get("stages") or [], sig,
                                        d["is_terminal"], d.get("ff_split"))
@@ -696,7 +697,11 @@ def _build_path_records(final_delays):
         for st in stages:
             sname = st.get("signal", "")
             if sname:
-                st["signal"] = _sanitize_signal(sname)
+                cached = _san_cache.get(sname)
+                if cached is None:
+                    cached = _sanitize_signal(sname)
+                    _san_cache[sname] = cached
+                st["signal"] = cached
             cum += float(st.get("delay", 0.0))
             st["cumulative"] = round(cum, 2)
             st["delay"] = round(float(st["delay"]), 2)
