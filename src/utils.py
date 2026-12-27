@@ -12,7 +12,7 @@ import fo4_state
 
 _EMPTY_BRACKETS_RE = re.compile(r'\[\]')
 
-__all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages', 'ChunkedDepSet']
+__all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', 'strip_top_level_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages', 'ChunkedDepSet']
 
 
 @functools.lru_cache(maxsize=None)
@@ -636,6 +636,58 @@ def _normalize_brackets(name):
     out = fo4_state._BRACKET_RE.sub(_repl, name)
     # Repeat once in case of nested-style content; idempotent for non-nested.
     return fo4_state._BRACKET_RE.sub(_repl, out)
+
+
+def strip_top_level_brackets(path):
+    """Strip balanced top-level `[...]` selector groups from `path`.
+
+    Returns `(cleaned, top_count, saw_range)` where `top_count` counts only
+    depth 0->1 bracket groups (never inner brackets inside an index like
+    `m[s[0]]`) and `saw_range` is True iff a top-level group contains `:`
+    at bracket depth 1 (never inside nested `m[s[1:0]]`). Falls back to
+    innermost-first `_BRACKET_RE` stripping on unbalanced brackets.
+    """
+    if not path or '[' not in path:
+        return path, 0, False
+    out = []
+    depth = 0
+    top_count = 0
+    saw_range = False
+    cur_has_colon = False
+    unbalanced = False
+    for ch in path:
+        if ch == '[':
+            if depth == 0:
+                cur_has_colon = False
+            depth += 1
+        elif ch == ']':
+            if depth == 0:
+                unbalanced = True
+                break
+            depth -= 1
+            if depth == 0:
+                top_count += 1
+                if cur_has_colon:
+                    saw_range = True
+        elif ch == ':' and depth == 1:
+            cur_has_colon = True
+        elif depth == 0:
+            out.append(ch)
+    if not unbalanced and depth == 0:
+        return "".join(out), top_count, saw_range
+    # Unbalanced fallback: strip innermost-first to preserve malformed-path safety.
+    cleaned = path
+    nesting = 0
+    saw_rng = False
+    while True:
+        m = fo4_state._BRACKET_RE.search(cleaned)
+        if m is None:
+            break
+        if ':' in m.group(0):
+            saw_rng = True
+        cleaned = cleaned[:m.start()] + cleaned[m.end():]
+        nesting += 1
+    return cleaned, nesting, saw_rng
 
 
 

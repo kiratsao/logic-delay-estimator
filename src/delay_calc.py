@@ -52,7 +52,7 @@ _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 from utils import (_canonical_ast, _log2_ceil, _make_stage, _materialize_stages,
                    _normalize_brackets, _syntax_text, mux_trace_idents,
                    extract_signals, extract_single_name, get_node_name,
-                   get_text_safe, LazySignal)
+                   get_text_safe, strip_top_level_brackets, LazySignal)
 
 # Elab services, injected once per run by cli via set_elab_services(). This
 # replaces the old per-call `import hierarchy` shims: it removes the hot-path
@@ -4558,7 +4558,7 @@ def _r3_sel_width(sel_text, mod):
     """Width of one bracket-select TEXT: int for ranges/+:N/-:N (bounds via
     the module's elaborated params, then the global scalar table), None for
     a single index, 'UNEVAL' when bounds do not evaluate."""
-    pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
+    pm = dict(_uncollided_global_params() or {})
     pm.update(fo4_state._R3_PARAMS.get("<packages>", {}))
     pm.update(fo4_state._R3_PARAMS.get(mod, {}))
     # W23-C (ledger 45.0 part C): layer the CURRENT instance's ELABORATED
@@ -4962,11 +4962,28 @@ def _r3_resolve(full_name):
     import re as _re
     parsed = []
     for sg in segs:
-        m = _re.match(r"(\w+)((?:\[[^\[\]]*\])*)$", sg)
+        m = _re.match(r"(\w+)", sg)
         if not m:
             return None, None, "unparsed-segment"
-        parsed.append((m.group(1),
-                       _re.findall(r"\[([^\[\]]*)\]", m.group(2))))
+        sels = []
+        pos = m.end()
+        slen = len(sg)
+        while pos < slen:
+            if sg[pos] != "[":
+                return None, None, "unparsed-segment"
+            depth = 1
+            start = pos + 1
+            pos += 1
+            while pos < slen and depth > 0:
+                if sg[pos] == "[":
+                    depth += 1
+                elif sg[pos] == "]":
+                    depth -= 1
+                pos += 1
+            if depth != 0:
+                return None, None, "unparsed-segment"
+            sels.append(sg[start:pos - 1])
+        parsed.append((m.group(1), sels))
     # Phase A: greedily consume an instance-path prefix (the LAST segment
     # is always data). R3b: a walk miss no longer aborts -- the remaining
     # segments are retried as a DATA chain in the best-known module.
@@ -5440,7 +5457,7 @@ def _big_mux_census(node, branches, label, capped_site, signal=""):
 
 def _bill_power_op(left_node, l_d, l_st, r_d, r_st, width, sig):
     """Shared billing for PowerExpression and binary '**'."""
-    if _eval_const_int(left_node, fo4_state._GLOBAL_PARAM_VALUES) == 2:
+    if _eval_const_int_scoped(left_node) == 2:
         op_delay = op_fo4("<<", max(width, 2))
         label = "Pow2Shift"
         out = list(r_st)
@@ -5460,16 +5477,9 @@ def _bill_power_op(left_node, l_d, l_st, r_d, r_st, width, sig):
 def _make_signed_lookup(elaborator_inst_map, path_cache=None, ssa_memo=None):
     """Build a fail-closed IEEE 1800 signedness lookup from elaborated symbols."""
     def _compute(path):
-        cleaned = path
-        nesting = 0
-        while True:
-            m = _BRACKET_RE.search(cleaned)
-            if m is None:
-                break
-            if ":" in m.group(0):
-                return Signedness.UNSIGNED
-            cleaned = cleaned[:m.start()] + cleaned[m.end():]
-            nesting += 1
+        cleaned, nesting, _saw_rng = strip_top_level_brackets(path)
+        if _saw_rng:
+            return Signedness.UNSIGNED
         parts = cleaned.split(".")
         if len(parts) < 2:
             return Signedness.UNKNOWN
@@ -5598,6 +5608,46 @@ def _safe_param_map():
     cache["key"] = key
     cache["map"] = res
     return res
+
+
+def _uncollided_global_params():
+    """Return global param map excluding collided parameter names (KEEP-56)."""
+    cm = fo4_state._GLOBAL_PARAM_VALUES
+    coll = fo4_state._PARAM_COLLISION_DEFAULTED
+    if not coll:
+        return cm
+    key = (id(cm), len(cm), id(coll), len(coll))
+    cache = fo4_state._SAFE_PARAM_MAP_CACHE
+    if cache.get("uncollided_key") == key:
+        return cache["uncollided_map"]
+    res = {k: v for k, v in cm.items() if k not in coll and k.rsplit(".", 1)[-1] not in coll}
+    cache["uncollided_key"] = key
+    cache["uncollided_map"] = res
+    return res
+
+
+def _eval_const_int_scoped(node):
+    """Evaluate a constant int expression via safe global map, instance overlay, then uncollided global."""
+    safe_pm = _safe_param_map()
+    val = _eval_const_int(node, safe_pm)
+    if val is not None:
+        return val
+    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+        nm = get_text_safe(node.get("identifier", {}))
+        leaf = nm.rsplit(".", 1)[-1] if "." in nm else nm
+        if (leaf not in fo4_state._GLOBAL_PARAM_VALUES
+                and leaf not in fo4_state._PARAM_COLLISION_DEFAULTED
+                and leaf not in fo4_state._OVERRIDABLE_PARAM_NAMES):
+            return None
+    pm = _inst_overlay_pm_for_node(node)
+    if pm is not None:
+        val = _eval_const_int(node, pm)
+        if val is not None:
+            return val
+    ugp = _uncollided_global_params()
+    if ugp is not safe_pm:
+        return _eval_const_int(node, ugp)
+    return None
 
 
 def _safe_const_int(node):
@@ -7364,7 +7414,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     if kind == "InvocationExpression":
         _sys_fn = _extract_sys_name(node.get("left"))
         if _sys_fn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0"):
-            _cv = _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES)
+            _cv = _eval_const_int_scoped(node)
             if _cv is not None:
                 return (0.0, [_make_stage(0.0, "Const", signal=f"{_sys_fn}({_cv})")])
             if _sys_fn == "$bits":
@@ -7388,13 +7438,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _out.append(_make_stage(_sd, _sl, bit_width=_aw, signal=f"{_sys_fn}(...)"))
                 return (_ad + _sd, _out)
     if kind == "PowerExpression":
-        _pcv = _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES)
+        _pcv = _eval_const_int_scoped(node)
         if _pcv is not None:
             return (0.0, [_make_stage(0.0, "Const", signal=f"pow({_pcv})")])
         _pl = node.get("left") or {}
         _pr = node.get("right") or {}
         _pw = max(1, _node_width(node, global_signal_map, elaborator_inst_map))
-        if _eval_const_int(_pl, fo4_state._GLOBAL_PARAM_VALUES) == 2:
+        if _eval_const_int_scoped(_pl) == 2:
             _rd, _rst = calculate_tree_delay(_pr, ctx, _depth + 1)
             return _bill_power_op(_pl, 0.0, [], _rd, _rst, _pw, "2**(...)")
         _ld, _lst = calculate_tree_delay(_pl, ctx, _depth + 1)
@@ -10914,17 +10964,9 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True
         for ch in reversed(children):
             stack.append(ch)
     if first_nm and elaborator_inst_map:
-        cleaned = first_nm
-        nesting = 0
-        while True:
-            m = _BRACKET_RE.search(cleaned)
-            if m is None:
-                break
-            if ":" in m.group(0):
-                nesting = -1
-                break
-            cleaned = cleaned[:m.start()] + cleaned[m.end():]
-            nesting += 1
+        cleaned, nesting, _saw_rng = strip_top_level_brackets(first_nm)
+        if _saw_rng:
+            nesting = -1
         parts = cleaned.split(".")
         if nesting >= 0 and len(parts) >= 2:
             for split_at in range(len(parts) - 1, 0, -1):
@@ -11517,6 +11559,17 @@ fo4_state._OP_LABELS = {
 }
 
 
+def _is_inst_boundary(inst_path):
+    """True iff `inst_path` resolves to an elaborated module instance body."""
+    elab = fo4_state._R3_ELABMAP[0]
+    if elab is not None and inst_path in elab:
+        return True
+    if inst_path in fo4_state._PSIG_WIDTH_BODIES:
+        return True
+    return (inst_path in fo4_state._INST_PARAMS
+            or inst_path in fo4_state._INST_PARAMS_MOD)
+
+
 def _inst_overlay_pm_for_node(node):
     """W23-C (ledger 45.0 part C): module-default parameter table layered
     UNDER the ELABORATED parameters of `node`'s OWN instance (derived from
@@ -11536,11 +11589,25 @@ def _inst_overlay_pm_for_node(node):
     if "." not in base:
         return None
     inst_path = base.rsplit(".", 1)[0]
-    ov = _inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
-    if not ov:
+    elab = fo4_state._R3_ELABMAP[0]
+    ov = _inst_params_svc(inst_path, elab)
+    while not ov and not _is_inst_boundary(inst_path) and "." in inst_path:
+        inst_path = inst_path.rsplit(".", 1)[0]
+        ov = _inst_params_svc(inst_path, elab)
+    mod_pm = None
+    body = (elab.get(inst_path) if elab is not None else None) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+    if body is not None:
+        _defn = getattr(body, "definition", None)
+        _mod_nm = str(getattr(_defn, "name", "") or "") if _defn is not None else ""
+        if _mod_nm:
+            mod_pm = fo4_state._R3_PARAMS.get(_mod_nm)
+    if not ov and not mod_pm:
         return None
-    pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
-    pm.update(ov)
+    pm = dict(_uncollided_global_params() or {})
+    if mod_pm:
+        pm.update(mod_pm)
+    if ov:
+        pm.update(ov)
     return pm
 
 
@@ -11591,6 +11658,9 @@ def _inst_path_and_overlay_for_node(node):
         return None, None
     inst_path = base.rsplit(".", 1)[0]
     ov = _inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
+    while not ov and not _is_inst_boundary(inst_path) and "." in inst_path:
+        inst_path = inst_path.rsplit(".", 1)[0]
+        ov = _inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
     return (inst_path, ov) if ov else (None, None)
 
 
@@ -11631,7 +11701,12 @@ def _census_mod_for_node(node):
     base = names[0].split("[", 1)[0]
     if "." not in base:
         return None
-    return fo4_state._INST_PARAMS_MOD.get(base.rsplit(".", 1)[0])
+    inst_path = base.rsplit(".", 1)[0]
+    mod = fo4_state._INST_PARAMS_MOD.get(inst_path)
+    while mod is None and not _is_inst_boundary(inst_path) and "." in inst_path:
+        inst_path = inst_path.rsplit(".", 1)[0]
+        mod = fo4_state._INST_PARAMS_MOD.get(inst_path)
+    return mod
 
 
 def _part_select_width(node):
@@ -11659,24 +11734,14 @@ def _part_select_width(node):
     if not isinstance(inner, dict): return 0
     ik = inner.get("kind", "")
     if ik in ("SimpleRangeSelect", "RangeSelect"):
-        l = _eval_const_int(inner.get("left"), fo4_state._GLOBAL_PARAM_VALUES)
-        r = _eval_const_int(inner.get("right"), fo4_state._GLOBAL_PARAM_VALUES)
+        _safe_pm = _safe_param_map()
+        l = _eval_const_int(inner.get("left"), _safe_pm)
+        r = _eval_const_int(inner.get("right"), _safe_pm)
         if l is not None and r is not None:
-            # W25-C (ledger 47.2 part C): NOT recorded here on purpose --
-            # fo4_state._GLOBAL_PARAM_VALUES is populated (hierarchy.py's
-            # _collect_param_leaves_from_json) ONLY from initializers
-            # whose OWN _eval_const_int fold already succeeded, so a name
-            # that resolves through this default-table branch can never
-            # be a fo4_state._PARAM_UNRESOLVED survivor in the first
-            # place -- recording here would cost an extract_signals()
-            # call (refactor_gate.py hotspot's own six-label fingerprint)
-            # on 96% of the corpus's ranged selects (audit measurement)
-            # for zero classification benefit.
+            # Tier 1: literals and uncollided non-overridable literal localparams
+            # resolve without touching extract_signals() (KEEP-56).
             return abs(l - r) + 1
-        # W23-C: the module-default table alone couldn't resolve the
-        # bound(s) -- retry with the operand's OWN instance-scoped
-        # parameter overlay before giving up. Never a guess: None on any
-        # failure keeps the existing 0 fallback exactly as before.
+        # Tier 2: retry with the operand's OWN instance-scoped parameter overlay.
         _pm = _inst_overlay_pm_for_node(node)
         _w25_ok = False
         _w = None
@@ -11694,6 +11759,15 @@ def _part_select_width(node):
                     _ov, _ip,
                     _ids_in_node(inner.get("left")) + _ids_in_node(inner.get("right")))
                 _dump_inst_overlay_slice(node, _w)
+        # Tier 3: for 0-param modules using an uncollided bare package param.
+        if not _w25_ok:
+            _ugp = _uncollided_global_params()
+            if _ugp is not _safe_pm:
+                l = _eval_const_int(inner.get("left"), _ugp)
+                r = _eval_const_int(inner.get("right"), _ugp)
+                if l is not None and r is not None:
+                    _w25_ok = True
+                    _w = abs(l - r) + 1
         # W25-C: one recording per site VISIT, reflecting the SITE's
         # overall outcome (default table OR overlay retry) -- a fold
         # that succeeds via the overlay retry is a referenced-and-folded
@@ -11707,16 +11781,6 @@ def _part_select_width(node):
                 fo4_state._PARAM_REF_WIDTH, "part-select", _w25_mod,
                 inner.get("right"), not _w25_ok)
         elif not _w25_ok:
-            # W25 fresh-context verification round, item 7 (V3 minor): a
-            # GENUINE FAILING width reference at this plug point used to
-            # be dropped SILENTLY whenever _census_mod_for_node returned
-            # None -- the common cause being an instance whose module has
-            # ZERO int parameters, so hierarchy._inst_params never stamps
-            # fo4_state._INST_PARAMS_MOD for it (the MEASURED PRECONDITION
-            # this whole census depends on -- see tests/rtl/w25_census.sv's
-            # own comment). There is no MODULE to key a (module, name)
-            # _PARAM_REF_WIDTH pair by, so counted and named separately
-            # instead of silently vanishing.
             fo4_state._census_bump_unattributable(
                 "part-select", _ids_in_node(inner.get("left"))
                 + _ids_in_node(inner.get("right")))
@@ -11724,11 +11788,9 @@ def _part_select_width(node):
             return _w
     elif ik in ("AscendingRangeSelect", "DescendingRangeSelect"):
         # base +: width  /  base -: width  -> width is the `right` operand.
-        w = _eval_const_int(inner.get("right"), fo4_state._GLOBAL_PARAM_VALUES)
+        _safe_pm = _safe_param_map()
+        w = _eval_const_int(inner.get("right"), _safe_pm)
         if w is not None and w > 0:
-            # W25-C: not recorded here -- see the SimpleRangeSelect/
-            # RangeSelect branch above for why a default-table success
-            # can never be a genuine survivor reference.
             return w
         _pm = _inst_overlay_pm_for_node(node)
         _w25_ok = False
@@ -11739,15 +11801,18 @@ def _part_select_width(node):
                 _ip, _ov = _inst_path_and_overlay_for_node(node)
                 fo4_state._census_mark_overlay(_ov, _ip, _ids_in_node(inner.get("right")))
                 _dump_inst_overlay_slice(node, w)
+        if not _w25_ok:
+            _ugp = _uncollided_global_params()
+            if _ugp is not _safe_pm:
+                w = _eval_const_int(inner.get("right"), _ugp)
+                if w is not None and w > 0:
+                    _w25_ok = True
         _w25_mod = _census_mod_for_node(node)
         if _w25_mod:
             fo4_state._census_record_ref_node(
                 fo4_state._PARAM_REF_WIDTH, "part-select", _w25_mod,
                 inner.get("right"), not _w25_ok)
         elif not _w25_ok:
-            # W25 fresh-context verification round, item 7: see the
-            # SimpleRangeSelect/RangeSelect branch above for why this
-            # cannot feed _PARAM_REF_WIDTH and is counted separately.
             fo4_state._census_bump_unattributable(
                 "part-select", _ids_in_node(inner.get("right")))
         if _w25_ok:
@@ -11857,7 +11922,7 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
     if kind == "InvocationExpression":
         _sfn = _extract_sys_name(node.get("left"))
         if _sfn in ("$clog2", "$bits", "$countones", "$onehot", "$onehot0"):
-            if _eval_const_int(node, fo4_state._GLOBAL_PARAM_VALUES) is not None:
+            if _eval_const_int_scoped(node) is not None:
                 fo4_state._NODE_CONST_CACHE[nid] = True
                 return True
 
@@ -12422,7 +12487,7 @@ def _is_decoded_select_chain(selects):
             nm = extract_single_name(cand_sig)
             if not nm: continue
             sig_name = nm
-            const_val = _eval_const_int(cand_const, fo4_state._GLOBAL_PARAM_VALUES)
+            const_val = _eval_const_int_scoped(cand_const)
             break
         if sig_name is None:
             return False
@@ -13073,8 +13138,8 @@ def _eq_const_operand(node):
     l, r = node.get("left"), node.get("right")
     if not isinstance(l, dict) or not isinstance(r, dict):
         return None
-    lc = _eval_const_int(l, fo4_state._GLOBAL_PARAM_VALUES)
-    rc = _eval_const_int(r, fo4_state._GLOBAL_PARAM_VALUES)
+    lc = _eval_const_int_scoped(l)
+    rc = _eval_const_int_scoped(r)
     if rc is not None and lc is None:
         return (l, rc)            # sig == const
     if lc is not None and rc is None:

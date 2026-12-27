@@ -1366,6 +1366,8 @@ _FOLDED_SELECT_READS = set()
 _OPT_WRITE_OUT = [None]
 _OPTIONAL_WRITE_DEPTH = [0]
 _COND_ELSE_DEPTH = [0]
+_WHILE_FB_DEPTH = [0]
+_ENCL_TYPEDEF_STACK = []
 _SIGMAP_OPT_WRITES = {}
 _OPTIONAL_WRITE_KEYS = set()
 _DOT_CHILD_BASES = set()
@@ -1902,6 +1904,8 @@ def reset_global_state():
     _OPT_WRITE_OUT[0] = None
     _OPTIONAL_WRITE_DEPTH[0] = 0
     _COND_ELSE_DEPTH[0] = 0
+    _WHILE_FB_DEPTH[0] = 0
+    _ENCL_TYPEDEF_STACK.clear()
     _SIGMAP_OPT_WRITES.clear()
     _OPTIONAL_WRITE_KEYS.clear()
     _DOT_CHILD_BASES.clear()
@@ -2712,6 +2716,7 @@ STATE_REGISTRY = MappingProxyType({
     '_DPIN_ARRAY_BASES': StateSpec('_DPIN_ARRAY_BASES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_DYNSEL_PROBE_EXC': StateSpec('_DYNSEL_PROBE_EXC', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_DYN_TRACKER': StateSpec('_DYN_TRACKER', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
+    '_ENCL_TYPEDEF_STACK': StateSpec('_ENCL_TYPEDEF_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_ENPIN_EVENT': StateSpec('_ENPIN_EVENT', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_ENUM_MEMBER_W': StateSpec('_ENUM_MEMBER_W', 'clear_per_run', 'shard_merged', 'frontend'),
     '_FANOUT_READS': StateSpec('_FANOUT_READS', 'clear_per_run', 'shard_merged', 'postprocess'),
@@ -2876,6 +2881,7 @@ STATE_REGISTRY = MappingProxyType({
     '_WDUMP_ENDPOINT': StateSpec('_WDUMP_ENDPOINT', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_WDUMP_PARAMS': StateSpec('_WDUMP_PARAMS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_WDUMP_RECORDS': StateSpec('_WDUMP_RECORDS', 'clear_per_run', 'shard_merged', 'postprocess'),
+    '_WHILE_FB_DEPTH': StateSpec('_WHILE_FB_DEPTH', 'reset_per_run', 'worker_private', 'frontend'),
     '_WIDTH_CACHE_REPLAY': StateSpec('_WIDTH_CACHE_REPLAY', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_WIDTH_DEFAULTED_NAMES': StateSpec('_WIDTH_DEFAULTED_NAMES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_WIDTH_DIAG': StateSpec('_WIDTH_DIAG', 'clear_per_run', 'shard_merged', 'delay_walk'),

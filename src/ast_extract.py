@@ -722,7 +722,10 @@ def _strip_shadow(mapping, names):
         return mapping
     if "*" in names:
         return {}
-    return {kk: vv for kk, vv in mapping.items() if kk not in names}
+    return {
+        kk: vv for kk, vv in mapping.items()
+        if kk not in names and not (kk.startswith("__bits__") and kk[8:] in names)
+    }
 
 
 def _strip_shadow_unroll(ucm, names):
@@ -761,6 +764,7 @@ def _eval_block_lps_unroll(ucm, members, lps, direct_sh, extra_cm=None):
     if ucm is None or not lps:
         return ucm
     typed_lps = _w31_scope_lps_typed(members)
+    block_tds = _collect_block_typedefs(members)
     lp_names = {nm for nm, _ in lps}
     base_sh = direct_sh | lp_names
     is_single = isinstance(ucm, dict)
@@ -773,7 +777,7 @@ def _eval_block_lps_unroll(ucm, members, lps, direct_sh, extra_cm=None):
         eval_cm = dict(_strip_shadow(_w31_scope_cm(lps, cm), direct_sh) or {})
         if extra_cm:
             eval_cm.update(extra_cm)
-        vals, _ = _w31_eval_lps(typed_lps, eval_cm)
+        vals, _ = _eval_block_lps_with_bits(typed_lps, block_tds, eval_cm)
         nxt = dict(_strip_shadow(cm, base_sh) or {})
         if extra_cm:
             nxt.update(extra_cm)
@@ -884,7 +888,9 @@ def _compute_block_const_lp_env(prev_env, members, lps, direct_sh, const_map, re
         probe_cm.update(extra_cm)
     if base_env:
         probe_cm.update(base_env)
-    const_vals, _ = _w31_eval_lps(_w31_scope_lps_typed(members), probe_cm)
+    const_vals, _ = _eval_block_lps_with_bits(
+        _w31_scope_lps_typed(members), _collect_block_typedefs(members), probe_cm,
+    )
     if const_vals:
         for nm, val in const_vals.items():
             if resolved_in_cm and nm in resolved_in_cm:
@@ -1456,6 +1462,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         _blk_imp_v, _blk_non_imp = _resolve_block_pkg_import_params(_blk_items)
         _blk_lp_vals = {}
         _blk_lp_types = {}
+        _blk_tds = []
         blk_shadow = set(shadow_decls)
         blk_saved = {}
         blk_pc_saved = {} if proc_const is not None else None
@@ -1464,6 +1471,42 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         cur_ucm = unroll_const_map
         try:
             for sub in _blk_items:
+                if isinstance(sub, dict) and sub.get("kind") == "TypedefDeclaration":
+                    _tn = ((sub.get("name") or {}).get("text")) or ""
+                    _ty = sub.get("type")
+                    if _tn and isinstance(_ty, dict):
+                        _blk_tds.append((_tn, _ty, len(sub.get("dimensions") or [])))
+                    _td_dn = _direct_block_decl_names(sub)
+                    if _td_dn:
+                        cur_cm = _strip_shadow(cur_cm, _td_dn) or {}
+                        cur_pt = _strip_shadow(cur_pt, _td_dn)
+                        cur_ucm = _strip_shadow_unroll(cur_ucm, _td_dn)
+                        _td_kill = _td_dn - {"*"}
+                        blk_shadow.update(_td_kill)
+                        for _sn in _td_kill:
+                            if _sn not in blk_saved:
+                                blk_saved[_sn] = (
+                                    _sn in scalar_env, scalar_env.get(_sn),
+                                    _sn in scalar_decls,
+                                    _sn in scalar_ptypes, scalar_ptypes.get(_sn),
+                                )
+                            scalar_env.pop(_sn, None)
+                            scalar_decls.discard(_sn)
+                            scalar_ptypes.pop(_sn, None)
+                            if proc_const is not None and _sn in proc_const:
+                                if _sn not in blk_pc_saved:
+                                    blk_pc_saved[_sn] = (True, proc_const.get(_sn))
+                                proc_const.pop(_sn, None)
+                    _td_bits = _block_typedef_bits_map(
+                        _blk_tds, _strip_shadow(cur_cm, blk_shadow) or {}
+                    )
+                    if _td_bits:
+                        cur_cm = {**(cur_cm or {}), **_td_bits}
+                        if cur_ucm is not None:
+                            cur_ucm = _merge_unroll_dict(cur_ucm, _td_bits)
+                        for _bk in _td_bits:
+                            blk_shadow.discard(_bk[8:])
+                    continue
                 if isinstance(sub, dict) and sub.get("kind") == "PackageImportDeclaration":
                     cur_cm, cur_pt, cur_ucm, _sub_dn, _add_imp = _apply_seq_pkg_import(
                         sub, _blk_imp_v, _blk_non_imp, _blk_lp_vals, _blk_lp_types,
@@ -1492,18 +1535,26 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                     if _blk_lp_vals:
                         blk_shadow.difference_update(_blk_lp_vals.keys())
                     continue
-                _walk_const_for_item(sub, local_map, active_conds, func_map, cur_cm, scalar_env, scalar_decls,
-                                     param_types=cur_pt, scalar_ptypes=scalar_ptypes,
-                                     shadow_decls=blk_shadow, block_saved=blk_saved,
-                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                     unroll_const_map=cur_ucm,
-                                     proc_const=proc_const, pc_saved=blk_pc_saved)
+                if _blk_tds:
+                    fo4_state._ENCL_TYPEDEF_STACK.append(
+                        (_blk_tds, _strip_shadow(cur_cm, blk_shadow) or {})
+                    )
+                try:
+                    _walk_const_for_item(sub, local_map, active_conds, func_map, cur_cm, scalar_env, scalar_decls,
+                                         param_types=cur_pt, scalar_ptypes=scalar_ptypes,
+                                         shadow_decls=blk_shadow, block_saved=blk_saved,
+                                         fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                         unroll_const_map=cur_ucm,
+                                         proc_const=proc_const, pc_saved=blk_pc_saved)
+                finally:
+                    if _blk_tds:
+                        fo4_state._ENCL_TYPEDEF_STACK.pop()
                 if isinstance(sub, dict) and sub.get("kind") == "ParameterDeclarationStatement":
                     _lp_eval_cm = _strip_shadow(cur_cm, blk_shadow) or {}
                     _lp_eval_pt = _strip_shadow(cur_pt, blk_shadow)
                     _lp_pt = {}
-                    _lp_v, _ = _w31_eval_lps(
-                        _w31_scope_lps_typed([sub]), _lp_eval_cm,
+                    _lp_v, _ = _eval_block_lps_with_bits(
+                        _w31_scope_lps_typed([sub]), _blk_tds, _lp_eval_cm,
                         out_types=_lp_pt, param_types=_lp_eval_pt,
                     )
                     if _lp_v:
@@ -2253,6 +2304,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _blk_imp_v, _blk_non_imp = _resolve_block_pkg_import_params(_blk_items)
         _blk_lp_vals = {}
         _blk_lp_types = {}
+        _blk_tds = []
         cur_cm = const_map
         cur_pt = param_types
         cur_ucm = unroll_const_map
@@ -2277,10 +2329,21 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     _seq_pc_saved[_dnm] = (_dnm in proc_const, proc_const.get(_dnm))
                                 if _dnm != "*":
                                     proc_const.pop(_dnm, None)
+                    if _sub.get("kind") == "TypedefDeclaration":
+                        _tn = ((_sub.get("name") or {}).get("text")) or ""
+                        _ty = _sub.get("type")
+                        if _tn and isinstance(_ty, dict):
+                            _blk_tds.append((_tn, _ty, len(_sub.get("dimensions") or [])))
+                        _td_bits = _block_typedef_bits_map(_blk_tds, cur_cm)
+                        if _td_bits:
+                            cur_cm = {**(cur_cm or {}), **_td_bits}
+                            if cur_ucm is not None:
+                                cur_ucm = _merge_unroll_dict(cur_ucm, _td_bits)
+                        continue
                     if _sub.get("kind") == "ParameterDeclarationStatement":
                         _lp_pt = {}
-                        _lp_v, _ = _w31_eval_lps(
-                            _w31_scope_lps_typed([_sub]), cur_cm,
+                        _lp_v, _ = _eval_block_lps_with_bits(
+                            _w31_scope_lps_typed([_sub]), _blk_tds, cur_cm,
                             out_types=_lp_pt, param_types=cur_pt,
                         )
                         if _lp_v:
@@ -2293,9 +2356,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _blk_lp_types.update(_lp_pt)
                                 cur_pt = dict(cur_pt or {})
                                 cur_pt.update(_lp_pt)
-                walk_json_for_assignments(_sub, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
-                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                          unroll_const_map=cur_ucm, proc_const=proc_const)
+                if _blk_tds:
+                    fo4_state._ENCL_TYPEDEF_STACK.append((_blk_tds, cur_cm))
+                try:
+                    walk_json_for_assignments(_sub, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
+                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                              unroll_const_map=cur_ucm, proc_const=proc_const)
+                finally:
+                    if _blk_tds:
+                        fo4_state._ENCL_TYPEDEF_STACK.pop()
                 if (fo4_state._LOOP_JUMP_STACK and isinstance(_sub, dict)
                         and _sub.get("kind") in ("ConditionalStatement", "CaseStatement")):
                     _cp, _bp = _extract_jump_preds(_sub, cur_cm, cur_pt)
@@ -2437,6 +2506,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _blk_imp_v, _blk_non_imp = _resolve_block_pkg_import_params(_blk_items)
                 _blk_lp_vals = {}
                 _blk_lp_types = {}
+                _blk_tds = []
                 seq_cm = cur_cm
                 seq_pt = cur_pt
                 seq_ucm = cur_ucm
@@ -2461,10 +2531,21 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                             _c_pc_saved[_dnm] = (_dnm in arm_pc, arm_pc.get(_dnm))
                                         if _dnm != "*":
                                             arm_pc.pop(_dnm, None)
+                            if _sit.get("kind") == "TypedefDeclaration":
+                                _tn = ((_sit.get("name") or {}).get("text")) or ""
+                                _ty = _sit.get("type")
+                                if _tn and isinstance(_ty, dict):
+                                    _blk_tds.append((_tn, _ty, len(_sit.get("dimensions") or [])))
+                                _td_bits = _block_typedef_bits_map(_blk_tds, seq_cm)
+                                if _td_bits:
+                                    seq_cm = {**(seq_cm or {}), **_td_bits}
+                                    if seq_ucm is not None:
+                                        seq_ucm = _merge_unroll_dict(seq_ucm, _td_bits)
+                                continue
                             if _sit.get("kind") == "ParameterDeclarationStatement":
                                 _lp_pt = {}
-                                _lp_v, _ = _w31_eval_lps(
-                                    _w31_scope_lps_typed([_sit]), seq_cm,
+                                _lp_v, _ = _eval_block_lps_with_bits(
+                                    _w31_scope_lps_typed([_sit]), _blk_tds, seq_cm,
                                     out_types=_lp_pt, param_types=seq_pt,
                                 )
                                 if _lp_v:
@@ -2477,8 +2558,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         _blk_lp_types.update(_lp_pt)
                                         seq_pt = dict(seq_pt or {})
                                         seq_pt.update(_lp_pt)
-                        _collect_case_assigns(_sit, seq_cm, seq_pt, seq_ucm, arm_uncond=arm_uncond,
-                                              in_cond=in_cond, arm_pc=arm_pc, arm_state=arm_state)
+                        if _blk_tds:
+                            fo4_state._ENCL_TYPEDEF_STACK.append((_blk_tds, seq_cm))
+                        try:
+                            _collect_case_assigns(_sit, seq_cm, seq_pt, seq_ucm, arm_uncond=arm_uncond,
+                                                  in_cond=in_cond, arm_pc=arm_pc, arm_state=arm_state)
+                        finally:
+                            if _blk_tds:
+                                fo4_state._ENCL_TYPEDEF_STACK.pop()
                 finally:
                     if arm_pc is not None and _c_pc_saved:
                         for _pnm, (_had_p, _old_p) in _c_pc_saved.items():
@@ -2955,9 +3042,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
                     fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
+            _can_fb_2iter = (
+                fo4_state._WHILE_FB_DEPTH[0] < 2
+                and not _body_has_fb_hard_blocker(_lbody)
+            )
             _psig_warn_once(
                 ("unroll-cap", "behavioral-repeat", "repeat"),
-                "behavioral repeat-loop count unresolved -- walking body once",
+                "behavioral repeat-loop count unresolved -- %s"
+                % ("using conservative 2-iteration walk" if _can_fb_2iter else "walking body once"),
             )
         else:
             def _wl_init(lv):
@@ -2970,17 +3062,28 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
                     return None
                 return _eval_const_int(_lv_v, _wl_cm)
+            _eff_while_node = json_node
+            _eff_lbody = _lbody
+            if not _is_dw:
+                _c_cond = _eval_const_int(json_node.get("expr"), _wl_cm)
+                if _c_cond is not None and _c_cond != 0:
+                    _bidx, _exit_cond, _stripped_body = _extract_while1_leading_break(_lbody)
+                    if _exit_cond is not None:
+                        _inv_cond = _invert_while_exit_cond(_exit_cond)
+                        if _inv_cond is not None:
+                            _eff_while_node = {**json_node, "expr": _inv_cond, "statement": _stripped_body}
+                            _eff_lbody = _stripped_body
             _wlv, _winit, _wbnd, _wcmp, _wstep, _wsi, _wrsn = _extract_while_bounds(
-                json_node, _wl_init, _wl_cm, is_do_while=_is_dw,
+                _eff_while_node, _wl_init, _wl_cm, is_do_while=_is_dw,
             )
             if _wlv is not None and _winit is not None and _wbnd is not None and _wstep is not None and _wrsn is None:
                 _wvals, _wcapped, _wfinal = _compute_while_run_vals(
                     _winit, _wbnd, _wcmp, _wstep, fo4_state._UNROLL_CAP, is_do_while=_is_dw,
                 )
-                _b_decls = _loop_body_decl_names(_lbody)
-                if _stmt_can_use_while_ssa(_lbody):
+                _b_decls = _loop_body_decl_names(_eff_lbody)
+                if _stmt_can_use_while_ssa(_eff_lbody):
                     _iter_stmts = [
-                        _build_while_iter_stmt(_lbody, _wlv, _wi, _wstep, _wsi)
+                        _build_while_iter_stmt(_eff_lbody, _wlv, _wi, _wstep, _wsi)
                         for _wi in _wvals
                     ]
                     _ssa_ok = _unroll_while_via_ssa(
@@ -2990,7 +3093,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _b_decls, loop_var=_wlv,
                     )
                     if _ssa_ok:
-                        _poison_proc_const(_lbody, proc_const, func_map=func_map)
+                        _poison_proc_const(_eff_lbody, proc_const, func_map=func_map)
                         if not _wcapped:
                             if proc_const is not None:
                                 proc_const[_wlv] = _wfinal
@@ -3001,9 +3104,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         else:
                             if proc_const is not None:
                                 proc_const[_wlv] = None
-                            _lhs_names = _loop_body_lhs_names(_lbody)
+                            _lhs_names = _loop_body_lhs_names(_eff_lbody)
                             _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
-                                                       json_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                                                       _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
                                 if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
@@ -3011,12 +3114,12 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         return
                 _saw_brk = False
                 fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
+                fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_eff_lbody))
                 fo4_state._LOOP_JUMP_STACK.append([[], []])
                 try:
                     for _wi in _wvals:
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
-                        _wb_sub = _build_while_iter_stmt(_lbody, _wlv, _wi, _wstep, _wsi)
+                        _wb_sub = _build_while_iter_stmt(_eff_lbody, _wlv, _wi, _wstep, _wsi)
                         fo4_state._FOR_LOOP_DEPTH[0] += 1
                         try:
                             walk_json_for_assignments(
@@ -3030,7 +3133,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             fo4_state._FOR_LOOP_DEPTH[0] -= 1
                         if fo4_state._LOOP_JUMP_STACK[-1][1]:
                             _saw_brk = True
-                    _poison_proc_const(_lbody, proc_const, func_map=func_map)
+                    _poison_proc_const(_eff_lbody, proc_const, func_map=func_map)
                     if not _saw_brk and not _wcapped:
                         if proc_const is not None:
                             proc_const[_wlv] = _wfinal
@@ -3041,9 +3144,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     elif proc_const is not None:
                         proc_const[_wlv] = None
                     if _wcapped:
-                        _lhs_names = _loop_body_lhs_names(_lbody)
+                        _lhs_names = _loop_body_lhs_names(_eff_lbody)
                         _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
-                                                   json_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                                                   _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
@@ -3053,13 +3156,20 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
                     fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
+            _can_fb_2iter = (
+                fo4_state._WHILE_FB_DEPTH[0] < 2
+                and not _body_has_fb_hard_blocker(_lbody)
+            )
             _psig_warn_once(
                 ("unroll-cap", "behavioral-while", _wlv or "?"),
-                "behavioral %s-loop bounds unresolved -- walking body once"
-                % ("do-while" if _is_dw else "while"),
+                "behavioral %s-loop bounds unresolved -- %s"
+                % (
+                    "do-while" if _is_dw else "while",
+                    "using conservative 2-iteration walk" if _can_fb_2iter else "walking body once",
+                ),
             )
         _pre_snap = None
-        if not _is_repeat and _stmt_can_use_while_ssa(_lbody):
+        if _can_fb_2iter:
             _fb_snap_memo = {}
             _pre_snap = {
                 _sk: _snapshot_mux_for_ssa(_sv, _fb_snap_memo)
@@ -3080,31 +3190,77 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             fo4_state._LOOP_LOCAL_FRAMES.pop()
         if _pre_snap is not None:
             _wcond = json_node.get("expr")
-            _body_written = _collect_proc_written_bases(_lbody, func_map=func_map)
-            _cond_vars = ({_wlv} if _wlv else set()) | (
-                (_collect_all_idents(_wcond) if isinstance(_wcond, dict) else set()) & _body_written
-            )
+            _brk_conds = _collect_while_break_conds(_lbody)
+            _b_decls = _loop_body_decl_names(_lbody)
+            _counter_vars = _while_fb_counter_vars(_lbody, _wcond, _brk_conds, _wlv, _pre_snap, _wl_cm)
             _tmp_map = {
                 _tk: _tv for _tk, _tv in _pre_snap.items()
-                if _tk.split("[", 1)[0].split(".", 1)[0] not in _cond_vars
+                if _tk.split("[", 1)[0].split(".", 1)[0] not in _counter_vars
             }
-            _tmp_before = {_tk: id(_tv) for _tk, _tv in _tmp_map.items()}
-            _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
-            fo4_state._OPT_WRITE_OUT[0] = None
-            try:
-                _fb_ssa_ok = _unroll_while_via_ssa(
-                    [_lbody, _lbody], _tmp_map, [], func_map,
-                    const_map, param_types, unroll_const_map,
-                    fn_const_map, fn_param_types, fn_unroll_const_map,
-                    _loop_body_decl_names(_lbody), loop_var=None,
+            _tmp_before = {
+                _tk: (
+                    id(_tv),
+                    len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
                 )
+                for _tk, _tv in _tmp_map.items()
+            }
+            _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
+            _saved_fb_else = fo4_state._COND_ELSE_DEPTH[0]
+            fo4_state._OPT_WRITE_OUT[0] = None
+            fo4_state._COND_ELSE_DEPTH[0] = 0
+            fo4_state._WHILE_FB_DEPTH[0] += 1
+            _fb_ok = False
+            try:
+                _fb_body = _strip_jumps_for_fb(_lbody)
+                if _stmt_can_use_while_ssa(_fb_body):
+                    _fb_ok = _unroll_while_via_ssa(
+                        [_fb_body, _fb_body], _tmp_map, [], func_map,
+                        const_map, param_types, unroll_const_map,
+                        fn_const_map, fn_param_types, fn_unroll_const_map,
+                        _b_decls, loop_var=None,
+                    )
+                else:
+                    _tmp_pc = {}
+                    _pop_keys = _counter_vars | _b_decls
+                    for _iter_idx in range(2):
+                        if _iter_idx == 1 and _pop_keys:
+                            for _tk in list(_tmp_map.keys()):
+                                if _tk.split("[", 1)[0].split(".", 1)[0] in _pop_keys:
+                                    _tmp_map.pop(_tk, None)
+                            for _pk in _pop_keys:
+                                _tmp_pc.pop(_pk, None)
+                        fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+                        try:
+                            walk_json_for_assignments(
+                                _fb_body, _tmp_map, [], func_map, const_map,
+                                param_types=param_types, fn_const_map=fn_const_map,
+                                fn_param_types=fn_param_types,
+                                fn_unroll_const_map=fn_unroll_const_map,
+                                unroll_const_map=unroll_const_map,
+                                proc_const=_tmp_pc,
+                            )
+                        finally:
+                            fo4_state._LOOP_LOCAL_FRAMES.pop()
+                    _fb_ok = True
             finally:
+                fo4_state._WHILE_FB_DEPTH[0] -= 1
+                fo4_state._COND_ELSE_DEPTH[0] = _saved_fb_else
                 fo4_state._OPT_WRITE_OUT[0] = _saved_fb_ow
-            if _fb_ssa_ok:
-                _fb_conds = list(active_conds) + ([_wcond] if isinstance(_wcond, dict) else [])
+            if _fb_ok:
+                _fb_conds = list(active_conds)
+                if isinstance(_wcond, dict) and _eval_const_int(_wcond, _wl_cm) is None:
+                    _fb_conds.append(_wcond)
+                for _bc in _brk_conds:
+                    if isinstance(_bc, dict) and _eval_const_int(_bc, _wl_cm) is None:
+                        _fb_conds.append(_bc)
                 for _tk, _tv in _tmp_map.items():
-                    if (_tk.split("[", 1)[0].split(".", 1)[0] not in _cond_vars
-                            and isinstance(_tv, dict) and id(_tv) != _tmp_before.get(_tk)):
+                    _base_k = _tk.split("[", 1)[0].split(".", 1)[0]
+                    _cur_sig = (
+                        id(_tv),
+                        len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
+                    )
+                    if (_base_k not in _counter_vars and _base_k not in _b_decls
+                            and isinstance(_tv, dict) and _cur_sig != _tmp_before.get(_tk)):
                         register_assignment(_tk, _tv, local_map, _fb_conds)
         _poison_proc_const(json_node, proc_const, func_map=func_map)
         return
@@ -3239,6 +3395,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         try:
             _gb_mems = json_node.get("members")
             _gb_lps = _w31_scope_lps(_gb_mems) if isinstance(_gb_mems, list) else ()
+            _gb_tds = _collect_block_typedefs(_gb_mems) if isinstance(_gb_mems, list) else []
             _gb_direct = _gen_direct_decl_names(_gb_mems) if isinstance(_gb_mems, list) else set()
             _gb_imp_v, _ = _resolve_block_pkg_import_params(_gb_mems) if isinstance(_gb_mems, list) else ({}, set())
             if _W31_B_ON and id(json_node) not in _W31_SYM_BODIES:
@@ -3251,8 +3408,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 if _w31l and _w31_needs_lps(_w31m, _w31l, _w31_eval_cm):
                     _w31t = {}
                     _w31_eval_pt = _strip_shadow(param_types, _gb_direct)
-                    _w31v, _w31u = _w31_eval_lps(_w31_scope_lps_typed(_w31m), _w31_eval_cm,
-                                                 out_types=_w31t, param_types=_w31_eval_pt)
+                    _w31v, _w31u = _eval_block_lps_with_bits(
+                        _w31_scope_lps_typed(_w31m), _gb_tds, _w31_eval_cm,
+                        out_types=_w31t, param_types=_w31_eval_pt,
+                    )
                     if _w31v:
                         _gb_base_sh = _gb_direct | {nm for nm, _ in _gb_lps if nm not in _w31v}
                         _w31cm_in = _strip_shadow(const_map, _gb_base_sh) or {}
@@ -3272,12 +3431,21 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _saved_clpe, _w31m, _w31l, _gb_direct, const_map,
                                 resolved_in_cm=_w31v.keys(), extra_cm=_gb_imp_v,
                             )
+                        if _gb_tds:
+                            _gb_td_bits = _block_typedef_bits_map(_gb_tds, {**_w31cm_in, **_w31v})
+                            if _gb_td_bits:
+                                _w31cm_in = {**_w31cm_in, **_gb_td_bits}
+                                if _w31ucm_in is not None:
+                                    _w31ucm_in = _merge_unroll_dict(_w31ucm_in, _gb_td_bits)
+                            fo4_state._ENCL_TYPEDEF_STACK.append((_gb_tds, {**_w31cm_in, **_w31v}))
                         try:
                             _w31um = _w31_lp_walk(_w31m, _w31v, {}, local_map, active_conds,
                                                   func_map, _w31cm_in, param_types=_w31pt, lps_types=_w31t,
                                                   fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                                   unroll_const_map=_w31ucm_in)
                         finally:
+                            if _gb_tds:
+                                fo4_state._ENCL_TYPEDEF_STACK.pop()
                             if _gb_psym is not None and unroll_const_map is not None:
                                 _gb_psym[2] = _saved_clpe
                         _w31_stamp(_w31b4, local_map, "%s:%s" % (
@@ -3291,8 +3459,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 if _gb_imp_v:
                     _gb_eval_cm.update(_gb_imp_v)
                 _gb_eval_pt = _strip_shadow(param_types, _gb_direct)
-                _gb_lp_vals, _ = _w31_eval_lps(
-                    _w31_scope_lps_typed(_gb_mems), _gb_eval_cm,
+                _gb_lp_vals, _ = _eval_block_lps_with_bits(
+                    _w31_scope_lps_typed(_gb_mems), _gb_tds, _gb_eval_cm,
                     out_types=_gb_lp_types, param_types=_gb_eval_pt,
                 )
             _gb_sh = _gb_direct | {nm for nm, _ in _gb_lps}
@@ -3320,6 +3488,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _saved_clpe, _gb_mems, _gb_lps, _gb_direct, const_map,
                     resolved_in_cm=(_gb_lp_vals.keys() if _gb_lp_vals else None), extra_cm=_gb_imp_v,
                 )
+            if _gb_tds:
+                _gb_td_bits = _block_typedef_bits_map(_gb_tds, _gb_cm)
+                if _gb_td_bits:
+                    _gb_cm = {**_gb_cm, **_gb_td_bits}
+                    if _gb_ucm is not None:
+                        _gb_ucm = _merge_unroll_dict(_gb_ucm, _gb_td_bits)
+                fo4_state._ENCL_TYPEDEF_STACK.append((_gb_tds, _gb_cm))
             try:
                 for _gk, _gv in json_node.items():
                     if _gk not in ("kind", "operator", "operatorToken", "attributes", "type"):
@@ -3327,6 +3502,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                   fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                                   unroll_const_map=_gb_ucm)
             finally:
+                if _gb_tds:
+                    fo4_state._ENCL_TYPEDEF_STACK.pop()
                 if _gb_psym is not None and unroll_const_map is not None:
                     _gb_psym[2] = _saved_clpe
             return
@@ -3443,22 +3620,84 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             for sig in local_sigs:
                                 mangled = f"{scope_tag}_{sig}"
                                 subst[sig] = {"kind": "IdentifierName", "identifier": {"text": mangled}}
-                                if r3_tab is not None and sig in r3_tab:
-                                    r3_tab[mangled] = r3_tab[sig]
+                        else:
+                            r3_tab = None
+                        _lg_tds = _collect_block_typedefs(members)
                         _w31v = None
                         _w31t = {}
                         if _w31l:
                             _w31cm = dict(_strip_shadow(_w31_scope_cm(_w31l, iter_cm), _lg_direct) or {})
                             _w31cm[gv] = i
                             _w31_eval_pt = _strip_shadow(iter_pt, _lg_direct)
-                            _w31v, _w31u = _w31_eval_lps(_w31_scope_lps_typed(members), _w31cm,
-                                                         out_types=_w31t, param_types=_w31_eval_pt)
+                            _w31v, _w31u = _eval_block_lps_with_bits(
+                                _w31_scope_lps_typed(members),
+                                _lg_tds, _w31cm,
+                                out_types=_w31t, param_types=_w31_eval_pt,
+                            )
+                        _lg_unres = _lg_direct | (
+                            {nm for nm, _ in _w31l if not _w31v or nm not in _w31v}
+                            if _w31l else set()
+                        )
+                        _eff_iter_cm = dict(_strip_shadow(iter_cm, _lg_unres) or {})
+                        if _w31v:
+                            _eff_iter_cm.update(_w31v)
+                        if local_sigs and r3_tab is not None:
+                            _cur_mod_t = fo4_state._R3_TYPES.get(cur_mod, {}) if cur_mod else {}
+                            _pkg_t = fo4_state._R3_TYPES.get("<packages>", {})
+                            _lg_td_map = (
+                                _resolve_lexical_typedef_map(_cur_mod_t, _pkg_t, _lg_tds, _eff_iter_cm)
+                                if (_lg_tds or fo4_state._ENCL_TYPEDEF_STACK) else {}
+                            )
+                            _lg_decl_tys = {}
+                            for _mit in (members or ()):
+                                if isinstance(_mit, dict) and _mit.get("kind") in ("DataDeclaration", "NetDeclaration"):
+                                    _mty = _mit.get("type")
+                                    for _mdcl in (_mit.get("declarators") or ()):
+                                        if isinstance(_mdcl, dict):
+                                            _mnm = ((_mdcl.get("name") or {}).get("text")) or ""
+                                            if _mnm in local_sigs:
+                                                _lg_decl_tys[_mnm] = (_mty, len(_mdcl.get("dimensions") or []))
+                            for sig in local_sigs:
+                                mangled = f"{scope_tag}_{sig}"
+                                _dt_ent = _lg_decl_tys.get(sig)
+                                _m_set = False
+                                _skip_flat_fb = False
+                                if _dt_ent is not None:
+                                    _mty, _mupd = _dt_ent
+                                    _mtk = (_mty or {}).get("kind", "")
+                                    if _mtk in _R3_ATOM_DIMS:
+                                        _mdims, _mtn = _R3_ATOM_DIMS[_mtk], None
+                                    elif _mtk == "NamedType":
+                                        _mdims = _r3_dims_of(_mty, _eff_iter_cm)
+                                        _raw_tn = _r3_type_name(_mty)
+                                        if _raw_tn and _is_unqual_named_type(_mty) and _raw_tn in _lg_td_map:
+                                            _tent = _lg_td_map[_raw_tn]
+                                            _tbw = (
+                                                _tent["dims"][0]
+                                                if isinstance(_tent, dict) and _tent.get("k") == "alias"
+                                                and _tent.get("dims") and len(_tent["dims"]) == 1
+                                                else None
+                                            )
+                                            if isinstance(_tbw, int) and _tbw > 0 and _mdims is not None:
+                                                _mdims, _mtn = _mdims + (_tbw,), None
+                                            else:
+                                                _mdims, _mtn = None, None
+                                                _skip_flat_fb = True
+                                        else:
+                                            _mtn = _raw_tn
+                                    else:
+                                        _mdims = _r3_dims_of(_mty, _eff_iter_cm)
+                                        _mtn = None
+                                    if _mdims is not None or _mtn is not None:
+                                        r3_tab[mangled] = (_mdims, _mupd, _mtn)
+                                        _m_set = True
+                                if not _m_set and not _skip_flat_fb and sig in r3_tab:
+                                    r3_tab[mangled] = r3_tab[sig]
                         if _w31v:
                             _w31any = True
-                            _w31_unres = _lg_direct | {nm for nm, _ in _w31l if nm not in _w31v}
-                            _w31cm_in = _strip_shadow(iter_cm, _w31_unres) or {}
+                            _w31cm_in = _strip_shadow(iter_cm, _lg_unres) or {}
                             _w31ucm_in = _eval_block_lps_unroll(iter_ucm, members, _w31l, _lg_direct)
-                            _w31pt = dict(_strip_shadow(iter_pt, _w31_unres) or {})
+                            _w31pt = dict(_strip_shadow(iter_pt, _lg_unres) or {})
                             _w31pt.update(_w31t)
                             _lg_psym = fo4_state._PARAM_SYM_OUT[0]
                             if _lg_psym is not None and unroll_const_map is not None:
@@ -3468,6 +3707,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     _prev_iter, members, _w31l, _lg_direct, iter_cm,
                                     resolved_in_cm=_w31v.keys(),
                                 )
+                            if _lg_tds:
+                                _lg_td_bits = _block_typedef_bits_map(_lg_tds, _eff_iter_cm)
+                                if _lg_td_bits:
+                                    _w31cm_in = {**_w31cm_in, **_lg_td_bits}
+                                    if _w31ucm_in is not None:
+                                        _w31ucm_in = _merge_unroll_dict(_w31ucm_in, _lg_td_bits)
+                                fo4_state._ENCL_TYPEDEF_STACK.append((_lg_tds, _eff_iter_cm))
                             try:
                                 _w31um |= _w31_lp_walk(
                                     members, _w31v, subst, local_map,
@@ -3479,6 +3725,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     fn_unroll_const_map=fn_unroll_const_map,
                                 )
                             finally:
+                                if _lg_tds:
+                                    fo4_state._ENCL_TYPEDEF_STACK.pop()
                                 if _lg_psym is not None and unroll_const_map is not None:
                                     _lg_psym[2] = _saved_clpe
                         else:
@@ -3496,6 +3744,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _lg_psym[2] = _compute_block_const_lp_env(
                                     _prev_iter, members, _w31l, _lg_direct, iter_cm
                                 )
+                            if _lg_tds:
+                                _lg_td_bits = _block_typedef_bits_map(_lg_tds, _m_cm)
+                                if _lg_td_bits:
+                                    _m_cm = {**_m_cm, **_lg_td_bits}
+                                    if _m_ucm is not None:
+                                        _m_ucm = _merge_unroll_dict(_m_ucm, _lg_td_bits)
+                                fo4_state._ENCL_TYPEDEF_STACK.append((_lg_tds, _m_cm))
                             try:
                                 for m in (members if isinstance(members, list) else []):
                                     if not isinstance(m, dict): continue
@@ -3516,6 +3771,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                               unroll_const_map=_m_ucm,
                                                               fn_unroll_const_map=fn_unroll_const_map)
                             finally:
+                                if _lg_tds:
+                                    fo4_state._ENCL_TYPEDEF_STACK.pop()
                                 if _lg_psym is not None and unroll_const_map is not None:
                                     _lg_psym[2] = _saved_clpe
                     finally:
@@ -7152,10 +7409,312 @@ def _compute_while_run_vals(init_val, bound, cmp_op, step, max_iter, is_do_while
 
 
 _WHILE_SSA_BLOCKER_KINDS = frozenset((
-    "BreakStatement", "ContinueStatement", "ReturnStatement",
+    "BreakStatement", "ContinueStatement", "JumpStatement", "ReturnStatement",
     "NonblockingAssignmentExpression", "LoopStatement", "DoWhileStatement",
     "ForeachLoopStatement", "ForeverStatement",
 ))
+
+_WHILE_DECL_ONLY_KINDS = frozenset((
+    "DataDeclaration", "ParameterDeclarationStatement",
+    "TypedefDeclaration", "PackageImportDeclaration", "EmptyStatement",
+))
+
+_WHILE_FB_HARD_BLOCKER_KINDS = frozenset((
+    "ReturnStatement", "NonblockingAssignmentExpression",
+))
+
+
+def _unwrap_while_expr(node):
+    cur = node
+    while isinstance(cur, dict):
+        cur = _unwrap_prop_seq(cur)
+        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+            nxt = cur.get("expression") or cur.get("expr")
+            if isinstance(nxt, dict):
+                cur = nxt
+                continue
+        break
+    return cur
+
+
+def _invert_while_exit_cond(cond_node):
+    """Invert a simple exit guard from `if (<exit>) break;` into a while condition."""
+    cur = _unwrap_while_expr(cond_node)
+    if not isinstance(cur, dict):
+        return None
+    ck = cur.get("kind", "")
+    if ck == "UnaryLogicalNotExpression":
+        opnd = cur.get("operand") or cur.get("expr")
+        return _unwrap_while_expr(opnd) if isinstance(opnd, dict) else None
+    inv_map = {
+        "GreaterThanEqualExpression": ("LessThanExpression", "<"),
+        "GreaterThanExpression": ("LessThanEqualExpression", "<="),
+        "LessThanEqualExpression": ("GreaterThanExpression", ">"),
+        "LessThanExpression": ("GreaterThanEqualExpression", ">="),
+        "EqualityExpression": ("InequalityExpression", "!="),
+    }
+    inv = inv_map.get(ck)
+    if inv is None:
+        return None
+    inv_kind, inv_txt = inv
+    left = cur.get("left")
+    right = cur.get("right")
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return None
+    return {
+        "kind": inv_kind,
+        "left": left,
+        "operatorToken": {"kind": "Punct", "text": inv_txt},
+        "right": right,
+    }
+
+
+def _is_pure_break_stmt(st):
+    cur = st
+    while isinstance(cur, dict) and cur.get("kind") == "SequentialBlockStatement":
+        non_empty = [
+            it for it in (cur.get("items") or ())
+            if isinstance(it, dict) and it.get("kind") != "EmptyStatement"
+        ]
+        if len(non_empty) != 1:
+            return False
+        cur = non_empty[0]
+    if not isinstance(cur, dict):
+        return False
+    ck = cur.get("kind", "")
+    if ck == "BreakStatement":
+        return True
+    if ck == "JumpStatement":
+        boc = cur.get("breakOrContinue")
+        btxt = (boc.get("text", "") if isinstance(boc, dict) else "").strip().lower()
+        return btxt == "break"
+    return False
+
+
+def _extract_while1_leading_break(body):
+    """For `while (1) begin if (exit_cond) break; ... end`, return (idx, exit_cond, stripped_body)."""
+    if not isinstance(body, dict) or body.get("kind") != "SequentialBlockStatement":
+        return (None, None, None)
+    items = body.get("items") or ()
+    first_idx = None
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        if it.get("kind", "") in _WHILE_DECL_ONLY_KINDS:
+            continue
+        first_idx = idx
+        break
+    if first_idx is None:
+        return (None, None, None)
+    head = items[first_idx]
+    if head.get("kind") != "ConditionalStatement" or head.get("elseClause"):
+        return (None, None, None)
+    if not _is_pure_break_stmt(head.get("statement")):
+        return (None, None, None)
+    conds = (head.get("predicate") or {}).get("conditions") or ()
+    if len(conds) != 1 or not isinstance(conds[0], dict):
+        return (None, None, None)
+    exit_cond = conds[0].get("expr")
+    if not isinstance(exit_cond, dict):
+        return (None, None, None)
+    for idx, it in enumerate(items):
+        if idx == first_idx or not isinstance(it, dict):
+            continue
+        if _stmt_jump_kinds(it):
+            return (None, None, None)
+    stripped = {
+        "kind": "SequentialBlockStatement",
+        "items": [it for idx, it in enumerate(items) if idx != first_idx],
+    }
+    return (first_idx, exit_cond, stripped)
+
+
+def _collect_while_break_conds(body):
+    """Collect guard expressions from direct `if (cond) break;` statements in `body`."""
+    out = []
+    if not isinstance(body, dict):
+        return out
+    stack = [body]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ck = cur.get("kind", "")
+        if ck in _LOOP_STMT_KINDS or ck == "FunctionDeclaration":
+            continue
+        if ck == "ConditionalStatement":
+            if "break" in _stmt_jump_kinds(cur.get("statement")):
+                for c in ((cur.get("predicate") or {}).get("conditions") or ()):
+                    if isinstance(c, dict) and isinstance(c.get("expr"), dict):
+                        out.append(c["expr"])
+            if isinstance(cur.get("statement"), dict):
+                stack.append(cur["statement"])
+            if isinstance(cur.get("elseClause"), dict):
+                stack.append(cur["elseClause"])
+        elif ck == "ElseClause":
+            inner = cur.get("clause") or cur.get("statement")
+            if isinstance(inner, dict):
+                stack.append(inner)
+        elif ck == "SequentialBlockStatement":
+            for it in (cur.get("items") or ()):
+                if isinstance(it, dict):
+                    stack.append(it)
+        elif ck == "CaseStatement":
+            for it in (cur.get("items") or ()):
+                if isinstance(it, dict):
+                    b = it.get("clause") or it.get("statement") or it.get("body")
+                    if isinstance(b, dict):
+                        stack.append(b)
+    return out
+
+
+def _body_has_fb_hard_blocker(body):
+    """True iff `body` has nonblocking assigns, return, or task-call statements."""
+    if not isinstance(body, dict):
+        return True
+    stack = [body]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ck = cur.get("kind", "")
+        if ck == "FunctionDeclaration":
+            continue
+        if ck in _WHILE_FB_HARD_BLOCKER_KINDS:
+            return True
+        if ck == "ExpressionStatement":
+            ex = cur.get("expr")
+            if isinstance(ex, dict) and ex.get("kind") == "InvocationExpression":
+                return True
+        for kk, vv in cur.items():
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                stack.append(vv)
+    return False
+
+
+def _strip_jumps_for_fb(body):
+    """Shallow-copy `body` replacing direct break/continue jumps with EmptyStatement."""
+    if not isinstance(body, dict):
+        return body
+
+    def _rw(n):
+        if isinstance(n, dict):
+            nk = n.get("kind", "")
+            if nk in _LOOP_STMT_KINDS or nk == "FunctionDeclaration":
+                return n
+            if nk in ("BreakStatement", "ContinueStatement"):
+                return {"kind": "EmptyStatement"}
+            if nk == "JumpStatement":
+                boc = n.get("breakOrContinue")
+                btxt = (boc.get("text", "") if isinstance(boc, dict) else "").strip().lower()
+                if btxt in ("break", "continue"):
+                    return {"kind": "EmptyStatement"}
+                return n
+            changed = False
+            out = {}
+            for k, v in n.items():
+                if k in ("trivia", "operatorToken", "identifier", "literal"):
+                    out[k] = v
+                elif isinstance(v, (dict, list)):
+                    nv = _rw(v)
+                    if nv is not v:
+                        changed = True
+                    out[k] = nv
+                else:
+                    out[k] = v
+            return out if changed else n
+        if isinstance(n, list):
+            changed = False
+            out = []
+            for it in n:
+                if isinstance(it, (dict, list)):
+                    nit = _rw(it)
+                    if nit is not it:
+                        changed = True
+                    out.append(nit)
+                else:
+                    out.append(it)
+            return out if changed else n
+        return n
+
+    return _rw(body)
+
+
+def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map):
+    """Return const-seeded condition/break vars written only by pure constant steps in `lbody`."""
+    cands = set()
+    if wlv:
+        cands.add(wlv)
+    if isinstance(wcond, dict):
+        cands.update(_collect_all_idents(wcond))
+    for bc in (break_conds or ()):
+        if isinstance(bc, dict):
+            cands.update(_collect_all_idents(bc))
+    counters = set()
+    for v in cands:
+        seed = pre_snap.get(v)
+        if not isinstance(seed, dict) or _eval_const_int(seed, const_map) is None:
+            continue
+        step_hits = 0
+        bad_write = False
+        stack = [lbody]
+        seen = set()
+        while stack and not bad_write:
+            cur = stack.pop()
+            if isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+                continue
+            if not isinstance(cur, dict):
+                continue
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            ck = cur.get("kind", "")
+            if ck == "FunctionDeclaration":
+                continue
+            is_write_node = (
+                ck in ("AssignmentExpression", "NonblockingAssignmentExpression")
+                or ck in _COMPOUND_ASSIGN_OPS
+                or ck in ("PostincrementExpression", "UnaryPreincrementExpression",
+                          "PostdecrementExpression", "UnaryPredecrementExpression")
+            )
+            if is_write_node and _stmt_writes_var(cur, v):
+                if ck == "NonblockingAssignmentExpression":
+                    bad_write = True
+                    break
+                if _extract_while_step(cur, v, const_map) is None:
+                    bad_write = True
+                    break
+                step_hits += 1
+                continue
+            for kk, vv in cur.items():
+                if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                    stack.append(vv)
+        if not bad_write and step_hits >= 1:
+            counters.add(v)
+    if counters:
+        written = _collect_proc_written_bases(lbody)
+        if written and written <= counters:
+            return set()
+    return counters
 
 
 def _stmt_can_use_while_ssa(body):
@@ -11334,6 +11893,7 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
     _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
     _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
     _saved_cedepth = fo4_state._COND_ELSE_DEPTH[0]
+    _saved_td_stack = list(fo4_state._ENCL_TYPEDEF_STACK)
     _sym_lhs = set()
     _sym_reads = set()
     _sym_inst = {}
@@ -11346,6 +11906,7 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
     fo4_state._OPT_WRITE_OUT[0] = _opt_writes
     fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
     fo4_state._COND_ELSE_DEPTH[0] = 0
+    fo4_state._ENCL_TYPEDEF_STACK.clear()
     try:
         walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_walk_cm, param_types=_pt,
                                   unroll_const_map=_walk_ucm)
@@ -11357,6 +11918,7 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
         fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
         fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
         fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth
+        fo4_state._ENCL_TYPEDEF_STACK[:] = _saved_td_stack
     if _ucm_tuple:
         _mod_stripped = frozenset(_active_stripped_params(_cm, _ucm_tuple))
         if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:
@@ -11605,58 +12167,503 @@ def _apply_seq_pkg_import(stmt, blk_imp_v, blk_non_imp, blk_lp_vals, blk_lp_type
     return cur_cm, cur_pt, cur_ucm, _dn, _add_imp
 
 
-def _apply_nested_scope_params(cur_pm, items):
-    """Return (loc_pm, loc_derived) for a nested scope's direct imports and localparams."""
-    imp_vals = _resolve_pkg_import_params(items)
-    imp_shadow = set()
-    local_pds = []
-    own_names = set()
-    for it in (items or ()):
-        if not isinstance(it, dict):
+def _r3_types_equiv(a, b, types_tab, pkg_tab, depth=0):
+    """True iff two _R3_TYPES entries are structurally equivalent across block-scoped keys."""
+    if depth > 8:
+        return False
+    if a == b:
+        return True
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    ka, kb = a.get("k"), b.get("k")
+    if ka != kb or ka == "conflict":
+        return False
+    if a.get("upd", 0) != b.get("upd", 0) or a.get("dims") != b.get("dims"):
+        return False
+
+    def _lk(tn):
+        ent = types_tab.get(tn) if isinstance(types_tab, dict) else None
+        if ent is None and isinstance(pkg_tab, dict):
+            ent = pkg_tab.get(tn)
+        return ent
+
+    if ka == "alias":
+        ba, bb = a.get("base"), b.get("base")
+        if ba == bb:
+            return True
+        if not ba or not bb:
+            return False
+        ea, eb = _lk(ba), _lk(bb)
+        return (ea is not None and eb is not None
+                and _r3_types_equiv(ea, eb, types_tab, pkg_tab, depth + 1))
+    if ka in ("struct", "union"):
+        ma, mb = a.get("members") or {}, b.get("members") or {}
+        if ma.keys() != mb.keys():
+            return False
+        for mk, va in ma.items():
+            vb = mb[mk]
+            if va[0] != vb[0] or va[1] != vb[1]:
+                return False
+            ta, tb = va[2], vb[2]
+            if ta == tb:
+                continue
+            if not ta or not tb:
+                return False
+            ea, eb = _lk(ta), _lk(tb)
+            if (ea is None or eb is None
+                    or not _r3_types_equiv(ea, eb, types_tab, pkg_tab, depth + 1)):
+                return False
+        return True
+    return False
+
+
+_R3_TYPE_NODE_KINDS = frozenset((
+    "LogicType", "BitType", "RegType", "NamedType",
+    "StructType", "UnionType", "EnumType",
+))
+
+
+def _is_unqual_named_type(ty):
+    """True iff `ty` is an unqualified NamedType (not pkg::t)."""
+    if not isinstance(ty, dict) or ty.get("kind") != "NamedType":
+        return False
+    nm = ty.get("name")
+    return not (isinstance(nm, dict) and nm.get("kind") in ("ScopedName", "ClassScopedName"))
+
+
+def _has_bits_call(node):
+    """Fast iterative check for any `$bits` invocation inside `node`."""
+    if not isinstance(node, (dict, list)):
+        return False
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("kind") == "InvocationExpression" and _extract_sys_name(cur.get("left")) == "$bits":
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
+
+
+def _eval_r3_type_entry_bits(tentry, mod_types, pkg_types, depth=0):
+    """Packed bit-width of one _R3_TYPES entry, or None if unresolved/unpacked/conflict."""
+    if depth > 8 or not isinstance(tentry, dict) or tentry.get("upd"):
+        return None
+    k = tentry.get("k")
+    if k == "alias":
+        base_w = 1
+        base = tentry.get("base")
+        if base:
+            base_w = _eval_r3_type_name_bits(base, mod_types, pkg_types, depth + 1)
+            if base_w is None:
+                return None
+        dims = tentry.get("dims")
+        if dims is None:
+            return None
+        w = base_w
+        for x in dims:
+            if not isinstance(x, int) or x <= 0:
+                return None
+            w *= x
+        return w
+    if k in ("struct", "union"):
+        total, mx = 0, 0
+        for me in (tentry.get("members") or {}).values():
+            mw = _eval_r3_decl_entry_bits(me, mod_types, pkg_types, depth + 1)
+            if mw is None:
+                return None
+            total += mw
+            if mw > mx:
+                mx = mw
+        base_w = mx if k == "union" else total
+        if "dims" in tentry:
+            dims = tentry.get("dims")
+            if dims is None:
+                return None
+            for x in dims:
+                if not isinstance(x, int) or x <= 0:
+                    return None
+                base_w *= x
+        return base_w if base_w > 0 else None
+    return None
+
+
+def _eval_r3_type_name_bits(tname, mod_types, pkg_types, depth=0):
+    """Look up `tname` in mod_types then pkg_types and return its packed bit-width."""
+    if depth > 8 or not tname:
+        return None
+    ent = mod_types.get(tname) if isinstance(mod_types, dict) else None
+    if ent is None and isinstance(pkg_types, dict):
+        ent = pkg_types.get(tname)
+    return _eval_r3_type_entry_bits(ent, mod_types, pkg_types, depth + 1)
+
+
+def _eval_r3_decl_entry_bits(entry, mod_types, pkg_types, depth=0):
+    """Packed bit-width of one (dims, upd, tname) declaration entry, or None."""
+    if depth > 8 or not isinstance(entry, tuple) or len(entry) != 3:
+        return None
+    dims, upd, tname = entry
+    if dims is None or upd > 0:
+        return None
+    w = 1
+    if tname is not None:
+        tw = _eval_r3_type_name_bits(tname, mod_types, pkg_types, depth + 1)
+        if tw is None:
+            return None
+        w = tw
+    for x in dims:
+        if not isinstance(x, int) or x <= 0:
+            return None
+        w *= x
+    return w
+
+
+def _eval_r3_decl_entry_shape(entry, mod_types, pkg_types, depth=0):
+    """Return `(eff_dim_count, kind, struct_member_sigs)` for struct/union or `(eff_dim_count, None)`."""
+    if depth > 8 or not isinstance(entry, tuple) or len(entry) != 3:
+        return None
+    dims, upd, tname = entry
+    if dims is None or upd > 0:
+        return None
+    eff_dims = len(dims)
+    cur = tname
+    while cur is not None:
+        if depth > 8:
+            return None
+        ent = mod_types.get(cur) if isinstance(mod_types, dict) else None
+        if ent is None and isinstance(pkg_types, dict):
+            ent = pkg_types.get(cur)
+        if not isinstance(ent, dict) or ent.get("upd"):
+            return None
+        k = ent.get("k")
+        if k == "alias":
+            adims = ent.get("dims")
+            if adims is None:
+                return None
+            eff_dims += len(adims)
+            cur = ent.get("base")
+            depth += 1
             continue
-        if it.get("kind") == "PackageImportDeclaration":
-            imp_shadow.update(_collect_pkg_import_names(it))
+        if k in ("struct", "union"):
+            tdims = ent.get("dims")
+            if "dims" in ent:
+                if tdims is None:
+                    return None
+                eff_dims += len(tdims)
+            mem_sig = []
+            for mk, mv in sorted((ent.get("members") or {}).items()):
+                mw = _eval_r3_decl_entry_bits(mv, mod_types, pkg_types, depth + 1)
+                ms = _eval_r3_decl_entry_shape(mv, mod_types, pkg_types, depth + 1)
+                if mw is None or ms is None:
+                    return None
+                mem_sig.append((mk, mw, ms))
+            return (eff_dims, k, tuple(mem_sig))
+        return None
+    return (eff_dims, None)
+
+
+def _eval_type_node_bits_readonly(ty, cur_pm, cur_types, mod_types, pkg_types, depth=0):
+    """Evaluate packed bit-width of an AST type node without mutating global tables."""
+    if depth > 8 or not isinstance(ty, dict):
+        return None
+    k = ty.get("kind", "")
+    if k in _R3_ATOM_DIMS:
+        w = 1
+        for x in _R3_ATOM_DIMS[k]:
+            w *= x
+        return w
+    if k == "NamedType":
+        dims = _r3_dims_of(ty, cur_pm)
+        if dims is None:
+            return None
+        raw_tn = _r3_type_name(ty)
+        if not raw_tn:
+            return None
+        tkey = (cur_types.get(raw_tn, raw_tn) if _is_unqual_named_type(ty) and cur_types else raw_tn)
+        tw = (
+            _eval_r3_type_entry_bits(tkey, mod_types, pkg_types, depth + 1)
+            if isinstance(tkey, dict)
+            else _eval_r3_type_name_bits(tkey, mod_types, pkg_types, depth + 1)
+        )
+        if tw is None:
+            return None
+        w = tw
+        for x in dims:
+            w *= x
+        return w
+    if k in ("StructType", "UnionType"):
+        total, mx = 0, 0
+        for m in ty.get("members", []) or []:
+            if not isinstance(m, dict) or m.get("kind") != "StructUnionMember":
+                continue
+            mw = _eval_type_node_bits_readonly(
+                m.get("type"), cur_pm, cur_types, mod_types, pkg_types, depth + 1
+            )
+            if mw is None:
+                return None
+            for dcl in m.get("declarators", []) or []:
+                if not isinstance(dcl, dict):
+                    continue
+                if dcl.get("dimensions"):
+                    return None
+                total += mw
+                if mw > mx:
+                    mx = mw
+        base_w = mx if k == "UnionType" else total
+        if ty.get("dimensions"):
+            dims = _r3_dims_of(ty, cur_pm)
+            if dims is None:
+                return None
+            for x in dims:
+                base_w *= x
+        return base_w if base_w > 0 else None
+    if k == "EnumType":
+        base = ty.get("baseType") or {}
+        bk = base.get("kind", "")
+        if bk in _R3_ATOM_DIMS:
+            dims = _R3_ATOM_DIMS[bk]
+        elif bk in ("LogicType", "BitType", "RegType"):
+            dims = _r3_dims_of(base, cur_pm)
+        else:
+            return None
+        if dims is None:
+            return None
+        w = 1
+        for x in dims:
+            w *= x
+        return w
+    dims = _r3_dims_of(ty, cur_pm)
+    if dims is None:
+        return None
+    w = 1
+    for x in dims:
+        w *= x
+    return w
+
+
+def _eval_bits_call_in_scope(arg_node, cur_pm, cur_types, mod_types, pkg_types,
+                             mod_decls=None, mod_name=""):
+    """Evaluate `$bits(arg_node)` using lexical typedefs, module/package types, and decls."""
+    arg = _unwrap_prop_seq(arg_node)
+    while isinstance(arg, dict) and arg.get("kind") == "ParenthesizedExpression":
+        nxt = arg.get("expression") or arg.get("expr")
+        if not isinstance(nxt, dict):
+            break
+        arg = _unwrap_prop_seq(nxt)
+    if not isinstance(arg, dict):
+        return None
+    ak = arg.get("kind", "")
+    if ak == "IdentifierName":
+        nm = get_text_safe(arg.get("identifier"))
+        if not nm:
+            return None
+        if cur_types and nm in cur_types:
+            tkey = cur_types[nm]
+            if isinstance(tkey, dict):
+                return _eval_r3_type_entry_bits(tkey, mod_types, pkg_types)
+            return _eval_r3_type_name_bits(tkey, mod_types, pkg_types)
+        if isinstance(mod_types, dict) and nm in mod_types:
+            tw = _eval_r3_type_name_bits(nm, mod_types, pkg_types)
+            if tw is not None:
+                return tw
+        if isinstance(pkg_types, dict) and nm in pkg_types:
+            tw = _eval_r3_type_name_bits(nm, mod_types, pkg_types)
+            if tw is not None:
+                return tw
+        if isinstance(mod_decls, dict) and nm in mod_decls:
+            return _eval_r3_decl_entry_bits(mod_decls[nm], mod_types, pkg_types)
+        return None
+    if ak == "ScopedName":
+        tn = _r3_type_name({"kind": "NamedType", "name": arg})
+        left_nm = get_text_safe(arg.get("left"))
+        if not tn:
+            return None
+        if left_nm and mod_name and left_nm == mod_name and isinstance(mod_types, dict) and tn in mod_types:
+            return _eval_r3_type_name_bits(tn, mod_types, pkg_types)
+        return _eval_r3_type_entry_bits(
+            pkg_types.get(tn) if isinstance(pkg_types, dict) else None, mod_types, pkg_types
+        )
+    if ak in _R3_TYPE_NODE_KINDS or ak in _R3_ATOM_DIMS:
+        return _eval_type_node_bits_readonly(arg, cur_pm, cur_types, mod_types, pkg_types)
+    return None
+
+
+def _subst_bits_in_expr(expr_node, cur_pm, cur_types, mod_types, pkg_types,
+                        mod_decls=None, mod_name=""):
+    """Replace resolvable `$bits(...)` calls inside `expr_node` with int literals."""
+    if not _has_bits_call(expr_node):
+        return expr_node
+
+    def _rw(n):
+        if isinstance(n, dict):
+            if n.get("kind") == "InvocationExpression" and _extract_sys_name(n.get("left")) == "$bits":
+                args = _extract_invocation_args(n)
+                if len(args) == 1:
+                    bw = _eval_bits_call_in_scope(
+                        args[0], cur_pm, cur_types, mod_types, pkg_types,
+                        mod_decls=mod_decls, mod_name=mod_name,
+                    )
+                    if isinstance(bw, int) and bw > 0:
+                        return _int_literal_node(bw)
+                return n
+            changed = False
+            out = {}
+            for k, v in n.items():
+                if isinstance(v, (dict, list)):
+                    nv = _rw(v)
+                    if nv is not v:
+                        changed = True
+                    out[k] = nv
+                else:
+                    out[k] = v
+            return out if changed else n
+        if isinstance(n, list):
+            changed = False
+            out = []
+            for it in n:
+                if isinstance(it, (dict, list)):
+                    nit = _rw(it)
+                    if nit is not it:
+                        changed = True
+                    out.append(nit)
+                else:
+                    out.append(it)
+            return out if changed else n
+        return n
+
+    return _rw(expr_node)
+
+
+def _resolve_lexical_typedef_map(mod_types, pkg_types, extra_tds=None, extra_cm=None):
+    """Evaluate enclosing typedef stack (plus optional current frame) outer-to-inner."""
+    cur_map = {}
+    frames = list(fo4_state._ENCL_TYPEDEF_STACK)
+    if extra_tds:
+        frames.append((extra_tds, extra_cm))
+    for frame_tds, frame_cm in frames:
+        if not frame_tds:
             continue
-        pd = it.get("parameter") if it.get("kind") == "ParameterDeclarationStatement" else it
-        if isinstance(pd, dict) and pd.get("kind") == "ParameterDeclaration":
-            pd_ty = pd.get("type")
-            for d in (pd.get("declarators") or ()):
-                if not isinstance(d, dict):
+        f_pm = dict(frame_cm or {})
+        f_types = dict(cur_map)
+        for tn, _ty, _tupd in frame_tds:
+            f_types[tn] = {"k": "conflict"}
+        for _ in range(max(2, len(frame_tds) + 1)):
+            f_prog = False
+            for tname, tnode, tupd in frame_tds:
+                if tupd:
                     continue
-                nm = ((d.get("name") or {}).get("text")) or ""
-                if not nm:
-                    continue
-                own_names.add(nm)
-                init = d.get("initializer")
-                if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
-                    init = init.get("expr")
-                if isinstance(init, dict):
-                    local_pds.append((nm, init, pd_ty))
-    if not imp_vals and not imp_shadow and not local_pds:
-        return cur_pm, {}
-    loc_pm = (_strip_shadow(cur_pm, imp_shadow) or {}) if imp_shadow else dict(cur_pm)
-    loc_pm.update(imp_vals)
-    for nm in own_names:
-        loc_pm.pop(nm, None)
-    loc_derived = {}
-    if local_pds:
-        for _ in range(max(3, len(local_pds) + 1)):
-            moved = False
-            for nm, init, pd_ty in local_pds:
-                if nm in loc_derived:
-                    continue
-                v = _r3_eval(_r3_expr_text(init), loc_pm)
-                if v is None:
-                    v = _eval_const_int(init, loc_pm)
-                if isinstance(v, int) and not isinstance(v, bool):
-                    tv = _apply_param_decl_type(v, pd_ty, loc_pm)
-                    rv = tv if tv is not None else v
-                    loc_pm[nm] = rv
-                    loc_derived[nm] = rv
-                    moved = True
-            if not moved:
+                bw = _eval_type_node_bits_readonly(tnode, f_pm, f_types, mod_types, pkg_types)
+                if isinstance(bw, int) and bw > 0:
+                    ent = {"k": "alias", "dims": (bw,), "base": None}
+                    if f_types.get(tname) != ent:
+                        f_types[tname] = ent
+                        f_prog = True
+            if not f_prog:
                 break
-    return loc_pm, loc_derived
+        cur_map = f_types
+    return cur_map
+
+
+def _eval_block_lps_with_bits(typed_lps, block_typedefs, cm, out_types=None, param_types=None):
+    """Evaluate block localparams with `$bits(type)` support using lexical typedef frames."""
+    has_bits = any(_has_bits_call(entry[1]) for entry in (typed_lps or ()))
+    if not has_bits:
+        return _w31_eval_lps(typed_lps, cm, out_types=out_types, param_types=param_types)
+    cur_mod = fo4_state._CUR_MODULE[0] or ""
+    mod_types = fo4_state._R3_TYPES.get(cur_mod, {}) if cur_mod else {}
+    pkg_types = fo4_state._R3_TYPES.get("<packages>", {})
+    mod_decls = fo4_state._R3_DECL.get(cur_mod, {}) if cur_mod else {}
+    lps_list = list(typed_lps or ())
+    tds_list = list(block_typedefs or ())
+    loc_pm = dict(cm or {})
+    cm_clean = dict(cm) if isinstance(cm, dict) else cm
+    loc_types = _resolve_lexical_typedef_map(mod_types, pkg_types)
+    for tn, _ty, _tupd in tds_list:
+        loc_types[tn] = {"k": "conflict"}
+    for tn in loc_types:
+        loc_pm.pop(f"__bits__{tn}", None)
+        if isinstance(cm_clean, dict):
+            cm_clean.pop(f"__bits__{tn}", None)
+    for entry in lps_list:
+        _lnm = entry[0]
+        loc_pm.pop(_lnm, None)
+        loc_pm.pop(f"__bits__{_lnm}", None)
+        if isinstance(cm_clean, dict):
+            cm_clean.pop(_lnm, None)
+            cm_clean.pop(f"__bits__{_lnm}", None)
+    rw_map = {}
+    resolved_lps = set()
+    for _pass in range(max(3, len(lps_list) + len(tds_list) + 1)):
+        progressed = False
+        for tname, tnode, tupd in tds_list:
+            if tupd:
+                continue
+            bw = _eval_type_node_bits_readonly(tnode, loc_pm, loc_types, mod_types, pkg_types)
+            if isinstance(bw, int) and bw > 0:
+                ent = {"k": "alias", "dims": (bw,), "base": None}
+                if loc_types.get(tname) != ent:
+                    loc_types[tname] = ent
+                    progressed = True
+        for idx, entry in enumerate(lps_list):
+            if idx in resolved_lps:
+                continue
+            nm, init = entry[0], entry[1]
+            ptype = entry[2] if len(entry) >= 3 else None
+            rw_init = _subst_bits_in_expr(
+                init, loc_pm, loc_types, mod_types, pkg_types,
+                mod_decls=mod_decls, mod_name=cur_mod,
+            )
+            rw_map[idx] = rw_init
+            v = _apply_param_decl_type(_eval_const_int(rw_init, loc_pm), ptype, loc_pm)
+            if isinstance(v, int) and not isinstance(v, bool):
+                loc_pm[nm] = v
+                resolved_lps.add(idx)
+                progressed = True
+        if not progressed:
+            break
+    rewritten = [
+        (entry[0], rw_map.get(idx, entry[1]), entry[2] if len(entry) >= 3 else None)
+        for idx, entry in enumerate(lps_list)
+    ]
+    return _w31_eval_lps(rewritten, cm_clean, out_types=out_types, param_types=param_types)
+
+
+def _collect_block_typedefs(items):
+    """Collect direct (name, type_node, unpacked_dim_count) typedefs from block items."""
+    out = []
+    for it in (items or ()):
+        if isinstance(it, dict) and it.get("kind") == "TypedefDeclaration":
+            tn = ((it.get("name") or {}).get("text")) or ""
+            ty = it.get("type")
+            if tn and isinstance(ty, dict):
+                out.append((tn, ty, len(it.get("dimensions") or [])))
+    return out
+
+
+def _block_typedef_bits_map(tds, cm):
+    """Return `{"__bits__<tn>": bw}` for direct block typedefs whose packed width resolves."""
+    if not tds:
+        return {}
+    cur_mod = fo4_state._CUR_MODULE[0] or ""
+    mod_types = fo4_state._R3_TYPES.get(cur_mod, {}) if cur_mod else {}
+    pkg_types = fo4_state._R3_TYPES.get("<packages>", {})
+    td_map = _resolve_lexical_typedef_map(mod_types, pkg_types, extra_tds=tds, extra_cm=cm)
+    out = {}
+    for tn, _ty, tupd in tds:
+        if tupd:
+            continue
+        ent = td_map.get(tn)
+        if isinstance(ent, dict) and ent.get("k") == "alias" and ent.get("base") is None:
+            dims = ent.get("dims")
+            if dims and len(dims) == 1 and isinstance(dims[0], int) and dims[0] > 0:
+                out[f"__bits__{tn}"] = dims[0]
+    return out
 
 
 def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
@@ -11675,16 +12682,20 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
       * dims evaluated against module params + "<packages>" params (a
         package-parameterised packed dim no longer kills the entry).
     Never-guess: dims that do not evaluate on an UNNAMED type are
-    skipped; a same-scope re-declaration at a different shape poisons
-    the leaf to "__CONFLICT__"."""
+    skipped; a same-scope re-declaration at an incompatible shape poisons
+    the leaf to "__CONFLICT__"; compatible packed shapes keep the wider
+    declaration conservatively (KEEP-57)."""
     _w19_collect_param_leaves(mod_json)
     pm2 = dict(fo4_state._R3_PARAMS.get("<packages>", {})) if use_pkg_params else {}
     pm2.update(pmap or {})
+    types = fo4_state._R3_TYPES.setdefault(mod_name, {})
+    pkg_types = fo4_state._R3_TYPES.get("<packages>", {})
     # R3b: parameters whose defaults _eval_const_int could not fold
     # ($clog2 chains and friends -- deliberately NOT extended, it feeds
     # the mux classifier) are re-tried with the R3 evaluator, so packed
     # dims like [WPrnId-1:0] resolve. Iterated for dependency chains.
     _pend = []
+    _top_tds = []
 
     _NESTED_PARAM_SCOPES = (
         "GenerateBlock",
@@ -11693,13 +12704,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
         "TaskDeclaration",
     )
 
-    def _collect_params(n):
-        # NOTE: matches the INNER "ParameterDeclaration" and keeps
-        # recursing -- body localparams sit under a
-        # ParameterDeclarationStatement wrapper that carries no
-        # declarators itself (extract_param_values' early-return misses
-        # them entirely; that walker feeds loop unrolling and stays
-        # untouched -- this collector is the R3 compensation layer).
+    def _collect_top_decls(n):
         if isinstance(n, dict):
             nk = n.get("kind", "")
             if nk in _NESTED_PARAM_SCOPES:
@@ -11714,30 +12719,22 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                             and init.get("kind") == "EqualsValueClause":
                         init = init.get("expr")
                     if nm and isinstance(init, dict):
-                        _pend.append((nm, _r3_expr_text(init)))
+                        _pend.append((nm, init, n.get("type")))
                 return
+            if nk == "TypedefDeclaration":
+                tn = ((n.get("name") or {}).get("text")) or ""
+                if tn and isinstance(n.get("type"), dict):
+                    _top_tds.append((tn, n.get("type"), len(n.get("dimensions") or [])))
             for v in n.values():
                 if isinstance(v, (dict, list)):
-                    _collect_params(v)
+                    _collect_top_decls(v)
         elif isinstance(n, list):
             for it in n:
-                _collect_params(it)
-    _collect_params(mod_json)
+                _collect_top_decls(it)
+    _collect_top_decls(mod_json)
     _derived = {}
     _derived_conflict = set()
-    for _ in range(3):
-        moved = False
-        for nm, txt in _pend:
-            if nm in pm2:
-                continue
-            v = _r3_eval(txt, pm2)
-            if v is not None:
-                pm2[nm] = v
-                _derived[nm] = v
-                moved = True
-        if not moved:
-            break
-    types = fo4_state._R3_TYPES.setdefault(mod_name, {})
+    _top_types = {}
 
     def record_decl(name, dims, updims, tname, expr_dims=False):
         if not name or (dims is None and tname is None):
@@ -11748,13 +12745,34 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
         decls = fo4_state._R3_DECL.setdefault(mod_name, {})
         old = decls.get(name)
         if old is not None and old != entry:
-            decls[name] = "__CONFLICT__"
+            if old != "__CONFLICT__":
+                w_old = _eval_r3_decl_entry_bits(old, types, pkg_types)
+                w_new = _eval_r3_decl_entry_bits(entry, types, pkg_types)
+                sh_old = _eval_r3_decl_entry_shape(old, types, pkg_types)
+                sh_new = _eval_r3_decl_entry_shape(entry, types, pkg_types)
+                if (w_old is not None and w_new is not None
+                        and sh_old is not None and sh_old == sh_new):
+                    if (w_new, str(entry)) > (w_old, str(old)):
+                        decls[name] = entry
+                else:
+                    decls[name] = "__CONFLICT__"
         elif old is None:
             decls[name] = entry
         fo4_state._R3_GLOBAL.setdefault(name, set()).add(
             (dims, updims, tname, mod_name))
 
-    def typeref(ty, synth_hint, expr_flag=None, cur_pm=None):
+    def _entry_has_none_dims(ent):
+        if not isinstance(ent, dict):
+            return False
+        if "dims" in ent and ent["dims"] is None:
+            return True
+        if ent.get("k") in ("struct", "union"):
+            for me in (ent.get("members") or {}).values():
+                if isinstance(me, tuple) and len(me) == 3 and me[0] is None:
+                    return True
+        return False
+
+    def typeref(ty, synth_hint, expr_flag=None, cur_pm=None, cur_types=None, blk_id=0):
         """(dims, tname) of a member/decl type; inline struct/union types
         are registered under a synthetic name. expr_flag (R3-E) reports
         whether any packed-dim bound was a non-literal expression."""
@@ -11764,16 +12782,21 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
         if k == "NamedType":
             # NOTE: a None from _r3_dims_of means UNEVAL bounds and must
             # stay None (never-guess); the common no-dims case is ().
-            return _r3_dims_of(ty, cur_pm, expr_flag, mod_name), _r3_type_name(ty)
+            raw_tn = _r3_type_name(ty)
+            if raw_tn and _is_unqual_named_type(ty) and cur_types and raw_tn in cur_types:
+                raw_tn = cur_types[raw_tn]
+            return _r3_dims_of(ty, cur_pm, expr_flag, mod_name), raw_tn
         if k in ("StructType", "UnionType"):
             synth = "<anon:%s>" % synth_hint
-            register_type(synth, ty, cur_pm=cur_pm)
+            if blk_id > 0 and synth in types:
+                synth = "<anon:%s#b%d>" % (synth_hint, blk_id)
+            register_type(synth, ty, cur_pm=cur_pm, cur_types=cur_types, blk_id=blk_id)
             return _r3_dims_of(ty, cur_pm, expr_flag, mod_name), synth
         if k in _R3_ATOM_DIMS:
             return _R3_ATOM_DIMS[k], None
         return _r3_dims_of(ty, cur_pm, expr_flag, mod_name), None
 
-    def register_type(name, ty, tupd=0, cur_pm=None):
+    def register_type(name, ty, tupd=0, cur_pm=None, cur_types=None, blk_id=0):
         # tupd: unpacked-dim COUNT from the typedef's own declarator
         # (`typedef ctl_t ctl_arr_t[4]` -- the R3c S1 shape; the walk-side
         # materializer transfers it into the consuming state).
@@ -11781,6 +12804,8 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
             return
         if cur_pm is None:
             cur_pm = pm2
+        is_synth = name.startswith("<anon:") or name.startswith("<blk#")
+        store_key = f"<blk#{blk_id}:{name}>" if (blk_id > 0 and not is_synth) else name
         k = (ty or {}).get("kind", "")
         if k in ("StructType", "UnionType"):
             members = {}
@@ -11789,8 +12814,9 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         and m.get("kind") == "StructUnionMember"):
                     continue
                 mdims, mtname = typeref(m.get("type"),
-                                        "%s.%s" % (mod_name, name),
-                                        cur_pm=cur_pm)
+                                        "%s.%s" % (mod_name, store_key),
+                                        cur_pm=cur_pm, cur_types=cur_types,
+                                        blk_id=blk_id)
                 for dcl in m.get("declarators", []) or []:
                     nm = ((dcl.get("name") or {}).get("text")) or ""
                     if nm:
@@ -11812,13 +12838,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                 dims = None       # default/implicit enum base: never-guess
             val = {"k": "alias", "dims": dims, "base": None}
             # W19 item 3 (ruled): register every enum MEMBER name -> the
-            # enum's base width, scoped AND bare. The scoped key
-            # "<scope>.<member>" is exact; the bare key follows the
-            # never-guess discipline (a bare name registered twice with
-            # DIFFERENT widths goes to conflict and never resolves).
-            # Consumers: the W-2-analogue enum-const width backstop and
-            # the const-recognition check in delay_calc (scoped enum constants in
-            # comparison expressions).
+            # enum's base width, scoped AND bare.
             _ew = None
             if dims:
                 _ew = 1
@@ -11829,13 +12849,6 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         _ew = None
                         break
             if _ew and _ew >= 1:
-                # W19 review fix (leg-3 MAJOR): packages arrive here under
-                # the pseudo-scope "<packages>", so the scoped key never
-                # matched the rendered reference text ("pA.kGo") -- the
-                # scoped key was DEAD and unguarded. Use the REAL scope
-                # name from the enclosing header when the caller passed
-                # the pseudo-scope, and give the scoped key the same
-                # conflict marker discipline as the bare one.
                 _scope = mod_name
                 if _scope == "<packages>":
                     _hn = ((mod_json.get("header") or {}).get("name")) or {}
@@ -11861,19 +12874,140 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                     elif _old != _ew:
                         _tab[_mn] = "__CONFLICT__"
         elif k == "NamedType":
+            base_nm = _r3_type_name(ty)
+            if base_nm and _is_unqual_named_type(ty) and cur_types and base_nm in cur_types:
+                base_nm = cur_types[base_nm]
             val = {"k": "alias", "dims": _r3_dims_of(ty, cur_pm, mod_name=mod_name),
-                   "base": _r3_type_name(ty)}
+                   "base": base_nm}
         elif k in _R3_ATOM_DIMS:
             val = {"k": "alias", "dims": _R3_ATOM_DIMS[k], "base": None}
         else:
             val = {"k": "alias", "dims": _r3_dims_of(ty, cur_pm, mod_name=mod_name), "base": None}
         if tupd:
             val["upd"] = tupd
-        old = types.get(name)
+        old = types.get(store_key)
         if old is not None and old != val:
-            types[name] = {"k": "conflict"}       # same-scope redefinition
+            if (blk_id > 0 or store_key == name) and _entry_has_none_dims(old) and not _entry_has_none_dims(val):
+                types[store_key] = val
+            elif _entry_has_none_dims(val) and not _entry_has_none_dims(old):
+                pass
+            else:
+                types[store_key] = {"k": "conflict"}       # same-scope redefinition
         elif old is None:
-            types[name] = val
+            types[store_key] = val
+        if blk_id > 0 and not is_synth and name not in _top_types:
+            flat_old = types.get(name)
+            if flat_old is None:
+                types[name] = val
+            elif not _r3_types_equiv(flat_old, val, types, pkg_types):
+                if _entry_has_none_dims(flat_old) and not _entry_has_none_dims(val):
+                    types[name] = val
+                elif _entry_has_none_dims(val) and not _entry_has_none_dims(flat_old):
+                    pass
+                else:
+                    types[name] = {"k": "conflict"}
+        if cur_types is not None and not is_synth:
+            cur_types[name] = store_key
+
+    # Fixed-point pass for top-level typedefs and params (supports $bits(tt)).
+    for _ in range(max(3, len(_pend) + len(_top_tds) + 1)):
+        moved = False
+        for tn, ty, tupd in _top_tds:
+            prev = types.get(tn)
+            register_type(tn, ty, tupd, cur_pm=pm2, cur_types=_top_types, blk_id=0)
+            if types.get(tn) != prev:
+                moved = True
+        for nm, init, pd_ty in _pend:
+            if nm in pm2:
+                continue
+            rw_init = _subst_bits_in_expr(
+                init, pm2, _top_types, types, pkg_types, mod_name=mod_name
+            )
+            txt = _r3_expr_text(rw_init)
+            v = _r3_eval(txt, pm2)
+            if v is None and rw_init is not init:
+                v = _eval_const_int(rw_init, pm2)
+            if isinstance(v, int) and not isinstance(v, bool):
+                tv = _apply_param_decl_type(v, pd_ty, pm2)
+                rv = tv if tv is not None else v
+                pm2[nm] = rv
+                _derived[nm] = rv
+                moved = True
+        if not moved:
+            break
+
+    def _apply_nested_scope_decls(cur_pm, cur_types, items, blk_id):
+        imp_vals = _resolve_pkg_import_params(items)
+        imp_shadow = set()
+        local_pds = []
+        local_tds = []
+        own_names = set()
+        for it in (items or ()):
+            if not isinstance(it, dict):
+                continue
+            ik = it.get("kind", "")
+            if ik == "PackageImportDeclaration":
+                imp_shadow.update(_collect_pkg_import_names(it))
+                continue
+            if ik == "TypedefDeclaration":
+                tn = ((it.get("name") or {}).get("text")) or ""
+                if tn and isinstance(it.get("type"), dict):
+                    local_tds.append((tn, it.get("type"), len(it.get("dimensions") or [])))
+                continue
+            pd = it.get("parameter") if ik == "ParameterDeclarationStatement" else it
+            if isinstance(pd, dict) and pd.get("kind") == "ParameterDeclaration":
+                pd_ty = pd.get("type")
+                for d in (pd.get("declarators") or ()):
+                    if not isinstance(d, dict):
+                        continue
+                    nm = ((d.get("name") or {}).get("text")) or ""
+                    if not nm:
+                        continue
+                    own_names.add(nm)
+                    init = d.get("initializer")
+                    if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
+                        init = init.get("expr")
+                    if isinstance(init, dict):
+                        local_pds.append((nm, init, pd_ty))
+        if not imp_vals and not imp_shadow and not local_pds and not local_tds:
+            return cur_pm, cur_types, {}
+        loc_pm = (_strip_shadow(cur_pm, imp_shadow) or {}) if imp_shadow else dict(cur_pm)
+        loc_pm.update(imp_vals)
+        for nm in own_names:
+            loc_pm.pop(nm, None)
+        loc_types = dict(cur_types) if cur_types else {}
+        for tn, _ty, _tupd in local_tds:
+            loc_pm.pop(f"__bits__{tn}", None)
+        for tn, sk in loc_types.items():
+            if sk != tn:
+                loc_pm.pop(f"__bits__{tn}", None)
+        loc_derived = {}
+        for _ in range(max(3, len(local_pds) + len(local_tds) + 1)):
+            moved = False
+            for tn, ty, tupd in local_tds:
+                sk = f"<blk#{blk_id}:{tn}>"
+                prev = types.get(sk)
+                register_type(tn, ty, tupd, cur_pm=loc_pm, cur_types=loc_types, blk_id=blk_id)
+                if types.get(sk) != prev:
+                    moved = True
+            for nm, init, pd_ty in local_pds:
+                if nm in loc_derived:
+                    continue
+                rw_init = _subst_bits_in_expr(
+                    init, loc_pm, loc_types, types, pkg_types, mod_name=mod_name
+                )
+                v = _r3_eval(_r3_expr_text(rw_init), loc_pm)
+                if v is None:
+                    v = _eval_const_int(rw_init, loc_pm)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    tv = _apply_param_decl_type(v, pd_ty, loc_pm)
+                    rv = tv if tv is not None else v
+                    loc_pm[nm] = rv
+                    loc_derived[nm] = rv
+                    moved = True
+            if not moved:
+                break
+        return loc_pm, loc_types, loc_derived
 
     def _merge_nested_derived(loc_der):
         for _dk, _dv in loc_der.items():
@@ -11885,31 +13019,50 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
             else:
                 _derived[_dk] = _dv
 
-    def walk(n, cur_pm=None):
+    blk_seq = [0]
+
+    def walk(n, cur_pm=None, cur_types=None, blk_id=0):
         if cur_pm is None:
             cur_pm = pm2
+        if cur_types is None:
+            cur_types = _top_types
         if isinstance(n, dict):
             k = n.get("kind", "")
             if k == "GenerateBlock":
-                loc_pm, loc_der = _apply_nested_scope_params(cur_pm, n.get("members"))
+                blk_seq[0] += 1
+                sub_bid = blk_seq[0]
+                loc_pm, loc_types, loc_der = _apply_nested_scope_decls(
+                    cur_pm, cur_types, n.get("members"), sub_bid
+                )
                 _merge_nested_derived(loc_der)
                 for v in n.values():
                     if isinstance(v, (dict, list)):
-                        walk(v, loc_pm)
+                        walk(v, loc_pm, loc_types, sub_bid)
                 return
             if k == "SequentialBlockStatement":
-                loc_pm, loc_der = _apply_nested_scope_params(cur_pm, n.get("items"))
+                blk_seq[0] += 1
+                sub_bid = blk_seq[0]
+                loc_pm, loc_types, loc_der = _apply_nested_scope_decls(
+                    cur_pm, cur_types, n.get("items"), sub_bid
+                )
                 _merge_nested_derived(loc_der)
                 for v in n.values():
                     if isinstance(v, (dict, list)):
-                        walk(v, loc_pm)
+                        walk(v, loc_pm, loc_types, sub_bid)
                 return
             if k in ("FunctionDeclaration", "TaskDeclaration"):
-                loc_pm, loc_der = _apply_nested_scope_params(cur_pm, n.get("items"))
+                blk_seq[0] += 1
+                sub_bid = blk_seq[0]
+                loc_pm, loc_types, loc_der = _apply_nested_scope_decls(
+                    cur_pm, cur_types, n.get("items"), sub_bid
+                )
                 _merge_nested_derived(loc_der)
                 for fk, fv in n.items():
                     if isinstance(fv, (dict, list)):
-                        walk(fv, loc_pm if fk == "items" else cur_pm)
+                        if fk == "items":
+                            walk(fv, loc_pm, loc_types, sub_bid)
+                        else:
+                            walk(fv, cur_pm, cur_types, blk_id)
                 return
             if k in ("DataDeclaration", "NetDeclaration",
                      "StructUnionMember", "PortDeclaration"):
@@ -11923,7 +13076,10 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         first = nm
                         break
                 _ef = [False]
-                dims, tname = typeref(ty, "%s.%s" % (mod_name, first), _ef, cur_pm=cur_pm)
+                dims, tname = typeref(
+                    ty, "%s.%s" % (mod_name, first), _ef,
+                    cur_pm=cur_pm, cur_types=cur_types, blk_id=blk_id,
+                )
                 for dcl in n.get("declarators", []) or []:
                     nm = ((dcl.get("name") or {}).get("text")) or ""
                     upd = len((dcl.get("dimensions") or []))
@@ -11936,16 +13092,12 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                     else:
                         record_decl(nm, dims, upd, tname, _ef[0])
             elif k in ("ImplicitAnsiPort", "FunctionPort"):
-                # FunctionPort: a function/task FORMAL. Inlined function formals
-                # lives here -- inlined bodies read the formal by name, the
-                # elaborator has no symbol for it, and pre-R3b nothing
-                # recorded its declared type. Module-scope registration is
-                # correct for width purposes (same-name/different-shape
-                # collisions poison to __CONFLICT__, never mis-bill).
                 hdr = n.get("header") or {}
                 _ef = [False]
-                dims, tname = typeref(n.get("dataType")
-                                      or hdr.get("dataType"), mod_name, _ef, cur_pm=cur_pm)
+                dims, tname = typeref(
+                    n.get("dataType") or hdr.get("dataType"), mod_name, _ef,
+                    cur_pm=cur_pm, cur_types=cur_types, blk_id=blk_id,
+                )
                 dcl = n.get("declarator") or {}
                 nm = ((dcl.get("name") or {}).get("text")) or ""
                 upd = len((dcl.get("dimensions") or []))
@@ -11962,7 +13114,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         hdr = port.get("header") or {}
                         if hdr.get("kind") == "InterfacePortHeader":
                             prev_ty = None
-                            walk(port, cur_pm)
+                            walk(port, cur_pm, cur_types, blk_id)
                             continue
                         orig_ty = port.get("dataType") or hdr.get("dataType")
                         has_dir = bool(get_text_safe(hdr.get("direction")))
@@ -11987,31 +13139,40 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                             else:
                                 prev_ty = None
                         _ef = [False]
-                        dims, tname = typeref(ty, mod_name, _ef, cur_pm=cur_pm)
+                        dims, tname = typeref(
+                            ty, mod_name, _ef,
+                            cur_pm=cur_pm, cur_types=cur_types, blk_id=blk_id,
+                        )
                         dcl = port.get("declarator") or {}
                         nm = ((dcl.get("name") or {}).get("text")) or ""
                         upd = len((dcl.get("dimensions") or []))
                         record_decl(nm, dims, upd, tname, _ef[0])
                         if not inherited and isinstance(orig_ty, dict):
-                            walk(orig_ty, cur_pm)
+                            walk(orig_ty, cur_pm, cur_types, blk_id)
                     elif pk in ("ExplicitAnsiPort", "InterfacePort"):
                         prev_ty = None
-                        walk(port, cur_pm)
+                        walk(port, cur_pm, cur_types, blk_id)
                     else:
-                        walk(port, cur_pm)
+                        walk(port, cur_pm, cur_types, blk_id)
                 return
             elif k == "TypedefDeclaration":
-                register_type(((n.get("name") or {}).get("text")) or "",
-                              n.get("type"),
-                              len(n.get("dimensions") or []),
-                              cur_pm=cur_pm)
+                _tn = ((n.get("name") or {}).get("text")) or ""
+                _already = (
+                    (blk_id > 0 and f"<blk#{blk_id}:{_tn}>" in types)
+                    or (blk_id == 0 and _tn in _top_types)
+                )
+                if not _already:
+                    register_type(_tn,
+                                  n.get("type"),
+                                  len(n.get("dimensions") or []),
+                                  cur_pm=cur_pm, cur_types=cur_types, blk_id=blk_id)
             for v in n.values():
                 if isinstance(v, (dict, list)):
-                    walk(v, cur_pm)
+                    walk(v, cur_pm, cur_types, blk_id)
         elif isinstance(n, list):
             for it in n:
-                walk(it, cur_pm)
-    walk(mod_json, pm2)
+                walk(it, cur_pm, cur_types, blk_id)
+    walk(mod_json, pm2, _top_types, 0)
     acc = fo4_state._R3_PARAMS.setdefault(mod_name, {})
     acc.update(pmap or {})
     acc.update(_derived)

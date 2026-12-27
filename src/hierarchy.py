@@ -14,7 +14,7 @@ _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 # text, so a failed slice can retry against the instance parameter overlay.
 _TRAIL_RANGE_RE = re.compile(r'\[([^\[\]]*:[^\[\]]*)\]$')
 from utils import (_psig_warn_once, extract_signals, get_safe,
-                   prefix_identifiers)
+                   prefix_identifiers, strip_top_level_brackets)
 from const_eval import (
     _eval_const_int,
     eval_safe_unsigned_leaf_int,
@@ -1865,24 +1865,10 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
     _m_trail = _TRAIL_RANGE_RE.search(absolute_path)
     _trail_range_text = _m_trail.group(1) if _m_trail else None
 
-    # Strip [...] groups innermost-first so dots inside indices don't break the split.
-    cleaned = absolute_path
-    nesting = 0
-    # W18 review fix: remember whether ANY stripped group is a RANGE
-    # ([a:b] / [a+:n] / [a-:n]). The integral-leaf exit below may treat a
-    # remaining group as a BIT-select (width 1) ONLY when no range group
-    # exists anywhere in the path -- a range on an integral leaf is a
-    # slice, and 1 would be an invented UNDER (the first cut of this exit
-    # billed !s.inr[9:0] at 1 where 10 is the truth; adversarial-review
-    # BLOCKING repro, 2026-08-22).
-    saw_range_group = False
-    while True:
-        _m = _BRACKET_RE.search(cleaned)
-        if _m is None: break
-        if ':' in _m.group(0):
-            saw_range_group = True
-        cleaned = cleaned[:_m.start()] + cleaned[_m.end():]
-        nesting += 1
+    # Strip balanced top-level [...] selector groups so inner brackets inside
+    # index expressions (e.g. m[s[0]]) do not over-count array nesting or
+    # falsely set saw_range_group (KEEP-58).
+    cleaned, nesting, saw_range_group = strip_top_level_brackets(absolute_path)
     parts = cleaned.split(".")
     if len(parts) < 2:
         # bare (un-prefixed) name: a name-form miss, not a probe failure --
@@ -2067,7 +2053,10 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
                 if _trail_range_text is not None:
                     _ov = _inst_params(inst_path, elaborator_inst_map)
                     if _ov:
-                        _pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
+                        _coll = fo4_state._PARAM_COLLISION_DEFAULTED
+                        _pm = ({k: v for k, v in (fo4_state._GLOBAL_PARAM_VALUES or {}).items()
+                                if k not in _coll and k.rsplit(".", 1)[-1] not in _coll}
+                               if _coll else dict(fo4_state._GLOBAL_PARAM_VALUES or {}))
                         _pm.update(_ov)
                         # prefix_identifiers prepends inst_path onto EVERY
                         # identifier in the RHS subtree, including ones
