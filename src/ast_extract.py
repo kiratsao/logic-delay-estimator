@@ -7898,11 +7898,24 @@ def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map,
             cands.update(_collect_all_idents(bc))
     for _sr in _scan_roots:
         cands.update(_collect_selector_idents(_sr))
+    def _seed_is_const_int(seed):
+        if not isinstance(seed, dict):
+            return False
+        if _eval_const_int(seed, const_map) is not None:
+            return True
+        if seed.get("kind") == "ArtificialMux":
+            brs = seed.get("branches") or ()
+            return bool(brs) and all(
+                isinstance(b, dict) and _eval_const_int(b, const_map) is not None
+                for b in brs
+            )
+        return False
+
     counters = set()
     for v in cands:
         seed = pre_snap.get(v)
         _has_const_seed = (
-            (isinstance(seed, dict) and _eval_const_int(seed, const_map) is not None)
+            _seed_is_const_int(seed)
             or (init_const_names is not None and v in init_const_names)
         )
         if not _has_const_seed:
@@ -8524,13 +8537,23 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
         _wrapped = _wrap_ssa_graph(_res_v, _ssa_bindings, _slot_memo=_slot_memo)
         if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
             _wrapped["__snap_frozen"] = True
+        _prev_v = local_map.get(_k)
+        _mark_mw = (
+            fo4_state._FOR_LOOP_DEPTH[0] > 0
+            or (isinstance(_prev_v, dict) and not _prev_v.get("__uninit_decl"))
+        )
+        _store_v = (
+            {**_wrapped, "__multi_write": True}
+            if (_mark_mw and isinstance(_wrapped, dict))
+            else _wrapped
+        )
         if (force_overwrite_scalars and fo4_state._COND_ELSE_DEPTH[0] == 0
                 and "[" not in _k and "." not in _k
                 and _k in _init_slots and not _is_loop_local_name(_k)):
-            local_map[_k] = _wrapped
+            local_map[_k] = _store_v
         elif (not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0
                 and _k in seeded_scalars and not _is_loop_local_name(_k)):
-            local_map[_k] = _wrapped
+            local_map[_k] = _store_v
         else:
             register_assignment(_k, _wrapped, local_map, wrap_conds if (wrap_conds and _k not in _init_slots) else active_conds)
     return True
@@ -12686,7 +12709,10 @@ def _genblock_label(block):
     if isinstance(bn, dict):
         nm = bn.get("name")
         if isinstance(nm, dict):
-            return nm.get("text", "") or ""
+            txt = (nm.get("text", "") or "").strip()
+            if txt.startswith("\\"):
+                txt = txt[1:]
+            return txt
     return ""
 
 
@@ -14314,8 +14340,8 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                 name = get_text_safe(decl.get("name"))
                 if name: port_dict[name] = direction
 
-    def _walk_gen_branch(blk, kind_tag, lbl, in_gen, gen_shadow, gen_path):
-        sub_gp = gen_path + ((kind_tag, lbl),)
+    def _walk_gen_branch(blk, kind_tag, lbl, ord_val, arm_idx, in_gen, gen_shadow, gen_path):
+        sub_gp = gen_path + ((kind_tag, lbl, ord_val, arm_idx),)
         if isinstance(blk, dict) and blk.get("kind") == "GenerateBlock":
             _gb_mems = blk.get("members")
             _gb_sh = gen_shadow
@@ -14333,11 +14359,15 @@ def parse_module_interface(mod_json, port_dict, inst_list):
         if not isinstance(members, list):
             return
         for item in members:
-            if isinstance(item, dict) and item.get("kind") in ("LoopGenerate", "IfGenerate", "CaseGenerate"):
+            if isinstance(item, dict) and item.get("kind") in (
+                "LoopGenerate", "IfGenerate", "CaseGenerate", "GenerateBlock",
+            ):
                 ord_ref[0] += 1
-            walk_body(item, in_gen, gen_shadow, gen_path, ord_ref)
+                walk_body(item, in_gen, gen_shadow, gen_path, ord_ref, arm_ref=[0])
+            else:
+                walk_body(item, in_gen, gen_shadow, gen_path, ord_ref, arm_ref=None)
 
-    def walk_body(node, in_gen=False, gen_shadow=frozenset(), gen_path=(), ord_ref=None):
+    def walk_body(node, in_gen=False, gen_shadow=frozenset(), gen_path=(), ord_ref=None, arm_ref=None):
         if ord_ref is None:
             ord_ref = [0]
         if isinstance(node, dict):
@@ -14347,7 +14377,7 @@ def parse_module_interface(mod_json, port_dict, inst_list):
             # fo4_state._LAZY_SITES). Bare `generate ... endgenerate` regions without a
             # conditional/loop construct stay eager (slang treats them as
             # transparent; so did the pre-descent baseline), sharing the enclosing
-            # scope's genblk ordinal counter per IEEE 1800-2017 section 27.6.
+            # scope's construct ordinal counter per IEEE 1800-2017 section 27.6.
             if kind == "GenerateRegion":
                 walk_members(node.get("members"), in_gen, gen_shadow, gen_path, ord_ref)
                 return
@@ -14355,38 +14385,47 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                 _gv = get_text_safe(node.get("identifier"))
                 _lg_sh = (gen_shadow | {_gv}) if _gv else gen_shadow
                 _blk = node.get("block")
-                _lbl = _genblock_label(_blk) or f"genblk{ord_ref[0]}"
-                _walk_gen_branch(_blk, "arr", _lbl, True, _lg_sh, gen_path)
+                _walk_gen_branch(_blk, "arr", _genblock_label(_blk), ord_ref[0], 0, True, _lg_sh, gen_path)
                 return
             if kind == "IfGenerate":
+                if arm_ref is None:
+                    arm_ref = [0]
                 _blk = node.get("block")
                 if isinstance(_blk, dict):
                     if _blk.get("kind") in ("IfGenerate", "CaseGenerate"):
-                        walk_body(_blk, True, gen_shadow, gen_path, ord_ref)
+                        walk_body(_blk, True, gen_shadow, gen_path, ord_ref, arm_ref)
                     else:
-                        _lbl = _genblock_label(_blk) or f"genblk{ord_ref[0]}"
-                        _walk_gen_branch(_blk, "blk", _lbl, True, gen_shadow, gen_path)
+                        _aidx = arm_ref[0]
+                        arm_ref[0] += 1
+                        _walk_gen_branch(_blk, "blk", _genblock_label(_blk), ord_ref[0], _aidx, True, gen_shadow, gen_path)
                 _ec = node.get("elseClause")
                 if isinstance(_ec, dict):
                     _inner = _ec.get("clause") if _ec.get("kind") == "ElseClause" else _ec
                     if isinstance(_inner, dict):
                         if _inner.get("kind") in ("IfGenerate", "CaseGenerate"):
-                            walk_body(_inner, True, gen_shadow, gen_path, ord_ref)
+                            walk_body(_inner, True, gen_shadow, gen_path, ord_ref, arm_ref)
                         else:
-                            _elbl = _genblock_label(_inner) or f"genblk{ord_ref[0]}"
-                            _walk_gen_branch(_inner, "blk", _elbl, True, gen_shadow, gen_path)
+                            _aidx = arm_ref[0]
+                            arm_ref[0] += 1
+                            _walk_gen_branch(_inner, "blk", _genblock_label(_inner), ord_ref[0], _aidx, True, gen_shadow, gen_path)
                 return
             if kind == "CaseGenerate":
-                for _it in (node.get("items") or ()):
-                    if not isinstance(_it, dict):
-                        continue
+                if arm_ref is None:
+                    arm_ref = [0]
+                _cg_items = [it for it in (node.get("items") or ()) if isinstance(it, dict)]
+                _ordered_items = (
+                    [it for it in _cg_items if it.get("kind") != "DefaultCaseItem"]
+                    + [it for it in _cg_items if it.get("kind") == "DefaultCaseItem"]
+                )
+                for _it in _ordered_items:
                     _cl = _it.get("clause") or _it.get("block") or _it.get("statement")
                     if isinstance(_cl, dict):
                         if _cl.get("kind") in ("IfGenerate", "CaseGenerate"):
-                            walk_body(_cl, True, gen_shadow, gen_path, ord_ref)
+                            walk_body(_cl, True, gen_shadow, gen_path, ord_ref, arm_ref)
                         else:
-                            _clbl = _genblock_label(_cl) or f"genblk{ord_ref[0]}"
-                            _walk_gen_branch(_cl, "blk", _clbl, True, gen_shadow, gen_path)
+                            _aidx = arm_ref[0]
+                            arm_ref[0] += 1
+                            _walk_gen_branch(_cl, "blk", _genblock_label(_cl), ord_ref[0], _aidx, True, gen_shadow, gen_path)
                 return
             if kind == "GenerateBlock":
                 _gb_mems = node.get("members")
@@ -14395,8 +14434,7 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                     _add_sh = _gen_direct_decl_names(_gb_mems) | {nm for nm, _ in _w31_scope_lps(_gb_mems)}
                     if _add_sh:
                         _gb_sh = _gb_sh | _add_sh
-                _gb_lbl = _genblock_label(node)
-                _sub_gp = gen_path + (("blk", _gb_lbl),) if _gb_lbl else gen_path
+                _sub_gp = gen_path + (("blk", _genblock_label(node), ord_ref[0], 0),)
                 walk_members(_gb_mems, in_gen, _gb_sh, _sub_gp)
                 return
             if kind == "PortDeclaration":
@@ -14456,9 +14494,9 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                             "gen_shadow": gen_shadow,
                             "gen_path": gen_path,
                         })
-            for v in node.values(): walk_body(v, in_gen, gen_shadow, gen_path, ord_ref)
+            for v in node.values(): walk_body(v, in_gen, gen_shadow, gen_path, ord_ref, arm_ref)
         elif isinstance(node, list):
-            for i in node: walk_body(i, in_gen, gen_shadow, gen_path, ord_ref)
+            for i in node: walk_body(i, in_gen, gen_shadow, gen_path, ord_ref, arm_ref)
 
     walk_members(mod_json.get("members", []))
 

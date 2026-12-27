@@ -219,6 +219,58 @@ class PR2ReviewRound9Test(unittest.TestCase):
             self.assertAlmostEqual(eps_st["top.y30"]["comb_fo4"], 21.6, places=2)
             self.assertAlmostEqual(eps_st["top.y10"]["comb_fo4"], 1.6, places=2)
 
+            # Original begin : A / begin : B collision forms (Round 19 reviewer request).
+            sv_ab_packed = _write_file(
+                os.path.join(td, "keep28_orig_ab_packed.sv"),
+                "module ch_packed #(parameter int N=1)(input logic [31:0] a, b, d, output logic y, output logic y_lo);\n"
+                "  logic [31:0] m;\n"
+                "  always_comb begin\n"
+                "    m[31:16] = a[15:0] * b[15:0];\n"
+                "    m[15:0] = d[15:0];\n"
+                "    for (int i = 0; i < 8 * N; i++) m[i] = d[i];\n"
+                "  end\n"
+                "  assign y = m[31] ^ a[0];\n"
+                "  assign y_lo = m[15] ^ a[0];\n"
+                "endmodule\n"
+                "module top(input logic [31:0] a, b, d, output logic y0, y1, yl0, yl1);\n"
+                "  if (1) begin : A ch_packed #(.N(1)) up(.a, .b, .d, .y(y0), .y_lo(yl0)); end\n"
+                "  if (1) begin : B ch_packed #(.N(4)) up(.a, .b, .d, .y(y1), .y_lo(yl1)); end\n"
+                "endmodule\n",
+            )
+            pabp, dabp, _ = _run_lde_json([sv_ab_packed], "top")
+            self.assertEqual(pabp.returncode, 0, pabp.stderr)
+            eps_abp = _paths_by_ep(dabp)
+            self.assertAlmostEqual(eps_abp["top.y0"]["comb_fo4"], 17.6, places=2)
+            self.assertAlmostEqual(eps_abp["top.yl0"]["comb_fo4"], 17.6, places=2)
+
+            sv_ab_st = _write_file(
+                os.path.join(td, "keep28_orig_ab_st.sv"),
+                "typedef struct packed { logic [31:0] f; logic [31:0] g; } s_t;\n"
+                "module ch #(parameter int N=1)(input logic [31:0] a, b, d, output logic [63:0] y3, y1);\n"
+                "  s_t u [4], t [4];\n"
+                "  for (genvar i = 0; i < 4; i++) begin : L\n"
+                "    assign u[i].f = a * b;\n"
+                "    assign u[i].g = d;\n"
+                "  end\n"
+                "  always_comb begin\n"
+                "    t[0:1] = '{'{f: d, g: d}, '{f: d, g: d}};\n"
+                "    t[2:3] = u[2:3];\n"
+                "    for (int i = 0; i < N; i++) t[i] = '{default: '0};\n"
+                "  end\n"
+                "  assign y3 = t[3] ^ {32'd0, a};\n"
+                "  assign y1 = t[1] ^ {32'd0, a};\n"
+                "endmodule\n"
+                "module top(input logic [31:0] a, b, d, output logic [63:0] y30, y10, y31, y11);\n"
+                "  if (1) begin : A ch #(.N(1)) u(.a, .b, .d, .y3(y30), .y1(y10)); end\n"
+                "  if (1) begin : B ch #(.N(4)) u(.a, .b, .d, .y3(y31), .y1(y11)); end\n"
+                "endmodule\n",
+            )
+            pabs, dabs, _ = _run_lde_json([sv_ab_st], "top")
+            self.assertEqual(pabs.returncode, 0, pabs.stderr)
+            eps_abs = _paths_by_ep(dabs)
+            self.assertAlmostEqual(eps_abs["top.y30"]["comb_fo4"], 21.6, places=2)
+            self.assertAlmostEqual(eps_abs["top.y10"]["comb_fo4"], 21.6, places=2)
+
             if SRC not in sys.path:
                 sys.path.insert(0, SRC)
             import fo4_state

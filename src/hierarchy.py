@@ -172,15 +172,17 @@ def _bodies_same_sel_arms(bodies):
         return False
 
 
-def _find_elab_inst_at_gen_path(scope, gen_path, child_name, child_type=None):
-    """Resolve an elaborated Instance at an exact (kind_tag, label) generate path."""
+def _find_elab_insts_at_gen_path(scope, gen_path, child_name, child_type=None, _out=None, _cur_segs=(), _segs_out=None):
+    """Collect all elaborated Instances matching (gen_path, child_name, child_type) across all loop slots."""
+    if _out is None:
+        _out = []
     if scope is None:
-        return None
+        return _out
     if not gen_path:
         try:
             members = list(scope)
         except TypeError:
-            return None
+            return _out
         for m in members:
             cell = _DEEPFIND_BRANCH.get(type(m))
             if cell is None:
@@ -196,8 +198,10 @@ def _find_elab_inst_at_gen_path(scope, gen_path, child_name, child_type=None):
                     mdn = getattr(getattr(mbody, "definition", None), "name", "")
                     if mdn and mdn != child_type:
                         continue
-                return m
-            if branch == _DF_INSTANCE_ARRAY:
+                _out.append(m)
+                if _segs_out is not None and not _segs_out:
+                    _segs_out.extend(_cur_segs)
+            elif branch == _DF_INSTANCE_ARRAY:
                 if getattr(m, "name", "") != child_name:
                     continue
                 elem = _first_inst_in_array(m)
@@ -210,43 +214,130 @@ def _find_elab_inst_at_gen_path(scope, gen_path, child_name, child_type=None):
                     edn = getattr(getattr(ebody, "definition", None), "name", "")
                     if edn and edn != child_type:
                         continue
-                return elem
-        return None
-    kind_tag, lbl = gen_path[0]
+                _out.append(elem)
+                if _segs_out is not None and not _segs_out:
+                    _segs_out.extend(_cur_segs)
+        return _out
+    kind_tag, lbl, ord_val, arm_idx = gen_path[0]
     rest = gen_path[1:]
     try:
         members = list(scope)
     except TypeError:
-        return None
+        return _out
+
+    def _descend_block(blk_sym):
+        if getattr(blk_sym, "isUninstantiated", False):
+            return
+        m_name = getattr(blk_sym, "name", "") or lbl or f"genblk{ord_val}"
+        _find_elab_insts_at_gen_path(
+            blk_sym, rest, child_name, child_type, _out, _cur_segs + (m_name,), _segs_out,
+        )
+
+    def _descend_arr(arr_sym):
+        if getattr(arr_sym, "isUninstantiated", False):
+            return
+        m_name = getattr(arr_sym, "name", "") or lbl or f"genblk{ord_val}"
+        try:
+            slots = list(arr_sym)
+        except TypeError:
+            return
+        for s in slots:
+            scell = _DEEPFIND_BRANCH.get(type(s))
+            if scell is None:
+                scell = _deepfind_classify(s)
+            if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, "isUninstantiated", False):
+                _find_elab_insts_at_gen_path(
+                    s, rest, child_name, child_type, _out, _cur_segs + (m_name,), _segs_out,
+                )
+
+    _want_branch = _DF_GENERATE_BLOCK_ARRAY if kind_tag == "arr" else _DF_GENERATE_BLOCK
+    ci_matches = []
     for m in members:
         cell = _DEEPFIND_BRANCH.get(type(m))
         if cell is None:
             cell = _deepfind_classify(m)
-        branch = cell[0]
-        if kind_tag == "blk" and branch == _DF_GENERATE_BLOCK:
-            if getattr(m, "isUninstantiated", False):
+        if cell[0] == _want_branch and getattr(m, "constructIndex", None) == ord_val:
+            ci_matches.append(m)
+
+    if ci_matches:
+        if kind_tag == "arr":
+            m = ci_matches[0]
+            if not lbl or getattr(m, "name", "") == lbl:
+                _descend_arr(m)
+        else:
+            if arm_idx < len(ci_matches):
+                m = ci_matches[arm_idx]
+                if not lbl or getattr(m, "name", "") == lbl:
+                    _descend_block(m)
+    elif lbl:
+        for m in members:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            if cell[0] != _want_branch or getattr(m, "isUninstantiated", False):
                 continue
-            if getattr(m, "name", "") == lbl:
-                found = _find_elab_inst_at_gen_path(m, rest, child_name, child_type)
-                if found is not None:
-                    return found
-        elif kind_tag == "arr" and branch == _DF_GENERATE_BLOCK_ARRAY:
-            if getattr(m, "isUninstantiated", False):
+            if getattr(m, "name", "") != lbl:
                 continue
-            if getattr(m, "name", "") == lbl:
-                try:
-                    slots = list(m)
-                except TypeError:
-                    continue
-                for s in slots:
-                    scell = _DEEPFIND_BRANCH.get(type(s))
-                    if scell is None:
-                        scell = _deepfind_classify(s)
-                    if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, "isUninstantiated", False):
-                        found = _find_elab_inst_at_gen_path(s, rest, child_name, child_type)
-                        if found is not None:
-                            return found
-    return None
+            if kind_tag == "arr":
+                _descend_arr(m)
+            else:
+                _descend_block(m)
+    return _out
+
+
+def _rank_and_dedup_inst_bodies(insts):
+    """Deduplicate elaborated instances by body key and rank group bodies worst/widest first."""
+    dedup = []
+    seen = set()
+    for inst in insts:
+        body = getattr(inst, "body", None)
+        if body is None:
+            continue
+        defn = getattr(body, "definition", None)
+        dname = getattr(defn, "name", "") if defn is not None else ""
+        key = _reachable_visit_key(body, dname)
+        sig = (dname, key if key is not None else id(body))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        dedup.append((inst, body))
+    if len(dedup) <= 1:
+        return [b for _, b in dedup]
+    try:
+        psigs = [_psig_of_body_memo(b) for _, b in dedup]
+    except Exception:
+        return [b for _, b in dedup]
+    _groups = {}
+    for (_h, _b), _p in zip(dedup, psigs):
+        _groups.setdefault(_p, (_h, _b))
+    if len(_groups) <= 1:
+        return [b for _, b in dedup]
+    try:
+        _fps = {_p: _sitefold_sel_fingerprint(_hb[0]) for _p, _hb in _groups.items()}
+    except Exception:
+        _fps = None
+    if _fps is not None and len(set(_fps.values())) == 1:
+        _ranked_items = sorted(
+            _groups.items(), key=lambda kv: _psig_int_sum(kv[0]), reverse=True,
+        )
+        _ranked_bodies = [hb[1] for _, hb in _ranked_items]
+        _ranked_insts = {id(hb[0]) for _, hb in _ranked_items}
+    else:
+        _scored = []
+        for _p, (_h, _b) in _groups.items():
+            try:
+                _sc = _sitefold_arm_score(_h)
+            except Exception:
+                _sc = -1.0
+            _scored.append((_sc, _psig_int_sum(_p), _p, _h, _b))
+        _scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        _ranked_bodies = [t[4] for t in _scored]
+        _ranked_insts = {id(t[3]) for t in _scored}
+    ordered = list(_ranked_bodies)
+    for _h, _b in dedup:
+        if id(_h) not in _ranked_insts:
+            ordered.append(_b)
+    return ordered
 
 
 def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, inst_map, global_map, elab_inst_map, elaborator_body, visited, logger, prune_substrings=None, psig_body=None, _type_chain=frozenset()):
@@ -408,29 +499,37 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 continue
             _idxs = [_idx for _idx, _ri in enumerate(_inst_rows) if _ri['name'] == _cname]
             _found_by_idx = {}
+            _elab_segs_by_idx = {}
             for _idx in _idxs:
                 _ri = _inst_rows[_idx]
                 _gp = _ri.get("gen_path") or ()
                 _ctype = _ri["type"]
-                _hits = []
+                _inst_hits = []
+                _segs = []
                 for _pb in _probe_bodies:
                     if _gp:
-                        _fi = _find_elab_inst_at_gen_path(_pb, _gp, _cname, child_type=_ctype)
+                        _inst_hits.extend(
+                            _find_elab_insts_at_gen_path(
+                                _pb, _gp, _cname, child_type=_ctype, _segs_out=_segs,
+                            )
+                        )
                     else:
                         _fi = get_elab_child(_pb, _cname)
                         if _fi is not None:
-                            _fb = getattr(_fi, "body", None)
-                            if _fb is None:
-                                _fi = None
-                            else:
-                                _fdn = getattr(getattr(_fb, "definition", None), "name", "")
-                                if _fdn and _fdn != _ctype:
-                                    _fi = None
-                    if _fi is not None:
-                        _fb = getattr(_fi, "body", None)
-                        if _fb is not None:
-                            _hits.append(_fb)
-                _found_by_idx[_idx] = _hits
+                            _fcell = _DEEPFIND_BRANCH.get(type(_fi))
+                            if _fcell is None:
+                                _fcell = _deepfind_classify(_fi)
+                            if _fcell[0] == _DF_INSTANCE_ARRAY:
+                                _fi = _first_inst_in_array(_fi)
+                            if _fi is not None:
+                                _fb = getattr(_fi, "body", None)
+                                if _fb is not None:
+                                    _fdn = getattr(getattr(_fb, "definition", None), "name", "")
+                                    if not _fdn or _fdn == _ctype:
+                                        _inst_hits.append(_fi)
+                _found_by_idx[_idx] = _rank_and_dedup_inst_bodies(_inst_hits)
+                if _segs:
+                    _elab_segs_by_idx[_idx] = tuple(_segs)
             if _probe_bodies:
                 _live_idxs = [_idx for _idx in _idxs if _found_by_idx[_idx]]
             else:
@@ -443,7 +542,10 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                         _coll_info[_idx] = (False, False, None, [])
                         continue
                     _gp = _inst_rows[_idx].get("gen_path") or ()
-                    _gp_segs = [lbl for _, lbl in _gp if lbl]
+                    _raw_segs = _elab_segs_by_idx.get(_idx) or tuple(
+                        (lbl or f"genblk{ov}") for _, lbl, ov, _ in _gp
+                    )
+                    _gp_segs = [re.sub(r'[^A-Za-z0-9_]', '_', _s) for _s in _raw_segs if _s]
                     _cand_p = (
                         f"{current_path}.{'.'.join(_gp_segs)}.{_cname}"
                         if _gp_segs else f"{current_path}.{_cname}"
@@ -956,6 +1058,8 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 child_psig_body = _c_gen_bodies[0] if _c_gen_bodies else elab_child_body
                 if len(_c_gen_bodies) > 1:
                     fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _c_gen_bodies
+                    if child_path not in fo4_state._SITEFOLD_ALT_BODIES:
+                        fo4_state._SITEFOLD_ALT_BODIES[child_path] = _c_gen_bodies[1:]
             else:
                 child_psig_body = elab_child_body
                 if child_psig_body is None and fo4_state._PSIG_ACTIVE_DEFS:

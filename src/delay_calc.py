@@ -6581,6 +6581,24 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
         return False
     if _eval_const_int(expr) is not None:
         return False
+    _stk = [expr]
+    _seen = set()
+    while _stk:
+        _cur = _stk.pop()
+        _cid = id(_cur)
+        if _cid in _seen:
+            continue
+        _seen.add(_cid)
+        if isinstance(_cur, dict):
+            if _cur.get("kind") == "ArtificialSsaSlot":
+                return True
+            for _kk, _vv in _cur.items():
+                if _kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(_vv, (dict, list)):
+                    _stk.append(_vv)
+        elif isinstance(_cur, list):
+            for _it in _cur:
+                if isinstance(_it, (dict, list)):
+                    _stk.append(_it)
     nm0 = extract_single_name(expr)
     if nm0 and _is_parameter_name(nm0, elaborator_inst_map):
         return False
@@ -9551,23 +9569,27 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     (_cls_site, len(branches), len(selects),
                      (selects[0].get("kind") if isinstance(selects[0], dict) else "?")))
 
+        _has_loopbreak = any(
+            isinstance(_s0, dict) and _s0.get("operator") == "LoopBreak"
+            for _d0, _st0 in all_chains for _s0 in _st0
+        )
         decoded = (
             (node.get("is_case") and case_q != "priority")
             or (
                 loop_branches
                 and not node.get("__reassigned_select")
+                and not node.get("__serial_acc")
+                and not _has_loopbreak
                 and _is_decoded_select_chain(selects)
             )
         )
         if (not decoded
                 and case_q != "priority"
                 and not node.get("__reassigned_select")
+                and not node.get("__serial_acc")
                 and len(selects) >= 2
                 and len(selects) in (len(branches) - 1, len(branches))
-                and not any(
-                    isinstance(_s0, dict) and _s0.get("operator") == "LoopBreak"
-                    for _d0, _st0 in all_chains for _s0 in _st0
-                )):
+                and not _has_loopbreak):
             _mux_strict_w = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
             _mux_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
             if prove_mutually_exclusive_predicates(
