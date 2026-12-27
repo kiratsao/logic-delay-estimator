@@ -10,7 +10,7 @@ from utils import get_text_safe
 # shifts, comparisons, ternary -- never a guess.
 _W31_CEVAL_TOK = re.compile(
     r"\s*(\$clog2|\d+'[sS]?[dDhHbBoO][0-9a-fA-F_]+|'[01]|\d+"
-    r"|[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*"
+    r"|[A-Za-z_][A-Za-z0-9_$]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_$]*)*"
     r"|\*\*|<<<|>>>|<<|>>|<=|>=|==|!=|&&|\|\||[()+\-*/%?:<>!~&|^])")
 # binary operator -> (precedence, function); SV: ** binds tightest and is
 # right-associative, `/` and `%` truncate toward zero
@@ -258,6 +258,27 @@ def _extract_bits_target_name(arg):
     return ""
 
 
+def _lookup_pkg_qual_param(qkey, pmap=None):
+    """Resolve a package-qualified parameter name (`pkg::PARAM`) via pmap or fo4_state._PKG_PARAMS."""
+    if not isinstance(qkey, str) or "::" not in qkey:
+        return None
+    if pmap and qkey in pmap:
+        v = pmap[qkey]
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    pkg, nm = qkey.rsplit("::", 1)
+    if not pkg or not nm:
+        return None
+    pkg_map = fo4_state._PKG_PARAMS.get(pkg)
+    if pkg_map is None and "." in pkg:
+        pkg_map = fo4_state._PKG_PARAMS.get(pkg.rsplit(".", 1)[-1])
+    if isinstance(pkg_map, dict) and nm in pkg_map:
+        v = pkg_map[nm]
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    return None
+
+
 def _w31_ceval(text, cm):
     """The integer value of a constant expression's text, identifiers from
     `cm` (a dotted name by its last component), or None -- never a guess."""
@@ -312,6 +333,8 @@ def _w31_ceval(text, cm):
         if t in ("'0", "'1"):
             return int(t[1])
         if t[0].isalpha() or t[0] == "_":
+            if "::" in t:
+                return _lookup_pkg_qual_param(t, cm)
             v = cm.get(t) if cm else None
             if v is None and cm and "." in t:
                 v = cm.get(t.rsplit(".", 1)[-1])
@@ -396,7 +419,7 @@ def _r3_eval(text, pmap):
     Returns int or None (never guesses)."""
     import re as _re
     toks = _re.findall(
-        r"\$clog2|\d+'[sS]?[dDhHbB][0-9a-fA-F_xzXZ]+|\d+|\w+"
+        r"\$clog2|\d+'[sS]?[dDhHbB][0-9a-fA-F_xzXZ]+|\d+|\w+(?:::\w+)*"
         r"|==|!=|<=|>=|[()+\-*/?:<>]", text or "")
     pos = [0]
 
@@ -438,8 +461,10 @@ def _r3_eval(text, pmap):
             return int(digits, base)
         if t.isdigit():
             return int(t)
+        if "::" in t:
+            return _lookup_pkg_qual_param(t, pmap)
         if _re.fullmatch(r"\w+", t):
-            v = pmap.get(t)
+            v = pmap.get(t) if pmap else None
             try:
                 return int(v)
             except (TypeError, ValueError):
@@ -659,6 +684,18 @@ def _eval_const_int(node, const_map=None, _memo=None):
                 if leaf in const_map:
                     v = const_map[leaf]
                     return _done(v if isinstance(v, int) and not isinstance(v, bool) else None)
+        return _done(None)
+    if k == "ScopedName":
+        sep = node.get("separator")
+        if isinstance(sep, dict) and (sep.get("kind") == "DoubleColon" or sep.get("text") == "::"):
+            l_node = _unwrap_prop_seq_expr(node.get("left"))
+            r_node = _unwrap_prop_seq_expr(node.get("right"))
+            if (isinstance(l_node, dict) and l_node.get("kind") == "IdentifierName"
+                    and isinstance(r_node, dict) and r_node.get("kind") == "IdentifierName"):
+                l_nm = get_text_safe(l_node.get("identifier", {}))
+                r_nm = get_text_safe(r_node.get("identifier", {}))
+                if l_nm and r_nm:
+                    return _done(_lookup_pkg_qual_param(f"{l_nm}::{r_nm}", const_map))
         return _done(None)
     if k == "CastExpression":
         left = node.get("left")
@@ -1130,6 +1167,18 @@ def _sv_self_info(n, const_map, ptypes):
             return None
         pt = _sv_lookup_type(nm, ptypes)
         return pt if pt is not None else (None, None)
+    if k == "ScopedName":
+        sep = n.get("separator")
+        if isinstance(sep, dict) and (sep.get("kind") == "DoubleColon" or sep.get("text") == "::"):
+            l_node = _unwrap_prop_seq_expr(n.get("left"))
+            r_node = _unwrap_prop_seq_expr(n.get("right"))
+            if (isinstance(l_node, dict) and l_node.get("kind") == "IdentifierName"
+                    and isinstance(r_node, dict) and r_node.get("kind") == "IdentifierName"):
+                l_nm = get_text_safe(l_node.get("identifier", {}))
+                r_nm = get_text_safe(r_node.get("identifier", {}))
+                if l_nm and r_nm and _lookup_pkg_qual_param(f"{l_nm}::{r_nm}", const_map) is not None:
+                    return (None, None)
+        return None
     if k == "CastExpression":
         left = n.get("left")
         inner = n.get("expression") or n.get("expr") or n.get("right")

@@ -40,6 +40,7 @@ MODULES = (
     "test_pr2_review_round13",
     "test_pr2_review_round14",
     "test_pr2_review_round15",
+    "test_pr2_review_round16",
 )
 
 PART1_MODULES = MODULES[:9]

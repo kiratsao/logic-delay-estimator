@@ -165,7 +165,8 @@ def naf_nonzero_count(n):
 def priority_mux_envelope(sel_arrivals, data_arrivals, mux_delay=1.7, gate_delay=1.0):
     """Continuous monotone non-decreasing envelope for an N-way priority mux.
 
-    Takes min(linear_priority_model, arrival_sorted_proxy_model).
+    Takes min(linear_priority_model, arrival_sorted_proxy_model) with a
+    priority-depth floor on both select and data arms.
     Returns (total_delay, mode, winner_idx, winner_is_sel).
     """
     mux_d = max(0.0, float(mux_delay))
@@ -197,7 +198,7 @@ def priority_mux_envelope(sel_arrivals, data_arrivals, mux_delay=1.7, gate_delay
     # Arrival-sorted proxy (monotone order-statistic upper bound on promoted late arms).
     ordered = sorted(((d, -k, k) for k, d in enumerate(d_arrs)), reverse=True)
     proxy_terms = [
-        (d_val + min(rank + 1, n - 1) * mux_d, False, orig_k)
+        (d_val + max(min(rank + 1, n - 1), min(orig_k + 1, n - 1)) * mux_d, False, orig_k)
         for rank, (d_val, _nk, orig_k) in enumerate(ordered)
     ]
     g_levels = max(1, (max(2, m) - 1).bit_length())

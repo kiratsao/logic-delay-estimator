@@ -207,14 +207,13 @@ class Phase3ACombModelsTest(unittest.TestCase):
             self.assertIsNotNone(p_res)
             self.assertGreaterEqual(p_res[0] + 1e-12, b_res[0])
 
-        # Late deep arm promotion: linear cost would be 20.0 + 5*1.7 = 28.5; envelope promotes to 21.7.
+        # Late deep arm keeps its priority-depth floor: 20.0 + 5*1.7 = 28.5.
         env_d, env_mode, env_idx, env_is_sel = comb_models.priority_mux_envelope(
             [0.0] * 5, [0.0, 0.0, 0.0, 0.0, 0.0, 20.0], mux_delay=1.7, gate_delay=1.0
         )
-        self.assertEqual(env_mode, "priority-env")
+        self.assertEqual(env_mode, "priority")
         self.assertEqual((env_idx, env_is_sel), (5, False))
-        self.assertAlmostEqual(env_d, 21.7, places=6)
-        self.assertLess(env_d, 20.0 + 5 * 1.7)
+        self.assertAlmostEqual(env_d, 28.5, places=6)
 
         # Const-leaf ternary chain must report a non-const select startpoint.
         sv = """
@@ -1035,13 +1034,14 @@ endmodule
         self.assertEqual((_sh_ie["clear_on_true"], _sh_ie["enable_inverted"]), (True, True))
         self.assertEqual((_sh_ic["clear_on_true"], _sh_ic["enable_inverted"]), (False, False))
 
-        # K5: priority-env const-leaf fallback must attribute req, not unrelated mid-delay data arm.
+        # K5: late data arm (a + b) at tail of 5-select priority chain keeps 5 mux levels (6.0 + 8.5 = 14.5).
         sv_k5 = """
 module m_k5_penv (
   input  logic       clk,
   input  logic [4:0] req,
   input  logic [7:0] a, b,
-  output logic [7:0] q_penv
+  output logic [7:0] q_penv,
+  output logic [7:0] q_const
 );
   always_ff @(posedge clk) begin
     q_penv <= req[0] ? 8'd1 :
@@ -1049,14 +1049,22 @@ module m_k5_penv (
               req[2] ? 8'd3 :
               req[3] ? 8'd4 :
               req[4] ? 8'd5 : (a + b);
+    q_const <= req[0] ? 8'd1 :
+               req[1] ? 8'd2 :
+               req[2] ? 8'd3 :
+               req[3] ? 8'd4 :
+               req[4] ? 8'd5 : 8'd6;
   end
 endmodule
 """
         p, d = _run_lde(sv_k5, "m_k5_penv")
         self.assertEqual(p.returncode, 0, p.stderr)
         p_env = _path_by_ep(d, "q_penv_dpin")
-        self.assertTrue(p_env["startpoint"].startswith("m_k5_penv.req"), p_env)
-        self.assertAlmostEqual(p_env["comb_fo4"], 8.5, places=5)
+        self.assertTrue(p_env["startpoint"].startswith(("m_k5_penv.a", "m_k5_penv.b")), p_env)
+        self.assertAlmostEqual(p_env["comb_fo4"], 14.5, places=5)
+        p_con = _path_by_ep(d, "q_const_dpin")
+        self.assertTrue(p_con["startpoint"].startswith("m_k5_penv.req"), p_con)
+        self.assertAlmostEqual(p_con["comb_fo4"], 8.5, places=5)
 
         # K6: collided flat localparam K=0 vs K=5 must NOT prune m_b's multiply to [mul-0].
         sv_k6 = """

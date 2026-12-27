@@ -616,6 +616,7 @@ def compute_global_ctx_digest(
         ("_R3_INST", fo4_state._R3_INST),
         ("_R3_MEMBER", fo4_state._R3_MEMBER),
         ("_R3_PARAMS", fo4_state._R3_PARAMS),
+        ("_PKG_PARAMS", fo4_state._PKG_PARAMS),
         ("_R3_TYPES", fo4_state._R3_TYPES),
         ("_MAP_ROW_PARENTS", fo4_state._MAP_ROW_PARENTS),
         ("_W30_ACTIVE", bool(fo4_state._W30_ACTIVE[0])),

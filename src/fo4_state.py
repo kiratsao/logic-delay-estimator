@@ -1351,6 +1351,7 @@ _GLOBAL_PARAM_VALUES = {}
 
 _PACKAGE_BODIES = []
 _PKG_EXPORT_NAMES = {}
+_PKG_PARAMS = {}
 _KNOWN_PORTS = set()
 _ARRAY_BASE_INDEX = {}
 _ARRAY_SYM_INDEX = {}
@@ -1886,6 +1887,7 @@ def reset_global_state():
 
     _PACKAGE_BODIES.clear()
     _PKG_EXPORT_NAMES.clear()
+    _PKG_PARAMS.clear()
     _KNOWN_PORTS.clear()
     _ARRAY_BASE_INDEX.clear()
     _ARRAY_SYM_INDEX.clear()
@@ -2789,6 +2791,7 @@ STATE_REGISTRY = MappingProxyType({
     '_PARTIAL_PSIG_CACHE': StateSpec('_PARTIAL_PSIG_CACHE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PATH_PSIG_BODIES': StateSpec('_PATH_PSIG_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PKG_EXPORT_NAMES': StateSpec('_PKG_EXPORT_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PKG_PARAMS': StateSpec('_PKG_PARAMS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PLAIN_REACHABLE': StateSpec('_PLAIN_REACHABLE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PORT_DROP_INSTANCE': StateSpec('_PORT_DROP_INSTANCE', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_DROP_TAGS': StateSpec('_PORT_DROP_TAGS', 'clear_per_run', 'shard_merged', 'cross_phase'),

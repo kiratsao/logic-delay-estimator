@@ -517,7 +517,7 @@ class TestPr2ReviewRound15(unittest.TestCase):
             ),
             (
                 "while_unbounded",
-                3.3,
+                25.1,
                 True,
                 "module top(input logic [7:0] d, k, output logic [7:0] y);\n"
                 "  logic [7:0] c; int i;\n"

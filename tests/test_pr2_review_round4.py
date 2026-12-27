@@ -1540,8 +1540,8 @@ class PR2ReviewRound4Test(unittest.TestCase):
                 "  end\n"
                 "endmodule\n",
                 {"K": 1},
-                ("t[K]",),
-                ("t[1]",),
+                ("t[2]",),
+                ("t[1]", "t[K]"),
             ),
             (
                 "gb_localparam_shadow_K_plus_fn",
@@ -1557,8 +1557,22 @@ class PR2ReviewRound4Test(unittest.TestCase):
                 "  end\n"
                 "endmodule\n",
                 {"K": 1},
-                ("t[K]", "t[1]"),
-                ("t[2]",),
+                ("t[2]", "t[1]"),
+                ("t[K]",),
+            ),
+            (
+                "gb_unres_lp_K",
+                "module top #(parameter int K = 1) (\n"
+                "  input logic [31:0] d[4], output logic [31:0] y);\n"
+                "  logic [31:0] t[4];\n"
+                "  if (1) begin : gb\n"
+                "    localparam int K = UNDEF_PARAM;\n"
+                "    assign y = t[K];\n"
+                "  end\n"
+                "endmodule\n",
+                {"K": 1},
+                ("t[K]",),
+                ("t[1]",),
             ),
             (
                 "gb_signal_shadow_K",

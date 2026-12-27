@@ -24,7 +24,7 @@ import incremental
 import knobs
 import parallel_fork
 import utils
-from const_eval import _eval_const_int
+from const_eval import _eval_const_int, _r3_eval, _r3_expr_text
 
 
 def _load_pyslang():
@@ -2647,6 +2647,7 @@ def _main_impl():
     fo4_state._PATH_PSIG_BODIES.clear()
     fo4_state._PARTIAL_PSIG_CACHE.clear()
     fo4_state._PKG_EXPORT_NAMES.clear()
+    fo4_state._PKG_PARAMS.clear()
     fo4_state._SIGMAP_PARAM_SYM.clear()
     fo4_state._PARAM_SYM_OUT[0] = None
     fo4_state._PARAM_SYM_KEYS.clear()
@@ -3005,24 +3006,65 @@ def _main_impl():
     # in the package and was invisible to extract_function_decls().
     package_func_map: dict = {}
     fo4_state._PKG_EXPORT_NAMES.clear()
+    fo4_state._PKG_PARAMS.clear()
     _pkg_direct = {}
     _pkg_imports = {}
     _pkg_exports = {}
     _pkg_export_all = set()
     _pkg_own_params = {}
     _pkg_r3_params = {}
+    _pkg_entries = []
+    _pkg_param_decls = {}
+    _pkg_own_names_map = {}
     _tree_cu_scope = {}
 
     def _apply_two_pass_pkg_imports(dst, imp_pairs, pkg_r3_params):
+        _wild_vals = {}
+        _wild_conf = set()
+        _wild_exported = set()
         for _ipkg, _inm in imp_pairs:
             if _inm == "*":
-                dst.update(pkg_r3_params.get(_ipkg) or {})
+                _exp = fo4_state._PKG_EXPORT_NAMES.get(_ipkg)
+                if _exp:
+                    for _en in _exp:
+                        if _en != "*":
+                            _wild_exported.add(_en)
+                for _wk, _wv in (pkg_r3_params.get(_ipkg) or {}).items():
+                    if _wk in _wild_conf:
+                        continue
+                    if _wk in _wild_vals and _wild_vals[_wk] != _wv:
+                        _wild_conf.add(_wk)
+                        _wild_vals.pop(_wk, None)
+                    else:
+                        _wild_vals[_wk] = _wv
+        for _ck in _wild_conf:
+            dst.pop(_ck, None)
+        for _wk in _wild_exported:
+            if _wk not in _wild_vals:
+                dst.pop(_wk, None)
+        dst.update(_wild_vals)
+        _expl_seen = {}
+        _expl_conf = set()
         for _ipkg, _inm in imp_pairs:
             if _inm != "*":
                 _ipmap = pkg_r3_params.get(_ipkg) or {}
-                if _inm in _ipmap:
-                    dst[_inm] = _ipmap[_inm]
+                _has = _inm in _ipmap
+                _val = _ipmap[_inm] if _has else None
+                if _inm in _expl_conf:
+                    dst.pop(_inm, None)
+                    continue
+                if _inm in _expl_seen and _expl_seen[_inm] != _val:
+                    _expl_conf.add(_inm)
+                    dst.pop(_inm, None)
+                    continue
+                _expl_seen[_inm] = _val
+                if _has:
+                    dst[_inm] = _val
+                else:
+                    dst.pop(_inm, None)
+
     _syntax_trees = tuple(comp.getSyntaxTrees())
+    # Pass 1a: collect package JSONs, parameter declarator ASTs, imports, exports, and direct names.
     for _tree in _syntax_trees:
         def _collect_pkg_funcs(node):
             if node is None: return
@@ -3030,81 +3072,32 @@ def _main_impl():
             if "PackageDeclaration" in _k:
                 try:
                     pkg_json = json.loads(node.to_json())
-                    _pkg_funcs = extract_function_decls(pkg_json)
-                    # W8 R3: packages carry the struct typedefs (member
-                    # widths) and package-scope params. Collected under the
-                    # reserved "<packages>" scope (fo4_state._R3_PARAMS,
-                    # below) so nothing leaks into _GLOBAL_PARAM_VALUES (the
-                    # mux classifier's table).
-                    # W24-C (hygiene C.i): stamp _CUR_MODULE before
-                    # extraction so a param-unresolved census row from a
-                    # package declarator names something real instead of
-                    # falling through to "?" (this runs before the module
-                    # extraction loop below ever sets _CUR_MODULE for the
-                    # first real module).
-                    # W25 fresh-context verification round, item 4(a): the
-                    # OLD stamp here was the shared reserved literal
-                    # "<packages>" for EVERY package, so two different
-                    # packages' same-named unresolvable localparams MERGED
-                    # into one fo4_state._PARAM_UNRESOLVED pair (summed
-                    # events, only the first init/reason -- the second
-                    # package's own defect vanished from the census). Same
-                    # extraction idiom as the module header/name read a few
-                    # lines below (get_safe(get_safe(node, "header"),
-                    # "name")), applied to the PACKAGE'S OWN header node --
-                    # falls back to "<packages>" only if a package somehow
-                    # has no readable name (never observed; defensive
-                    # parity with the module-name read's own "" default).
-                    # This ONLY changes the CENSUS key (_CUR_MODULE[0] is
-                    # read solely by the two _PARAM_UNRESOLVED recording
-                    # sites in ast_extract.py); the VALUE-lookup side just
-                    # below (_R3_PARAMS["<packages>"], extract_decl_widths)
-                    # is untouched and keeps flattening every package's
-                    # resolved values into one shared lookup table exactly
-                    # as before -- out of this fix's scope.
                     _pkg_hdr = get_safe(node, "header")
                     _pkg_name_node = get_safe(_pkg_hdr, "name")
                     _pkg_name = get_safe(_pkg_name_node, "valueText",
                                          get_safe(_pkg_name_node, "text", "")) or "<packages>"
-                    fo4_state._CUR_MODULE[0] = _pkg_name
-                    _pkg_pmap = extract_param_values(pkg_json)
-                    _pkg_pt = extract_param_types(pkg_json, _pkg_pmap)
-                    for _fn_rec in _pkg_funcs.values():
-                        _fn_rec["scope_cm"] = _pkg_pmap
-                        _fn_rec["scope_pt"] = _pkg_pt
-                    package_func_map.update(_pkg_funcs)
-                    # W25-C (ledger 47.2 part C): census-only sibling --
-                    # package localparams sit under the SAME
-                    # ParameterDeclarationStatement wrapper extract_param_
-                    # values cannot see into; diagnostic-only, does not
-                    # touch _pkg_pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
-                    _census_scan_wrapper_params(pkg_json, "package", _pkg_pmap)
-                    _pkg_prev = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
-                    _pkg_own_names = set(_pkg_pmap.keys())
+                    _pkg_entries.append((_pkg_name, pkg_json))
+                    _p_decls = []
+                    _p_own_names = set()
                     for _pm_it in (pkg_json.get("members") or ()):
                         if not isinstance(_pm_it, dict):
                             continue
                         _pd_n = _pm_it.get("parameter") if _pm_it.get("kind") == "ParameterDeclarationStatement" else _pm_it
                         if isinstance(_pd_n, dict) and _pd_n.get("kind") == "ParameterDeclaration":
+                            _pd_ty = _pd_n.get("type")
                             for _d in (_pd_n.get("declarators") or ()):
                                 if isinstance(_d, dict):
                                     _dn = ((_d.get("name") or {}).get("text")) or ""
                                     if _dn:
-                                        _pkg_own_names.add(_dn)
-                    fo4_state._R3_PARAMS["<packages>"] = {k: v for k, v in _pkg_prev.items() if k not in _pkg_own_names}
-                    extract_decl_widths(pkg_json, "<packages>", _pkg_pmap)
-                    _pkg_after = fo4_state._R3_PARAMS.get("<packages>", {})
+                                        _p_own_names.add(_dn)
+                                        _init = _d.get("initializer")
+                                        if isinstance(_init, dict) and _init.get("kind") == "EqualsValueClause":
+                                            _init = _init.get("expr")
+                                        if isinstance(_init, dict):
+                                            _p_decls.append((_dn, _init, _pd_ty))
                     if _pkg_name != "<packages>":
-                        _pkg_own = {k: v for k, v in _pkg_after.items() if k in _pkg_own_names}
-                        _pkg_own_params[_pkg_name] = _pkg_own
-                        _pkg_r3_params[_pkg_name] = dict(_pkg_own)
-                    _merged_pkg = dict(_pkg_prev)
-                    _merged_pkg.update(_pkg_pmap)
-                    for _kn in _pkg_own_names:
-                        if _kn in _pkg_after:
-                            _merged_pkg[_kn] = _pkg_after[_kn]
-                    fo4_state._R3_PARAMS["<packages>"] = _merged_pkg
-                    if _pkg_name != "<packages>":
+                        _pkg_param_decls.setdefault(_pkg_name, []).extend(_p_decls)
+                        _pkg_own_names_map.setdefault(_pkg_name, set()).update(_p_own_names)
                         _pdir = _pkg_direct.setdefault(_pkg_name, set())
                         _pimp = _pkg_imports.setdefault(_pkg_name, [])
                         _pexp = _pkg_exports.setdefault(_pkg_name, [])
@@ -3155,9 +3148,6 @@ def _main_impl():
                             elif _pmk == "PackageExportAllDeclaration":
                                 _pkg_export_all.add(_pkg_name)
                 except Exception as _e:
-                    # B8 (fail-loud): this package's functions will NOT inline
-                    # -> callee logic depth silently missing (under-count).
-                    # ERROR banner now; non-zero exit at end of run.
                     logger.error("[PKG-FUNC] extract FAILED for a package: %r -- "
                                  "its functions will not inline (callee logic "
                                  "depth would silently drop)", _e)
@@ -3209,54 +3199,201 @@ def _main_impl():
             break
     for _p, _names in _resolved_pkgs.items():
         fo4_state._PKG_EXPORT_NAMES[_p] = frozenset(_names)
-    if _pkg_r3_params or _pkg_own_params:
-        for _ in range(len(_all_pkgs) + 2):
-            _p_changed = False
-            for _p in _all_pkgs:
-                _old_pm = _pkg_r3_params.get(_p) or {}
-                _new_pm = {}
-                _p_imps = _pkg_imports.get(_p, ())
-                _exp_wild_pkgs = {_ep for _ep, _ei in _pkg_exports.get(_p, ()) if _ei == "*"}
-                _export_all_p = _p in _pkg_export_all
-                # Layer 1 (lowest): wildcard imports exported via export pkg::* or export *::*
-                for _ip, _ii in _p_imps:
-                    if _ii == "*" and (_export_all_p or _ip in _exp_wild_pkgs):
-                        for _ik, _iv in (_pkg_r3_params.get(_ip) or {}).items():
-                            if _ik not in _new_pm:
-                                _new_pm[_ik] = _iv
-                # Layer 2 (middle): explicit exports and explicit imports exported via export pkg::* or export *::*
-                _expl_pm = {}
-                for _ep, _ei in _pkg_exports.get(_p, ()):
-                    if _ei != "*":
-                        _ep_pm = _pkg_r3_params.get(_ep) or {}
-                        if _ei in _ep_pm and _ei not in _expl_pm:
-                            _expl_pm[_ei] = _ep_pm[_ei]
-                for _ip, _ii in _p_imps:
-                    if _ii != "*" and (_export_all_p or _ip in _exp_wild_pkgs):
-                        _ip_pm = _pkg_r3_params.get(_ip) or {}
-                        if _ii in _ip_pm and _ii not in _expl_pm:
-                            _expl_pm[_ii] = _ip_pm[_ii]
-                _new_pm.update(_expl_pm)
-                # Layer 3 (highest): package's own declared parameters override all re-exports
-                _new_pm.update(_pkg_own_params.get(_p) or {})
-                if _new_pm != _old_pm:
-                    _pkg_r3_params[_p] = _new_pm
-                    _p_changed = True
-            if not _p_changed:
-                break
 
-    def _build_cu_scope(wild_pkgs, direct_map):
-        _sc = {}
+    # Pass 1b: bounded convergence loop resolving cross-package params (incl. pkg::PARAM
+    # regardless of file order) and 3-layer export propagation with zero census warnings.
+    for _ in range(len(_all_pkgs) + 4):
+        _round_changed = False
+        for _p in _all_pkgs:
+            _p_decls = _pkg_param_decls.get(_p) or ()
+            if not _p_decls:
+                continue
+            _p_own = _pkg_own_params.setdefault(_p, {})
+            _p_scope = {}
+            _apply_two_pass_pkg_imports(_p_scope, _pkg_imports.get(_p, ()), _pkg_r3_params)
+            for _onm in _pkg_own_names_map.get(_p, ()):
+                _p_scope.pop(_onm, None)
+            _p_scope.update(_p_own)
+            for _ in range(max(4, len(_p_decls) + 1)):
+                _moved = False
+                for _nm, _init_n, _ty_n in _p_decls:
+                    if _nm in _p_own:
+                        continue
+                    _ev = _eval_const_int(_init_n, _p_scope)
+                    _val = ast_extract._apply_param_decl_type(_ev, _ty_n, _p_scope) if _ev is not None else None
+                    if _val is None:
+                        _rv = _r3_eval(_r3_expr_text(_init_n), _p_scope)
+                        if isinstance(_rv, int) and not isinstance(_rv, bool):
+                            _tv = ast_extract._apply_param_decl_type(_rv, _ty_n, _p_scope)
+                            _val = _tv if _tv is not None else _rv
+                    if isinstance(_val, int) and not isinstance(_val, bool):
+                        _p_own[_nm] = _val
+                        _p_scope[_nm] = _val
+                        _moved = True
+                        _round_changed = True
+                if not _moved:
+                    break
+        for _p in _all_pkgs:
+            _old_pm = _pkg_r3_params.get(_p) or {}
+            _new_pm = {}
+            _p_imps = _pkg_imports.get(_p, ())
+            _exp_wild_pkgs = {_ep for _ep, _ei in _pkg_exports.get(_p, ()) if _ei == "*"}
+            _export_all_p = _p in _pkg_export_all
+            # Layer 1 (lowest): wildcard imports exported via export pkg::* or export *::*
+            _exp_wild_vals = {}
+            _exp_wild_conf = set()
+            for _ip, _ii in _p_imps:
+                if _ii == "*" and (_export_all_p or _ip in _exp_wild_pkgs):
+                    for _ik, _iv in (_pkg_r3_params.get(_ip) or {}).items():
+                        if _ik in _exp_wild_conf:
+                            continue
+                        if _ik in _exp_wild_vals and _exp_wild_vals[_ik] != _iv:
+                            _exp_wild_conf.add(_ik)
+                            _exp_wild_vals.pop(_ik, None)
+                        else:
+                            _exp_wild_vals[_ik] = _iv
+            _new_pm.update(_exp_wild_vals)
+            # Layer 2 (middle): explicit exports and explicit imports exported via export pkg::* or export *::*
+            _expl_pm = {}
+            _expl_seen = {}
+            _expl_conf = set()
+            _expl_shadow = set()
+            for _ep, _ei in _pkg_exports.get(_p, ()):
+                if _ei != "*":
+                    _expl_shadow.add(_ei)
+                    _ep_pm = _pkg_r3_params.get(_ep) or {}
+                    _has = _ei in _ep_pm
+                    _val = _ep_pm[_ei] if _has else None
+                    if _ei in _expl_conf:
+                        _expl_pm.pop(_ei, None)
+                        continue
+                    if _ei in _expl_seen and _expl_seen[_ei] != _val:
+                        _expl_conf.add(_ei)
+                        _expl_pm.pop(_ei, None)
+                        continue
+                    _expl_seen[_ei] = _val
+                    if _has:
+                        _expl_pm[_ei] = _val
+                    else:
+                        _expl_pm.pop(_ei, None)
+            for _ip, _ii in _p_imps:
+                if _ii != "*":
+                    _expl_shadow.add(_ii)
+                    if _export_all_p or _ip in _exp_wild_pkgs:
+                        _ip_pm = _pkg_r3_params.get(_ip) or {}
+                        _has = _ii in _ip_pm
+                        _val = _ip_pm[_ii] if _has else None
+                        if _ii in _expl_conf:
+                            _expl_pm.pop(_ii, None)
+                            continue
+                        if _ii in _expl_seen and _expl_seen[_ii] != _val:
+                            _expl_conf.add(_ii)
+                            _expl_pm.pop(_ii, None)
+                            continue
+                        _expl_seen[_ii] = _val
+                        if _has:
+                            _expl_pm[_ii] = _val
+                        else:
+                            _expl_pm.pop(_ii, None)
+            for _sh_k in _expl_shadow:
+                if _sh_k not in _expl_pm:
+                    _new_pm.pop(_sh_k, None)
+            _new_pm.update(_expl_pm)
+            # Layer 3 (highest): package's own declared parameters override all re-exports
+            for _onm in _pkg_own_names_map.get(_p, ()):
+                _new_pm.pop(_onm, None)
+            _new_pm.update(_pkg_own_params.get(_p) or {})
+            if _new_pm != _old_pm:
+                _pkg_r3_params[_p] = _new_pm
+                _round_changed = True
+        for _p, _pm in _pkg_r3_params.items():
+            fo4_state._PKG_PARAMS[_p] = dict(_pm)
+        if not _round_changed:
+            break
+
+    # Pass 1c: run extract_function_decls, census, and extract_decl_widths ONCE per package.
+    for _pkg_name, pkg_json in _pkg_entries:
+        try:
+            fo4_state._CUR_MODULE[0] = _pkg_name
+            _pkg_imp_scope = {}
+            if _pkg_name != "<packages>":
+                _apply_two_pass_pkg_imports(_pkg_imp_scope, _pkg_imports.get(_pkg_name, ()), _pkg_r3_params)
+                for _onm in _pkg_own_names_map.get(_pkg_name, ()):
+                    _pkg_imp_scope.pop(_onm, None)
+            _pkg_edw_scope = dict(_pkg_imp_scope)
+            if _pkg_name != "<packages>":
+                _pkg_edw_scope.update(_pkg_own_params.get(_pkg_name, {}))
+            _pkg_funcs = extract_function_decls(pkg_json)
+            _pkg_pmap = extract_param_values(pkg_json, scope_defaults=_pkg_imp_scope)
+            _pkg_fn_cm = dict(_pkg_edw_scope)
+            _pkg_fn_cm.update(_pkg_pmap)
+            _pkg_pt = extract_param_types(pkg_json, _pkg_fn_cm)
+            for _fn_rec in _pkg_funcs.values():
+                _fn_rec["scope_cm"] = _pkg_fn_cm
+                _fn_rec["scope_pt"] = _pkg_pt
+            package_func_map.update(_pkg_funcs)
+            _census_scan_wrapper_params(pkg_json, "package", {**_pkg_imp_scope, **_pkg_pmap})
+            _pkg_prev = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+            _pkg_own_names = set(_pkg_own_names_map.get(_pkg_name, ())) | set(_pkg_pmap.keys())
+            if _pkg_name == "<packages>":
+                for _pm_it in (pkg_json.get("members") or ()):
+                    if not isinstance(_pm_it, dict):
+                        continue
+                    _pd_n = _pm_it.get("parameter") if _pm_it.get("kind") == "ParameterDeclarationStatement" else _pm_it
+                    if isinstance(_pd_n, dict) and _pd_n.get("kind") == "ParameterDeclaration":
+                        for _d in (_pd_n.get("declarators") or ()):
+                            if isinstance(_d, dict):
+                                _dn = ((_d.get("name") or {}).get("text")) or ""
+                                if _dn:
+                                    _pkg_own_names.add(_dn)
+            fo4_state._R3_PARAMS["<packages>"] = {}
+            extract_decl_widths(pkg_json, "<packages>", _pkg_edw_scope, use_pkg_params=False)
+            _pkg_after = fo4_state._R3_PARAMS.get("<packages>", {})
+            if _pkg_name != "<packages>":
+                _pkg_own = _pkg_own_params.setdefault(_pkg_name, {})
+                for _kn in _pkg_own_names:
+                    if _kn not in _pkg_own and _kn in _pkg_after:
+                        _pkg_own[_kn] = _pkg_after[_kn]
+                _pkg_r3_params.setdefault(_pkg_name, {}).update(_pkg_own)
+                fo4_state._PKG_PARAMS[_pkg_name] = dict(_pkg_r3_params[_pkg_name])
+            _merged_pkg = dict(_pkg_prev)
+            _merged_pkg.update(_pkg_pmap)
+            if _pkg_name != "<packages>":
+                _merged_pkg.update(_pkg_own_params.get(_pkg_name, {}))
+            for _kn in _pkg_own_names:
+                if _kn in _pkg_after:
+                    _merged_pkg[_kn] = _pkg_after[_kn]
+            fo4_state._R3_PARAMS["<packages>"] = _merged_pkg
+        except Exception as _e:
+            logger.error("[PKG-FUNC] extract FAILED for a package: %r -- "
+                         "its functions will not inline (callee logic "
+                         "depth would silently drop)", _e)
+            fo4_state._RUN_FAILURES.append(f"pkg-func-extract:{_e!r:.60}")
+
+    def _build_cu_scope(wild_pkgs, direct_map, shadow_names=()):
+        _wild_vals = {}
+        _wild_conf = set()
         for _wp in wild_pkgs:
             for _wk, _wv in (_pkg_r3_params.get(_wp) or {}).items():
-                if _wk not in _sc:
-                    _sc[_wk] = _wv
+                if _wk in _wild_conf:
+                    continue
+                if _wk in _wild_vals and _wild_vals[_wk] != _wv:
+                    _wild_conf.add(_wk)
+                    _wild_vals.pop(_wk, None)
+                else:
+                    _wild_vals[_wk] = _wv
+        _sc = dict(_wild_vals)
+        for _sn in shadow_names:
+            _sc.pop(_sn, None)
         _sc.update(direct_map)
         return _sc
 
     for _t_idx, _tree in enumerate(_syntax_trees):
         _t_cu_wild = []
         _t_cu_direct = {}
+        _t_cu_shadow = set()
+        _t_cu_expl_seen = {}
+        _t_cu_expl_conf = set()
         _cu_members = get_safe(_tree.root, "members")
         if _cu_members:
             for _cm_node in list(_cu_members):
@@ -3273,10 +3410,23 @@ def _main_impl():
                                 _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
                                 if _inm == "*":
                                     _t_cu_wild.append(_ipkg)
-                                elif _inm and _inm not in _t_cu_direct:
+                                elif _inm:
+                                    _t_cu_shadow.add(_inm)
                                     _ipmap = _pkg_r3_params.get(_ipkg) or {}
-                                    if _inm in _ipmap:
-                                        _t_cu_direct[_inm] = _ipmap[_inm]
+                                    _has = _inm in _ipmap
+                                    _val = _ipmap[_inm] if _has else None
+                                    if _inm in _t_cu_expl_conf:
+                                        _t_cu_direct.pop(_inm, None)
+                                        continue
+                                    if _inm in _t_cu_expl_seen and _t_cu_expl_seen[_inm] != _val:
+                                        _t_cu_expl_conf.add(_inm)
+                                        _t_cu_direct.pop(_inm, None)
+                                        continue
+                                    _t_cu_expl_seen[_inm] = _val
+                                    if _has:
+                                        _t_cu_direct[_inm] = _val
+                                    else:
+                                        _t_cu_direct.pop(_inm, None)
                     except Exception:
                         pass
                 elif _cmk in ("ParameterDeclarationStatement", "ParameterDeclaration"):
@@ -3295,10 +3445,11 @@ def _main_impl():
                                 _dn = ((_d.get("name") or {}).get("text")) or ""
                                 if _dn:
                                     _decl_names.append(_dn)
-                        _eval_scope = _build_cu_scope(_t_cu_wild, _t_cu_direct)
+                        _eval_scope = _build_cu_scope(_t_cu_wild, _t_cu_direct, _t_cu_shadow)
                         for _dn in _decl_names:
                             if _dn not in _t_cu_direct:
                                 _eval_scope.pop(_dn, None)
+                        _t_cu_shadow.update(_decl_names)
                         _prev_mod = fo4_state._CUR_MODULE[0]
                         _had_r3_pkg = "<packages>" in fo4_state._R3_PARAMS
                         _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
@@ -3346,7 +3497,7 @@ def _main_impl():
                             extract_decl_widths(
                                 {"kind": "CompilationUnit", "members": [_td_d]},
                                 "<packages>",
-                                _build_cu_scope(_t_cu_wild, _t_cu_direct),
+                                _build_cu_scope(_t_cu_wild, _t_cu_direct, _t_cu_shadow),
                                 use_pkg_params=False,
                             )
                         finally:
@@ -3355,7 +3506,7 @@ def _main_impl():
                                 fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
                             else:
                                 fo4_state._R3_PARAMS.pop("<packages>", None)
-        _tree_cu_scope[_t_idx] = _build_cu_scope(_t_cu_wild, _t_cu_direct)
+        _tree_cu_scope[_t_idx] = _build_cu_scope(_t_cu_wild, _t_cu_direct, _t_cu_shadow)
     if package_func_map:
         logger.debug("[PKG-FUNC] registered %d package function(s): %s",
                      len(package_func_map), sorted(package_func_map.keys())[:8])
@@ -3400,18 +3551,9 @@ def _main_impl():
                     fo4_state._CUR_MODULE[0] = mod_name
                     _def_ov = {k: v for k, v in (elab_type_bits.get(mod_name) or {}).items()
                                if v is not None}
-                    pmap = extract_param_values(mod_json, overrides=_def_ov)
-                    # W25-C (ledger 47.2 part C): census-only sibling --
-                    # body localparams sit under the SAME
-                    # ParameterDeclarationStatement wrapper extract_param_
-                    # values cannot see into; diagnostic-only, does not
-                    # touch pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
-                    _census_scan_wrapper_params(mod_json, "body", pmap)
                     _cur_mod_cu_scope = _tree_cu_scope.get(_t_idx) or {}
-                    if not (_pkg_r3_params or _cur_mod_cu_scope):
-                        extract_decl_widths(mod_json, mod_name, pmap)  # W8 R3
-                    else:
-                        _edw_pmap = dict(_cur_mod_cu_scope)
+                    _mod_scope_base = dict(_cur_mod_cu_scope)
+                    if _pkg_r3_params:
                         _imp_nodes = list((mod_json.get("header") or {}).get("imports") or ())
                         _imp_nodes.extend(mod_json.get("members") or ())
                         _mod_imports = []
@@ -3428,8 +3570,10 @@ def _main_impl():
                                 _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
                                 if _inm:
                                     _mod_imports.append((_ipkg, _inm))
-                        _apply_two_pass_pkg_imports(_edw_pmap, _mod_imports, _pkg_r3_params)
-                        _mod_unres_pnames = set()
+                        _apply_two_pass_pkg_imports(_mod_scope_base, _mod_imports, _pkg_r3_params)
+                    pmap = extract_param_values(mod_json, overrides=_def_ov, scope_defaults=_mod_scope_base)
+                    _mod_unres_pnames = set()
+                    if _pkg_r3_params or _cur_mod_cu_scope:
                         _hdr_params = (mod_json.get("header") or {}).get("parameters")
                         _p_sources = []
                         if isinstance(_hdr_params, dict):
@@ -3446,10 +3590,29 @@ def _main_impl():
                                         _dn = ((_d.get("name") or {}).get("text")) or ""
                                         if _dn and _dn not in pmap:
                                             _mod_unres_pnames.add(_dn)
-                        for _un_p in _mod_unres_pnames:
-                            _edw_pmap.pop(_un_p, None)
+                    # W25-C (ledger 47.2 part C): census-only sibling --
+                    # body localparams sit under the SAME
+                    # ParameterDeclarationStatement wrapper extract_param_
+                    # values cannot see into; diagnostic-only, does not
+                    # touch pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
+                    _census_pmap = {
+                        **{k: v for k, v in _mod_scope_base.items() if k not in _mod_unres_pnames},
+                        **pmap,
+                    } if _mod_scope_base else pmap
+                    _census_scan_wrapper_params(mod_json, "body", _census_pmap)
+                    if not (_pkg_r3_params or _cur_mod_cu_scope):
+                        extract_decl_widths(mod_json, mod_name, pmap)  # W8 R3
+                    else:
+                        _edw_pmap = {k: v for k, v in _mod_scope_base.items() if k not in _mod_unres_pnames}
                         _edw_pmap.update(pmap)
                         extract_decl_widths(mod_json, mod_name, _edw_pmap, use_pkg_params=False)  # W8 R3
+                    _mod_shadow = (
+                        set(pmap.keys())
+                        | _mod_unres_pnames
+                        | set(fo4_state._R3_DECL.get(mod_name, {}).keys())
+                        | ast_extract._collect_module_local_nonparam_names(mod_json)
+                    )
+                    _scope_ext = {k: v for k, v in _mod_scope_base.items() if k not in _mod_shadow}
                     if fo4_state._WIDTH_DUMP is not None:   # R2e sidecar
                         fo4_state._WDUMP_PARAMS[mod_name] = dict(pmap)
                     if fo4_state._MUX_TRACE:           # W8 LDE_MUX_TRACE
@@ -3472,9 +3635,10 @@ def _main_impl():
                                 if _pk in pmap and _pk not in (_rp or {}):
                                     _ov_keys.add(_pk)
                     if (_all_psigs and (len(_all_psigs) >= 2 or _ov_keys)) or _survey_truncated[0]:
-                        fo4_state._MODULE_WALK_SPEC[mod_name] = (mod_json, fmap, _def_ov)
+                        fo4_state._MODULE_WALK_SPEC[mod_name] = (mod_json, fmap, _def_ov, _mod_scope_base, _scope_ext)
                     _def_cm = (
-                        extract_param_values(mod_json, overrides=_def_ov, skip_keys=_ov_keys)
+                        extract_param_values(mod_json, overrides=_def_ov, skip_keys=_ov_keys,
+                                             scope_defaults=_mod_scope_base)
                         if _ov_keys else pmap
                     )
                     _def_pt = extract_param_types(mod_json, _def_cm)
@@ -3487,7 +3651,8 @@ def _main_impl():
                             _uov.update(_rp or {})
                             _uskip = {_pk for _pk, _ in _ps} - set((_rp or {}).keys())
                             _def_ucm_list.append(
-                                extract_param_values(mod_json, overrides=_uov, skip_keys=_uskip)
+                                extract_param_values(mod_json, overrides=_uov, skip_keys=_uskip,
+                                                     scope_defaults=_mod_scope_base)
                             )
                         if (not _def_ucm_list or _survey_truncated[0]
                                 or mod_name in _surveyed_failed_defs
@@ -3512,10 +3677,16 @@ def _main_impl():
                     fo4_state._OPT_WRITE_OUT[0] = _opt_writes
                     fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
                     fo4_state._COND_ELSE_DEPTH[0] = 0
+                    _walk_cm = {**_scope_ext, **_def_cm} if _scope_ext else _def_cm
+                    _walk_ucm = (
+                        tuple({**_scope_ext, **u} if isinstance(u, dict) else u for u in _def_ucm)
+                        if (_def_ucm is not None and _scope_ext)
+                        else _def_ucm
+                    )
                     try:
                         walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
-                                                  const_map=_def_cm, param_types=_def_pt,
-                                                  unroll_const_map=_def_ucm)
+                                                  const_map=_walk_cm, param_types=_def_pt,
+                                                  unroll_const_map=_walk_ucm)
                     finally:
                         fo4_state._PARAM_SYM_OUT[0] = _saved_psym
                         fo4_state._FOLDED_READS_OUT[0] = _saved_freads
@@ -3561,7 +3732,8 @@ def _main_impl():
                             _ov = dict(_def_ov)
                             _ov.update(_rp)
                             _skip_p = {_pk for _pk, _ in _ps} - set(_rp.keys())
-                            _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p)
+                            _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p,
+                                                       scope_defaults=_mod_scope_base)
                             _pt = extract_param_types(mod_json, _cm)
                             fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
                             fo4_state._PSIG_CTX[0] = (mod_name, _ps)
@@ -3575,9 +3747,10 @@ def _main_impl():
                             fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
                             fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
                             fo4_state._COND_ELSE_DEPTH[0] = 0
+                            _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
                             try:
                                 _pm = {}
-                                walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm, param_types=_pt)
+                                walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_psig_walk_cm, param_types=_pt)
                                 fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
                                 if _fold_reads_p:
                                     fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
