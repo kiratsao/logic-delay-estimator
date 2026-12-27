@@ -552,8 +552,9 @@ class PR2ReviewRound7Test(unittest.TestCase):
             proc, data = _run_lde_json([w_sib], "top")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             eps = _paths_by_ep(data)
+            # KEEP-59: distinct generate blocks no longer collide, so B (P=0, Q=2) gets exact 1.6.
             self.assertAlmostEqual(eps["top.y0"]["comb_fo4"], 21.6, places=2)
-            self.assertAlmostEqual(eps["top.y1"]["comb_fo4"], 21.6, places=2)
+            self.assertAlmostEqual(eps["top.y1"]["comb_fo4"], 1.6, places=2)
 
             # Loop defaults + port connection .x(t[Q]).
             w_port = _write_file(

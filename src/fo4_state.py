@@ -226,6 +226,7 @@ _BIT_WIDTH_CACHE = {}
 # hits] for the per-process [SCANCACHE] census. Both names carry "_CACHE",
 # so the shard capture skips them: every process prints its own census.
 _SCAN_CACHE = {}           # (body, name) -> symbol | None
+_SCAN_BODY_INDEX = {}       # body -> (direct_map, arr_warn_map, proc_map)
 _SCAN_CACHE_STAT = [0, 0]  # [calls, hits]
 _PSIG_WIDTH_BODIES = {}
 # W22 A2 (W1/W2): generation-stamped negative memo for
@@ -1912,6 +1913,7 @@ def reset_global_state():
     _NODE_CONST_CACHE.clear()
     _BIT_WIDTH_CACHE.clear()
     _SCAN_CACHE.clear()                   # SCANCACHE (ledger 50.54)
+    _SCAN_BODY_INDEX.clear()
     _SCAN_CACHE_STAT[0] = _SCAN_CACHE_STAT[1] = 0
     _NODE_WIDTH_CACHE.clear()
     _NODE_MUX_CACHE.clear()
@@ -2829,6 +2831,7 @@ STATE_REGISTRY = MappingProxyType({
     '_RESCUED_SEEN': StateSpec('_RESCUED_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_RUN_FAILURES': StateSpec('_RUN_FAILURES', 'reset_per_run', 'transient_scaffold', 'postprocess'),
     '_SAFE_PARAM_MAP_CACHE': StateSpec('_SAFE_PARAM_MAP_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SCAN_BODY_INDEX': StateSpec('_SCAN_BODY_INDEX', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE': StateSpec('_SCAN_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE_STAT': StateSpec('_SCAN_CACHE_STAT', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SIGMAP_FOLDED_READS': StateSpec('_SIGMAP_FOLDED_READS', 'clear_per_run', 'transient_scaffold', 'frontend'),

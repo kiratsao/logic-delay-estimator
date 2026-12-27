@@ -1968,7 +1968,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
-                                _mv["__capped"] = _site
+                                if _mv.get("__snap_frozen"):
+                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                else:
+                                    _mv["__capped"] = _site
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -2033,7 +2036,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
                                 if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                    _mv["__capped"] = _site
+                                    if _mv.get("__snap_frozen"):
+                                        local_map[_mk] = {**_mv, "__capped": _site}
+                                    else:
+                                        _mv["__capped"] = _site
                         return
                 fo4_state._FOR_LOOP_DEPTH[0] += 1
                 fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
@@ -2065,7 +2071,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                _mv["__capped"] = _site
+                                if _mv.get("__snap_frozen"):
+                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                else:
+                                    _mv["__capped"] = _site
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -2118,7 +2127,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                     )
                     if _ssa_ok:
                         _poison_proc_const(_lbody, proc_const, func_map=func_map)
-                        if not _wcapped:
+                        if not _wcapped and "break" not in _stmt_jump_kinds(_lbody):
                             if proc_const is not None:
                                 proc_const[_wlv] = _wfinal
                             if _wlv in scalar_decls:
@@ -2132,13 +2141,17 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 proc_const[_wlv] = None
                             if _wlv in scalar_decls:
                                 scalar_env[_wlv] = None
-                            _lhs_names = _loop_body_lhs_names(_lbody)
-                            _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
-                                                       item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
-                            _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
-                            for _mk, _mv in local_map.items():
-                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                    _mv["__capped"] = _site
+                            if _wcapped:
+                                _lhs_names = _loop_body_lhs_names(_lbody)
+                                _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
+                                                           item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                                _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                                for _mk, _mv in local_map.items():
+                                    if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                        if _mv.get("__snap_frozen"):
+                                            local_map[_mk] = {**_mv, "__capped": _site}
+                                        else:
+                                            _mv["__capped"] = _site
                         return
                 _saw_brk = False
                 fo4_state._FOR_LOOP_DEPTH[0] += 1
@@ -2192,7 +2205,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                _mv["__capped"] = _site
+                                if _mv.get("__snap_frozen"):
+                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                else:
+                                    _mv["__capped"] = _site
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -2946,7 +2962,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
-                                _mv["__capped"] = _site
+                                if _mv.get("__snap_frozen"):
+                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                else:
+                                    _mv["__capped"] = _site
                         _psig_warn_once(("unroll-cap", "behavioral-for", loop_var),
                                         "behavioral for-loop unroll hit the %d cap "
                                         "-- iterations beyond the cap DROPPED (under-count)"
@@ -2956,8 +2975,184 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
                     fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
+            _for_body = json_node.get("statement", {})
+            _for_wl_cm = (
+                {**for_ucm, **(for_cm or {})}
+                if isinstance(for_ucm, dict) and for_ucm
+                else for_cm
+            )
+            _for_stop = json_node.get("stopExpr")
+            _for_steps = json_node.get("steps") or ()
+            _for_stop_c = _eval_const_int(_for_stop, _for_wl_cm) if isinstance(_for_stop, dict) else None
+            _for_is_inf = (
+                not _for_steps
+                and (
+                    _for_stop is None
+                    or _for_stop == {}
+                    or (isinstance(_for_stop, dict) and _for_stop.get("kind") == "EmptyExpression")
+                    or (_for_stop_c is not None and _for_stop_c != 0)
+                )
+            )
+            _for_init_overrides = {}
+            _for_init_names = set()
+            for _fini in (json_node.get("initializers") or ()):
+                if not isinstance(_fini, dict):
+                    continue
+                _fik = _fini.get("kind", "")
+                if _fik == "ForVariableDeclaration":
+                    _fd = _fini.get("declarator") or _fini.get("declarators")
+                    _fds = _fd if isinstance(_fd, list) else ([_fd] if isinstance(_fd, dict) else [])
+                    for _d in _fds:
+                        if isinstance(_d, dict) and _d.get("kind") != "Comma":
+                            _fnm = get_text_safe(_d.get("name"))
+                            if _fnm:
+                                _for_init_names.add(_fnm)
+                                _iv = _d.get("initializer")
+                                if isinstance(_iv, dict) and _iv.get("kind") == "EqualsValueClause":
+                                    _iv = _iv.get("expr", {})
+                                _ivc = _eval_const_int(_iv, _for_wl_cm) if isinstance(_iv, dict) else None
+                                if _ivc is not None:
+                                    _for_init_overrides[_fnm] = _ivc
+                elif _fik == "AssignmentExpression":
+                    _fnm = extract_single_name(_fini.get("left", {}))
+                    if _fnm:
+                        _for_init_names.add(_fnm)
+                        _ivc = _eval_const_int(_fini.get("right"), _for_wl_cm)
+                        if _ivc is not None:
+                            _for_init_overrides[_fnm] = _ivc
+            if _for_is_inf and isinstance(_for_body, dict):
+                def _for_init_lookup(lv):
+                    if lv in _for_init_overrides:
+                        return _for_init_overrides[lv]
+                    if lv in _for_init_names:
+                        return None
+                    if proc_const is not None and lv in proc_const:
+                        _pv = proc_const[lv]
+                        return _pv if isinstance(_pv, int) and not isinstance(_pv, bool) else None
+                    _lv_v = local_map.get(lv)
+                    if not isinstance(_lv_v, dict) or _lv_v.get("__uninit_decl"):
+                        return None
+                    if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
+                        return None
+                    return _eval_const_int(_lv_v, _for_wl_cm)
+                _bidx, _exit_cond, _stripped_body = _extract_while1_leading_break(_for_body)
+                if _exit_cond is not None:
+                    _inv_cond = _invert_while_exit_cond(_exit_cond)
+                    if _inv_cond is not None:
+                        _syn_while = {"kind": "LoopStatement", "expr": _inv_cond, "statement": _stripped_body}
+                        _wlv, _winit, _wbnd, _wcmp, _wstep, _wsi, _wrsn = _extract_while_bounds(
+                            _syn_while, _for_init_lookup, _for_wl_cm, is_do_while=False,
+                        )
+                        if _wlv is not None and _winit is not None and _wbnd is not None and _wstep is not None and _wrsn is None:
+                            _wvals, _wcapped, _wfinal = _compute_while_run_vals(
+                                _winit, _wbnd, _wcmp, _wstep, fo4_state._UNROLL_CAP, is_do_while=False,
+                            )
+                            _b_decls = _loop_body_decl_names(_stripped_body)
+                            if _stmt_can_use_while_ssa(_stripped_body):
+                                _iter_stmts = [
+                                    _build_while_iter_stmt(_stripped_body, _wlv, _wi, _wstep, _wsi)
+                                    for _wi in _wvals
+                                ]
+                                _ssa_ok = _unroll_while_via_ssa(
+                                    _iter_stmts, local_map, active_conds, func_map,
+                                    for_cm, for_pt, for_ucm,
+                                    fn_const_map, fn_param_types, fn_unroll_const_map,
+                                    _b_decls, loop_var=_wlv,
+                                )
+                                if _ssa_ok:
+                                    _poison_proc_const(_stripped_body, proc_const, func_map=func_map)
+                                    if _wlv not in _hdr_decls:
+                                        if not _wcapped and "break" not in _stmt_jump_kinds(_stripped_body):
+                                            if proc_const is not None:
+                                                proc_const[_wlv] = _wfinal
+                                            if not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0:
+                                                local_map[_wlv] = _int_literal_node(_wfinal)
+                                            else:
+                                                register_assignment(_wlv, _int_literal_node(_wfinal), local_map, active_conds)
+                                        elif proc_const is not None:
+                                            proc_const[_wlv] = None
+                                    if _wcapped:
+                                        _lhs_names = _loop_body_lhs_names(_stripped_body)
+                                        _site = _report_unroll_cap("behavioral-for", _wlv, _winit,
+                                                                   _inv_cond, _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                                        _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                                        for _mk, _mv in local_map.items():
+                                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                                if _mv.get("__snap_frozen"):
+                                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                                else:
+                                                    _mv["__capped"] = _site
+                                    return
+                            _saw_brk = False
+                            fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+                            fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_stripped_body))
+                            fo4_state._LOOP_JUMP_STACK.append([[], []])
+                            try:
+                                for _wi in _wvals:
+                                    fo4_state._LOOP_JUMP_STACK[-1][0].clear()
+                                    _wb_sub = _build_while_iter_stmt(_stripped_body, _wlv, _wi, _wstep, _wsi)
+                                    fo4_state._FOR_LOOP_DEPTH[0] += 1
+                                    try:
+                                        walk_json_for_assignments(
+                                            _wb_sub, local_map, active_conds, func_map, for_cm,
+                                            param_types=for_pt, fn_const_map=fn_const_map,
+                                            fn_param_types=fn_param_types, unroll_const_map=for_ucm,
+                                            fn_unroll_const_map=fn_unroll_const_map,
+                                            proc_const=proc_const,
+                                        )
+                                    finally:
+                                        fo4_state._FOR_LOOP_DEPTH[0] -= 1
+                                    if fo4_state._LOOP_JUMP_STACK[-1][1]:
+                                        _saw_brk = True
+                                _poison_proc_const(_stripped_body, proc_const, func_map=func_map)
+                                if _wlv not in _hdr_decls:
+                                    if not _saw_brk and not _wcapped:
+                                        if proc_const is not None:
+                                            proc_const[_wlv] = _wfinal
+                                        if not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0:
+                                            local_map[_wlv] = _int_literal_node(_wfinal)
+                                        else:
+                                            register_assignment(_wlv, _int_literal_node(_wfinal), local_map, active_conds)
+                                    elif proc_const is not None:
+                                        proc_const[_wlv] = None
+                                if _wcapped:
+                                    _lhs_names = _loop_body_lhs_names(_stripped_body)
+                                    _site = _report_unroll_cap("behavioral-for", _wlv, _winit,
+                                                               _inv_cond, _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                                    _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                                    for _mk, _mv in local_map.items():
+                                        if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                            if _mv.get("__snap_frozen"):
+                                                local_map[_mk] = {**_mv, "__capped": _site}
+                                            else:
+                                                _mv["__capped"] = _site
+                            finally:
+                                fo4_state._LOOP_JUMP_STACK.pop()
+                                fo4_state._LOOP_ACC_FLAGS_STACK.pop()
+                                fo4_state._LOOP_LOCAL_FRAMES.pop()
+                            return
+            _can_for_fb = (
+                fo4_state._WHILE_FB_DEPTH[0] < 2
+                and not _body_has_fb_hard_blocker(_for_body)
+            )
+            if _can_for_fb:
+                _for_step_stmts = [
+                    {"kind": "ExpressionStatement", "expr": _st}
+                    for _st in _for_steps if isinstance(_st, dict)
+                ]
+                _run_unresolved_loop_fallback(
+                    json_node, _for_body, _for_stop, loop_var, _for_wl_cm,
+                    local_map, active_conds, func_map, for_cm, for_pt,
+                    fn_const_map, fn_param_types, fn_unroll_const_map,
+                    for_ucm, proc_const, is_repeat=False,
+                    step_stmts=_for_step_stmts,
+                    init_const_names=set(_for_init_overrides.keys()),
+                    hdr_decls=_hdr_decls,
+                )
+                _poison_proc_const(json_node, proc_const, func_map=func_map)
+                return
             _poison_proc_const(json_node, proc_const, func_map=func_map)
-            fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(json_node.get("statement", {})))
+            fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(_for_body))
             try:
                 for k, v in json_node.items():
                     if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
@@ -3009,7 +3204,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
                                 if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                    _mv["__capped"] = _site
+                                    if _mv.get("__snap_frozen"):
+                                        local_map[_mk] = {**_mv, "__capped": _site}
+                                    else:
+                                        _mv["__capped"] = _site
                         return
                 fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
                 fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
@@ -3036,20 +3234,24 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                _mv["__capped"] = _site
+                                if _mv.get("__snap_frozen"):
+                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                else:
+                                    _mv["__capped"] = _site
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
                     fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
-            _can_fb_2iter = (
+            _can_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
                 and not _body_has_fb_hard_blocker(_lbody)
             )
+            _fb_iters = _unresolved_loop_fb_iters(json_node.get("expr"), _lbody, _wl_cm, is_repeat=True) if _can_fb else 1
             _psig_warn_once(
                 ("unroll-cap", "behavioral-repeat", "repeat"),
                 "behavioral repeat-loop count unresolved -- %s"
-                % ("using conservative 2-iteration walk" if _can_fb_2iter else "walking body once"),
+                % (("using conservative %d-iteration walk" % _fb_iters) if _can_fb else "walking body once"),
             )
         else:
             def _wl_init(lv):
@@ -3094,7 +3296,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     )
                     if _ssa_ok:
                         _poison_proc_const(_eff_lbody, proc_const, func_map=func_map)
-                        if not _wcapped:
+                        if not _wcapped and "break" not in _stmt_jump_kinds(_eff_lbody):
                             if proc_const is not None:
                                 proc_const[_wlv] = _wfinal
                             if not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0:
@@ -3104,13 +3306,17 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         else:
                             if proc_const is not None:
                                 proc_const[_wlv] = None
-                            _lhs_names = _loop_body_lhs_names(_eff_lbody)
-                            _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
-                                                       _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
-                            _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
-                            for _mk, _mv in local_map.items():
-                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                    _mv["__capped"] = _site
+                            if _wcapped:
+                                _lhs_names = _loop_body_lhs_names(_eff_lbody)
+                                _site = _report_unroll_cap("behavioral-while", _wlv, _winit,
+                                                           _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
+                                _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
+                                for _mk, _mv in local_map.items():
+                                    if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                        if _mv.get("__snap_frozen"):
+                                            local_map[_mk] = {**_mv, "__capped": _site}
+                                        else:
+                                            _mv["__capped"] = _site
                         return
                 _saw_brk = False
                 fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
@@ -3150,118 +3356,65 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                _mv["__capped"] = _site
+                                if _mv.get("__snap_frozen"):
+                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                else:
+                                    _mv["__capped"] = _site
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
                     fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
-            _can_fb_2iter = (
+            if _wrsn == "unrecognised-step":
+                _ms = _extract_while_bounded_multistep(_eff_while_node, _wl_init, _wl_cm, is_do_while=_is_dw)
+                if _ms is not None and _stmt_can_use_while_ssa(_eff_lbody):
+                    _ms_lv, _, _, _, _ms_trips = _ms
+                    _ms_body = _strip_var_writes(_eff_lbody, _ms_lv)
+                    _ms_ok = _unroll_while_via_ssa(
+                        [_ms_body] * _ms_trips, local_map, active_conds, func_map,
+                        const_map, param_types, unroll_const_map,
+                        fn_const_map, fn_param_types, fn_unroll_const_map,
+                        _loop_body_decl_names(_eff_lbody), loop_var=None,
+                        extra_skip_names={_ms_lv},
+                    )
+                    if _ms_ok:
+                        _poison_proc_const(_eff_lbody, proc_const, func_map=func_map)
+                        if proc_const is not None:
+                            proc_const[_ms_lv] = None
+                        return
+            _can_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
                 and not _body_has_fb_hard_blocker(_lbody)
             )
+            _fb_iters = _unresolved_loop_fb_iters(json_node.get("expr"), _lbody, _wl_cm, is_repeat=False) if _can_fb else 1
             _psig_warn_once(
                 ("unroll-cap", "behavioral-while", _wlv or "?"),
                 "behavioral %s-loop bounds unresolved -- %s"
                 % (
                     "do-while" if _is_dw else "while",
-                    "using conservative 2-iteration walk" if _can_fb_2iter else "walking body once",
+                    ("using conservative %d-iteration walk" % _fb_iters) if _can_fb else "walking body once",
                 ),
             )
-        _pre_snap = None
-        if _can_fb_2iter:
-            _fb_snap_memo = {}
-            _pre_snap = {
-                _sk: _snapshot_mux_for_ssa(_sv, _fb_snap_memo)
-                for _sk, _sv in local_map.items()
-                if isinstance(_sv, dict) and not _sv.get("__uninit_decl")
-            }
-        fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(_lbody))
-        try:
-            for k, v in json_node.items():
-                if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
-                    walk_json_for_assignments(v, local_map, active_conds, func_map, const_map,
-                                              param_types=param_types, fn_const_map=fn_const_map,
-                                              fn_param_types=fn_param_types,
-                                              fn_unroll_const_map=fn_unroll_const_map,
-                                              unroll_const_map=unroll_const_map,
-                                              proc_const=proc_const)
-        finally:
-            fo4_state._LOOP_LOCAL_FRAMES.pop()
-        if _pre_snap is not None:
-            _wcond = json_node.get("expr")
-            _brk_conds = _collect_while_break_conds(_lbody)
-            _b_decls = _loop_body_decl_names(_lbody)
-            _counter_vars = _while_fb_counter_vars(_lbody, _wcond, _brk_conds, _wlv, _pre_snap, _wl_cm)
-            _tmp_map = {
-                _tk: _tv for _tk, _tv in _pre_snap.items()
-                if _tk.split("[", 1)[0].split(".", 1)[0] not in _counter_vars
-            }
-            _tmp_before = {
-                _tk: (
-                    id(_tv),
-                    len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
-                )
-                for _tk, _tv in _tmp_map.items()
-            }
-            _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
-            _saved_fb_else = fo4_state._COND_ELSE_DEPTH[0]
-            fo4_state._OPT_WRITE_OUT[0] = None
-            fo4_state._COND_ELSE_DEPTH[0] = 0
-            fo4_state._WHILE_FB_DEPTH[0] += 1
-            _fb_ok = False
+        if _can_fb:
+            _run_unresolved_loop_fallback(
+                json_node, _lbody, json_node.get("expr"), _wlv, _wl_cm,
+                local_map, active_conds, func_map, const_map, param_types,
+                fn_const_map, fn_param_types, fn_unroll_const_map,
+                unroll_const_map, proc_const, is_repeat=_is_repeat,
+            )
+        else:
+            fo4_state._LOOP_LOCAL_FRAMES.append(_loop_body_decl_names(_lbody))
             try:
-                _fb_body = _strip_jumps_for_fb(_lbody)
-                if _stmt_can_use_while_ssa(_fb_body):
-                    _fb_ok = _unroll_while_via_ssa(
-                        [_fb_body, _fb_body], _tmp_map, [], func_map,
-                        const_map, param_types, unroll_const_map,
-                        fn_const_map, fn_param_types, fn_unroll_const_map,
-                        _b_decls, loop_var=None,
-                    )
-                else:
-                    _tmp_pc = {}
-                    _pop_keys = _counter_vars | _b_decls
-                    for _iter_idx in range(2):
-                        if _iter_idx == 1 and _pop_keys:
-                            for _tk in list(_tmp_map.keys()):
-                                if _tk.split("[", 1)[0].split(".", 1)[0] in _pop_keys:
-                                    _tmp_map.pop(_tk, None)
-                            for _pk in _pop_keys:
-                                _tmp_pc.pop(_pk, None)
-                        fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-                        try:
-                            walk_json_for_assignments(
-                                _fb_body, _tmp_map, [], func_map, const_map,
-                                param_types=param_types, fn_const_map=fn_const_map,
-                                fn_param_types=fn_param_types,
-                                fn_unroll_const_map=fn_unroll_const_map,
-                                unroll_const_map=unroll_const_map,
-                                proc_const=_tmp_pc,
-                            )
-                        finally:
-                            fo4_state._LOOP_LOCAL_FRAMES.pop()
-                    _fb_ok = True
+                for k, v in json_node.items():
+                    if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                        walk_json_for_assignments(v, local_map, active_conds, func_map, const_map,
+                                                  param_types=param_types, fn_const_map=fn_const_map,
+                                                  fn_param_types=fn_param_types,
+                                                  fn_unroll_const_map=fn_unroll_const_map,
+                                                  unroll_const_map=unroll_const_map,
+                                                  proc_const=proc_const)
             finally:
-                fo4_state._WHILE_FB_DEPTH[0] -= 1
-                fo4_state._COND_ELSE_DEPTH[0] = _saved_fb_else
-                fo4_state._OPT_WRITE_OUT[0] = _saved_fb_ow
-            if _fb_ok:
-                _fb_conds = list(active_conds)
-                if isinstance(_wcond, dict) and _eval_const_int(_wcond, _wl_cm) is None:
-                    _fb_conds.append(_wcond)
-                for _bc in _brk_conds:
-                    if isinstance(_bc, dict) and _eval_const_int(_bc, _wl_cm) is None:
-                        _fb_conds.append(_bc)
-                for _tk, _tv in _tmp_map.items():
-                    _base_k = _tk.split("[", 1)[0].split(".", 1)[0]
-                    _cur_sig = (
-                        id(_tv),
-                        len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
-                    )
-                    if (_base_k not in _counter_vars and _base_k not in _b_decls
-                            and isinstance(_tv, dict) and _cur_sig != _tmp_before.get(_tk)):
-                        register_assignment(_tk, _tv, local_map, _fb_conds)
+                fo4_state._LOOP_LOCAL_FRAMES.pop()
         _poison_proc_const(json_node, proc_const, func_map=func_map)
         return
 
@@ -3796,7 +3949,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                     for _mk, _mv in local_map.items():
                         if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
-                            _mv["__capped"] = _site
+                            if _mv.get("__snap_frozen"):
+                                local_map[_mk] = {**_mv, "__capped": _site}
+                            else:
+                                _mv["__capped"] = _site
                     _psig_warn_once(("unroll-cap", "loop-generate", gv),
                                     "generate-for unroll hit the %d cap -- "
                                     "slots beyond the cap DROPPED (under-count)"
@@ -7068,6 +7224,7 @@ def _snapshot_mux_for_ssa(root, _memo=None):
     if _memo is None:
         _memo = {}
     in_progress = set()
+    cycle_flags = []
     frames = [(0, root)]
     results = []
     while frames:
@@ -7076,14 +7233,20 @@ def _snapshot_mux_for_ssa(root, _memo=None):
             if not isinstance(cur, (dict, list)):
                 results.append((cur, False))
                 continue
+            if isinstance(cur, dict) and cur.get("__snap_frozen"):
+                results.append((cur, False))
+                continue
             cid = id(cur)
             if cid in _memo:
                 results.append(_memo[cid])
                 continue
             if cid in in_progress:
+                if cycle_flags:
+                    cycle_flags[-1] = True
                 results.append((cur, False))
                 continue
             in_progress.add(cid)
+            cycle_flags.append(False)
             if isinstance(cur, dict):
                 items = [(k, v) for k, v in cur.items() if isinstance(v, (dict, list))]
                 frames.append((1, (cid, cur, items, True)))
@@ -7097,6 +7260,9 @@ def _snapshot_mux_for_ssa(root, _memo=None):
         else:
             cid, cur, items, is_dict = cur
             in_progress.discard(cid)
+            hit_cycle = cycle_flags.pop()
+            if hit_cycle and cycle_flags:
+                cycle_flags[-1] = True
             n = len(items)
             child_res = results[len(results) - n:]
             if n:
@@ -7113,6 +7279,8 @@ def _snapshot_mux_for_ssa(root, _memo=None):
                         for lk in ("branches", "selects", "branch_origins", "__loop_jump_conds"):
                             if isinstance(nd.get(lk), list):
                                 nd[lk] = list(nd[lk])
+                    if not hit_cycle:
+                        nd["__snap_frozen"] = True
                     res = (nd, True)
                 else:
                     res = (cur, False)
@@ -7125,7 +7293,8 @@ def _snapshot_mux_for_ssa(root, _memo=None):
                     res = (nl, True)
                 else:
                     res = (cur, False)
-            _memo[cid] = res
+            if not hit_cycle:
+                _memo[cid] = res
             results.append(res)
     return results[-1][0] if results else root
 
@@ -7409,10 +7578,29 @@ def _compute_while_run_vals(init_val, bound, cmp_op, step, max_iter, is_do_while
 
 
 _WHILE_SSA_BLOCKER_KINDS = frozenset((
-    "BreakStatement", "ContinueStatement", "JumpStatement", "ReturnStatement",
+    "ReturnStatement",
     "NonblockingAssignmentExpression", "LoopStatement", "DoWhileStatement",
     "ForeachLoopStatement", "ForeverStatement",
 ))
+
+
+def _jump_stmt_kind(stmt):
+    """Return 'brk', 'cont', or None for a direct break/continue jump statement."""
+    if not isinstance(stmt, dict):
+        return None
+    ck = stmt.get("kind", "")
+    if ck == "BreakStatement":
+        return "brk"
+    if ck == "ContinueStatement":
+        return "cont"
+    if ck == "JumpStatement":
+        boc = stmt.get("breakOrContinue")
+        btxt = (boc.get("text", "") if isinstance(boc, dict) else "").strip().lower()
+        if btxt == "break":
+            return "brk"
+        if btxt == "continue":
+            return "cont"
+    return None
 
 _WHILE_DECL_ONLY_KINDS = frozenset((
     "DataDeclaration", "ParameterDeclarationStatement",
@@ -7530,7 +7718,7 @@ def _extract_while1_leading_break(body):
 
 
 def _collect_while_break_conds(body):
-    """Collect guard expressions from direct `if (cond) break;` statements in `body`."""
+    """Collect guard expressions from direct `if (cond) break/continue;` statements in `body`."""
     out = []
     if not isinstance(body, dict):
         return out
@@ -7548,7 +7736,7 @@ def _collect_while_break_conds(body):
         if ck in _LOOP_STMT_KINDS or ck == "FunctionDeclaration":
             continue
         if ck == "ConditionalStatement":
-            if "break" in _stmt_jump_kinds(cur.get("statement")):
+            if _stmt_jump_kinds(cur.get("statement")):
                 for c in ((cur.get("predicate") or {}).get("conditions") or ()):
                     if isinstance(c, dict) and isinstance(c.get("expr"), dict):
                         out.append(c["expr"])
@@ -7655,8 +7843,51 @@ def _strip_jumps_for_fb(body):
     return _rw(body)
 
 
-def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map):
-    """Return const-seeded condition/break vars written only by pure constant steps in `lbody`."""
+def _collect_selector_idents(body):
+    """Collect identifier names referenced inside array/part-select expressions in `body`."""
+    out = set()
+    if not isinstance(body, dict):
+        return out
+    stack = [body]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ck = cur.get("kind", "")
+        if ck == "FunctionDeclaration":
+            continue
+        if ck in ("IdentifierSelectName", "ArtificialExprSelect"):
+            for sel in (cur.get("selectors") or ()):
+                if isinstance(sel, dict):
+                    out.update(_collect_all_idents(sel))
+            continue
+        if ck in ("ElementSelectExpression", "ElementSelect"):
+            sel = cur.get("select") or cur.get("selector")
+            if isinstance(sel, dict):
+                out.update(_collect_all_idents(sel))
+        if ck in ("SimpleRangeSelect", "RangeSelect", "AscendingRangeSelect", "DescendingRangeSelect"):
+            out.update(_collect_all_idents(cur))
+            continue
+        for kk, vv in cur.items():
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                stack.append(vv)
+    return out
+
+
+def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map,
+                           step_stmts=None, init_const_names=None):
+    """Return const-seeded condition/break/selector vars written only by pure constant steps in `lbody`/`step_stmts`."""
+    _scan_roots = [lbody] + list(step_stmts or ())
     cands = set()
     if wlv:
         cands.add(wlv)
@@ -7665,14 +7896,20 @@ def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map):
     for bc in (break_conds or ()):
         if isinstance(bc, dict):
             cands.update(_collect_all_idents(bc))
+    for _sr in _scan_roots:
+        cands.update(_collect_selector_idents(_sr))
     counters = set()
     for v in cands:
         seed = pre_snap.get(v)
-        if not isinstance(seed, dict) or _eval_const_int(seed, const_map) is None:
+        _has_const_seed = (
+            (isinstance(seed, dict) and _eval_const_int(seed, const_map) is not None)
+            or (init_const_names is not None and v in init_const_names)
+        )
+        if not _has_const_seed:
             continue
         step_hits = 0
         bad_write = False
-        stack = [lbody]
+        stack = list(_scan_roots)
         seen = set()
         while stack and not bad_write:
             cur = stack.pop()
@@ -7711,10 +7948,281 @@ def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map):
         if not bad_write and step_hits >= 1:
             counters.add(v)
     if counters:
-        written = _collect_proc_written_bases(lbody)
+        written = set()
+        for _sr in _scan_roots:
+            written.update(_collect_proc_written_bases(_sr))
         if written and written <= counters:
             return set()
     return counters
+
+
+def _static_bound_bitwidth(expr, const_map=None):
+    """Return statically known bit-width of a loop-bound signal/slice expression, or None."""
+    cur = _unwrap_while_expr(expr)
+    if not isinstance(cur, dict):
+        return None
+    ck = cur.get("kind", "")
+    sels = None
+    if ck in ("IdentifierSelectName", "ArtificialExprSelect"):
+        sels = cur.get("selectors") or ()
+    elif ck == "ElementSelectExpression":
+        s = cur.get("select") or cur.get("selector")
+        sels = (s,) if isinstance(s, dict) else ()
+    if sels:
+        last = sels[-1]
+        if isinstance(last, dict):
+            inner = last.get("selector", last) if last.get("kind") == "ElementSelect" else last
+            if isinstance(inner, dict):
+                ik = inner.get("kind", "")
+                if ik in ("SimpleRangeSelect", "RangeSelect"):
+                    l = _eval_const_int(inner.get("left"), const_map)
+                    r = _eval_const_int(inner.get("right"), const_map)
+                    if l is not None and r is not None:
+                        return abs(l - r) + 1
+                elif ik in ("AscendingRangeSelect", "DescendingRangeSelect"):
+                    w = _eval_const_int(inner.get("right"), const_map)
+                    if w is not None and w > 0:
+                        return w
+                elif ik == "BitSelect":
+                    return 1
+        return None
+    if ck == "IdentifierName":
+        nm = get_text_safe(cur.get("identifier"))
+        cur_mod = fo4_state._CUR_MODULE[0] or ""
+        ent = (fo4_state._R3_DECL.get(cur_mod) or {}).get(nm) if (cur_mod and nm) else None
+        if isinstance(ent, tuple) and len(ent) == 3:
+            dims, upd, _tname = ent
+            if upd == 0 and dims:
+                prod = 1
+                for dm in dims:
+                    if not isinstance(dm, int) or dm <= 0:
+                        return None
+                    prod *= dm
+                return prod
+    return None
+
+
+def _body_has_nested_loop(body):
+    """True iff `body` contains a nested procedural loop statement."""
+    if not isinstance(body, dict):
+        return False
+    stack = [body]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ck = cur.get("kind", "")
+        if ck == "FunctionDeclaration":
+            continue
+        if ck in ("ForLoopStatement", "LoopStatement", "DoWhileStatement",
+                  "ForeachLoopStatement", "ForeverStatement"):
+            return True
+        for kk, vv in cur.items():
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                stack.append(vv)
+    return False
+
+
+def _extract_bound_expr(wcond, wl_cm=None, is_repeat=False):
+    if is_repeat:
+        return wcond
+    cur = _unwrap_while_expr(wcond)
+    if not isinstance(cur, dict):
+        return None
+    ck = cur.get("kind", "")
+    if "Less" in ck or "Greater" in ck or "Inequality" in ck:
+        left = _unwrap_while_expr(cur.get("left"))
+        right = _unwrap_while_expr(cur.get("right"))
+        if isinstance(left, dict) and left.get("kind") == "IdentifierName" and _eval_const_int(right, wl_cm) is None:
+            return right
+        if isinstance(right, dict) and right.get("kind") == "IdentifierName" and _eval_const_int(left, wl_cm) is None:
+            return left
+    return None
+
+
+def _unresolved_loop_fb_iters(wcond, lbody, wl_cm=None, is_repeat=False):
+    """Return conservative fallback iteration count (2 default; 4 nested/3-bit-jump; 8 non-nested >=4-bit)."""
+    if fo4_state._WHILE_FB_DEPTH[0] == 0 and fo4_state._FOR_LOOP_DEPTH[0] == 0:
+        bexpr = _extract_bound_expr(wcond, wl_cm, is_repeat=is_repeat)
+        bw = _static_bound_bitwidth(bexpr, wl_cm)
+        has_nested = _body_has_nested_loop(lbody)
+        if bw is not None and bw >= 4:
+            return 4 if has_nested else 8
+        if bw == 3 and (bool(_stmt_jump_kinds(lbody)) or has_nested):
+            return 4
+    return 2
+
+
+def _strip_var_writes(stmt, var):
+    """Shallow-copy `stmt` replacing direct ExpressionStatement writes to `var` with EmptyStatement."""
+    if not isinstance(stmt, dict) or not var:
+        return stmt
+
+    def _is_var_write_expr(ex):
+        if not isinstance(ex, dict):
+            return False
+        ek = ex.get("kind", "")
+        if (ek in ("AssignmentExpression", "NonblockingAssignmentExpression")
+                or ek in _COMPOUND_ASSIGN_OPS
+                or ek in ("PostincrementExpression", "UnaryPreincrementExpression",
+                          "PostdecrementExpression", "UnaryPredecrementExpression")):
+            return _stmt_writes_var(ex, var)
+        return False
+
+    def _rw(n):
+        if isinstance(n, dict):
+            nk = n.get("kind", "")
+            if nk in _LOOP_STMT_KINDS or nk == "FunctionDeclaration":
+                return n
+            if nk == "ExpressionStatement" and _is_var_write_expr(n.get("expr")):
+                return {"kind": "EmptyStatement"}
+            changed = False
+            out = {}
+            for k, v in n.items():
+                if k in ("trivia", "operatorToken", "identifier", "literal"):
+                    out[k] = v
+                elif isinstance(v, (dict, list)):
+                    nv = _rw(v)
+                    if nv is not v:
+                        changed = True
+                    out[k] = nv
+                else:
+                    out[k] = v
+            return out if changed else n
+        if isinstance(n, list):
+            changed = False
+            out = []
+            for it in n:
+                if isinstance(it, (dict, list)):
+                    nit = _rw(it)
+                    if nit is not it:
+                        changed = True
+                    out.append(nit)
+                else:
+                    out.append(it)
+            return out if changed else n
+        return n
+
+    return _rw(stmt)
+
+
+def _stmt_must_step_var(stmt, var):
+    """True iff every non-breaking control-flow path through `stmt` steps `var`."""
+    if not isinstance(stmt, dict):
+        return False
+    sk = stmt.get("kind", "")
+    if sk == "SequentialBlockStatement":
+        return any(_stmt_must_step_var(it, var) for it in (stmt.get("items") or ()))
+    if sk == "ElseClause":
+        inner = stmt.get("clause") or stmt.get("statement")
+        return _stmt_must_step_var(inner, var)
+    if sk == "ExpressionStatement":
+        ex = stmt.get("expr")
+        return isinstance(ex, dict) and _stmt_writes_var(ex, var)
+    if sk == "ConditionalStatement":
+        t_st = stmt.get("statement")
+        e_st = stmt.get("elseClause")
+        if not isinstance(e_st, dict):
+            return False
+        e_inner = (e_st.get("clause") or e_st.get("statement")) if e_st.get("kind") == "ElseClause" else e_st
+        t_ok = _stmt_must_step_var(t_st, var) or _is_pure_break_stmt(t_st)
+        e_ok = _stmt_must_step_var(e_st, var) or _is_pure_break_stmt(e_inner)
+        return t_ok and e_ok and (_stmt_must_step_var(t_st, var) or _stmt_must_step_var(e_st, var))
+    if sk == "CaseStatement":
+        items = stmt.get("items") or ()
+        has_def = False
+        any_step = False
+        for it in items:
+            if not isinstance(it, dict):
+                return False
+            if it.get("kind") == "DefaultCaseItem":
+                has_def = True
+            body = it.get("clause") or it.get("statement") or it.get("body")
+            b_step = _stmt_must_step_var(body, var)
+            if not (b_step or _is_pure_break_stmt(body)):
+                return False
+            if b_step:
+                any_step = True
+        return has_def and any_step
+    return False
+
+
+def _extract_while_bounded_multistep(stmt, init_lookup, const_map=None, is_do_while=False):
+    """For bounded while/do-while whose counter steps in every arm, return (loop_var, init, bound, cmp, worst_trips)."""
+    wlv, winit, wbnd, wcmp, _wstep, _wsi, wrsn = _extract_while_bounds(
+        stmt, init_lookup, const_map, record_census=False, is_do_while=is_do_while,
+    )
+    if wrsn != "unrecognised-step" or wlv is None or winit is None or wbnd is None or wcmp is None:
+        return None
+    body = stmt.get("statement", {})
+    if not isinstance(body, dict) or not _stmt_must_step_var(body, wlv):
+        return None
+    steps = []
+    stack = [body]
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        if not isinstance(cur, dict):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ck = cur.get("kind", "")
+        if ck in _LOOP_STMT_KINDS or ck == "FunctionDeclaration":
+            continue
+        is_write = (
+            ck in ("AssignmentExpression", "NonblockingAssignmentExpression")
+            or ck in _COMPOUND_ASSIGN_OPS
+            or ck in ("PostincrementExpression", "UnaryPreincrementExpression",
+                      "PostdecrementExpression", "UnaryPredecrementExpression")
+        )
+        if is_write and _stmt_writes_var(cur, wlv):
+            if ck == "NonblockingAssignmentExpression":
+                return None
+            sv = _extract_while_step(cur, wlv, const_map)
+            if sv is None:
+                return None
+            if is_do_while:
+                nxt_i = _advance_while_step(winit, sv)
+                if _loop_continues(nxt_i, wbnd, wcmp) and _while_step_reaches_bound(sv, nxt_i, wbnd, wcmp) is not None:
+                    return None
+            elif _while_step_reaches_bound(sv, winit, wbnd, wcmp) is not None:
+                return None
+            steps.append(sv)
+            continue
+        for kk, vv in cur.items():
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                stack.append(vv)
+    if not steps:
+        return None
+    worst_trips = 0
+    for sv in steps:
+        vals, capped, _ = _compute_while_run_vals(
+            winit, wbnd, wcmp, sv, fo4_state._UNROLL_CAP, is_do_while=is_do_while,
+        )
+        if capped:
+            return None
+        if len(vals) > worst_trips:
+            worst_trips = len(vals)
+    if worst_trips < 1 or worst_trips > fo4_state._UNROLL_CAP:
+        return None
+    return (wlv, winit, wbnd, wcmp, worst_trips)
 
 
 def _stmt_can_use_while_ssa(body):
@@ -7740,6 +8248,8 @@ def _stmt_can_use_while_ssa(body):
         if ck == "FunctionDeclaration":
             continue
         if ck in _WHILE_SSA_BLOCKER_KINDS:
+            return False
+        if ck == "ForLoopStatement" and _stmt_jump_kinds(cur.get("statement")):
             return False
         if ck == "ExpressionStatement":
             ex = cur.get("expr")
@@ -7779,9 +8289,96 @@ def _while_ssa_decl_meta(lhs_bases):
     return out
 
 
+def _negate_any_guard(guards, dag_budget=None, ssa_bindings=None,
+                      nonfold_ids=None, no_inv_ids=None):
+    """Return !(g0 || g1 || ...) checkpointed into ssa_bindings, or None if guards is empty."""
+    if not guards:
+        return None
+    acc = guards[0]
+    for g in guards[1:]:
+        acc = {
+            "kind": "BinaryExpression",
+            "left": acc,
+            "operatorToken": {"kind": "Punct", "text": "||"},
+            "right": g,
+        }
+        if dag_budget is not None and dag_budget[2] is None:
+            _dag_budget_account(acc, dag_budget)
+    node = {"kind": "UnaryLogicalNotExpression", "operand": acc}
+    if dag_budget is not None and dag_budget[2] is None:
+        _dag_budget_account(node, dag_budget)
+    return _maybe_checkpoint_ssa(
+        node, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
+    )
+
+
+def _combine_jump_guard(outer_p, inner_p, dag_budget=None, ssa_bindings=None,
+                        nonfold_ids=None, no_inv_ids=None):
+    """Combine outer branch predicate with inner jump exit guard."""
+    node = {
+        "kind": "BinaryExpression",
+        "left": outer_p,
+        "operatorToken": {"kind": "Punct", "text": "&&"},
+        "right": inner_p,
+    }
+    if dag_budget is not None and dag_budget[2] is None:
+        _dag_budget_account(node, dag_budget)
+    return _maybe_checkpoint_ssa(
+        node, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
+    )
+
+
+def _mux_jump_snaps(cur_vars, exits, skip_names, lhs_bases, decl_meta=None,
+                    dag_budget=None, ssa_bindings=None, nonfold_ids=None, no_inv_ids=None):
+    """Overlay guarded (guard_expr, snap_vars) jump snapshots onto cur_vars in reverse priority order."""
+    zero = {"kind": "IntegerLiteralExpression",
+            "literal": {"kind": "IntegerLiteral", "text": "0"}}
+    for guard_expr, snap_vars in reversed(exits):
+        cand_keys = set()
+        for nm, sv in snap_vars.items():
+            if nm in skip_names:
+                continue
+            if lhs_bases is not None and nm.split("[", 1)[0].split(".", 1)[0] not in lhs_bases:
+                continue
+            if cur_vars.get(nm) is not sv:
+                cand_keys.add(nm)
+        for nm in cur_vars:
+            if nm in skip_names or nm in snap_vars:
+                continue
+            if lhs_bases is not None and nm.split("[", 1)[0].split(".", 1)[0] not in lhs_bases:
+                continue
+            cand_keys.add(nm)
+        for nm in sorted(cand_keys):
+            s_val = snap_vars.get(nm, zero)
+            c_val = cur_vars.get(nm, zero)
+            if s_val is c_val:
+                continue
+            cond_node = {
+                "kind": "ConditionalExpression",
+                "predicate": guard_expr,
+                "left": s_val,
+                "right": c_val,
+            }
+            if decl_meta is not None and nm in decl_meta:
+                cond_node = _stamp_decl_meta_on_node(
+                    cond_node, decl_meta[nm],
+                    nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, dag_budget=dag_budget,
+                )
+            if dag_budget is not None and dag_budget[2] is None and _dag_budget_account(cond_node, dag_budget):
+                _dag_budget_trip(dag_budget, nm, [nm], cur_vars, nonfold_ids, no_inv_ids)
+            if dag_budget is not None and dag_budget[2] is not None:
+                return False
+            cur_vars[nm] = _maybe_checkpoint_ssa(
+                cond_node, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
+            )
+    return True
+
+
 def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_map,
                           param_types, unroll_const_map, fn_const_map, fn_param_types,
-                          fn_unroll_const_map, body_decls, loop_var=None):
+                          fn_unroll_const_map, body_decls, loop_var=None,
+                          wrap_conds=None, force_overwrite_scalars=False,
+                          extra_skip_names=None, step_stmts=None):
     """Unroll bounded while/do-while/repeat iterations via _process_stmt_inline + _wrap_ssa_graph.
 
     Returns True on success, or False to fail closed to the multi-driver loop walker.
@@ -7791,22 +8388,17 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
     _skip_names = set(body_decls or ())
     if loop_var:
         _skip_names.add(loop_var)
+    if extra_skip_names:
+        _skip_names.update(extra_skip_names)
+    _all_stmts = list(iter_stmts) + list(step_stmts or ())
     _lhs_bases = {
         _nm.split("[", 1)[0].split(".", 1)[0]
-        for _s in iter_stmts
+        for _s in _all_stmts
         for _nm in _loop_body_lhs_names(_s)
-    } - _skip_names
-    ssa_vars = {}
-    seeded_scalars = set()
-    _snap_memo = {}
-    for _k, _v in local_map.items():
-        if not isinstance(_v, dict) or _k in _skip_names or _v.get("__uninit_decl"):
-            continue
-        if _k.split("[", 1)[0].split(".", 1)[0] in _lhs_bases:
-            ssa_vars[_k] = _snapshot_mux_for_ssa(_v, _snap_memo)
-            if not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0 and "[" not in _k and "." not in _k:
-                seeded_scalars.add(_k)
-    _before_ids = {_k: id(_v) for _k, _v in ssa_vars.items()}
+    }
+    for _s in _all_stmts:
+        _lhs_bases.update(_collect_proc_written_bases(_s))
+    _lhs_bases -= _skip_names
     _scope = [dict(const_map or {}), dict(param_types or {}), unroll_const_map]
     _size_memo = {}
     _nonfold_ids = {}
@@ -7815,8 +8407,46 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
     _dag_budget = _make_dag_budget()
     _ssa_bindings = []
     _decl_meta = _while_ssa_decl_meta(_lhs_bases)
+    _trivial_seed_kinds = (
+        "IdentifierName", "IntegerLiteralExpression", "IntegerVectorExpression", "ArtificialSsaSlot",
+    )
+    ssa_vars = {}
+    _init_slots = {}
+    seeded_scalars = set()
+    _snap_memo = {}
+    for _k, _v in local_map.items():
+        if not isinstance(_v, dict) or _k in _skip_names or _v.get("__uninit_decl"):
+            continue
+        if _k.split("[", 1)[0].split(".", 1)[0] in _lhs_bases:
+            _sv = _snapshot_mux_for_ssa(_v, _snap_memo)
+            if _sv.get("kind", "") not in _trivial_seed_kinds:
+                fo4_state._SSA_NEXT_ID[0] += 1
+                _sid = f"s{fo4_state._SSA_NEXT_ID[0]}"
+                _bind_rec = _copy_dunders(_sv, {
+                    "kind": "ArtificialSsaBind",
+                    "slot_tag": {"kind": "ArtificialTag", "text": _sid},
+                    "expr": _sv,
+                })
+                _ssa_bindings.append(_bind_rec)
+                _slot = _copy_dunders(_sv, {
+                    "kind": "ArtificialSsaSlot",
+                    "slot_tag": {"kind": "ArtificialTag", "text": _sid},
+                })
+                _nonfold_ids[id(_slot)] = _slot
+                _no_inv_ids[id(_slot)] = _slot
+                _dag_budget[4][id(_slot)] = (_slot, 0, 0)
+                ssa_vars[_k] = _slot
+                _init_slots[_k] = _slot
+            else:
+                ssa_vars[_k] = _sv
+                _init_slots[_k] = _sv
+            if not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0 and "[" not in _k and "." not in _k:
+                seeded_scalars.add(_k)
+    _before_ids = {_k: id(_v) for _k, _v in ssa_vars.items()}
+    _all_brk_exits = []
     for _istmt in iter_stmts:
         _folded = _fold_const_selects(_istmt, _scope[0], _scope[1])
+        _iter_jctx = {"cont": [], "brk": [], "stopped": None}
         _process_stmt_inline(
             _folded, ssa_vars, func_map, depth=1,
             fn_const_map=fn_const_map, fn_param_types=fn_param_types,
@@ -7824,9 +8454,42 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
             size_memo=_size_memo, nonfold_ids=_nonfold_ids,
             no_inv_ids=_no_inv_ids, nonconst_memo=_nonconst_memo,
             dag_budget=_dag_budget, ssa_bindings=_ssa_bindings,
-            decl_meta=_decl_meta,
+            decl_meta=_decl_meta, jump_ctx=_iter_jctx,
         )
         if _dag_budget[2] is not None:
+            return False
+        if _iter_jctx["stopped"] == "brk" and _iter_jctx["cont"]:
+            return False
+        if _iter_jctx["cont"]:
+            if not _mux_jump_snaps(
+                ssa_vars, _iter_jctx["cont"], _skip_names, _lhs_bases,
+                decl_meta=_decl_meta, dag_budget=_dag_budget,
+                ssa_bindings=_ssa_bindings, nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+            ):
+                return False
+        if _iter_jctx["brk"]:
+            _all_brk_exits.extend(_iter_jctx["brk"])
+        if _iter_jctx["stopped"] == "brk":
+            break
+        if step_stmts:
+            for _ss in step_stmts:
+                _process_stmt_inline(
+                    _fold_const_selects(_ss, _scope[0], _scope[1]), ssa_vars, func_map, depth=1,
+                    fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                    fn_unroll_const_map=fn_unroll_const_map, scope=_scope,
+                    size_memo=_size_memo, nonfold_ids=_nonfold_ids,
+                    no_inv_ids=_no_inv_ids, nonconst_memo=_nonconst_memo,
+                    dag_budget=_dag_budget, ssa_bindings=_ssa_bindings,
+                    decl_meta=_decl_meta, jump_ctx=None,
+                )
+                if _dag_budget[2] is not None:
+                    return False
+    if _all_brk_exits:
+        if not _mux_jump_snaps(
+            ssa_vars, _all_brk_exits, _skip_names, _lhs_bases,
+            decl_meta=_decl_meta, dag_budget=_dag_budget,
+            ssa_bindings=_ssa_bindings, nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+        ):
             return False
     _changed = [
         (_k, _v) for _k, _v in ssa_vars.items()
@@ -7839,13 +8502,207 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
         return False
     _slot_memo = {}
     for _k, _v in _changed:
-        _wrapped = _wrap_ssa_graph(_v, _ssa_bindings, _slot_memo=_slot_memo)
-        if (not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0
+        _res_v = _v
+        if wrap_conds and _k in _init_slots:
+            _init_v = _init_slots[_k]
+            for _wc in wrap_conds:
+                _res_v = {
+                    "kind": "ConditionalExpression",
+                    "predicate": _wc,
+                    "left": _res_v,
+                    "right": _init_v,
+                }
+                if _k in _decl_meta:
+                    _res_v = _stamp_decl_meta_on_node(
+                        _res_v, _decl_meta[_k],
+                        nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids, dag_budget=_dag_budget,
+                    )
+                _res_v = _maybe_checkpoint_ssa(
+                    _res_v, _dag_budget, _ssa_bindings,
+                    nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
+                )
+        _wrapped = _wrap_ssa_graph(_res_v, _ssa_bindings, _slot_memo=_slot_memo)
+        if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
+            _wrapped["__snap_frozen"] = True
+        if (force_overwrite_scalars and fo4_state._COND_ELSE_DEPTH[0] == 0
+                and "[" not in _k and "." not in _k
+                and _k in _init_slots and not _is_loop_local_name(_k)):
+            local_map[_k] = _wrapped
+        elif (not active_conds and fo4_state._COND_ELSE_DEPTH[0] == 0
                 and _k in seeded_scalars and not _is_loop_local_name(_k)):
             local_map[_k] = _wrapped
         else:
-            register_assignment(_k, _wrapped, local_map, active_conds)
+            register_assignment(_k, _wrapped, local_map, wrap_conds if (wrap_conds and _k not in _init_slots) else active_conds)
     return True
+
+
+def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
+                                  local_map, active_conds, func_map,
+                                  const_map, param_types, fn_const_map,
+                                  fn_param_types, fn_unroll_const_map,
+                                  unroll_const_map, proc_const,
+                                  is_repeat=False, step_stmts=None,
+                                  init_const_names=None, hdr_decls=None):
+    """Conservative fallback walk for unresolved while/do-while/repeat/for loops."""
+    _brk_conds = _collect_while_break_conds(lbody)
+    _b_decls = _loop_body_decl_names(lbody) | set(hdr_decls or ())
+    _fb_iters = _unresolved_loop_fb_iters(wcond, lbody, wl_cm, is_repeat=is_repeat)
+    _fb_conds = list(active_conds)
+    if (isinstance(wcond, dict) and wcond
+            and wcond.get("kind") != "EmptyExpression"
+            and _eval_const_int(wcond, wl_cm) is None):
+        _fb_conds.append(wcond)
+    for _bc in _brk_conds:
+        if isinstance(_bc, dict) and _eval_const_int(_bc, wl_cm) is None:
+            _fb_conds.append(_bc)
+
+    _did_for_init = False
+    if isinstance(full_node, dict) and full_node.get("kind") == "ForLoopStatement":
+        _for_inits = full_node.get("initializers")
+        if _for_inits:
+            fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+            try:
+                walk_json_for_assignments(
+                    _for_inits, local_map, active_conds, func_map, const_map,
+                    param_types=param_types, fn_const_map=fn_const_map,
+                    fn_param_types=fn_param_types,
+                    fn_unroll_const_map=fn_unroll_const_map,
+                    unroll_const_map=unroll_const_map,
+                    proc_const=proc_const,
+                )
+            finally:
+                fo4_state._LOOP_LOCAL_FRAMES.pop()
+            _did_for_init = True
+
+    # Fast linear SSA path inside an outer static loop (KEEP-61-b): avoids
+    # growing ArtificialMux trees across outer iterations.
+    if (fo4_state._FOR_LOOP_DEPTH[0] > 0
+            and fo4_state._COND_ELSE_DEPTH[0] == 0
+            and _stmt_can_use_while_ssa(lbody)):
+        _fast_ctrs = _while_fb_counter_vars(
+            lbody, wcond, _brk_conds, wlv, local_map, wl_cm,
+            step_stmts=step_stmts, init_const_names=init_const_names,
+        )
+        _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
+        fo4_state._OPT_WRITE_OUT[0] = None
+        fo4_state._WHILE_FB_DEPTH[0] += 1
+        _fast_ok = False
+        try:
+            _fast_ok = _unroll_while_via_ssa(
+                [lbody] * _fb_iters, local_map, active_conds, func_map,
+                const_map, param_types, unroll_const_map,
+                fn_const_map, fn_param_types, fn_unroll_const_map,
+                _b_decls, loop_var=None, wrap_conds=_fb_conds,
+                force_overwrite_scalars=True, extra_skip_names=_fast_ctrs,
+                step_stmts=step_stmts,
+            )
+        finally:
+            fo4_state._WHILE_FB_DEPTH[0] -= 1
+            fo4_state._OPT_WRITE_OUT[0] = _saved_fb_ow
+        if _fast_ok:
+            return True
+
+    _fb_snap_memo = {}
+    _pre_snap = {
+        _sk: _snapshot_mux_for_ssa(_sv, _fb_snap_memo)
+        for _sk, _sv in local_map.items()
+        if isinstance(_sv, dict) and not _sv.get("__uninit_decl")
+    }
+    fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+    try:
+        for k, v in full_node.items():
+            if k in ("kind", "operator", "operatorToken", "attributes", "type"):
+                continue
+            if _did_for_init and k == "initializers":
+                continue
+            walk_json_for_assignments(v, local_map, active_conds, func_map, const_map,
+                                      param_types=param_types, fn_const_map=fn_const_map,
+                                      fn_param_types=fn_param_types,
+                                      fn_unroll_const_map=fn_unroll_const_map,
+                                      unroll_const_map=unroll_const_map,
+                                      proc_const=proc_const)
+    finally:
+        fo4_state._LOOP_LOCAL_FRAMES.pop()
+
+    _counter_vars = _while_fb_counter_vars(
+        lbody, wcond, _brk_conds, wlv, _pre_snap, wl_cm,
+        step_stmts=step_stmts, init_const_names=init_const_names,
+    )
+    _tmp_map = {
+        _tk: _tv for _tk, _tv in _pre_snap.items()
+        if _tk.split("[", 1)[0].split(".", 1)[0] not in _counter_vars
+    }
+    _tmp_before = {
+        _tk: (
+            id(_tv),
+            len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
+        )
+        for _tk, _tv in _tmp_map.items()
+    }
+    _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
+    _saved_fb_else = fo4_state._COND_ELSE_DEPTH[0]
+    fo4_state._OPT_WRITE_OUT[0] = None
+    fo4_state._COND_ELSE_DEPTH[0] = 0
+    fo4_state._WHILE_FB_DEPTH[0] += 1
+    _fb_ok = False
+    try:
+        if _stmt_can_use_while_ssa(lbody):
+            _fb_ok = _unroll_while_via_ssa(
+                [lbody] * _fb_iters, _tmp_map, [], func_map,
+                const_map, param_types, unroll_const_map,
+                fn_const_map, fn_param_types, fn_unroll_const_map,
+                _b_decls, loop_var=None, extra_skip_names=_counter_vars,
+                step_stmts=step_stmts,
+            )
+        if not _fb_ok:
+            _fb_body = _strip_jumps_for_fb(lbody)
+            _tmp_pc = {}
+            _pop_keys = _counter_vars | _b_decls
+            for _iter_idx in range(_fb_iters):
+                if _iter_idx >= 1 and _pop_keys:
+                    for _tk in list(_tmp_map.keys()):
+                        if _tk.split("[", 1)[0].split(".", 1)[0] in _pop_keys:
+                            _tmp_map.pop(_tk, None)
+                    for _pk in _pop_keys:
+                        _tmp_pc.pop(_pk, None)
+                fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
+                try:
+                    walk_json_for_assignments(
+                        _fb_body, _tmp_map, [], func_map, const_map,
+                        param_types=param_types, fn_const_map=fn_const_map,
+                        fn_param_types=fn_param_types,
+                        fn_unroll_const_map=fn_unroll_const_map,
+                        unroll_const_map=unroll_const_map,
+                        proc_const=_tmp_pc,
+                    )
+                    if step_stmts:
+                        for _ss in step_stmts:
+                            walk_json_for_assignments(
+                                _ss, _tmp_map, [], func_map, const_map,
+                                param_types=param_types, fn_const_map=fn_const_map,
+                                fn_param_types=fn_param_types,
+                                fn_unroll_const_map=fn_unroll_const_map,
+                                unroll_const_map=unroll_const_map,
+                                proc_const=_tmp_pc,
+                            )
+                finally:
+                    fo4_state._LOOP_LOCAL_FRAMES.pop()
+            _fb_ok = True
+    finally:
+        fo4_state._WHILE_FB_DEPTH[0] -= 1
+        fo4_state._COND_ELSE_DEPTH[0] = _saved_fb_else
+        fo4_state._OPT_WRITE_OUT[0] = _saved_fb_ow
+    if _fb_ok:
+        for _tk, _tv in _tmp_map.items():
+            _base_k = _tk.split("[", 1)[0].split(".", 1)[0]
+            _cur_sig = (
+                id(_tv),
+                len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
+            )
+            if (_base_k not in _counter_vars and _base_k not in _b_decls
+                    and isinstance(_tv, dict) and _cur_sig != _tmp_before.get(_tk)):
+                register_assignment(_tk, _tv, local_map, _fb_conds)
+    return _fb_ok
 
 
 
@@ -9332,7 +10189,8 @@ def _scope_update_param_decl(stmt, scope):
 def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None, fn_param_types=None,
                          fn_unroll_const_map=None, scope=None, size_memo=None,
                          nonfold_ids=None, no_inv_ids=None, nonconst_memo=None,
-                         dag_budget=None, ssa_bindings=None, decl_meta=None):
+                         dag_budget=None, ssa_bindings=None, decl_meta=None,
+                         jump_ctx=None):
     if depth > 32: return
     if not isinstance(stmt, dict): return
     if scope is None:
@@ -9348,6 +10206,11 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
     if dag_budget is None:
         dag_budget = _make_dag_budget()
     k = stmt.get("kind", "")
+    if jump_ctx is not None:
+        _jk = _jump_stmt_kind(stmt)
+        if _jk is not None:
+            jump_ctx["stopped"] = _jk
+            return
     if k == "DataDeclaration":
         _decl_type_node = stmt.get("type") or stmt.get("dataType")
         for d in stmt.get("declarators", []):
@@ -9568,17 +10431,81 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 local_vars[lhs_name] = _maybe_checkpoint_ssa(
                     new_rhs, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
                 )
+        elif ek in ("PostincrementExpression", "UnaryPreincrementExpression",
+                    "PostdecrementExpression", "UnaryPredecrementExpression"):
+            bin_op = "+" if "increment" in ek else "-"
+            lhs = expr.get("operand", {})
+            lhs_sub = _resolve_lhs_target(lhs, local_vars, share_refs=True, nonfold_ids=nonfold_ids)
+            lhs_name = extract_single_name(lhs_sub)
+            if lhs_name:
+                synth_rhs = {
+                    "kind": "BinaryExpression",
+                    "left": lhs_sub,
+                    "operatorToken": {"kind": "Punct", "text": bin_op},
+                    "right": _int_literal_node(1),
+                    "__compound_op": bin_op,
+                }
+                _was_tripped_c = dag_budget[2] is not None
+                new_rhs = inline_calls_in_tree(
+                    _substitute_idents(synth_rhs, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
+                    caller_cm=scope[0], caller_pt=scope[1],
+                    fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                    caller_ucm=scope[2], fn_unroll_const_map=fn_unroll_const_map,
+                    size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                    nonconst_memo=nonconst_memo, dag_budget=dag_budget,
+                )
+                _just_tripped_c = (not _was_tripped_c and dag_budget[2] is not None)
+                if _just_tripped_c or (dag_budget[2] is None and _dag_budget_account(new_rhs, dag_budget)):
+                    _dag_budget_trip(dag_budget, lhs_name, [lhs_name], local_vars, nonfold_ids, no_inv_ids)
+                _clear_sub_keys(local_vars, lhs_name)
+                if decl_meta is not None and lhs_name in decl_meta:
+                    new_rhs = _stamp_decl_meta_on_node(
+                        new_rhs, decl_meta[lhs_name],
+                        nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, dag_budget=dag_budget,
+                    )
+                local_vars[lhs_name] = _maybe_checkpoint_ssa(
+                    new_rhs, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
+                )
     elif k == "SequentialBlockStatement":
         _blk_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
         _blk_decl_meta = dict(decl_meta) if decl_meta is not None else None
         for it in stmt.get("items", []):
-            _process_stmt_inline(it, local_vars, func_map, depth + 1,
-                                 fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                 fn_unroll_const_map=fn_unroll_const_map, scope=_blk_scope,
-                                 size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
-                                 nonconst_memo=nonconst_memo, dag_budget=dag_budget,
-                                 ssa_bindings=ssa_bindings, decl_meta=_blk_decl_meta)
-            if dag_budget[8] and dag_budget[2] is not None:
+            if jump_ctx is not None and (jump_ctx["cont"] or jump_ctx["brk"]):
+                _it_jctx = {"cont": [], "brk": [], "stopped": None}
+                _process_stmt_inline(it, local_vars, func_map, depth + 1,
+                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                     fn_unroll_const_map=fn_unroll_const_map, scope=_blk_scope,
+                                     size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                                     nonconst_memo=nonconst_memo, dag_budget=dag_budget,
+                                     ssa_bindings=ssa_bindings, decl_meta=_blk_decl_meta,
+                                     jump_ctx=_it_jctx)
+                if _it_jctx["cont"] or _it_jctx["brk"] or _it_jctx["stopped"] is not None:
+                    _prev_gs = [_g for _g, _ in jump_ctx["cont"]] + [_g for _g, _ in jump_ctx["brk"]]
+                    _not_prev = _negate_any_guard(
+                        _prev_gs, dag_budget, ssa_bindings, nonfold_ids, no_inv_ids
+                    )
+                    for _jk_key in ("cont", "brk"):
+                        for _g, _sn in _it_jctx[_jk_key]:
+                            _cg = _combine_jump_guard(
+                                _not_prev, _g, dag_budget, ssa_bindings, nonfold_ids, no_inv_ids
+                            )
+                            jump_ctx[_jk_key].append((_cg, _sn))
+                    if _it_jctx["stopped"] is not None:
+                        if not _it_jctx.get("stop_emitted"):
+                            jump_ctx[_it_jctx["stopped"]].append((_not_prev, dict(local_vars)))
+                        jump_ctx["stopped"] = _it_jctx["stopped"]
+                        jump_ctx["stop_emitted"] = True
+            else:
+                _process_stmt_inline(it, local_vars, func_map, depth + 1,
+                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                     fn_unroll_const_map=fn_unroll_const_map, scope=_blk_scope,
+                                     size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                                     nonconst_memo=nonconst_memo, dag_budget=dag_budget,
+                                     ssa_bindings=ssa_bindings, decl_meta=_blk_decl_meta,
+                                     jump_ctx=jump_ctx)
+            if (dag_budget[8] and dag_budget[2] is not None) or (
+                jump_ctx is not None and jump_ctx["stopped"] is not None
+            ):
                 break
     elif k == "ElseClause":
         _inner = stmt.get("clause") or stmt.get("statement")
@@ -9588,7 +10515,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                  fn_unroll_const_map=fn_unroll_const_map, scope=scope,
                                  size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                  nonconst_memo=nonconst_memo, dag_budget=dag_budget,
-                                 ssa_bindings=ssa_bindings, decl_meta=decl_meta)
+                                 ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                                 jump_ctx=jump_ctx)
     elif k == "ForLoopStatement":
         _hdr_decls = _for_header_decl_names(stmt)
         hdr_cm = _strip_shadow(scope[0], _hdr_decls) or {}
@@ -10044,8 +10972,24 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             return
         then_branch = stmt.get("statement")
         else_branch = stmt.get("elseClause")
+        if jump_ctx is not None:
+            _pcv = _eval_const_int(pred_expr, scope[0])
+            if _pcv is not None:
+                _taken = then_branch if _pcv != 0 else else_branch
+                if isinstance(_taken, dict):
+                    _tscope = [dict(scope[0]), dict(scope[1]), scope[2]]
+                    _process_stmt_inline(_taken, local_vars, func_map, depth + 1,
+                                         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                         fn_unroll_const_map=fn_unroll_const_map, scope=_tscope,
+                                         size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                                         nonconst_memo=nonconst_memo, dag_budget=dag_budget,
+                                         ssa_bindings=ssa_bindings,
+                                         decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                         jump_ctx=jump_ctx)
+                return
         prior = dict(local_vars)
         then_vars = dict(local_vars)
+        then_jctx = {"cont": [], "brk": [], "stopped": None} if jump_ctx is not None else None
         if isinstance(then_branch, dict):
             then_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
             _process_stmt_inline(then_branch, then_vars, func_map, depth + 1,
@@ -10054,10 +10998,12 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                  size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                  nonconst_memo=nonconst_memo, dag_budget=dag_budget,
                                  ssa_bindings=ssa_bindings,
-                                 decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                 decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                 jump_ctx=then_jctx)
             if dag_budget[8] and dag_budget[2] is not None:
                 return
         else_vars = dict(local_vars)
+        else_jctx = {"cont": [], "brk": [], "stopped": None} if jump_ctx is not None else None
         if isinstance(else_branch, dict):
             else_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
             _process_stmt_inline(else_branch, else_vars, func_map, depth + 1,
@@ -10066,9 +11012,61 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                  size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                  nonconst_memo=nonconst_memo, dag_budget=dag_budget,
                                  ssa_bindings=ssa_bindings,
-                                 decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                 decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                 jump_ctx=else_jctx)
             if dag_budget[8] and dag_budget[2] is not None:
                 return
+        _if_set_stop = None
+        if jump_ctx is not None:
+            _neg_pred = {"kind": "UnaryLogicalNotExpression", "operand": pred_expr}
+            for _jk_key in ("cont", "brk"):
+                for _g, _sn in then_jctx[_jk_key]:
+                    _cg = _combine_jump_guard(pred_expr, _g, dag_budget, ssa_bindings, nonfold_ids, no_inv_ids)
+                    jump_ctx[_jk_key].append((_cg, _sn))
+                for _g, _sn in else_jctx[_jk_key]:
+                    _cg = _combine_jump_guard(_neg_pred, _g, dag_budget, ssa_bindings, nonfold_ids, no_inv_ids)
+                    jump_ctx[_jk_key].append((_cg, _sn))
+            _t_stop = then_jctx["stopped"]
+            _e_stop = else_jctx["stopped"]
+            if _t_stop is not None and _e_stop is None:
+                if not then_jctx.get("stop_emitted"):
+                    jump_ctx[_t_stop].append((pred_expr, dict(then_vars)))
+                local_vars.clear()
+                local_vars.update(else_vars)
+                return
+            if _t_stop is None and _e_stop is not None:
+                if not else_jctx.get("stop_emitted"):
+                    jump_ctx[_e_stop].append((_neg_pred, dict(else_vars)))
+                local_vars.clear()
+                local_vars.update(then_vars)
+                return
+            if _t_stop is not None and _e_stop is not None:
+                if _t_stop == _e_stop:
+                    if then_jctx.get("stop_emitted") or else_jctx.get("stop_emitted"):
+                        if not then_jctx.get("stop_emitted"):
+                            jump_ctx[_t_stop].append((pred_expr, dict(then_vars)))
+                        if not else_jctx.get("stop_emitted"):
+                            jump_ctx[_e_stop].append((_neg_pred, dict(else_vars)))
+                        jump_ctx["stopped"] = _t_stop
+                        jump_ctx["stop_emitted"] = True
+                        return
+                    _if_set_stop = _t_stop
+                elif _t_stop == "brk":
+                    if not then_jctx.get("stop_emitted"):
+                        jump_ctx["brk"].append((pred_expr, dict(then_vars)))
+                    if not else_jctx.get("stop_emitted"):
+                        jump_ctx["cont"].append((_neg_pred, dict(else_vars)))
+                    jump_ctx["stopped"] = "cont"
+                    jump_ctx["stop_emitted"] = True
+                    return
+                else:
+                    if not else_jctx.get("stop_emitted"):
+                        jump_ctx["brk"].append((_neg_pred, dict(else_vars)))
+                    if not then_jctx.get("stop_emitted"):
+                        jump_ctx["cont"].append((pred_expr, dict(then_vars)))
+                    jump_ctx["stopped"] = "cont"
+                    jump_ctx["stop_emitted"] = True
+                    return
         # Find names whose value changed in either branch relative to
         # `prior`, then mux them. `is` identity-compare is enough because
         # _process_stmt_inline always rebinds via fresh dict entries.
@@ -10105,6 +11103,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             local_vars[nm] = _maybe_checkpoint_ssa(
                 cond_node, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
             )
+        if _if_set_stop is not None:
+            jump_ctx["stopped"] = _if_set_stop
     elif k == "CaseStatement":
         # case (sel) v1: lhs = e1; v2: lhs = e2; default: lhs = ed;
         # Same shape as if/else chains. Build a nested ConditionalExpression
@@ -10125,7 +11125,10 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         # explicit arms in REVERSE so each iteration wraps the previous in
         # `sel==v_i ? arm_i : prev`. The result is `arm_0 ? : arm_1 ? : ... : default`.
         default_vars = dict(local_vars)
+        default_jctx = {"cont": [], "brk": [], "stopped": None} if jump_ctx is not None else None
+        has_default = False
         arms: list[tuple[dict, dict]] = []  # [(sel_value_expr, post_vars), ...]
+        arm_jctxs = []
         for it in stmt.get("items", []) or []:
             if dag_budget[8] and dag_budget[2] is not None:
                 return
@@ -10133,6 +11136,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             ik = it.get("kind", "")
             body = it.get("clause") or it.get("statement") or it.get("body")
             if ik == "DefaultCaseItem":
+                has_default = True
                 if isinstance(body, dict):
                     def_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
                     _process_stmt_inline(body, default_vars, func_map, depth + 1,
@@ -10141,7 +11145,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                          size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                          nonconst_memo=nonconst_memo, dag_budget=dag_budget,
                                          ssa_bindings=ssa_bindings,
-                                         decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                         decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                         jump_ctx=default_jctx)
             else:
                 # StandardCaseItem-style: extract the first selector value
                 # for the equality test. Multi-value items get folded under
@@ -10164,6 +11169,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 if dag_budget[8] and dag_budget[2] is not None:
                     return
                 arm_vars = dict(local_vars)
+                arm_jctx = {"cont": [], "brk": [], "stopped": None} if jump_ctx is not None else None
                 arm_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
                 _process_stmt_inline(body, arm_vars, func_map, depth + 1,
                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
@@ -10171,26 +11177,89 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                      size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                      nonconst_memo=nonconst_memo, dag_budget=dag_budget,
                                      ssa_bindings=ssa_bindings,
-                                     decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                     decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                     jump_ctx=arm_jctx)
                 arms.append((first_sel, arm_vars))
+                if jump_ctx is not None:
+                    arm_jctxs.append(arm_jctx)
         if dag_budget[8] and dag_budget[2] is not None:
             return
+        _case_set_stop = None
+        _merge_arms = arms
+        _merge_default = default_vars
+        if jump_ctx is not None:
+            _eq_nodes = [
+                {
+                    "kind": "EqualityExpression",
+                    "left": sel_expr,
+                    "right": sv,
+                    "operatorToken": {"kind": "DoubleEquals", "text": "=="},
+                }
+                for sv, _ in arms
+            ]
+            for _eq_n, _aj in zip(_eq_nodes, arm_jctxs):
+                for _jk_key in ("cont", "brk"):
+                    for _g, _sn in _aj[_jk_key]:
+                        _cg = _combine_jump_guard(_eq_n, _g, dag_budget, ssa_bindings, nonfold_ids, no_inv_ids)
+                        jump_ctx[_jk_key].append((_cg, _sn))
+            if _eq_nodes:
+                _any_eq = _eq_nodes[0]
+                for _eq_n in _eq_nodes[1:]:
+                    _any_eq = {
+                        "kind": "BinaryExpression",
+                        "left": _any_eq,
+                        "operatorToken": {"kind": "Punct", "text": "||"},
+                        "right": _eq_n,
+                    }
+                _def_guard = _maybe_checkpoint_ssa(
+                    {"kind": "UnaryLogicalNotExpression", "operand": _any_eq},
+                    dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                )
+            else:
+                _def_guard = _int_literal_node(1)
+            for _jk_key in ("cont", "brk"):
+                for _g, _sn in default_jctx[_jk_key]:
+                    _cg = _combine_jump_guard(_def_guard, _g, dag_budget, ssa_bindings, nonfold_ids, no_inv_ids)
+                    jump_ctx[_jk_key].append((_cg, _sn))
+            _any_stopped = any(_aj["stopped"] is not None for _aj in arm_jctxs) or (
+                default_jctx["stopped"] is not None
+            )
+            if _any_stopped:
+                _surv_arms = []
+                for (_sv, _av), _eq_n, _aj in zip(arms, _eq_nodes, arm_jctxs):
+                    if _aj["stopped"] is not None:
+                        if not _aj.get("stop_emitted"):
+                            jump_ctx[_aj["stopped"]].append((_eq_n, dict(_av)))
+                    else:
+                        _surv_arms.append((_sv, _av))
+                _def_stopped = default_jctx["stopped"] is not None
+                if _def_stopped and not default_jctx.get("stop_emitted"):
+                    jump_ctx[default_jctx["stopped"]].append((_def_guard, dict(default_vars)))
+                if not _surv_arms and _def_stopped:
+                    _stops = {_aj["stopped"] for _aj in arm_jctxs} | {default_jctx["stopped"]}
+                    jump_ctx["stopped"] = next(iter(_stops)) if len(_stops) == 1 else "cont"
+                    jump_ctx["stop_emitted"] = True
+                    return
+                _merge_arms = _surv_arms
+                if _def_stopped and _surv_arms:
+                    _merge_default = _surv_arms[-1][1]
+                    _merge_arms = _surv_arms[:-1]
         touched = set()
-        for _, av in arms:
+        for _, av in _merge_arms:
             for nm, v in av.items():
                 if prior.get(nm) is not v: touched.add(nm)
-        for nm, v in default_vars.items():
+        for nm, v in _merge_default.items():
             if prior.get(nm) is not v: touched.add(nm)
         for nm in prior:
-            if nm not in default_vars or any(nm not in av for _, av in arms):
+            if nm not in _merge_default or any(nm not in av for _, av in _merge_arms):
                 touched.add(nm)
         zero = {"kind": "IntegerLiteralExpression",
                 "literal": {"kind": "IntegerLiteral", "text": "0"}}
         touched_sorted = sorted(touched)
         for nm in touched_sorted:
-            def_val = _branch_var_val(default_vars, nm, prior, zero)
+            def_val = _branch_var_val(_merge_default, nm, prior, zero)
             cur = def_val
-            for sel_val, av in reversed(arms):
+            for sel_val, av in reversed(_merge_arms):
                 arm_v = _branch_var_val(av, nm, prior, zero)
                 eq_pred = {
                     "kind": "EqualityExpression",
@@ -10214,6 +11283,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             local_vars[nm] = _maybe_checkpoint_ssa(
                 cur, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
             )
+        if _case_set_stop is not None:
+            jump_ctx["stopped"] = _case_set_stop
     # ReturnStatement is handled at the caller level (inline_function_call
     # breaks on the first ReturnStatement and uses its returnValue).
 
@@ -11286,6 +12357,16 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
         if name in local_map:
             ex = local_map[name]
             if isinstance(ex, dict) and ex.get("kind") == "ArtificialMux":
+                if ex.get("__snap_frozen"):
+                    ex = dict(ex)
+                    ex["branches"] = list(ex.get("branches") or ())
+                    ex["selects"] = list(ex.get("selects") or ())
+                    if "branch_origins" in ex:
+                        ex["branch_origins"] = list(ex["branch_origins"])
+                    if "__loop_jump_conds" in ex:
+                        ex["__loop_jump_conds"] = list(ex["__loop_jump_conds"])
+                    ex.pop("__snap_frozen", None)
+                    local_map[name] = ex
                 ex["branches"].append(node)
                 ex.setdefault("branch_origins", ["stmt"] * (len(ex["branches"]) - 1)).append(origin)
                 if _eff_conds:
@@ -12994,7 +14075,8 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                 if nm in loc_derived:
                     continue
                 rw_init = _subst_bits_in_expr(
-                    init, loc_pm, loc_types, types, pkg_types, mod_name=mod_name
+                    init, loc_pm, loc_types, types, pkg_types,
+                    mod_decls=fo4_state._R3_DECL.get(mod_name), mod_name=mod_name,
                 )
                 v = _r3_eval(_r3_expr_text(rw_init), loc_pm)
                 if v is None:
@@ -13028,6 +14110,27 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
             cur_types = _top_types
         if isinstance(n, dict):
             k = n.get("kind", "")
+            if k == "LoopGenerate":
+                _gv, _ginit, _gbnd, _gcmp, _gstep, _greason = _extract_genvar_bounds(
+                    n, cur_pm, record_census=False
+                )
+                if (_gv is not None and _ginit is not None and _gbnd is not None
+                        and _gcmp is not None and _gstep is not None and _greason is None):
+                    _gvals = []
+                    _gi = _ginit
+                    _gn = 0
+                    while _gn < fo4_state._UNROLL_CAP and _loop_continues(_gi, _gbnd, _gcmp):
+                        _gvals.append(_gi)
+                        _gi += _gstep
+                        _gn += 1
+                    if len(_gvals) > 64:
+                        _gvals = [_gvals[0], _gvals[-1]]
+                    if _gvals and isinstance(n.get("block"), dict):
+                        for _iv in _gvals:
+                            _gpm = dict(cur_pm)
+                            _gpm[_gv] = _iv
+                            walk(n["block"], _gpm, cur_types, blk_id)
+                        return
             if k == "GenerateBlock":
                 blk_seq[0] += 1
                 sub_bid = blk_seq[0]
@@ -13211,26 +14314,91 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                 name = get_text_safe(decl.get("name"))
                 if name: port_dict[name] = direction
 
-    def walk_body(node, in_gen=False, gen_shadow=frozenset()):
+    def _walk_gen_branch(blk, kind_tag, lbl, in_gen, gen_shadow, gen_path):
+        sub_gp = gen_path + ((kind_tag, lbl),)
+        if isinstance(blk, dict) and blk.get("kind") == "GenerateBlock":
+            _gb_mems = blk.get("members")
+            _gb_sh = gen_shadow
+            if isinstance(_gb_mems, list):
+                _add_sh = _gen_direct_decl_names(_gb_mems) | {nm for nm, _ in _w31_scope_lps(_gb_mems)}
+                if _add_sh:
+                    _gb_sh = _gb_sh | _add_sh
+            walk_members(_gb_mems, in_gen, _gb_sh, sub_gp)
+        elif blk is not None:
+            walk_members([blk], in_gen, gen_shadow, sub_gp)
+
+    def walk_members(members, in_gen=False, gen_shadow=frozenset(), gen_path=(), ord_ref=None):
+        if ord_ref is None:
+            ord_ref = [0]
+        if not isinstance(members, list):
+            return
+        for item in members:
+            if isinstance(item, dict) and item.get("kind") in ("LoopGenerate", "IfGenerate", "CaseGenerate"):
+                ord_ref[0] += 1
+            walk_body(item, in_gen, gen_shadow, gen_path, ord_ref)
+
+    def walk_body(node, in_gen=False, gen_shadow=frozenset(), gen_path=(), ord_ref=None):
+        if ord_ref is None:
+            ord_ref = [0]
         if isinstance(node, dict):
             kind = node.get("kind", "")
             # Track generate-construct ancestry: instances under a loop/if/case
             # generate are composed LAZILY (deferred to first trace touch, see
             # fo4_state._LAZY_SITES). Bare `generate ... endgenerate` regions without a
             # conditional/loop construct stay eager (slang treats them as
-            # transparent; so did the pre-descent baseline).
-            if kind in ("LoopGenerate", "IfGenerate", "CaseGenerate"):
-                in_gen = True
+            # transparent; so did the pre-descent baseline), sharing the enclosing
+            # scope's genblk ordinal counter per IEEE 1800-2017 section 27.6.
+            if kind == "GenerateRegion":
+                walk_members(node.get("members"), in_gen, gen_shadow, gen_path, ord_ref)
+                return
+            if kind == "LoopGenerate":
+                _gv = get_text_safe(node.get("identifier"))
+                _lg_sh = (gen_shadow | {_gv}) if _gv else gen_shadow
+                _blk = node.get("block")
+                _lbl = _genblock_label(_blk) or f"genblk{ord_ref[0]}"
+                _walk_gen_branch(_blk, "arr", _lbl, True, _lg_sh, gen_path)
+                return
+            if kind == "IfGenerate":
+                _blk = node.get("block")
+                if isinstance(_blk, dict):
+                    if _blk.get("kind") in ("IfGenerate", "CaseGenerate"):
+                        walk_body(_blk, True, gen_shadow, gen_path, ord_ref)
+                    else:
+                        _lbl = _genblock_label(_blk) or f"genblk{ord_ref[0]}"
+                        _walk_gen_branch(_blk, "blk", _lbl, True, gen_shadow, gen_path)
+                _ec = node.get("elseClause")
+                if isinstance(_ec, dict):
+                    _inner = _ec.get("clause") if _ec.get("kind") == "ElseClause" else _ec
+                    if isinstance(_inner, dict):
+                        if _inner.get("kind") in ("IfGenerate", "CaseGenerate"):
+                            walk_body(_inner, True, gen_shadow, gen_path, ord_ref)
+                        else:
+                            _elbl = _genblock_label(_inner) or f"genblk{ord_ref[0]}"
+                            _walk_gen_branch(_inner, "blk", _elbl, True, gen_shadow, gen_path)
+                return
+            if kind == "CaseGenerate":
+                for _it in (node.get("items") or ()):
+                    if not isinstance(_it, dict):
+                        continue
+                    _cl = _it.get("clause") or _it.get("block") or _it.get("statement")
+                    if isinstance(_cl, dict):
+                        if _cl.get("kind") in ("IfGenerate", "CaseGenerate"):
+                            walk_body(_cl, True, gen_shadow, gen_path, ord_ref)
+                        else:
+                            _clbl = _genblock_label(_cl) or f"genblk{ord_ref[0]}"
+                            _walk_gen_branch(_cl, "blk", _clbl, True, gen_shadow, gen_path)
+                return
             if kind == "GenerateBlock":
                 _gb_mems = node.get("members")
+                _gb_sh = gen_shadow
                 if isinstance(_gb_mems, list):
-                    _gb_sh = _gen_direct_decl_names(_gb_mems) | {nm for nm, _ in _w31_scope_lps(_gb_mems)}
-                    if _gb_sh:
-                        gen_shadow = gen_shadow | _gb_sh
-            elif kind == "LoopGenerate":
-                _gv = get_text_safe(node.get("identifier"))
-                if _gv:
-                    gen_shadow = gen_shadow | {_gv}
+                    _add_sh = _gen_direct_decl_names(_gb_mems) | {nm for nm, _ in _w31_scope_lps(_gb_mems)}
+                    if _add_sh:
+                        _gb_sh = _gb_sh | _add_sh
+                _gb_lbl = _genblock_label(node)
+                _sub_gp = gen_path + (("blk", _gb_lbl),) if _gb_lbl else gen_path
+                walk_members(_gb_mems, in_gen, _gb_sh, _sub_gp)
+                return
             if kind == "PortDeclaration":
                 d_tok = node.get("header", {}).get("direction", {})
                 c_dir = get_text_safe(d_tok) or "inout"
@@ -13286,12 +14454,13 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                             "has_wildcard": has_wildcard,
                             "in_generate": in_gen,
                             "gen_shadow": gen_shadow,
+                            "gen_path": gen_path,
                         })
-            for v in node.values(): walk_body(v, in_gen, gen_shadow)
+            for v in node.values(): walk_body(v, in_gen, gen_shadow, gen_path, ord_ref)
         elif isinstance(node, list):
-            for i in node: walk_body(i, in_gen, gen_shadow)
+            for i in node: walk_body(i, in_gen, gen_shadow, gen_path, ord_ref)
 
-    for member in mod_json.get("members", []): walk_body(member)
+    walk_members(mod_json.get("members", []))
 
 # ---------------------------------------------------------
 # Timing Calculation Engine

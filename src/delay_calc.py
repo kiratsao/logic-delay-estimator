@@ -3680,15 +3680,41 @@ def _w31_pm(base):
         body = fo4_state._PSIG_WIDTH_BODIES.get(ip)
     pm = None
     if body is not None:
+        inst_p = _inst_params_svc(ip, em)
+        if not inst_p:
+            _W31_PM[ip] = {}
+            return {}
+        try:
+            import pyslang.ast as _pa
+            _sym_cls = _pa.Symbol
+            _gb_cls = _pa.GenerateBlockSymbol
+            _gba_cls = _pa.GenerateBlockArraySymbol
+            _p_cls = _pa.ParameterSymbol
+            _tp_cls = _pa.TypeParameterSymbol
+        except Exception:
+            _sym_cls = _gb_cls = _gba_cls = _p_cls = _tp_cls = None
         gen, stack = set(), [(m, False) for m in body]
         while stack:
             sym, ingen = stack.pop()
-            k = str(getattr(sym, "kind", ""))
-            if k.endswith(("GenerateBlock", "GenerateBlockArray")):
-                stack.extend((m, True) for m in sym)
-            elif ingen and k.endswith("Parameter"):
-                gen.add(str(sym.name))
-        pm = {n: v for n, v in _inst_params_svc(ip, em).items() if n not in gen}
+            tp = type(sym)
+            if tp is _gb_cls:
+                if not getattr(sym, "isUninstantiated", False):
+                    stack.extend((m, True) for m in sym)
+            elif tp is _gba_cls:
+                if not getattr(sym, "isUninstantiated", False):
+                    for _ge in sym.entries:
+                        if not getattr(_ge, "isUninstantiated", False):
+                            stack.extend((m, True) for m in _ge)
+            elif tp is _p_cls or tp is _tp_cls:
+                if ingen:
+                    gen.add(str(sym.name))
+            elif _sym_cls is None or not isinstance(sym, _sym_cls):
+                k = str(getattr(sym, "kind", ""))
+                if k.endswith(("GenerateBlock", "GenerateBlockArray")):
+                    stack.extend((m, True) for m in sym)
+                elif ingen and k.endswith("Parameter"):
+                    gen.add(str(sym.name))
+        pm = {n: v for n, v in inst_p.items() if n not in gen}
     _W31_PM[ip] = pm
     return pm
 

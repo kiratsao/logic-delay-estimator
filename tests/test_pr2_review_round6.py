@@ -773,8 +773,11 @@ class PR2ReviewRound6Test(unittest.TestCase):
             proc, data = _run_lde_json([k26k], "top")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             eps = _paths_by_ep(data)
+            # KEEP-59 / NOTE-127: distinct generate blocks now disambiguate u per block.
             self.assertAlmostEqual(eps["top.y2"]["comb_fo4"], 21.6, places=2)
-            self.assertAlmostEqual(eps["top.u.y"]["comb_fo4"], 21.6, places=2)
+            self.assertAlmostEqual(eps["top.C.u.y"]["comb_fo4"], 21.6, places=2)
+            self.assertAlmostEqual(eps["top.A.u.y"]["comb_fo4"], 1.6, places=2)
+            self.assertAlmostEqual(eps["top.B.u.y"]["comb_fo4"], 1.6, places=2)
 
             # (l) Verifier R1 BLOCKING-2: collapsed path with LoopGenerate bound using
             # divergent default P=0 must not reuse module_map built with unroll_const_map=pmap.

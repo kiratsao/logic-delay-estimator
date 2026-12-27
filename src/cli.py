@@ -2925,19 +2925,27 @@ def _main_impl():
     elab_type_bits = {}
     _seen_inst_ids = set()
 
+    _etb_sym = pyslang.ast.Symbol
+    _etb_tp = pyslang.ast.TypeParameterSymbol
+    _etb_ta = pyslang.ast.TypeAliasType
+    _etb_inst = pyslang.ast.InstanceSymbol
+    _etb_instarr = pyslang.ast.InstanceArraySymbol
+    _etb_gb = pyslang.ast.GenerateBlockSymbol
+    _etb_gba = pyslang.ast.GenerateBlockArraySymbol
+
     def _walk_elab_scope(scope_sym, bucket, depth):
         if scope_sym is None or depth > 32:
             return
         for mem in scope_sym:
-            mk = str(getattr(mem, "kind", ""))
-            if "TypeParameter" in mk:
+            tp = type(mem)
+            if tp is _etb_tp:
                 t_obj = getattr(getattr(getattr(mem, "typeAlias", None), "targetType", None), "type", None)
-            elif "TypeAlias" in mk:
+            elif tp is _etb_ta:
                 t_obj = getattr(getattr(mem, "targetType", None), "type", None)
-            elif "Instance" in mk and "Array" not in mk:
+            elif tp is _etb_inst:
                 _collect_elab_type_bits(mem, depth + 1)
                 continue
-            elif "InstanceArray" in mk:
+            elif tp is _etb_instarr:
                 _ia_q = list(reversed(list(getattr(mem, "elements", None) or ())))
                 if not _ia_q:
                     try:
@@ -2946,7 +2954,8 @@ def _main_impl():
                         _ia_q = []
                 while _ia_q:
                     elem = _ia_q.pop()
-                    if "InstanceArray" in str(getattr(elem, "kind", "")):
+                    etp = type(elem)
+                    if etp is _etb_instarr or (not isinstance(elem, _etb_sym) and "InstanceArray" in str(getattr(elem, "kind", ""))):
                         _sub = list(getattr(elem, "elements", None) or ())
                         if not _sub:
                             try:
@@ -2957,11 +2966,52 @@ def _main_impl():
                     else:
                         _collect_elab_type_bits(elem, depth + 1)
                 continue
-            elif "GenerateBlock" in mk and not getattr(mem, "isUninstantiated", False):
-                _walk_elab_scope(mem, bucket, depth + 1)
+            elif tp is _etb_gb:
+                if not getattr(mem, "isUninstantiated", False):
+                    _walk_elab_scope(mem, bucket, depth + 1)
+                continue
+            elif tp is _etb_gba:
+                if not getattr(mem, "isUninstantiated", False):
+                    for _ge in mem.entries:
+                        if not getattr(_ge, "isUninstantiated", False):
+                            _walk_elab_scope(_ge, bucket, depth + 1)
+                continue
+            elif isinstance(mem, _etb_sym):
                 continue
             else:
-                continue
+                mk = str(getattr(mem, "kind", ""))
+                if "TypeParameter" in mk:
+                    t_obj = getattr(getattr(getattr(mem, "typeAlias", None), "targetType", None), "type", None)
+                elif "TypeAlias" in mk:
+                    t_obj = getattr(getattr(mem, "targetType", None), "type", None)
+                elif "Instance" in mk and "Array" not in mk:
+                    _collect_elab_type_bits(mem, depth + 1)
+                    continue
+                elif "InstanceArray" in mk:
+                    _ia_q = list(reversed(list(getattr(mem, "elements", None) or ())))
+                    if not _ia_q:
+                        try:
+                            _ia_q = list(reversed(list(mem)))
+                        except TypeError:
+                            _ia_q = []
+                    while _ia_q:
+                        elem = _ia_q.pop()
+                        if "InstanceArray" in str(getattr(elem, "kind", "")):
+                            _sub = list(getattr(elem, "elements", None) or ())
+                            if not _sub:
+                                try:
+                                    _sub = list(elem)
+                                except TypeError:
+                                    _sub = []
+                            _ia_q.extend(reversed(_sub))
+                        else:
+                            _collect_elab_type_bits(elem, depth + 1)
+                    continue
+                elif "GenerateBlock" in mk and not getattr(mem, "isUninstantiated", False):
+                    _walk_elab_scope(mem, bucket, depth + 1)
+                    continue
+                else:
+                    continue
             bw = getattr(t_obj, "bitWidth", None)
             nm = getattr(mem, "name", "")
             if nm and isinstance(bw, int) and bw > 0:
@@ -3939,170 +3989,16 @@ def _main_impl():
             fo4_state._NONPARAM_LEAF_NAMES.add(_lf)
             if _lf.endswith('_dpin') and len(_lf) > 5:
                 fo4_state._NONPARAM_LEAF_NAMES.add(_lf[:-5])
-    _np_sym_kinds = (
-        pyslang.ast.SymbolKind.Variable,
-        pyslang.ast.SymbolKind.Net,
-        pyslang.ast.SymbolKind.Port,
-        pyslang.ast.SymbolKind.MultiPort,
-        pyslang.ast.SymbolKind.InterfacePort,
-        pyslang.ast.SymbolKind.ModportPort,
-        pyslang.ast.SymbolKind.Iterator,
-        pyslang.ast.SymbolKind.ClockVar,
-        pyslang.ast.SymbolKind.PatternVar,
-        pyslang.ast.SymbolKind.ClassProperty,
-    )
-    _np_stmt_vdecl = pyslang.ast.StatementKind.VariableDeclaration
-    _np_stmt_block = pyslang.ast.StatementKind.Block
-    _np_stmt_foreach = pyslang.ast.StatementKind.ForeachLoop
-    _np_pat_var = pyslang.ast.PatternKind.Variable
-    _np_sym_genblk = pyslang.ast.SymbolKind.GenerateBlock
-    _np_sym_genarr = pyslang.ast.SymbolKind.GenerateBlockArray
-    _np_sym_proc = pyslang.ast.SymbolKind.ProceduralBlock
-    _np_sym_cont = pyslang.ast.SymbolKind.ContinuousAssign
-    _np_sym_subr = pyslang.ast.SymbolKind.Subroutine
-    _np_sym_sblk = pyslang.ast.SymbolKind.StatementBlock
-    _np_sym_modport = pyslang.ast.SymbolKind.Modport
-    _np_sym_clkblk = pyslang.ast.SymbolKind.ClockingBlock
-    _np_sym_class = pyslang.ast.SymbolKind.ClassType
-    _np_sym_inst = pyslang.ast.SymbolKind.Instance
-    _np_sym_instarr = pyslang.ast.SymbolKind.InstanceArray
-    _np_sym_var = pyslang.ast.SymbolKind.Variable
-    _np_sym_net = pyslang.ast.SymbolKind.Net
-    _np_sym_cprop = pyslang.ast.SymbolKind.ClassProperty
-    _np_sym_farg = pyslang.ast.SymbolKind.FormalArgument
-    _np_sym_iter = pyslang.ast.SymbolKind.Iterator
-    _np_expr_call = pyslang.ast.ExpressionKind.Call
-    _np_expr_named = pyslang.ast.ExpressionKind.NamedValue
-    _np_no_loc = pyslang.SourceLocation.NoLocation
     _np_out = fo4_state._NONPARAM_LEAF_NAMES
     _np_seen = set()
     _np_keepalive = []
     _np_prune = tuple(p.lower() for p in (cfg.get("prune_instance_substrings") or ()))
-
-    def _np_proc_cb(node):
-        _nk = getattr(node, "kind", None)
-        if _nk == _np_stmt_vdecl:
-            _vs = getattr(node, "symbol", None)
-            if _vs is not None and _vs.name:
-                _np_out.add(_vs.name)
-        elif _nk == _np_stmt_block:
-            _br = getattr(node, "blockSymbol", None)
-            if _br is not None:
-                for _bm in _br:
-                    if getattr(_bm, "kind", None) in _np_sym_kinds and _bm.name:
-                        _np_out.add(_bm.name)
-        elif _nk == _np_stmt_foreach:
-            for _ld in getattr(node, "loopDims", ()):
-                _lv = getattr(_ld, "loopVar", None)
-                if _lv is not None and _lv.name:
-                    _np_out.add(_lv.name)
-        elif _nk == _np_pat_var:
-            _pv = getattr(node, "variable", None)
-            if _pv is not None and _pv.name:
-                _np_out.add(_pv.name)
-        elif _nk == _np_expr_named:
-            _nsym = getattr(node, "symbol", None)
-            if getattr(_nsym, "kind", None) == _np_sym_iter and _nsym.name:
-                _np_out.add(_nsym.name)
-        elif _nk == _np_expr_call:
-            _sub = getattr(node, "subroutine", None)
-            if (
-                getattr(_sub, "kind", None) == _np_sym_subr
-                and getattr(_sub, "location", None) != _np_no_loc
-                and id(_sub) not in _np_seen
-            ):
-                _np_seen.add(id(_sub))
-                _np_keepalive.append(_sub)
-                _sub.visit(_np_proc_cb)
-                for _sm in _sub:
-                    if getattr(_sm, "kind", None) in (_np_sym_var, _np_sym_farg) and _sm.name:
-                        _np_out.add(_sm.name)
-                _ps = getattr(_sub, "parentScope", None)
-                if _ps is not None and id(_ps) not in _np_seen:
-                    _np_seen.add(id(_ps))
-                    _np_keepalive.append(_ps)
-                    for _pm in _ps:
-                        _pmk = getattr(_pm, "kind", None)
-                        if _pmk in _np_sym_kinds:
-                            if _pm.name:
-                                _np_out.add(_pm.name)
-                            if _pmk in (_np_sym_var, _np_sym_net, _np_sym_cprop):
-                                _pini = getattr(_pm, "initializer", None)
-                                if _pini is not None:
-                                    _pini.visit(_np_proc_cb)
-
-    def _np_walk_inst(sym, pruned=False):
-        _nm_l = (getattr(sym, "name", "") or "").lower()
-        _is_pruned = pruned or bool(_np_prune and any(_p in _nm_l for _p in _np_prune))
-        _sk = getattr(sym, "kind", None)
-        if _sk == _np_sym_inst:
-            for _pc in getattr(sym, "portConnections", ()):
-                _pexpr = getattr(_pc, "expression", None)
-                if _pexpr is not None:
-                    _pexpr.visit(_np_proc_cb)
-            if not _is_pruned:
-                _np_walk_scope(sym.body)
-        elif _sk == _np_sym_instarr:
-            for _el in getattr(sym, "elements", ()):
-                _np_walk_inst(_el, pruned=_is_pruned)
-
-    def _np_walk_scope(scope):
-        if scope is None:
-            return
-        _key = id(scope)
-        if _key in _np_seen:
-            return
-        _np_seen.add(_key)
-        _np_keepalive.append(scope)
-        for _sym in scope:
-            _sk = getattr(_sym, "kind", None)
-            if _sk in _np_sym_kinds:
-                if _sym.name:
-                    _np_out.add(_sym.name)
-                if _sk in (_np_sym_var, _np_sym_net, _np_sym_cprop):
-                    _ini = getattr(_sym, "initializer", None)
-                    if _ini is not None:
-                        _ini.visit(_np_proc_cb)
-            elif _sk == _np_sym_genblk:
-                if not getattr(_sym, "isUninstantiated", False):
-                    _np_walk_scope(_sym)
-            elif _sk == _np_sym_genarr:
-                for _ge in _sym.entries:
-                    if not getattr(_ge, "isUninstantiated", False):
-                        _np_walk_scope(_ge)
-            elif _sk in (_np_sym_sblk, _np_sym_modport, _np_sym_clkblk, _np_sym_class):
-                _np_walk_scope(_sym)
-            elif _sk in (_np_sym_proc, _np_sym_cont):
-                _sym.visit(_np_proc_cb)
-            elif _sk == _np_sym_subr:
-                if getattr(_sym, "location", None) == _np_no_loc or id(_sym) in _np_seen:
-                    continue
-                _np_seen.add(id(_sym))
-                _np_keepalive.append(_sym)
-                _sym.visit(_np_proc_cb)
-                for _sm in _sym:
-                    if getattr(_sm, "kind", None) in (_np_sym_var, _np_sym_farg) and _sm.name:
-                        _np_out.add(_sm.name)
-            elif _sk in (_np_sym_inst, _np_sym_instarr):
-                _np_walk_inst(_sym)
-
-    _np_roots = (
-        list(elab_inst_map.values())
-        + list(fo4_state._PSIG_WIDTH_BODIES.values())
-        + list(fo4_state._PACKAGE_BODIES)
-        + list(getattr(comp.getRoot(), "compilationUnits", ()))
-    )
-    for _ebody in _np_roots:
-        if _ebody is None:
-            continue
-        try:
-            _np_walk_scope(_ebody)
-        except Exception as _np_exc:
-            logger.debug(f"[NONPARAM] scope walk skipped: {_np_exc}")
+    _np_has_defparam = []
 
     # Universal SyntaxTree non-parameter declaration scan across user trees only
     # (covers GenericClassDef, ClassDeclaration, VariablePattern, ForeachLoopList,
-    # let/assertion ports, etc. without touching built-in std methods).
+    # let/assertion ports, etc. without touching built-in std methods). Run
+    # before _np_walk_scope so DefParam presence disables leaf-body dedup.
     try:
         _SK = pyslang.syntax.SyntaxKind
 
@@ -4180,11 +4076,217 @@ def _main_impl():
             _SK.ForeachLoopList: _np_syn_foreach,
             _SK.ClockingItem: _np_syn_clocking,
             _SK.ArrayOrRandomizeMethodExpression: _np_syn_array_method,
+            _SK.DefParam: lambda _nd: _np_has_defparam.append(True),
+            _SK.BindDirective: lambda _nd: _np_has_defparam.append(True),
         }
         for _st in comp.getSyntaxTrees():
             _st.root.visit(lookup_table=_np_syn_table)
     except Exception as _np_exc:
         logger.debug(f"[NONPARAM] syntax scan skipped: {_np_exc}")
+        _np_has_defparam.append(True)
+
+    _pa = pyslang.ast
+    _np_cls_var = _pa.VariableSymbol
+    _np_cls_net = _pa.NetSymbol
+    _np_cls_port = _pa.PortSymbol
+    _np_cls_mport = _pa.MultiPortSymbol
+    _np_cls_ifport = _pa.InterfacePortSymbol
+    _np_cls_modport_p = _pa.ModportPortSymbol
+    _np_cls_iter = _pa.IteratorSymbol
+    _np_cls_clkvar = _pa.ClockVarSymbol
+    _np_cls_patvar = _pa.PatternVarSymbol
+    _np_cls_cprop = _pa.ClassPropertySymbol
+    _np_cls_farg = _pa.FormalArgumentSymbol
+    _np_cls_genblk = _pa.GenerateBlockSymbol
+    _np_cls_genarr = _pa.GenerateBlockArraySymbol
+    _np_cls_proc = _pa.ProceduralBlockSymbol
+    _np_cls_cont = _pa.ContinuousAssignSymbol
+    _np_cls_subr = _pa.SubroutineSymbol
+    _np_cls_sblk = _pa.StatementBlockSymbol
+    _np_cls_modport = _pa.ModportSymbol
+    _np_cls_clkblk = _pa.ClockingBlockSymbol
+    _np_cls_class = _pa.ClassType
+    _np_cls_inst = _pa.InstanceSymbol
+    _np_cls_instarr = _pa.InstanceArraySymbol
+    _np_cls_body = _pa.InstanceBodySymbol
+    _np_cls_param = _pa.ParameterSymbol
+    _np_cls_tparam = _pa.TypeParameterSymbol
+    _np_cls_vdecl = _pa.VariableDeclStatement
+    _np_cls_block = _pa.BlockStatement
+    _np_cls_foreach = _pa.ForeachLoopStatement
+    _np_cls_vpat = _pa.VariablePattern
+    _np_cls_named = _pa.NamedValueExpression
+    _np_cls_call = _pa.CallExpression
+    _np_sym_types = frozenset((
+        _np_cls_var, _np_cls_net, _np_cls_port, _np_cls_mport,
+        _np_cls_ifport, _np_cls_modport_p, _np_cls_iter,
+        _np_cls_clkvar, _np_cls_patvar, _np_cls_cprop,
+    ))
+    _np_init_types = frozenset((_np_cls_var, _np_cls_net, _np_cls_cprop))
+    _np_subr_types = frozenset((_np_cls_var, _np_cls_farg))
+    _np_scope_types = frozenset((_np_cls_sblk, _np_cls_modport, _np_cls_clkblk, _np_cls_class))
+    _np_if_types = frozenset((_np_cls_ifport, _np_cls_modport_p))
+    _np_no_loc = pyslang.SourceLocation.NoLocation
+    _np_leaf_sigs = set()
+    _np_dedup_ok = not _np_has_defparam
+
+    def _np_body_sig(body_sym):
+        if not _np_dedup_ok or type(body_sym) is not _np_cls_body:
+            return None
+        _def = getattr(body_sym, "definition", None)
+        _dnm = getattr(_def, "name", "") or ""
+        if not _dnm:
+            return None
+        _ps = []
+        for _m in body_sym:
+            _mtp = type(_m)
+            if _mtp is _np_cls_param:
+                _pv = getattr(_m, "value", None)
+                _pt = getattr(_m, "type", None)
+                _pct = getattr(_pt, "canonicalType", _pt) if _pt is not None else None
+                _ps.append(("P", getattr(_m, "name", ""), str(_pv), str(_pct)))
+            elif _mtp is _np_cls_tparam:
+                _ta = getattr(_m, "typeAlias", None)
+                _tt = getattr(getattr(_ta, "targetType", None), "type", None)
+                _tct = getattr(_tt, "canonicalType", _tt) if _tt is not None else None
+                _ps.append(("T", getattr(_m, "name", ""), str(_tct)))
+        return (_dnm, tuple(_ps))
+
+    def _np_proc_cb(node):
+        _ntp = type(node)
+        if _ntp is _np_cls_vdecl:
+            _vs = getattr(node, "symbol", None)
+            if _vs is not None and _vs.name:
+                _np_out.add(_vs.name)
+        elif _ntp is _np_cls_block:
+            _br = getattr(node, "blockSymbol", None)
+            if _br is not None:
+                for _bm in _br:
+                    if type(_bm) in _np_sym_types and _bm.name:
+                        _np_out.add(_bm.name)
+        elif _ntp is _np_cls_foreach:
+            for _ld in getattr(node, "loopDims", ()):
+                _lv = getattr(_ld, "loopVar", None)
+                if _lv is not None and _lv.name:
+                    _np_out.add(_lv.name)
+        elif _ntp is _np_cls_vpat:
+            _pv = getattr(node, "variable", None)
+            if _pv is not None and _pv.name:
+                _np_out.add(_pv.name)
+        elif _ntp is _np_cls_named:
+            _nsym = getattr(node, "symbol", None)
+            if type(_nsym) is _np_cls_iter and _nsym.name:
+                _np_out.add(_nsym.name)
+        elif _ntp is _np_cls_call:
+            _sub = getattr(node, "subroutine", None)
+            if (
+                type(_sub) is _np_cls_subr
+                and getattr(_sub, "location", None) != _np_no_loc
+                and id(_sub) not in _np_seen
+            ):
+                _np_seen.add(id(_sub))
+                _np_keepalive.append(_sub)
+                _sub.visit(_np_proc_cb)
+                for _sm in _sub:
+                    if type(_sm) in _np_subr_types and _sm.name:
+                        _np_out.add(_sm.name)
+                _ps = getattr(_sub, "parentScope", None)
+                if _ps is not None and id(_ps) not in _np_seen:
+                    _np_seen.add(id(_ps))
+                    _np_keepalive.append(_ps)
+                    for _pm in _ps:
+                        _pmtp = type(_pm)
+                        if _pmtp in _np_sym_types:
+                            if _pm.name:
+                                _np_out.add(_pm.name)
+                            if _pmtp in _np_init_types:
+                                _pini = getattr(_pm, "initializer", None)
+                                if _pini is not None:
+                                    _pini.visit(_np_proc_cb)
+
+    def _np_walk_inst(sym, pruned=False):
+        _nm_l = (getattr(sym, "name", "") or "").lower()
+        _is_pruned = pruned or bool(_np_prune and any(_p in _nm_l for _p in _np_prune))
+        _stp = type(sym)
+        if _stp is _np_cls_inst:
+            for _pc in getattr(sym, "portConnections", ()):
+                _pexpr = getattr(_pc, "expression", None)
+                if _pexpr is not None:
+                    _pexpr.visit(_np_proc_cb)
+            if not _is_pruned:
+                _np_walk_scope(sym.body)
+        elif _stp is _np_cls_instarr:
+            for _el in getattr(sym, "elements", ()):
+                _np_walk_inst(_el, pruned=_is_pruned)
+
+    def _np_walk_scope(scope):
+        if scope is None:
+            return False
+        _key = id(scope)
+        if _key in _np_seen:
+            return False
+        _bsig = _np_body_sig(scope)
+        if _bsig is not None and _bsig in _np_leaf_sigs:
+            _np_seen.add(_key)
+            _np_keepalive.append(scope)
+            return False
+        _np_seen.add(_key)
+        _np_keepalive.append(scope)
+        _has_sub_or_if = False
+        for _sym in scope:
+            _stp = type(_sym)
+            if _stp in _np_sym_types:
+                if _sym.name:
+                    _np_out.add(_sym.name)
+                if _stp in _np_if_types:
+                    _has_sub_or_if = True
+                if _stp in _np_init_types:
+                    _ini = getattr(_sym, "initializer", None)
+                    if _ini is not None:
+                        _ini.visit(_np_proc_cb)
+            elif _stp is _np_cls_genblk:
+                if not getattr(_sym, "isUninstantiated", False):
+                    if _np_walk_scope(_sym):
+                        _has_sub_or_if = True
+            elif _stp is _np_cls_genarr:
+                for _ge in _sym.entries:
+                    if not getattr(_ge, "isUninstantiated", False):
+                        if _np_walk_scope(_ge):
+                            _has_sub_or_if = True
+            elif _stp in _np_scope_types:
+                if _np_walk_scope(_sym):
+                    _has_sub_or_if = True
+            elif _stp is _np_cls_proc or _stp is _np_cls_cont:
+                _sym.visit(_np_proc_cb)
+            elif _stp is _np_cls_subr:
+                if getattr(_sym, "location", None) == _np_no_loc or id(_sym) in _np_seen:
+                    continue
+                _np_seen.add(id(_sym))
+                _np_keepalive.append(_sym)
+                _sym.visit(_np_proc_cb)
+                for _sm in _sym:
+                    if type(_sm) in _np_subr_types and _sm.name:
+                        _np_out.add(_sm.name)
+            elif _stp is _np_cls_inst or _stp is _np_cls_instarr:
+                _has_sub_or_if = True
+                _np_walk_inst(_sym)
+        if _bsig is not None and not _has_sub_or_if:
+            _np_leaf_sigs.add(_bsig)
+        return _has_sub_or_if
+
+    _np_roots = (
+        list(elab_inst_map.values())
+        + list(fo4_state._PSIG_WIDTH_BODIES.values())
+        + list(fo4_state._PACKAGE_BODIES)
+        + list(getattr(comp.getRoot(), "compilationUnits", ()))
+    )
+    for _ebody in _np_roots:
+        if _ebody is None:
+            continue
+        try:
+            _np_walk_scope(_ebody)
+        except Exception as _np_exc:
+            logger.debug(f"[NONPARAM] scope walk skipped: {_np_exc}")
     _np_keepalive.clear()
     # W22 A2: elab_inst_map / _PSIG_WIDTH_BODIES stop growing exactly
     # here (see hierarchy.py:126/:132/:993 for the only three writers, all

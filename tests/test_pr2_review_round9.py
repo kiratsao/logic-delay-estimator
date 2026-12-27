@@ -86,16 +86,17 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 "endmodule\n"
                 "module top(input logic [31:0] a, b, d,\n"
                 "           output logic y0, y1, yl0, yl1, yu0, yu1, yd0, yd1);\n"
-                "  if (1) begin : A\n"
-                "    ch_packed #(.N(1)) up(.a, .b, .d, .y(y0), .y_lo(yl0));\n"
-                "    ch_unpacked #(.N(1)) uu(.a, .b, .d, .y(yu0));\n"
-                "    ch_2d #(.N(1)) ud(.a, .b, .d, .y(yd0));\n"
+                "  logic [1:0] wy, wyl, wyd;\n"
+                "  logic [31:0] wyu [2];\n"
+                "  for (genvar g = 0; g < 2; g++) begin : G\n"
+                "    ch_packed #(.N(g == 0 ? 1 : 4)) up(.a, .b, .d, .y(wy[g]), .y_lo(wyl[g]));\n"
+                "    ch_unpacked #(.N(g == 0 ? 1 : 4)) uu(.a, .b, .d, .y(wyu[g]));\n"
+                "    ch_2d #(.N(g == 0 ? 1 : 4)) ud(.a, .b, .d, .y(wyd[g]));\n"
                 "  end\n"
-                "  if (1) begin : B\n"
-                "    ch_packed #(.N(4)) up(.a, .b, .d, .y(y1), .y_lo(yl1));\n"
-                "    ch_unpacked #(.N(4)) uu(.a, .b, .d, .y(yu1));\n"
-                "    ch_2d #(.N(4)) ud(.a, .b, .d, .y(yd1));\n"
-                "  end\n"
+                "  assign y0 = wy[0]; assign y1 = wy[1];\n"
+                "  assign yl0 = wyl[0]; assign yl1 = wyl[1];\n"
+                "  assign yu0 = wyu[0]; assign yu1 = wyu[1];\n"
+                "  assign yd0 = wyd[0]; assign yd1 = wyd[1];\n"
                 "endmodule\n",
             )
             p0, d0, _ = _run_lde_json([sv], "top", env_extra={"LDE_O1_MEMO": "0"})
@@ -127,8 +128,11 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 "  assign y = m[31] ^ a[0];\n"
                 "endmodule\n"
                 "module top(input logic [31:0] a, b, d, output logic y0, y1);\n"
-                "  if (1) begin : A ch #(.N(1)) u(.a, .b, .d, .y(y0)); end\n"
-                "  if (1) begin : B ch #(.N(4)) u(.a, .b, .d, .y(y1)); end\n"
+                "  logic [1:0] w;\n"
+                "  for (genvar g = 0; g < 2; g++) begin : G\n"
+                "    ch #(.N(g == 0 ? 1 : 4)) u(.a, .b, .d, .y(w[g]));\n"
+                "  end\n"
+                "  assign y0 = w[0]; assign y1 = w[1];\n"
                 "endmodule\n"
             )
             _write_file(sv_c, base_src.replace("{RHS}", "a[15:0] ^ b[15:0]"))
@@ -160,8 +164,11 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 "  assign y = m[3:2] ^ a[15:0];\n"
                 "endmodule\n"
                 "module top(input logic [31:0] a, b, d, output logic [15:0] y0, y1);\n"
-                "  if (1) begin : A ch #(.N(1)) u(.a, .b, .d, .y(y0)); end\n"
-                "  if (1) begin : B ch #(.N(2)) u(.a, .b, .d, .y(y1)); end\n"
+                "  logic [15:0] w [2];\n"
+                "  for (genvar g = 0; g < 2; g++) begin : G\n"
+                "    ch #(.N(g == 0 ? 1 : 2)) u(.a, .b, .d, .y(w[g]));\n"
+                "  end\n"
+                "  assign y0 = w[0]; assign y1 = w[1];\n"
                 "endmodule\n"
             )
             c2d = os.path.join(td, "lde_2d.cache")
@@ -198,8 +205,12 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 "  assign y1 = t[1] ^ {32'd0, a};\n"
                 "endmodule\n"
                 "module top(input logic [31:0] a, b, d, output logic [63:0] y30, y10, y31, y11);\n"
-                "  if (1) begin : A ch #(.N(1)) u(.a, .b, .d, .y3(y30), .y1(y10)); end\n"
-                "  if (1) begin : B ch #(.N(4)) u(.a, .b, .d, .y3(y31), .y1(y11)); end\n"
+                "  logic [63:0] w3 [2], w1 [2];\n"
+                "  for (genvar g = 0; g < 2; g++) begin : G\n"
+                "    ch #(.N(g == 0 ? 1 : 4)) u(.a, .b, .d, .y3(w3[g]), .y1(w1[g]));\n"
+                "  end\n"
+                "  assign y30 = w3[0]; assign y10 = w1[0];\n"
+                "  assign y31 = w3[1]; assign y11 = w1[1];\n"
                 "endmodule\n",
             )
             pst, dst, _ = _run_lde_json([sv_st], "top")
