@@ -4637,7 +4637,8 @@ def _main_impl():
     delay_calc.set_elab_services(hierarchy._is_parameter_name,
                                  hierarchy.get_bit_width_from_elaborator,
                                  hierarchy._lazy_splice_for,
-                                 hierarchy._inst_params)          # W23-C
+                                 hierarchy._inst_params,          # W23-C
+                                 hierarchy._inst_all_params)
     delay_calc._w31_reset(global_signal_map, elab_inst_map)       # W31-UNDER
     if not delay_calc._W31_OFF:
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "

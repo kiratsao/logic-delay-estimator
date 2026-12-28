@@ -30,7 +30,7 @@ from ast_extract import (_collect_folded_select_signals,
                          _resolve_module_signals, _strip_shadow,
                          register_assignment, _int_params_of_body, _r3_eval)
 
-__all__ = ['build_hybrid_hierarchy', 'get_elab_child', '_find_elab_inst_deep', '_find_elab_inst_in_array', '_is_parameter_name', '_find_elab_symbol_deep', 'get_bit_width_from_elaborator', '_find_in_elab_recursive', '_param_leaf_lookup_table', '_build_global_param_leaves', '_lazy_splice_for', '_inst_params', 'RecursiveInstantiationError']
+__all__ = ['build_hybrid_hierarchy', 'get_elab_child', '_find_elab_inst_deep', '_find_elab_inst_in_array', '_is_parameter_name', '_find_elab_symbol_deep', 'get_bit_width_from_elaborator', '_find_in_elab_recursive', '_param_leaf_lookup_table', '_build_global_param_leaves', '_lazy_splice_for', '_inst_params', '_inst_all_params', 'RecursiveInstantiationError']
 
 
 class RecursiveInstantiationError(RuntimeError):
@@ -285,6 +285,163 @@ def _find_elab_insts_at_gen_path(scope, gen_path, child_name, child_type=None, _
     return _out
 
 
+def _body_visit_sig(body):
+    """Canonical (definition_name, visit_key_or_id) deduplication signature."""
+    defn = getattr(body, "definition", None)
+    dname = getattr(defn, "name", "") if defn is not None else ""
+    key = _reachable_visit_key(body, dname)
+    return (dname, key if key is not None else id(body))
+
+
+def _merge_sitefold_alt_bodies(path, new_bodies, primary_body=None):
+    """Merge unique alternate elaborated bodies into _SITEFOLD_ALT_BODIES[path]."""
+    if not path or not new_bodies:
+        return False
+    existing = fo4_state._SITEFOLD_ALT_BODIES.get(path)
+    alts = list(existing) if existing else []
+    seen_sigs = {_body_visit_sig(b) for b in alts if b is not None}
+    if primary_body is not None:
+        seen_sigs.add(_body_visit_sig(primary_body))
+    added = False
+    for b in new_bodies:
+        if b is None:
+            continue
+        bsig = _body_visit_sig(b)
+        if bsig in seen_sigs:
+            continue
+        seen_sigs.add(bsig)
+        alts.append(b)
+        added = True
+    if added:
+        fo4_state._SITEFOLD_ALT_BODIES[path] = alts
+        fo4_state._W1_GENERATION[0] += 1
+    return added
+
+
+def _find_all_elab_insts_deep(scope, child_name, _depth=0, _out=None, _owner_path=None):
+    """Collect all live elaborated instances named `child_name` under `scope`."""
+    if _out is None:
+        _out = []
+    if scope is None:
+        return _out
+    if _depth > 16:
+        fo4_state._DIAG_DEEPFIND_DEPTHCAP[0] += 1
+        if len(fo4_state._DIAG_DEEPFIND_DEPTHCAP_SAMPLES) < 8:
+            fo4_state._DIAG_DEEPFIND_DEPTHCAP_SAMPLES.append(
+                (_owner_path, child_name))
+        _psig_warn_once(
+            ("deepfind-depthcap", _owner_path, child_name),
+            f"_find_all_elab_insts_deep depth cap (>16) reached searching for "
+            f"{child_name!r} under "
+            f"{_owner_path if _owner_path else '<no owner path>'}")
+        return _out
+    try:
+        members = list(scope)
+    except TypeError:
+        return _out
+    for m in members:
+        cell = _DEEPFIND_BRANCH.get(type(m))
+        if cell is None:
+            cell = _deepfind_classify(m)
+        branch = cell[0]
+        if branch == _DF_GENERATE_BLOCK_ARRAY:
+            if getattr(m, "isUninstantiated", False):
+                continue
+            try:
+                for s in m:
+                    scell = _DEEPFIND_BRANCH.get(type(s))
+                    if scell is None:
+                        scell = _deepfind_classify(s)
+                    if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, "isUninstantiated", False):
+                        _find_all_elab_insts_deep(s, child_name, _depth + 1, _out, _owner_path=_owner_path)
+            except TypeError:
+                continue
+        elif branch == _DF_GENERATE_BLOCK:
+            if getattr(m, "isUninstantiated", False):
+                continue
+            _find_all_elab_insts_deep(m, child_name, _depth + 1, _out, _owner_path=_owner_path)
+        elif branch == _DF_INSTANCE:
+            if getattr(m, "name", "") == child_name and getattr(m, "body", None) is not None:
+                _out.append(m)
+        elif branch == _DF_INSTANCE_ARRAY:
+            if getattr(m, "name", "") == child_name:
+                elem = _first_inst_in_array(m)
+                if elem is not None and getattr(elem, "body", None) is not None:
+                    _out.append(elem)
+    return _out
+
+
+def _recover_all_elab_bodies(inst_path, elaborator_inst_map, ast_mod_type=""):
+    """Recover all live elaborated bodies matching `inst_path`, ranked worst-first."""
+    ip = inst_path.split(".")
+    for a in range(len(ip) - 1, 0, -1):
+        anc = ".".join(ip[:a])
+        anc_bodies = []
+        seen_anc = set()
+
+        def _add_anc(b):
+            if b is None:
+                return
+            sig = _body_visit_sig(b)
+            if sig not in seen_anc:
+                seen_anc.add(sig)
+                anc_bodies.append(b)
+
+        _add_anc(elaborator_inst_map.get(anc))
+        _add_anc(fo4_state._PSIG_WIDTH_BODIES.get(anc))
+        for _ab in fo4_state._SITEFOLD_ALT_BODIES.get(anc, ()):
+            _add_anc(_ab)
+        for (_pk_p, _pk_t), _pbs in fo4_state._PATH_PSIG_BODIES.items():
+            if _pk_p == anc:
+                for _pb in _pbs:
+                    _add_anc(_pb)
+        if not anc_bodies:
+            continue
+        cur_bodies = anc_bodies
+        final_insts = []
+        ok = True
+        for s_idx in range(a, len(ip)):
+            seg = ip[s_idx]
+            next_insts = []
+            _seg_owner = ".".join(ip[:s_idx + 1])
+            for cb in cur_bodies:
+                _find_all_elab_insts_deep(cb, seg, _out=next_insts, _owner_path=_seg_owner)
+            if not next_insts:
+                ok = False
+                break
+            if s_idx == len(ip) - 1:
+                if ast_mod_type:
+                    next_insts = [
+                        inst for inst in next_insts
+                        if (
+                            not getattr(getattr(getattr(inst, "body", None), "definition", None), "name", "")
+                            or getattr(getattr(getattr(inst, "body", None), "definition", None), "name", "") == ast_mod_type
+                        )
+                    ]
+                    if not next_insts:
+                        ok = False
+                        break
+                final_insts = next_insts
+            else:
+                next_bodies = []
+                seen_nb = set()
+                for inst in next_insts:
+                    ib = getattr(inst, "body", None)
+                    if ib is None:
+                        continue
+                    sig = _body_visit_sig(ib)
+                    if sig not in seen_nb:
+                        seen_nb.add(sig)
+                        next_bodies.append(ib)
+                if not next_bodies:
+                    ok = False
+                    break
+                cur_bodies = next_bodies
+        if ok and final_insts:
+            return _rank_and_dedup_inst_bodies(final_insts)
+    return []
+
+
 def _rank_and_dedup_inst_bodies(insts):
     """Deduplicate elaborated instances by body key and rank group bodies worst/widest first."""
     dedup = []
@@ -293,10 +450,7 @@ def _rank_and_dedup_inst_bodies(insts):
         body = getattr(inst, "body", None)
         if body is None:
             continue
-        defn = getattr(body, "definition", None)
-        dname = getattr(defn, "name", "") if defn is not None else ""
-        key = _reachable_visit_key(body, dname)
-        sig = (dname, key if key is not None else id(body))
+        sig = _body_visit_sig(body)
         if sig in seen:
             continue
         seen.add(sig)
@@ -493,7 +647,18 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
             _name_counts[_rn] = _name_counts.get(_rn, 0) + 1
         _evid_parent = elaborator_body if elaborator_body is not None else psig_body
         _probe_bodies = _all_parent_bodies if _all_parent_bodies else ([_evid_parent] if _evid_parent is not None else [])
+        if any(_cnt >= 2 for _cnt in _name_counts.values()) and not _probe_bodies:
+            _rec_bodies = _recover_all_elab_bodies(current_path, elab_inst_map, ast_mod_type=ast_mod_type)
+            if _rec_bodies:
+                _probe_bodies = _rec_bodies
+                if current_path not in elab_inst_map and current_path not in fo4_state._PSIG_WIDTH_BODIES:
+                    fo4_state._PSIG_WIDTH_BODIES[current_path] = _rec_bodies[0]
+                    fo4_state._W1_GENERATION[0] += 1
+                if len(_rec_bodies) > 1:
+                    _merge_sitefold_alt_bodies(current_path, _rec_bodies[1:], primary_body=_rec_bodies[0])
+        _sibling_inst_names = set(_name_counts.keys())
         _coll_info = {}
+        _global_used_paths = set()
         for _cname, _cnt in _name_counts.items():
             if _cnt < 2:
                 continue
@@ -533,10 +698,22 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
             if _probe_bodies:
                 _live_idxs = [_idx for _idx in _idxs if _found_by_idx[_idx]]
             else:
-                _distinct_gps = {_inst_rows[_idx].get("gen_path") or () for _idx in _idxs}
+                _distinct_gps = {
+                    tuple((_t[0], _t[1], _t[2]) for _t in (_inst_rows[_idx].get("gen_path") or ()))
+                    for _idx in _idxs
+                }
                 _live_idxs = list(_idxs) if len(_distinct_gps) >= 2 else []
             if len(_live_idxs) >= 2:
-                _used_paths = set()
+                _sib_paths = {f"{current_path}.{_rn}" for _rn in _sibling_inst_names}
+                _used_paths_all = _global_used_paths | _sib_paths
+                _used_paths = _global_used_paths | (_sib_paths - {f"{current_path}.{_cname}"})
+
+                def _cand_conflicts(_p):
+                    if _p in _used_paths:
+                        return True
+                    _p_dot = _p + "."
+                    return any(_u.startswith(_p_dot) for _u in _global_used_paths)
+
                 for _idx in _idxs:
                     if _idx not in _live_idxs:
                         _coll_info[_idx] = (False, False, None, [])
@@ -546,13 +723,30 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                         (lbl or f"genblk{ov}") for _, lbl, ov, _ in _gp
                     )
                     _gp_segs = [re.sub(r'[^A-Za-z0-9_]', '_', _s) for _s in _raw_segs if _s]
+                    for _k in range(len(_gp_segs)):
+                        _pfx_base = current_path if _k == 0 else f"{current_path}.{'.'.join(_gp_segs[:_k])}"
+                        _seg_k = _gp_segs[_k]
+                        if f"{_pfx_base}.{_seg_k}" in _used_paths_all:
+                            _sfx_k = _idx
+                            _cand_k = f"{_seg_k}__g{_sfx_k}"
+                            while f"{_pfx_base}.{_cand_k}" in _used_paths_all:
+                                _sfx_k += 1
+                                _cand_k = f"{_seg_k}__g{_sfx_k}"
+                            _gp_segs[_k] = _cand_k
                     _cand_p = (
                         f"{current_path}.{'.'.join(_gp_segs)}.{_cname}"
                         if _gp_segs else f"{current_path}.{_cname}"
                     )
-                    if _cand_p in _used_paths:
-                        _cand_p = f"{_cand_p}__g{_idx}"
+                    if _cand_conflicts(_cand_p):
+                        _base_p = _cand_p
+                        _sfx_p = _idx
+                        _cand_p = f"{_base_p}__g{_sfx_p}"
+                        while _cand_conflicts(_cand_p):
+                            _sfx_p += 1
+                            _cand_p = f"{_base_p}__g{_sfx_p}"
                     _used_paths.add(_cand_p)
+                    _used_paths_all.add(_cand_p)
+                    _global_used_paths.add(_cand_p)
                     _coll_info[_idx] = (True, True, _cand_p, _found_by_idx[_idx])
             elif len(_live_idxs) == 1:
                 _li = _live_idxs[0]
@@ -1058,8 +1252,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 child_psig_body = _c_gen_bodies[0] if _c_gen_bodies else elab_child_body
                 if len(_c_gen_bodies) > 1:
                     fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _c_gen_bodies
-                    if child_path not in fo4_state._SITEFOLD_ALT_BODIES:
-                        fo4_state._SITEFOLD_ALT_BODIES[child_path] = _c_gen_bodies[1:]
+                    _merge_sitefold_alt_bodies(child_path, _c_gen_bodies[1:], primary_body=_c_gen_bodies[0])
             else:
                 child_psig_body = elab_child_body
                 if child_psig_body is None and fo4_state._PSIG_ACTIVE_DEFS:
@@ -1562,10 +1755,11 @@ def _find_elab_inst_in_array(arr, child_name, _depth, _owner_path=None):
     def _stash_alts(chosen):
         if _owner_path is None:
             return
-        alts = [getattr(h, 'body') for h in hits
-                if h is not chosen and getattr(h, 'body', None) is not None]
-        if alts:
-            fo4_state._SITEFOLD_ALT_BODIES[_owner_path] = alts
+        _merge_sitefold_alt_bodies(
+            _owner_path,
+            [getattr(h, 'body', None) for h in hits if h is not chosen],
+            primary_body=getattr(chosen, 'body', None),
+        )
     arr_name = str(getattr(arr, 'name', '')) or '<anon>'
     try:
         psigs = [_psig_of_body_memo(getattr(h, 'body')) for h in hits]
@@ -1654,6 +1848,7 @@ def _find_elab_inst_in_array(arr, child_name, _depth, _owner_path=None):
                 ", UNRANKED tie -> first" if _unranked else "")
         _stash_alts(_best[3])
         return _best[3]
+    _stash_alts(hits[0])
     return hits[0]
 
 
@@ -2363,12 +2558,39 @@ def _w1_recover_width_body(inst_path, elaborator_inst_map):
         ok = True
         cur_path = anc
         for seg in ip[a:]:
+            next_path = f"{cur_path}.{seg}"
             _dfk = (cur_path, seg)
             _cached = fo4_state._W2_DEEPFIND_CACHE.get(_dfk)
             if _cached is not None and _cached[0] == _gen:
                 found = _cached[1]
             else:
-                found = _find_elab_inst_deep(body, seg)
+                found = _find_elab_inst_deep(body, seg, _owner_path=next_path)
+                _cur_alts = fo4_state._SITEFOLD_ALT_BODIES.get(cur_path)
+                if _cur_alts:
+                    _extra_insts = []
+                    for _ab in _cur_alts:
+                        _find_all_elab_insts_deep(_ab, seg, _out=_extra_insts, _owner_path=next_path)
+                    if _extra_insts:
+                        if found is None:
+                            _ranked_extra = _rank_and_dedup_inst_bodies(_extra_insts)
+                            if _ranked_extra:
+                                _r0_sig = _body_visit_sig(_ranked_extra[0])
+                                for _ei in _extra_insts:
+                                    _eb = getattr(_ei, "body", None)
+                                    if _eb is not None and _body_visit_sig(_eb) == _r0_sig:
+                                        found = _ei
+                                        break
+                                if len(_ranked_extra) > 1:
+                                    _merge_sitefold_alt_bodies(
+                                        next_path, _ranked_extra[1:], primary_body=_ranked_extra[0],
+                                    )
+                        else:
+                            _merge_sitefold_alt_bodies(
+                                next_path,
+                                [getattr(_ei, "body", None) for _ei in _extra_insts],
+                                primary_body=getattr(found, "body", None),
+                            )
+                _gen = fo4_state._W1_GENERATION[0]
                 fo4_state._W2_DEEPFIND_CACHE[_dfk] = (_gen, found)
             if found is None:
                 ok = False; break
@@ -2378,13 +2600,46 @@ def _w1_recover_width_body(inst_path, elaborator_inst_map):
                 ok = False; break
             if body is None:
                 ok = False; break
-            cur_path = f"{cur_path}.{seg}"
+            cur_path = next_path
         if ok and body is not None:
             fo4_state._PSIG_WIDTH_BODIES[inst_path] = body
             fo4_state._W1_GENERATION[0] += 1
             return body
     fo4_state._W1_NEGATIVE_CACHE[inst_path] = _gen
     return None
+
+
+def _all_width_bodies(inst_path, elaborator_inst_map, primary_body=None):
+    """Return deduplicated (primary_body, ...) tuple of all live bodies for `inst_path`."""
+    if primary_body is None:
+        primary_body = elaborator_inst_map.get(inst_path)
+        if primary_body is None:
+            primary_body = fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+        if primary_body is None:
+            primary_body = _w1_recover_width_body(inst_path, elaborator_inst_map)
+    if primary_body is None:
+        return ()
+    _pdefn = getattr(primary_body, "definition", None)
+    _pdname = getattr(_pdefn, "name", "") if _pdefn is not None else ""
+    _alts = fo4_state._SITEFOLD_ALT_BODIES.get(inst_path)
+    _path_bodies = fo4_state._PATH_PSIG_BODIES.get((inst_path, _pdname)) if _pdname else None
+    if not _alts and (not _path_bodies or len(_path_bodies) <= 1):
+        return (primary_body,)
+    out = [primary_body]
+    seen = {_body_visit_sig(primary_body)}
+    for _src in (_alts or (), _path_bodies or ()):
+        for _b in _src:
+            if _b is None:
+                continue
+            if _pdname:
+                _bdn = getattr(getattr(_b, "definition", None), "name", "")
+                if _bdn and _bdn != _pdname:
+                    continue
+            _sig = _body_visit_sig(_b)
+            if _sig not in seen:
+                seen.add(_sig)
+                out.append(_b)
+    return tuple(out)
 
 
 def _inst_params(inst_path, elaborator_inst_map):
@@ -2439,6 +2694,18 @@ def _inst_params(inst_path, elaborator_inst_map):
         if _mod:
             fo4_state._INST_PARAMS_MOD[inst_path] = _mod
     return vals
+
+
+def _inst_all_params(inst_path, elaborator_inst_map):
+    """Return tuple of non-empty elaborated param dicts across all live slot bodies at `inst_path`."""
+    ov0 = _inst_params(inst_path, elaborator_inst_map)
+    primary_body = elaborator_inst_map.get(inst_path) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+    if primary_body is None:
+        return (ov0,) if ov0 else ()
+    bodies = _all_width_bodies(inst_path, elaborator_inst_map, primary_body)
+    if len(bodies) <= 1:
+        return (ov0,) if ov0 else ()
+    return tuple(v for v in (ov0, *(_int_params_of_body(b) for b in bodies[1:])) if v)
 
 
 def _b4_record(path, site, exc=None):
@@ -2539,6 +2806,182 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
             # width body on demand (see _w1_recover_width_body).
             body = _w1_recover_width_body(inst_path, elaborator_inst_map)
         if body is None: continue
+        _bodies = _all_width_bodies(inst_path, elaborator_inst_map, body)
+        if len(_bodies) > 1:
+            _exact_hits = []
+            _def_hits = []
+            _minted_hit = False
+            _drill_hit = False
+            _mb_exc = None
+            _mb_slice_a_t = _mb_slice_b_t = None
+            _mb_slice_any_a = _mb_slice_any_b = False
+            _mb_slice_hit = False
+            for _mb in _bodies:
+                try:
+                    sym = _mb.find(member_path[0])
+                    if sym is None:
+                        sym = _find_elab_symbol_cached(_mb, member_path[0])
+                    if sym is None:
+                        continue
+                    t = getattr(sym, "type", None)
+                    if t is None:
+                        continue
+                    remaining_nesting = nesting
+                    _mb_fail = None
+                    for nm in member_path[1:]:
+                        ct = getattr(t, "canonicalType", t)
+                        while True:
+                            is_array = (getattr(ct, "isPackedArray", False)
+                                        or getattr(ct, "isUnpackedArray", False))
+                            if not is_array: break
+                            elem = (getattr(ct, "arrayElementType", None)
+                                    or getattr(ct, "elementType", None))
+                            if elem is None: break
+                            if remaining_nesting > 0:
+                                remaining_nesting -= 1
+                            t = elem
+                            ct = getattr(t, "canonicalType", t)
+                        found = False
+                        try:
+                            for m in ct:
+                                if getattr(m, "name", "") == nm:
+                                    t = getattr(m, "type", t)
+                                    found = True
+                                    break
+                        except Exception:
+                            pass
+                        if not found:
+                            _mb_fail = "minted_dotted" if nm.isdigit() else "member_drill"
+                            break
+                    if _mb_fail == "minted_dotted":
+                        _minted_hit = True
+                        continue
+                    if _mb_fail == "member_drill":
+                        _drill_hit = True
+                        continue
+                    _nest_break = False
+                    for _ in range(remaining_nesting):
+                        ct = getattr(t, "canonicalType", t)
+                        elem = (getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
+                                or getattr(t, "arrayElementType", None) or getattr(t, "elementType", None))
+                        if elem is None:
+                            _bw = getattr(ct, "bitWidth", None)
+                            if _bw is None:
+                                _bw = getattr(t, "bitWidth", None)
+                            if (not saw_range_group
+                                    and _bw is not None and int(_bw) >= 1 and (
+                                    getattr(ct, "isIntegral", False)
+                                    or getattr(t, "isIntegral", False))):
+                                t = None
+                                break
+                            _nest_break = True
+                            break
+                        t = elem
+                    if _nest_break:
+                        _ov_w = None
+                        _ov_meta = None
+                        if _trail_range_text is not None:
+                            _ov = _int_params_of_body(_mb)
+                            if _ov:
+                                _coll = fo4_state._PARAM_COLLISION_DEFAULTED
+                                _pm = ({k: v for k, v in (fo4_state._GLOBAL_PARAM_VALUES or {}).items()
+                                        if k not in _coll and k.rsplit(".", 1)[-1] not in _coll}
+                                       if _coll else dict(fo4_state._GLOBAL_PARAM_VALUES or {}))
+                                _pm.update(_ov)
+                                _range_text = _trail_range_text
+                                if inst_path:
+                                    _range_text = _range_text.replace(inst_path + ".", "")
+                                _a_t, _, _b_t = _range_text.partition(":")
+                                _a = _r3_eval(_a_t, _pm)
+                                _b = _r3_eval(_b_t, _pm)
+                                _mb_slice_a_t, _mb_slice_b_t = _a_t, _b_t
+                                if _a is not None:
+                                    _mb_slice_any_a = True
+                                if _b is not None:
+                                    _mb_slice_any_b = True
+                                if _a is not None and _b is not None:
+                                    _mb_slice_hit = True
+                                    _ov_w = abs(_a - _b) + 1
+                                    _ov_meta = (_ov, _a_t, _b_t)
+                        if _ov_w is not None:
+                            _exact_hits.append((_ov_w, _ov_meta))
+                            continue
+                        _def_w = int(getattr(t, "bitWidth", 1)) if t is not None else 1
+                        _def_hits.append((_def_w, "nesting_break"))
+                        continue
+                    if t is None:
+                        _exact_hits.append((1, None))
+                        continue
+                    if not hasattr(t, "bitWidth"):
+                        _def_hits.append((1, "no_bitwidth_attr"))
+                        continue
+                    _exact_hits.append((int(getattr(t, "bitWidth", 1)), None))
+                except Exception as _b4e:
+                    _mb_exc = _b4e
+                    continue
+            if _mb_slice_a_t is not None:
+                _w25_mod = fo4_state._INST_PARAMS_MOD.get(inst_path)
+                if _w25_mod:
+                    _mb_pair_unres = (not _mb_slice_hit and _mb_slice_any_a and _mb_slice_any_b)
+                    fo4_state._census_record_ref(
+                        fo4_state._PARAM_REF_WIDTH, "elab-slice",
+                        _w25_mod, _mb_slice_a_t, not _mb_slice_any_a or _mb_pair_unres)
+                    fo4_state._census_record_ref(
+                        fo4_state._PARAM_REF_WIDTH, "elab-slice",
+                        _w25_mod, _mb_slice_b_t, not _mb_slice_any_b or _mb_pair_unres)
+            if _exact_hits:
+                _best_w, _best_meta = max(_exact_hits, key=lambda pair: (pair[0], pair[1] is not None))
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = _best_w
+                if _best_meta is not None:
+                    _b_ov, _b_at, _b_bt = _best_meta
+                    fo4_state._census_mark_overlay(
+                        _b_ov, inst_path,
+                        fo4_state._IDENT_RE.findall(_b_at) + fo4_state._IDENT_RE.findall(_b_bt))
+                    if fo4_state._WIDTH_DUMP is not None:
+                        fo4_state._WDUMP_RECORDS.append({
+                            "class": "slice-from-instance-params",
+                            "op": "",
+                            "operand": absolute_path,
+                            "operand_base": inst_path,
+                            "select": _trail_range_text,
+                            "scope": inst_path,
+                            "leaf": member_path[-1] if member_path else "",
+                            "lhs": fo4_state._WDUMP_ENDPOINT[0],
+                            "endpoint": fo4_state._WDUMP_ENDPOINT[0],
+                            "billed_width": int(_best_w),
+                            "billed_cost": 0.0,
+                            "via": "inst-param-overlay",
+                        })
+                return _best_w
+            if _def_hits:
+                _best_w, _best_tag = max(_def_hits, key=lambda pair: pair[0])
+                fo4_state._DIAG_WIDTH_UNRES[_best_tag] += 1
+                fo4_state._WIDTH_DEFAULTED_NAMES.add(absolute_path)
+                fo4_state._LAST_WIDTH_DEFAULTED[0] = True
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = _best_w
+                return _best_w
+            if _minted_hit and not _drill_hit:
+                _rec = fo4_state._DIAG_B4
+                _rec["minted_dotted"][0] += 1
+                _rec["minted_dotted_paths"].add(absolute_path)
+                if len(_rec["minted_dotted_samples"]) < 8:
+                    _rec["minted_dotted_samples"].append(absolute_path)
+                fo4_state._WIDTH_DEFAULTED_NAMES.add(absolute_path)
+                fo4_state._LAST_WIDTH_DEFAULTED[0] = True
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = 1
+                fo4_state._WIDTH_CACHE_REPLAY[absolute_path] = "minted_dotted"
+                return 1
+            if _drill_hit:
+                _b4_record(absolute_path, "member-drill")
+                fo4_state._DIAG_WIDTH_UNRES["crash"] += 1
+                fo4_state._WIDTH_DEFAULTED_NAMES.add(absolute_path)
+                fo4_state._LAST_WIDTH_DEFAULTED[0] = True
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = 1
+                fo4_state._WIDTH_CACHE_REPLAY[absolute_path] = "crash"
+                return 1
+            if _mb_exc is not None:
+                _b4_last_exc = _mb_exc
+            continue
         try:
             sym = body.find(member_path[0])
             if sym is None:

@@ -73,15 +73,17 @@ _lazy_splice_for = None
 # a unit test that never wires it) simply gets no overlay -- every plug
 # point checks for None before using it.
 _inst_params_svc = None
+_inst_all_params_svc = None
 
 
-def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_params=None):
+def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_params=None, inst_all_params=None):
     """Inject the hierarchy-owned elab services once per run (from cli)."""
-    global _is_parameter_name, get_bit_width_from_elaborator, _lazy_splice_for, _inst_params_svc
+    global _is_parameter_name, get_bit_width_from_elaborator, _lazy_splice_for, _inst_params_svc, _inst_all_params_svc
     _is_parameter_name = is_parameter_name
     get_bit_width_from_elaborator = get_bit_width
     _lazy_splice_for = lazy_splice_for
     _inst_params_svc = inst_params
+    _inst_all_params_svc = inst_all_params
 
 
 class RunCtx:
@@ -4594,10 +4596,21 @@ def _r3_sel_width(sel_text, mod):
     # fo4_state._R3_INST[0] is set by _r3_resolve from the SAME instance
     # prefix this sel_text's operand was scoped under; '' / no injected
     # service / no elaborator map means no overlay (unchanged behavior).
-    _ov = None
-    if fo4_state._R3_INST[0] and _inst_params_svc is not None and fo4_state._R3_ELABMAP[0] is not None:
-        _ov = _inst_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0])
-        pm.update(_ov)
+    _ovs = ()
+    if fo4_state._R3_INST[0] and fo4_state._R3_ELABMAP[0] is not None:
+        if _inst_all_params_svc is not None:
+            _ovs = _inst_all_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0]) or ()
+        elif _inst_params_svc is not None:
+            _ov0 = _inst_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0])
+            _ovs = (_ov0,) if _ov0 else ()
+    _ov_pms = []
+    if _ovs:
+        for _ovi in _ovs:
+            _pmi = dict(pm)
+            _pmi.update(_ovi)
+            _ov_pms.append((_ovi, _pmi))
+    else:
+        _ov_pms.append((None, pm))
     st = sel_text.strip()
     if fo4_state._R3_INST[0]:
         # prefix_identifiers prepends the instance path onto EVERY
@@ -4607,33 +4620,54 @@ def _r3_sel_width(sel_text, mod):
         st = st.replace(fo4_state._R3_INST[0] + ".", "")
     if "+:" in st or "-:" in st:
         _bt = st.split("+:" if "+:" in st else "-:")[1]
-        n = _r3_eval(_bt, pm)
+        _best_n = None
+        _best_ov = None
+        for _ovi, _pmi in _ov_pms:
+            _n = _r3_eval(_bt, _pmi)
+            if _n is not None and (_best_n is None or _n > _best_n):
+                _best_n = _n
+                _best_ov = _ovi
         # W25-C (ledger 47.2 part C): census reference recording -- `mod`
         # is already this function's formal parameter, so no extra lookup
         # is needed.
         fo4_state._census_record_ref(
-            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, _bt, n is None)
-        if n is not None:
+            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, _bt, _best_n is None)
+        if _best_n is not None:
             # W24-C (hygiene C.i): census-mark by name, only the
             # identifiers THIS successful eval actually consumed FROM the
             # overlay (never the module-default table above).
-            fo4_state._census_mark_overlay(_ov, fo4_state._R3_INST[0],
+            fo4_state._census_mark_overlay(_best_ov, fo4_state._R3_INST[0],
                                             fo4_state._IDENT_RE.findall(_bt))
-        return n if n is not None else "UNEVAL"
+        return _best_n if _best_n is not None else "UNEVAL"
     if ":" in st:
         a_t, b_t = st.split(":", 1)
-        a = _r3_eval(a_t, pm)
-        b = _r3_eval(b_t, pm)
+        _best_w = None
+        _best_ov = None
+        _any_a = False
+        _any_b = False
+        for _ovi, _pmi in _ov_pms:
+            _a = _r3_eval(a_t, _pmi)
+            _b = _r3_eval(b_t, _pmi)
+            if _a is not None:
+                _any_a = True
+            if _b is not None:
+                _any_b = True
+            if _a is not None and _b is not None:
+                _w = abs(_a - _b) + 1
+                if _best_w is None or _w > _best_w:
+                    _best_w = _w
+                    _best_ov = _ovi
+        _pair_unres = (_best_w is None and _any_a and _any_b)
         fo4_state._census_record_ref(
-            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, a_t, a is None)
+            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, a_t, not _any_a or _pair_unres)
         fo4_state._census_record_ref(
-            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, b_t, b is None)
-        if a is None or b is None:
+            fo4_state._PARAM_REF_WIDTH, "sel-width", mod, b_t, not _any_b or _pair_unres)
+        if _best_w is None:
             return "UNEVAL"
         fo4_state._census_mark_overlay(
-            _ov, fo4_state._R3_INST[0],
+            _best_ov, fo4_state._R3_INST[0],
             fo4_state._IDENT_RE.findall(a_t) + fo4_state._IDENT_RE.findall(b_t))
-        return abs(a - b) + 1
+        return _best_w
     return None
 
 
@@ -7250,6 +7284,16 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     or (d == best_d and _is_const_only(best_st) and not _is_const_only(st))):
                 best_d, best_st = d, st
                 if _M3_ON: _m3w = _m3_kid()
+        if (best_st is None or _is_const_only(best_st)) and node.get("loop_conds"):
+            for _lc in node["loop_conds"]:
+                if not isinstance(_lc, dict):
+                    continue
+                d, st = calculate_tree_delay(_lc, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+                if _M3_ON: _m3ix.append(_m3_kid())
+                if (best_st is None or d > best_d
+                        or (d == best_d and _is_const_only(best_st) and not _is_const_only(st))):
+                    best_d, best_st = d, st
+                    if _M3_ON: _m3w = _m3_kid()
         if best_st is None:
             return (0.0, [_make_stage(0.0, "Const/Param", signal="0")])
         if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
@@ -9573,6 +9617,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             isinstance(_s0, dict) and _s0.get("operator") == "LoopBreak"
             for _d0, _st0 in all_chains for _s0 in _st0
         )
+        _mux_own = node.get("__key") or ""
         decoded = (
             (node.get("is_case") and case_q != "priority")
             or (
@@ -9581,6 +9626,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 and not node.get("__serial_acc")
                 and not _has_loopbreak
                 and _is_decoded_select_chain(selects)
+                and not _mux_branches_selfref(branches, _mux_own)
             )
         )
         if (not decoded
@@ -9589,7 +9635,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 and not node.get("__serial_acc")
                 and len(selects) >= 2
                 and len(selects) in (len(branches) - 1, len(branches))
-                and not _has_loopbreak):
+                and not _has_loopbreak
+                and not _mux_branches_selfref(branches, _mux_own)):
             _mux_strict_w = _make_strict_width_fn(global_signal_map, elaborator_inst_map)
             _mux_sgn_lu = _make_signed_lookup(elaborator_inst_map, path_cache=ctx.signed_path_memo)
             if prove_mutually_exclusive_predicates(
@@ -11659,6 +11706,52 @@ def _inst_overlay_pm_for_node(node):
     return pm
 
 
+def _inst_overlay_pms_for_node(node):
+    """Return (inst_path, [(ov_i, pm_i), ...]) across all live slot bodies for `node`."""
+    if (_inst_params_svc is None and _inst_all_params_svc is None) or fo4_state._R3_ELABMAP[0] is None:
+        return (None, ())
+    names = extract_signals(node)
+    if not names:
+        return (None, ())
+    base = names[0].split("[", 1)[0]
+    if "." not in base:
+        return (None, ())
+    inst_path = base.rsplit(".", 1)[0]
+    elab = fo4_state._R3_ELABMAP[0]
+    ovs = ()
+    if _inst_all_params_svc is not None:
+        ovs = _inst_all_params_svc(inst_path, elab) or ()
+        while not ovs and not _is_inst_boundary(inst_path) and "." in inst_path:
+            inst_path = inst_path.rsplit(".", 1)[0]
+            ovs = _inst_all_params_svc(inst_path, elab) or ()
+    else:
+        ov0 = _inst_params_svc(inst_path, elab)
+        while not ov0 and not _is_inst_boundary(inst_path) and "." in inst_path:
+            inst_path = inst_path.rsplit(".", 1)[0]
+            ov0 = _inst_params_svc(inst_path, elab)
+        ovs = (ov0,) if ov0 else ()
+    mod_pm = None
+    body = (elab.get(inst_path) if elab is not None else None) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+    if body is not None:
+        _defn = getattr(body, "definition", None)
+        _mod_nm = str(getattr(_defn, "name", "") or "") if _defn is not None else ""
+        if _mod_nm:
+            mod_pm = fo4_state._R3_PARAMS.get(_mod_nm)
+    if not ovs and not mod_pm:
+        return (None, ())
+    base_pm = dict(_uncollided_global_params() or {})
+    if mod_pm:
+        base_pm.update(mod_pm)
+    if not ovs:
+        return (inst_path, ((None, base_pm),))
+    out = []
+    for _ovi in ovs:
+        _pmi = dict(base_pm)
+        _pmi.update(_ovi)
+        out.append((_ovi, _pmi))
+    return (inst_path, tuple(out))
+
+
 def _dump_inst_overlay_slice(node, width):
     """W23-C: [WIDTH-DUMP] record for a slice _part_select_width resolved
     via the instance-scoped parameter overlay -- opt-in (LDE_WIDTH_DUMP),
@@ -11789,22 +11882,27 @@ def _part_select_width(node):
             # Tier 1: literals and uncollided non-overridable literal localparams
             # resolve without touching extract_signals() (KEEP-56).
             return abs(l - r) + 1
-        # Tier 2: retry with the operand's OWN instance-scoped parameter overlay.
-        _pm = _inst_overlay_pm_for_node(node)
+        # Tier 2: retry across all live slot overlays for the operand's instance.
+        _ip, _ov_pms = _inst_overlay_pms_for_node(node)
         _w25_ok = False
         _w = None
-        if _pm is not None:
-            l = _eval_const_int(inner.get("left"), _pm)
-            r = _eval_const_int(inner.get("right"), _pm)
-            if l is not None and r is not None:
-                _w25_ok = True
-                _w = abs(l - r) + 1
+        _best_ov = None
+        if _ov_pms:
+            for _ovi, _pmi in _ov_pms:
+                _l = _eval_const_int(inner.get("left"), _pmi)
+                _r = _eval_const_int(inner.get("right"), _pmi)
+                if _l is not None and _r is not None:
+                    _cw = abs(_l - _r) + 1
+                    if not _w25_ok or _cw > _w:
+                        _w25_ok = True
+                        _w = _cw
+                        _best_ov = _ovi
+            if _w25_ok:
                 # W24-C (hygiene C.i): census-mark by name, only the
                 # identifiers THIS successful eval actually consumed FROM
-                # the overlay.
-                _ip, _ov = _inst_path_and_overlay_for_node(node)
+                # the winning overlay.
                 fo4_state._census_mark_overlay(
-                    _ov, _ip,
+                    _best_ov, _ip,
                     _ids_in_node(inner.get("left")) + _ids_in_node(inner.get("right")))
                 _dump_inst_overlay_slice(node, _w)
         # Tier 3: for 0-param modules using an uncollided bare package param.
@@ -11840,14 +11938,19 @@ def _part_select_width(node):
         w = _eval_const_int(inner.get("right"), _safe_pm)
         if w is not None and w > 0:
             return w
-        _pm = _inst_overlay_pm_for_node(node)
+        _ip, _ov_pms = _inst_overlay_pms_for_node(node)
         _w25_ok = False
-        if _pm is not None:
-            w = _eval_const_int(inner.get("right"), _pm)
-            if w is not None and w > 0:
-                _w25_ok = True
-                _ip, _ov = _inst_path_and_overlay_for_node(node)
-                fo4_state._census_mark_overlay(_ov, _ip, _ids_in_node(inner.get("right")))
+        _best_ov = None
+        if _ov_pms:
+            for _ovi, _pmi in _ov_pms:
+                _cw = _eval_const_int(inner.get("right"), _pmi)
+                if _cw is not None and _cw > 0:
+                    if not _w25_ok or _cw > w:
+                        _w25_ok = True
+                        w = _cw
+                        _best_ov = _ovi
+            if _w25_ok:
+                fo4_state._census_mark_overlay(_best_ov, _ip, _ids_in_node(inner.get("right")))
                 _dump_inst_overlay_slice(node, w)
         if not _w25_ok:
             _ugp = _uncollided_global_params()
@@ -11939,9 +12042,15 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
         return True
 
     if kind == "ArtificialCoverMax":
-        rv = all(
-            _node_is_const_subtree(a, elaborator_inst_map, _depth + 1)
-            for a in (node.get("arms") or ())
+        rv = (
+            all(
+                _node_is_const_subtree(a, elaborator_inst_map, _depth + 1)
+                for a in (node.get("arms") or ())
+            )
+            and all(
+                _node_is_const_subtree(lc, elaborator_inst_map, _depth + 1)
+                for lc in (node.get("loop_conds") or ())
+            )
         )
         fo4_state._NODE_CONST_CACHE[nid] = rv
         return rv
@@ -12683,6 +12792,158 @@ def _leaf_mentions_multi_write(leaf, global_signal_map):
             for it in cur:
                 if isinstance(it, (dict, list)):
                     stack.append(it)
+    return False
+
+
+def _mux_branches_selfref(branches, mux_own):
+    """True iff any branch references `mux_own`, preserving struct qualifiers."""
+    if not mux_own or not branches:
+        return False
+
+    def _split_seg_brackets(s):
+        segs = []
+        base_chars = []
+        groups = []
+        depth = 0
+        bstart = -1
+        for idx, ch in enumerate(s):
+            if ch == "[":
+                if depth == 0:
+                    bstart = idx
+                depth += 1
+            elif ch == "]" and depth > 0:
+                depth -= 1
+                if depth == 0 and bstart >= 0:
+                    groups.append(s[bstart:idx + 1])
+                    bstart = -1
+            elif depth == 0 and ch == ".":
+                segs.append(("".join(base_chars), groups))
+                base_chars = []
+                groups = []
+            elif depth == 0:
+                base_chars.append(ch)
+        if depth > 0 and bstart >= 0:
+            groups.append(s[bstart:])
+        if base_chars or groups:
+            segs.append(("".join(base_chars), groups))
+        return segs
+
+    def _segs_may_overlap(own_segs, cand_segs):
+        k = min(len(own_segs), len(cand_segs))
+        for (_, ogroups), (_, cgroups) in zip(own_segs[-k:], cand_segs[-k:]):
+            if not ogroups or not cgroups:
+                continue
+            for og, cg in zip(ogroups, cgroups):
+                if _all_literal_int_brackets(og) and _all_literal_int_brackets(cg) and og != cg:
+                    return False
+        return True
+
+    _own_segs = _split_seg_brackets(mux_own)
+    _own_base = ".".join(sb for sb, _ in _own_segs) if _own_segs else strip_top_level_brackets(mux_own)[0]
+    _own_has_idx = any(grps for _, grps in _own_segs)
+
+    def _name_matches(nm):
+        cand_segs = _split_seg_brackets(nm)
+        cand_base = ".".join(sb for sb, _ in cand_segs) if cand_segs else strip_top_level_brackets(nm)[0]
+        if not cand_base:
+            return False
+        _same_root = (
+            "." in cand_base
+            and "." in _own_base
+            and cand_base.split(".", 1)[0] == _own_base.split(".", 1)[0]
+        )
+        if _same_root:
+            if cand_base == _own_base:
+                return True if not _own_has_idx else _segs_may_overlap(_own_segs, cand_segs)
+            return (
+                _own_base.startswith(cand_base + ".")
+                or cand_base.startswith(_own_base + ".")
+            )
+        if cand_base == _own_base or cand_base.endswith("." + _own_base):
+            return True if not _own_has_idx else _segs_may_overlap(_own_segs, cand_segs)
+        # Whole-struct write vs field read (and vice versa).
+        if _own_base.startswith(cand_base + ".") or cand_base.startswith(_own_base + "."):
+            return True
+        if "." in _own_base:
+            if "." in cand_base:
+                pfx = _own_base.rsplit(".", 1)[0]
+                while "." in pfx:
+                    if cand_base.endswith("." + pfx):
+                        return True
+                    pfx = pfx.rsplit(".", 1)[0]
+        else:
+            if f".{_own_base}." in cand_base:
+                return True
+        if "." not in cand_base and _own_base.count(".") <= 1 and _own_base.endswith("." + cand_base):
+            return True if not _own_has_idx else _segs_may_overlap(_own_segs, cand_segs)
+        return False
+
+    _REF_KS = (
+        "IdentifierName", "IdentifierSelectName", "ScopedName",
+        "MemberAccessExpression", "ElementSelectExpression",
+    )
+    _SKIP_KS = ("trivia", "operatorToken", "type", "attributes")
+    stack = list(branches)
+    seen = set()
+
+    def _push_ref_subexprs(root_node):
+        rstack = [(root_node, True)]
+        rseen = set()
+        while rstack:
+            bc, allow_non_ref = rstack.pop()
+            if not isinstance(bc, dict):
+                continue
+            rkey = (id(bc), allow_non_ref)
+            if rkey in rseen:
+                continue
+            rseen.add(rkey)
+            bk = bc.get("kind", "")
+            if bk == "IdentifierName":
+                continue
+            if bk == "IdentifierSelectName":
+                sels = bc.get("selectors")
+                if isinstance(sels, (dict, list)):
+                    stack.append(sels)
+            elif bk == "ElementSelectExpression":
+                for sk in ("select", "selector"):
+                    sv = bc.get(sk)
+                    if isinstance(sv, (dict, list)):
+                        stack.append(sv)
+                rstack.append((bc.get("left") or bc.get("value") or bc.get("expr"), allow_non_ref))
+            elif bk == "ScopedName":
+                rstack.append((bc.get("left"), allow_non_ref))
+                rstack.append((bc.get("right"), False))
+            elif bk == "MemberAccessExpression":
+                rstack.append((
+                    bc.get("value") or bc.get("expression") or bc.get("expr") or bc.get("left"),
+                    allow_non_ref,
+                ))
+            elif allow_non_ref:
+                stack.append(bc)
+
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, (dict, list)):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+            continue
+        ck = cur.get("kind", "")
+        if ck in _REF_KS:
+            nm = get_node_name(cur)
+            if nm and _name_matches(nm):
+                return True
+            _push_ref_subexprs(cur)
+            continue
+        for kk, vv in cur.items():
+            if kk not in _SKIP_KS and isinstance(vv, (dict, list)):
+                stack.append(vv)
     return False
 
 

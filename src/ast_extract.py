@@ -5068,7 +5068,10 @@ def _apply_select_to_expr(actual, subst_sels, template_node, share_refs):
             _apply_select_to_expr(arm, subst_sels, template_node, share_refs)
             for arm in (actual.get("arms") or ())
         ]
-        return _copy_dunders(actual, {"kind": "ArtificialCoverMax", "arms": new_arms})
+        _res = {"kind": "ArtificialCoverMax", "arms": new_arms}
+        if actual.get("loop_conds"):
+            _res["loop_conds"] = actual["loop_conds"]
+        return _copy_dunders(actual, _res)
     base_val = actual if share_refs else copy.deepcopy(actual)
     return _copy_dunders(actual, {
         "kind": "ArtificialExprSelect",
@@ -5124,7 +5127,10 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
             )
             for arm in (new_left.get("arms") or ())
         ]
-        return _copy_dunders(new_left, {"kind": "ArtificialCoverMax", "arms": new_arms})
+        _res = {"kind": "ArtificialCoverMax", "arms": new_arms}
+        if new_left.get("loop_conds"):
+            _res["loop_conds"] = new_left["loop_conds"]
+        return _copy_dunders(new_left, _res)
     if lk == "InlinedStructReturn":
         m_tag, m_sels = _extract_member_tag_and_sels(new_right)
         fields = new_left.get("fields") or {}
@@ -7736,7 +7742,7 @@ def _collect_while_break_conds(body):
         if ck in _LOOP_STMT_KINDS or ck == "FunctionDeclaration":
             continue
         if ck == "ConditionalStatement":
-            if _stmt_jump_kinds(cur.get("statement")):
+            if _stmt_jump_kinds(cur.get("statement")) or _stmt_jump_kinds(cur.get("elseClause")):
                 for c in ((cur.get("predicate") or {}).get("conditions") or ()):
                     if isinstance(c, dict) and isinstance(c.get("expr"), dict):
                         out.append(c["expr"])
@@ -10079,7 +10085,69 @@ def _branch_var_val(branch_vars, nm, prior, zero):
     return zero
 
 
-def _merge_fn_snapshots(local_vars, snapshots, skip_names=(), size_memo=None, decl_meta=None):
+def _extract_for_header_exprs(stmt):
+    """Extract initializer RHS and step expressions from a ForLoopStatement."""
+    out = []
+    if not isinstance(stmt, dict):
+        return out
+    for init in (stmt.get("initializers") or ()):
+        if not isinstance(init, dict) or init.get("kind") == "Comma":
+            continue
+        if init.get("kind") == "ForVariableDeclaration":
+            decl = init.get("declarator") or init.get("declarators")
+            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, dict) else []
+            for d in decls:
+                if isinstance(d, dict):
+                    ev = d.get("initializer")
+                    ex = ev.get("expr") if isinstance(ev, dict) and ev.get("kind") == "EqualsValueClause" else ev
+                    if isinstance(ex, dict) and ex.get("kind") != "EmptyExpression":
+                        out.append(ex)
+        elif init.get("kind") != "EmptyExpression":
+            out.append(init)
+    for st in (stmt.get("steps") or ()):
+        if not isinstance(st, dict) or st.get("kind") in ("Comma", "EmptyExpression"):
+            continue
+        out.append(st)
+    return out
+
+
+def _collect_inline_loop_conds(cond_expr, body_stmt, pre_vars, skip_lvars=(), nonfold_ids=None, extra_exprs=(), post_vars=None):
+    """Collect and substitute loop control/break/header conditions for inline ArtificialCoverMax."""
+    raw_conds = []
+    if isinstance(cond_expr, dict) and cond_expr and cond_expr.get("kind") != "EmptyExpression":
+        raw_conds.append(cond_expr)
+    for _ex in (extra_exprs or ()):
+        if isinstance(_ex, dict) and _ex and _ex.get("kind") != "EmptyExpression":
+            raw_conds.append(_ex)
+    for _bc in _collect_while_break_conds(body_stmt):
+        if isinstance(_bc, dict) and _bc and _bc.get("kind") != "EmptyExpression":
+            raw_conds.append(_bc)
+    if not raw_conds:
+        return []
+    skip_set = {_lv for _lv in skip_lvars if _lv}
+    sub_map = dict(pre_vars or ())
+    for _lv in skip_set:
+        sub_map[_lv] = {"kind": "IdentifierName", "identifier": {"text": _lv}}
+    res = [
+        _substitute_idents(_ce, sub_map, share_refs=True, nonfold_ids=nonfold_ids)
+        for _ce in raw_conds
+    ]
+    if post_vars:
+        changed = {
+            k for k, v in post_vars.items()
+            if k not in skip_set and v is not (pre_vars or {}).get(k)
+        }
+        if changed:
+            post_map = dict(post_vars)
+            for _lv in skip_set:
+                post_map[_lv] = {"kind": "IdentifierName", "identifier": {"text": _lv}}
+            for _ce in raw_conds:
+                if any(s.split("[", 1)[0].split(".", 1)[0] in changed for s in extract_signals(_ce)):
+                    res.append(_substitute_idents(_ce, post_map, share_refs=True, nonfold_ids=nonfold_ids))
+    return res
+
+
+def _merge_fn_snapshots(local_vars, snapshots, skip_names=(), size_memo=None, decl_meta=None, loop_conds=None):
     """Merge multiple post-loop function local_vars snapshots using ArtificialCoverMax."""
     skip = set(skip_names)
     keys = []
@@ -10104,6 +10172,8 @@ def _merge_fn_snapshots(local_vars, snapshots, skip_names=(), size_memo=None, de
             local_vars[nm] = vals[0]
         elif len(vals) > 1:
             _cov = {"kind": "ArtificialCoverMax", "arms": vals}
+            if loop_conds:
+                _cov["loop_conds"] = list(loop_conds)
             if decl_meta is not None and nm in decl_meta:
                 _cov = _stamp_decl_meta_on_node(_cov, decl_meta[nm])
             local_vars[nm] = _cov
@@ -10113,7 +10183,8 @@ def _inline_single_walk_loop(body_stmt, local_vars, func_map, depth, scope,
                              fn_const_map, fn_param_types, fn_unroll_const_map,
                              size_memo, warn_key, warn_msg, loop_vars=(),
                              nonfold_ids=None, no_inv_ids=None, nonconst_memo=None,
-                             dag_budget=None, ssa_bindings=None, decl_meta=None):
+                             dag_budget=None, ssa_bindings=None, decl_meta=None,
+                             loop_cond_expr=None, loop_extra_exprs=()):
     """Conservatively walk an unresolved or non-for loop body once and merge via ArtificialCoverMax."""
     _psig_warn_once(warn_key, warn_msg)
     lvars = tuple(lv for lv in loop_vars if lv)
@@ -10136,8 +10207,12 @@ def _inline_single_walk_loop(body_stmt, local_vars, func_map, depth, scope,
                              nonconst_memo=nonconst_memo, dag_budget=cons_budget,
                              ssa_bindings=ssa_bindings,
                              decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+        _lconds = _collect_inline_loop_conds(
+            loop_cond_expr, body_stmt, pre_vars, lvars,
+            nonfold_ids=nonfold_ids, extra_exprs=loop_extra_exprs, post_vars=once_vars,
+        )
         _merge_fn_snapshots(local_vars, (pre_vars, once_vars), skip_names=lvars,
-                            size_memo=size_memo, decl_meta=decl_meta)
+                            size_memo=size_memo, decl_meta=decl_meta, loop_conds=_lconds)
     finally:
         for lv, (had, prev_v) in saved.items():
             if had:
@@ -10562,6 +10637,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 loop_vars=_sw_lvars,
                 nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                 dag_budget=dag_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                loop_cond_expr=stmt.get("stopExpr"),
+                loop_extra_exprs=_extract_for_header_exprs(stmt),
             )
             return
         _saved_hdr = {dn: (dn in local_vars, local_vars.get(dn)) for dn in _hdr_decls}
@@ -10588,8 +10665,13 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                      nonconst_memo=nonconst_memo, dag_budget=_unres_b,
                                      ssa_bindings=ssa_bindings,
                                      decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                _lconds = _collect_inline_loop_conds(
+                    stmt.get("stopExpr"), body_stmt, pre_vars, _sw_lvars,
+                    nonfold_ids=nonfold_ids, extra_exprs=_extract_for_header_exprs(stmt),
+                    post_vars=once_vars,
+                )
                 _merge_fn_snapshots(local_vars, (pre_vars, once_vars), skip_names=_hdr_decls,
-                                    size_memo=size_memo, decl_meta=decl_meta)
+                                    size_memo=size_memo, decl_meta=decl_meta, loop_conds=_lconds)
                 return
 
             max_iter = fo4_state._UNROLL_CAP
@@ -10759,6 +10841,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     loop_vars=_sw_lvars,
                     nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                     dag_budget=loop_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                    loop_cond_expr=stmt.get("stopExpr"),
+                    loop_extra_exprs=_extract_for_header_exprs(stmt),
                 )
             elif _run_capped:
                 _inline_single_walk_loop(
@@ -10770,6 +10854,8 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     loop_vars=_sw_lvars,
                     nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                     dag_budget=loop_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                    loop_cond_expr=stmt.get("stopExpr"),
+                    loop_extra_exprs=_extract_for_header_exprs(stmt),
                 )
         finally:
             if dag_budget[8]:
@@ -10793,6 +10879,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     "function-inline repeat-loop in conservative mode -- using single walk",
                     nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                     dag_budget=dag_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                    loop_cond_expr=stmt.get("expr"),
                 )
                 return
             cnt_expr = stmt.get("expr")
@@ -10821,6 +10908,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     "function-inline repeat-loop count unresolved -- using conservative single walk",
                     nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                     dag_budget=dag_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                    loop_cond_expr=stmt.get("expr"),
                 )
                 return
             max_iter = fo4_state._UNROLL_CAP
@@ -10910,6 +10998,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         _sw_msg,
                         nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                         dag_budget=loop_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                        loop_cond_expr=stmt.get("expr"),
                     )
                 elif _run_capped:
                     _inline_single_walk_loop(
@@ -10920,6 +11009,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         % fo4_state._UNROLL_CAP,
                         nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                         dag_budget=loop_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                        loop_cond_expr=stmt.get("expr"),
                     )
             finally:
                 if dag_budget[8]:
@@ -10933,6 +11023,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 "function-inline while-loop -- using conservative single walk",
                 nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
                 dag_budget=dag_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+                loop_cond_expr=stmt.get("expr"),
             )
     elif k == "DoWhileStatement":
         _inline_single_walk_loop(
@@ -10942,6 +11033,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             "function-inline do-while loop -- using conservative single walk",
             nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids, nonconst_memo=nonconst_memo,
             dag_budget=dag_budget, ssa_bindings=ssa_bindings, decl_meta=decl_meta,
+            loop_cond_expr=stmt.get("expr"),
         )
     elif k == "ForeachLoopStatement":
         _fe_vars = [
