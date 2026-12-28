@@ -147,8 +147,11 @@ def _bodies_same_sel_arms(bodies):
         except TypeError:
             return None
         for m in members:
-            k = str(getattr(m, "kind", ""))
-            if "Generate" not in k:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch != _DF_GENERATE_BLOCK and branch != _DF_GENERATE_BLOCK_ARRAY:
                 continue
             nm = getattr(m, "name", "") or "?"
             if getattr(m, "isUninstantiated", False):
@@ -1252,6 +1255,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 child_psig_body = _c_gen_bodies[0] if _c_gen_bodies else elab_child_body
                 if len(_c_gen_bodies) > 1:
                     fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _c_gen_bodies
+                    fo4_state._W1_GENERATION[0] += 1
                     _merge_sitefold_alt_bodies(child_path, _c_gen_bodies[1:], primary_body=_c_gen_bodies[0])
             else:
                 child_psig_body = elab_child_body
@@ -1297,6 +1301,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                         child_psig_body = _cands[0]
                 if len(_cands) > 1:
                     fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _cands
+                    fo4_state._W1_GENERATION[0] += 1
 
             if _in_gen:
                 # Generate-nested site, selected somewhere: PortCrossings are
@@ -1636,8 +1641,11 @@ def _sitefold_sel_fingerprint(inst):
         except TypeError:
             return
         for m in members:
-            k = str(getattr(m, "kind", ""))
-            if "Generate" not in k:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch != _DF_GENERATE_BLOCK and branch != _DF_GENERATE_BLOCK_ARRAY:
                 continue
             if getattr(m, "isUninstantiated", False):
                 out.append((depth, getattr(m, "name", "") or "?", "UNSEL"))
@@ -1674,7 +1682,11 @@ def _sitefold_arm_score(inst):
                 continue
             if getattr(m, "body", None) is not None:
                 continue          # never cross a child instance boundary
-            if "Generate" in str(getattr(m, "kind", "")):
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch == _DF_GENERATE_BLOCK or branch == _DF_GENERATE_BLOCK_ARRAY:
                 _visit(m, depth + 1)
                 continue
             syn = getattr(m, "syntax", None)
@@ -2625,6 +2637,11 @@ def _all_width_bodies(inst_path, elaborator_inst_map, primary_body=None):
     _path_bodies = fo4_state._PATH_PSIG_BODIES.get((inst_path, _pdname)) if _pdname else None
     if not _alts and (not _path_bodies or len(_path_bodies) <= 1):
         return (primary_body,)
+    _gen = fo4_state._W1_GENERATION[0]
+    _ckey = (inst_path, _pdname)
+    _cached = fo4_state._ALL_WIDTH_BODIES_CACHE.get(_ckey)
+    if _cached is not None and _cached[0] == _gen:
+        return _cached[1]
     out = [primary_body]
     seen = {_body_visit_sig(primary_body)}
     for _src in (_alts or (), _path_bodies or ()):
@@ -2639,7 +2656,9 @@ def _all_width_bodies(inst_path, elaborator_inst_map, primary_body=None):
             if _sig not in seen:
                 seen.add(_sig)
                 out.append(_b)
-    return tuple(out)
+    res = tuple(out)
+    fo4_state._ALL_WIDTH_BODIES_CACHE[_ckey] = (_gen, res)
+    return res
 
 
 def _inst_params(inst_path, elaborator_inst_map):
@@ -2698,14 +2717,23 @@ def _inst_params(inst_path, elaborator_inst_map):
 
 def _inst_all_params(inst_path, elaborator_inst_map):
     """Return tuple of non-empty elaborated param dicts across all live slot bodies at `inst_path`."""
+    _gen = fo4_state._W1_GENERATION[0]
+    _cached = fo4_state._INST_ALL_PARAMS_CACHE.get(inst_path)
+    if _cached is not None and _cached[0] == _gen:
+        return _cached[1]
     ov0 = _inst_params(inst_path, elaborator_inst_map)
     primary_body = elaborator_inst_map.get(inst_path) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
     if primary_body is None:
-        return (ov0,) if ov0 else ()
+        res = (ov0,) if ov0 else ()
+        fo4_state._INST_ALL_PARAMS_CACHE[inst_path] = (fo4_state._W1_GENERATION[0], res)
+        return res
     bodies = _all_width_bodies(inst_path, elaborator_inst_map, primary_body)
     if len(bodies) <= 1:
-        return (ov0,) if ov0 else ()
-    return tuple(v for v in (ov0, *(_int_params_of_body(b) for b in bodies[1:])) if v)
+        res = (ov0,) if ov0 else ()
+    else:
+        res = tuple(v for v in (ov0, *(_int_params_of_body(b) for b in bodies[1:])) if v)
+    fo4_state._INST_ALL_PARAMS_CACHE[inst_path] = (fo4_state._W1_GENERATION[0], res)
+    return res
 
 
 def _b4_record(path, site, exc=None):
@@ -2816,109 +2844,130 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
             _mb_slice_a_t = _mb_slice_b_t = None
             _mb_slice_any_a = _mb_slice_any_b = False
             _mb_slice_hit = False
-            for _mb in _bodies:
-                try:
-                    sym = _mb.find(member_path[0])
-                    if sym is None:
-                        sym = _find_elab_symbol_cached(_mb, member_path[0])
-                    if sym is None:
-                        continue
-                    t = getattr(sym, "type", None)
-                    if t is None:
-                        continue
-                    remaining_nesting = nesting
-                    _mb_fail = None
-                    for nm in member_path[1:]:
-                        ct = getattr(t, "canonicalType", t)
-                        while True:
-                            is_array = (getattr(ct, "isPackedArray", False)
-                                        or getattr(ct, "isUnpackedArray", False))
-                            if not is_array: break
-                            elem = (getattr(ct, "arrayElementType", None)
-                                    or getattr(ct, "elementType", None))
-                            if elem is None: break
-                            if remaining_nesting > 0:
-                                remaining_nesting -= 1
-                            t = elem
-                            ct = getattr(t, "canonicalType", t)
-                        found = False
-                        try:
-                            for m in ct:
-                                if getattr(m, "name", "") == nm:
-                                    t = getattr(m, "type", t)
-                                    found = True
-                                    break
-                        except Exception:
-                            pass
-                        if not found:
-                            _mb_fail = "minted_dotted" if nm.isdigit() else "member_drill"
-                            break
-                    if _mb_fail == "minted_dotted":
-                        _minted_hit = True
-                        continue
-                    if _mb_fail == "member_drill":
-                        _drill_hit = True
-                        continue
-                    _nest_break = False
-                    for _ in range(remaining_nesting):
-                        ct = getattr(t, "canonicalType", t)
-                        elem = (getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
-                                or getattr(t, "arrayElementType", None) or getattr(t, "elementType", None))
-                        if elem is None:
-                            _bw = getattr(ct, "bitWidth", None)
-                            if _bw is None:
-                                _bw = getattr(t, "bitWidth", None)
-                            if (not saw_range_group
-                                    and _bw is not None and int(_bw) >= 1 and (
-                                    getattr(ct, "isIntegral", False)
-                                    or getattr(t, "isIntegral", False))):
-                                t = None
-                                break
-                            _nest_break = True
-                            break
-                        t = elem
-                    if _nest_break:
-                        _ov_w = None
-                        _ov_meta = None
-                        if _trail_range_text is not None:
-                            _ov = _int_params_of_body(_mb)
-                            if _ov:
-                                _coll = fo4_state._PARAM_COLLISION_DEFAULTED
-                                _pm = ({k: v for k, v in (fo4_state._GLOBAL_PARAM_VALUES or {}).items()
-                                        if k not in _coll and k.rsplit(".", 1)[-1] not in _coll}
-                                       if _coll else dict(fo4_state._GLOBAL_PARAM_VALUES or {}))
-                                _pm.update(_ov)
-                                _range_text = _trail_range_text
-                                if inst_path:
-                                    _range_text = _range_text.replace(inst_path + ".", "")
-                                _a_t, _, _b_t = _range_text.partition(":")
-                                _a = _r3_eval(_a_t, _pm)
-                                _b = _r3_eval(_b_t, _pm)
-                                _mb_slice_a_t, _mb_slice_b_t = _a_t, _b_t
-                                if _a is not None:
-                                    _mb_slice_any_a = True
-                                if _b is not None:
-                                    _mb_slice_any_b = True
-                                if _a is not None and _b is not None:
-                                    _mb_slice_hit = True
-                                    _ov_w = abs(_a - _b) + 1
-                                    _ov_meta = (_ov, _a_t, _b_t)
-                        if _ov_w is not None:
-                            _exact_hits.append((_ov_w, _ov_meta))
+            if len(member_path) == 1 and nesting == 0:
+                _m0 = member_path[0]
+                for _mb in _bodies:
+                    try:
+                        sym = _mb.find(_m0)
+                        if sym is None:
+                            sym = _find_elab_symbol_cached(_mb, _m0)
+                        if sym is None:
                             continue
-                        _def_w = int(getattr(t, "bitWidth", 1)) if t is not None else 1
-                        _def_hits.append((_def_w, "nesting_break"))
+                        t = getattr(sym, "type", None)
+                        if t is None:
+                            continue
+                        bw = getattr(t, "bitWidth", None)
+                        if bw is not None:
+                            _exact_hits.append((int(bw), None))
+                        else:
+                            _def_hits.append((1, "no_bitwidth_attr"))
+                    except Exception as _b4e:
+                        _mb_exc = _b4e
                         continue
-                    if t is None:
-                        _exact_hits.append((1, None))
+            else:
+                for _mb in _bodies:
+                    try:
+                        sym = _mb.find(member_path[0])
+                        if sym is None:
+                            sym = _find_elab_symbol_cached(_mb, member_path[0])
+                        if sym is None:
+                            continue
+                        t = getattr(sym, "type", None)
+                        if t is None:
+                            continue
+                        remaining_nesting = nesting
+                        _mb_fail = None
+                        for nm in member_path[1:]:
+                            ct = getattr(t, "canonicalType", t)
+                            while True:
+                                is_array = (getattr(ct, "isPackedArray", False)
+                                            or getattr(ct, "isUnpackedArray", False))
+                                if not is_array: break
+                                elem = (getattr(ct, "arrayElementType", None)
+                                        or getattr(ct, "elementType", None))
+                                if elem is None: break
+                                if remaining_nesting > 0:
+                                    remaining_nesting -= 1
+                                t = elem
+                                ct = getattr(t, "canonicalType", t)
+                            found = False
+                            try:
+                                for m in ct:
+                                    if getattr(m, "name", "") == nm:
+                                        t = getattr(m, "type", t)
+                                        found = True
+                                        break
+                            except Exception:
+                                pass
+                            if not found:
+                                _mb_fail = "minted_dotted" if nm.isdigit() else "member_drill"
+                                break
+                        if _mb_fail == "minted_dotted":
+                            _minted_hit = True
+                            continue
+                        if _mb_fail == "member_drill":
+                            _drill_hit = True
+                            continue
+                        _nest_break = False
+                        for _ in range(remaining_nesting):
+                            ct = getattr(t, "canonicalType", t)
+                            elem = (getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
+                                    or getattr(t, "arrayElementType", None) or getattr(t, "elementType", None))
+                            if elem is None:
+                                _bw = getattr(ct, "bitWidth", None)
+                                if _bw is None:
+                                    _bw = getattr(t, "bitWidth", None)
+                                if (not saw_range_group
+                                        and _bw is not None and int(_bw) >= 1 and (
+                                        getattr(ct, "isIntegral", False)
+                                        or getattr(t, "isIntegral", False))):
+                                    t = None
+                                    break
+                                _nest_break = True
+                                break
+                            t = elem
+                        if _nest_break:
+                            _ov_w = None
+                            _ov_meta = None
+                            if _trail_range_text is not None:
+                                _ov = _int_params_of_body(_mb)
+                                if _ov:
+                                    _coll = fo4_state._PARAM_COLLISION_DEFAULTED
+                                    _pm = ({k: v for k, v in (fo4_state._GLOBAL_PARAM_VALUES or {}).items()
+                                            if k not in _coll and k.rsplit(".", 1)[-1] not in _coll}
+                                           if _coll else dict(fo4_state._GLOBAL_PARAM_VALUES or {}))
+                                    _pm.update(_ov)
+                                    _range_text = _trail_range_text
+                                    if inst_path:
+                                        _range_text = _range_text.replace(inst_path + ".", "")
+                                    _a_t, _, _b_t = _range_text.partition(":")
+                                    _a = _r3_eval(_a_t, _pm)
+                                    _b = _r3_eval(_b_t, _pm)
+                                    _mb_slice_a_t, _mb_slice_b_t = _a_t, _b_t
+                                    if _a is not None:
+                                        _mb_slice_any_a = True
+                                    if _b is not None:
+                                        _mb_slice_any_b = True
+                                    if _a is not None and _b is not None:
+                                        _mb_slice_hit = True
+                                        _ov_w = abs(_a - _b) + 1
+                                        _ov_meta = (_ov, _a_t, _b_t)
+                            if _ov_w is not None:
+                                _exact_hits.append((_ov_w, _ov_meta))
+                                continue
+                            _def_w = int(getattr(t, "bitWidth", 1)) if t is not None else 1
+                            _def_hits.append((_def_w, "nesting_break"))
+                            continue
+                        if t is None:
+                            _exact_hits.append((1, None))
+                            continue
+                        if not hasattr(t, "bitWidth"):
+                            _def_hits.append((1, "no_bitwidth_attr"))
+                            continue
+                        _exact_hits.append((int(getattr(t, "bitWidth", 1)), None))
+                    except Exception as _b4e:
+                        _mb_exc = _b4e
                         continue
-                    if not hasattr(t, "bitWidth"):
-                        _def_hits.append((1, "no_bitwidth_attr"))
-                        continue
-                    _exact_hits.append((int(getattr(t, "bitWidth", 1)), None))
-                except Exception as _b4e:
-                    _mb_exc = _b4e
-                    continue
             if _mb_slice_a_t is not None:
                 _w25_mod = fo4_state._INST_PARAMS_MOD.get(inst_path)
                 if _w25_mod:

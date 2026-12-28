@@ -194,6 +194,7 @@ _PSIG_MODULE_MAP = {}
 _MODULE_CONST_MAPS = {}
 _PSIG_CONST_MAPS = {}
 _MODULE_WALK_SPEC = {}
+_PSIG_LAZY_RECIPES = {}
 _PATH_PSIG_BODIES = {}
 _PARTIAL_PSIG_CACHE = {}
 _PSIG_ACTIVE_DEFS = set()
@@ -244,6 +245,8 @@ _PSIG_WIDTH_BODIES = {}
 _W1_GENERATION = [0]
 _W1_NEGATIVE_CACHE = {}          # inst_path -> generation stamp at miss
 _W2_DEEPFIND_CACHE = {}          # (ancestor_path, child_name) -> (gen, found|None)
+_ALL_WIDTH_BODIES_CACHE = {}      # (inst_path, def_name) -> (gen, bodies_tuple)
+_INST_ALL_PARAMS_CACHE = {}       # inst_path -> (gen, params_tuple)
 # W22 A2 (W3): replay tag for the two _BIT_WIDTH_CACHE exits that
 # used to return uncached (minted dot-digit member / B4 member-drill /
 # split-exception -- the first shares no counter with the other two, which
@@ -1943,6 +1946,8 @@ def reset_global_state():
     _W1_GENERATION[0] = 0
     _W1_NEGATIVE_CACHE.clear()
     _W2_DEEPFIND_CACHE.clear()
+    _ALL_WIDTH_BODIES_CACHE.clear()
+    _INST_ALL_PARAMS_CACHE.clear()
     _WIDTH_CACHE_REPLAY.clear()
     _INST_PARAMS.clear()                  # W23-C
     _INST_PARAMS_NEG.clear()              # W23-C
@@ -2054,6 +2059,7 @@ def reset_global_state():
     _MODULE_CONST_MAPS.clear()
     _PSIG_CONST_MAPS.clear()
     _MODULE_WALK_SPEC.clear()
+    _PSIG_LAZY_RECIPES.clear()
     _PATH_PSIG_BODIES.clear()
     _PARTIAL_PSIG_CACHE.clear()
     _PSIG_ACTIVE_DEFS.clear()
@@ -2634,6 +2640,7 @@ STATE_REGISTRY = MappingProxyType({
     '_AGG_RECORDS': StateSpec('_AGG_RECORDS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_AGG_SELFTEST_DONE': StateSpec('_AGG_SELFTEST_DONE', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_AGG_SIG_CACHE': StateSpec('_AGG_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_ALL_WIDTH_BODIES_CACHE': StateSpec('_ALL_WIDTH_BODIES_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_ARRAY_BASE_INDEX': StateSpec('_ARRAY_BASE_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_ARRAY_PARAM_SYM_INDEX': StateSpec('_ARRAY_PARAM_SYM_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_ARRAY_SYM_INDEX': StateSpec('_ARRAY_SYM_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
@@ -2746,6 +2753,7 @@ STATE_REGISTRY = MappingProxyType({
     '_IFGEN_SELECTION': StateSpec('_IFGEN_SELECTION', 'clear_per_run', 'shard_merged', 'frontend'),
     '_INLINE_DIAG': StateSpec('_INLINE_DIAG', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_INPUT_PORT_LEAVES': StateSpec('_INPUT_PORT_LEAVES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_INST_ALL_PARAMS_CACHE': StateSpec('_INST_ALL_PARAMS_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_INST_OVERLAY_RESOLVED_NAMES': StateSpec('_INST_OVERLAY_RESOLVED_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_INST_OVERLAY_RESOLVED_SCOPED': StateSpec('_INST_OVERLAY_RESOLVED_SCOPED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_INST_PARAMS': StateSpec('_INST_PARAMS', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -2809,6 +2817,7 @@ STATE_REGISTRY = MappingProxyType({
     '_PSIG_CTX': StateSpec('_PSIG_CTX', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_FAMILY_COUNTS': StateSpec('_PSIG_FAMILY_COUNTS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_IN_LOOP': StateSpec('_PSIG_IN_LOOP', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PSIG_LAZY_RECIPES': StateSpec('_PSIG_LAZY_RECIPES', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_PSIG_MODULE_MAP': StateSpec('_PSIG_MODULE_MAP', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_RESOLVE_STATS': StateSpec('_PSIG_RESOLVE_STATS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_SCAN_HITS': StateSpec('_PSIG_SCAN_HITS', 'clear_per_run', 'shard_merged', 'frontend'),

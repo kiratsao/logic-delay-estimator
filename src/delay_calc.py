@@ -4596,6 +4596,13 @@ def _r3_sel_width(sel_text, mod):
     # fo4_state._R3_INST[0] is set by _r3_resolve from the SAME instance
     # prefix this sel_text's operand was scoped under; '' / no injected
     # service / no elaborator map means no overlay (unchanged behavior).
+    st = sel_text.strip()
+    if fo4_state._R3_INST[0]:
+        # prefix_identifiers prepends the instance path onto EVERY
+        # identifier in an RHS subtree, including ones inside a bracket
+        # select ('WP' -> 'top.u16.WP') -- strip it so a bare-name lookup
+        # (either table) matches. A no-op when st carries no such prefix.
+        st = st.replace(fo4_state._R3_INST[0] + ".", "")
     _ovs = ()
     if fo4_state._R3_INST[0] and fo4_state._R3_ELABMAP[0] is not None:
         if _inst_all_params_svc is not None:
@@ -4603,6 +4610,19 @@ def _r3_sel_width(sel_text, mod):
         elif _inst_params_svc is not None:
             _ov0 = _inst_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0])
             _ovs = (_ov0,) if _ov0 else ()
+    if len(_ovs) > 1:
+        _rk = tuple(sorted(set(fo4_state._IDENT_RE.findall(st))))
+        if _rk:
+            _seen_ov = set()
+            _dedup_ovs = []
+            for _ovi in _ovs:
+                _ok = tuple(_ovi.get(k) for k in _rk)
+                if _ok not in _seen_ov:
+                    _seen_ov.add(_ok)
+                    _dedup_ovs.append(_ovi)
+            _ovs = tuple(_dedup_ovs)
+        else:
+            _ovs = _ovs[:1]
     _ov_pms = []
     if _ovs:
         for _ovi in _ovs:
@@ -4611,13 +4631,6 @@ def _r3_sel_width(sel_text, mod):
             _ov_pms.append((_ovi, _pmi))
     else:
         _ov_pms.append((None, pm))
-    st = sel_text.strip()
-    if fo4_state._R3_INST[0]:
-        # prefix_identifiers prepends the instance path onto EVERY
-        # identifier in an RHS subtree, including ones inside a bracket
-        # select ('WP' -> 'top.u16.WP') -- strip it so a bare-name lookup
-        # (either table) matches. A no-op when st carries no such prefix.
-        st = st.replace(fo4_state._R3_INST[0] + ".", "")
     if "+:" in st or "-:" in st:
         _bt = st.split("+:" if "+:" in st else "-:")[1]
         _best_n = None
@@ -11706,7 +11719,7 @@ def _inst_overlay_pm_for_node(node):
     return pm
 
 
-def _inst_overlay_pms_for_node(node):
+def _inst_overlay_pms_for_node(node, ref_ids=None):
     """Return (inst_path, [(ov_i, pm_i), ...]) across all live slot bodies for `node`."""
     if (_inst_params_svc is None and _inst_all_params_svc is None) or fo4_state._R3_ELABMAP[0] is None:
         return (None, ())
@@ -11730,6 +11743,19 @@ def _inst_overlay_pms_for_node(node):
             inst_path = inst_path.rsplit(".", 1)[0]
             ov0 = _inst_params_svc(inst_path, elab)
         ovs = (ov0,) if ov0 else ()
+    if ref_ids is not None and len(ovs) > 1:
+        _rk = tuple(sorted(set(ref_ids)))
+        if _rk:
+            _seen_ov = set()
+            _dedup_ovs = []
+            for _ovi in ovs:
+                _ok = tuple(_ovi.get(k) for k in _rk)
+                if _ok not in _seen_ov:
+                    _seen_ov.add(_ok)
+                    _dedup_ovs.append(_ovi)
+            ovs = tuple(_dedup_ovs)
+        else:
+            ovs = ovs[:1]
     mod_pm = None
     body = (elab.get(inst_path) if elab is not None else None) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
     if body is not None:
@@ -11827,6 +11853,35 @@ def _ids_in_node(node):
     return out
 
 
+def _expr_ident_leaves(node):
+    """Collect a superset of bare identifier leaf names referenced inside a const-fold AST node."""
+    out = []
+    def _walk(n):
+        if isinstance(n, dict):
+            k = n.get("kind", "")
+            if k in ("IdentifierName", "IdentifierSelectName"):
+                ident = n.get("identifier", {})
+                nm = ident.get("text", "") if isinstance(ident, dict) else ""
+                if nm:
+                    out.append(nm.rsplit(".", 1)[-1] if "." in nm else nm)
+                if k == "IdentifierName":
+                    return
+            name_tok = n.get("name")
+            if isinstance(name_tok, dict):
+                nm = name_tok.get("text", "")
+                if nm:
+                    out.append(nm.rsplit(".", 1)[-1] if "." in nm else nm)
+            for kk, v in n.items():
+                if kk != "trivia" and isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(n, list):
+            for it in n:
+                if isinstance(it, (dict, list)):
+                    _walk(it)
+    _walk(node)
+    return out
+
+
 def _census_mod_for_node(node):
     """W25-C (ledger 47.2 part C): census-only sibling of
     _inst_path_and_overlay_for_node -- returns the DEFINING module name
@@ -11883,7 +11938,8 @@ def _part_select_width(node):
             # resolve without touching extract_signals() (KEEP-56).
             return abs(l - r) + 1
         # Tier 2: retry across all live slot overlays for the operand's instance.
-        _ip, _ov_pms = _inst_overlay_pms_for_node(node)
+        _ref_ids = _expr_ident_leaves(inner.get("left")) + _expr_ident_leaves(inner.get("right"))
+        _ip, _ov_pms = _inst_overlay_pms_for_node(node, ref_ids=_ref_ids)
         _w25_ok = False
         _w = None
         _best_ov = None
@@ -11938,7 +11994,8 @@ def _part_select_width(node):
         w = _eval_const_int(inner.get("right"), _safe_pm)
         if w is not None and w > 0:
             return w
-        _ip, _ov_pms = _inst_overlay_pms_for_node(node)
+        _ip, _ov_pms = _inst_overlay_pms_for_node(
+            node, ref_ids=_expr_ident_leaves(inner.get("right")))
         _w25_ok = False
         _best_ov = None
         if _ov_pms:

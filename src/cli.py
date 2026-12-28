@@ -2644,6 +2644,9 @@ def _main_impl():
     fo4_state._MODULE_CONST_MAPS.clear()
     fo4_state._PSIG_CONST_MAPS.clear()
     fo4_state._MODULE_WALK_SPEC.clear()
+    fo4_state._PSIG_LAZY_RECIPES.clear()
+    fo4_state._ALL_WIDTH_BODIES_CACHE.clear()
+    fo4_state._INST_ALL_PARAMS_CACHE.clear()
     fo4_state._PATH_PSIG_BODIES.clear()
     fo4_state._PARTIAL_PSIG_CACHE.clear()
     fo4_state._PKG_EXPORT_NAMES.clear()
@@ -3776,46 +3779,59 @@ def _main_impl():
                     if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json) or _has_param_for_loop(mod_json) or _ov_keys):
                         if _has_bare_ig:
                             _scan_bare_ifgen(mod_json, mod_name)
-                        _t_psig = time.time()
-                        for _ps, _rec in _by_psig.items():
-                            _rp = _rec.get('params') or {}
-                            _ov = dict(_def_ov)
-                            _ov.update(_rp)
-                            _skip_p = {_pk for _pk, _ in _ps} - set(_rp.keys())
-                            _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p,
-                                                       scope_defaults=_mod_scope_base)
-                            _pt = extract_param_types(mod_json, _cm)
-                            fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
-                            fo4_state._PSIG_CTX[0] = (mod_name, _ps)
-                            _saved_freads_p = fo4_state._FOLDED_READS_OUT[0]
-                            _saved_owrite_p = fo4_state._OPT_WRITE_OUT[0]
-                            _saved_owdepth_p = fo4_state._OPTIONAL_WRITE_DEPTH[0]
-                            _saved_cedepth_p = fo4_state._COND_ELSE_DEPTH[0]
-                            _fold_reads_p = set()
-                            _opt_writes_p = set()
-                            fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
-                            fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
-                            fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
-                            fo4_state._COND_ELSE_DEPTH[0] = 0
-                            _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
-                            try:
-                                _pm = {}
-                                walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_psig_walk_cm, param_types=_pt)
-                                fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
-                                if _fold_reads_p:
-                                    fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
-                                if _opt_writes_p:
-                                    fo4_state._SIGMAP_OPT_WRITES[id(_pm)] = frozenset(_opt_writes_p)
-                            finally:
-                                fo4_state._PSIG_CTX[0] = None
-                                fo4_state._FOLDED_READS_OUT[0] = _saved_freads_p
-                                fo4_state._OPT_WRITE_OUT[0] = _saved_owrite_p
-                                fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth_p
-                                fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth_p
-                        fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
-                        fo4_state._PSIG_STATS[0] += 1
-                        fo4_state._PSIG_STATS[1] += len(_by_psig)
-                        fo4_state._PSIG_STATS[2] += time.time() - _t_psig
+                        _force_eager_psig = bool(
+                            len(_by_psig) <= 8
+                            or env_raw("LDE_SURVEY_DUMP")
+                            or _WALK_TRACE_ON[0]
+                            or fo4_state._WIDTH_DUMP is not None
+                        )
+                        if not _force_eager_psig:
+                            fo4_state._PSIG_LAZY_RECIPES[mod_name] = (
+                                mod_json, fmap, _def_ov, _mod_scope_base, _scope_ext, _by_psig
+                            )
+                            fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
+                            fo4_state._PSIG_STATS[0] += 1
+                        else:
+                            _t_psig = time.time()
+                            for _ps, _rec in _by_psig.items():
+                                _rp = _rec.get('params') or {}
+                                _ov = dict(_def_ov)
+                                _ov.update(_rp)
+                                _skip_p = {_pk for _pk, _ in _ps} - set(_rp.keys())
+                                _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p,
+                                                           scope_defaults=_mod_scope_base)
+                                _pt = extract_param_types(mod_json, _cm)
+                                fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
+                                fo4_state._PSIG_CTX[0] = (mod_name, _ps)
+                                _saved_freads_p = fo4_state._FOLDED_READS_OUT[0]
+                                _saved_owrite_p = fo4_state._OPT_WRITE_OUT[0]
+                                _saved_owdepth_p = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+                                _saved_cedepth_p = fo4_state._COND_ELSE_DEPTH[0]
+                                _fold_reads_p = set()
+                                _opt_writes_p = set()
+                                fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
+                                fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
+                                fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+                                fo4_state._COND_ELSE_DEPTH[0] = 0
+                                _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
+                                try:
+                                    _pm = {}
+                                    walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_psig_walk_cm, param_types=_pt)
+                                    fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
+                                    if _fold_reads_p:
+                                        fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
+                                    if _opt_writes_p:
+                                        fo4_state._SIGMAP_OPT_WRITES[id(_pm)] = frozenset(_opt_writes_p)
+                                finally:
+                                    fo4_state._PSIG_CTX[0] = None
+                                    fo4_state._FOLDED_READS_OUT[0] = _saved_freads_p
+                                    fo4_state._OPT_WRITE_OUT[0] = _saved_owrite_p
+                                    fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth_p
+                                    fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth_p
+                            fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
+                            fo4_state._PSIG_STATS[0] += 1
+                            fo4_state._PSIG_STATS[1] += len(_by_psig)
+                            fo4_state._PSIG_STATS[2] += time.time() - _t_psig
                 except Exception as e:
                     logger.error(f"AST Error in {mod_name}: {e}")
                     # W7-DCREC C2 (ruled): for depth-class failures, emit the
@@ -4128,6 +4144,8 @@ def _main_impl():
     _np_if_types = frozenset((_np_cls_ifport, _np_cls_modport_p))
     _np_no_loc = pyslang.SourceLocation.NoLocation
     _np_leaf_sigs = set()
+    _np_plain_leaf_defs = set()
+    _np_saw_call = [False]
     _np_dedup_ok = not _np_has_defparam
 
     def _np_body_sig(body_sym):
@@ -4178,6 +4196,7 @@ def _main_impl():
             if type(_nsym) is _np_cls_iter and _nsym.name:
                 _np_out.add(_nsym.name)
         elif _ntp is _np_cls_call:
+            _np_saw_call[0] = True
             _sub = getattr(node, "subroutine", None)
             if (
                 type(_sub) is _np_cls_subr
@@ -4225,6 +4244,14 @@ def _main_impl():
         _key = id(scope)
         if _key in _np_seen:
             return False
+        _dnm = ""
+        if _np_dedup_ok and type(scope) is _np_cls_body:
+            _def = getattr(scope, "definition", None)
+            _dnm = getattr(_def, "name", "") or ""
+            if _dnm and _dnm in _np_plain_leaf_defs:
+                _np_seen.add(_key)
+                _np_keepalive.append(scope)
+                return False
         _bsig = _np_body_sig(scope)
         if _bsig is not None and _bsig in _np_leaf_sigs:
             _np_seen.add(_key)
@@ -4233,6 +4260,8 @@ def _main_impl():
         _np_seen.add(_key)
         _np_keepalive.append(scope)
         _has_sub_or_if = False
+        _plain_ok = bool(_dnm)
+        _call_before = _np_saw_call[0]
         for _sym in scope:
             _stp = type(_sym)
             if _stp in _np_sym_types:
@@ -4240,25 +4269,32 @@ def _main_impl():
                     _np_out.add(_sym.name)
                 if _stp in _np_if_types:
                     _has_sub_or_if = True
+                    _plain_ok = False
                 if _stp in _np_init_types:
                     _ini = getattr(_sym, "initializer", None)
                     if _ini is not None:
                         _ini.visit(_np_proc_cb)
+            elif _stp is _np_cls_tparam:
+                _plain_ok = False
             elif _stp is _np_cls_genblk:
+                _plain_ok = False
                 if not getattr(_sym, "isUninstantiated", False):
                     if _np_walk_scope(_sym):
                         _has_sub_or_if = True
             elif _stp is _np_cls_genarr:
+                _plain_ok = False
                 for _ge in _sym.entries:
                     if not getattr(_ge, "isUninstantiated", False):
                         if _np_walk_scope(_ge):
                             _has_sub_or_if = True
             elif _stp in _np_scope_types:
+                _plain_ok = False
                 if _np_walk_scope(_sym):
                     _has_sub_or_if = True
             elif _stp is _np_cls_proc or _stp is _np_cls_cont:
                 _sym.visit(_np_proc_cb)
             elif _stp is _np_cls_subr:
+                _plain_ok = False
                 if getattr(_sym, "location", None) == _np_no_loc or id(_sym) in _np_seen:
                     continue
                 _np_seen.add(id(_sym))
@@ -4269,9 +4305,12 @@ def _main_impl():
                         _np_out.add(_sm.name)
             elif _stp is _np_cls_inst or _stp is _np_cls_instarr:
                 _has_sub_or_if = True
+                _plain_ok = False
                 _np_walk_inst(_sym)
         if _bsig is not None and not _has_sub_or_if:
             _np_leaf_sigs.add(_bsig)
+        if _plain_ok and not _has_sub_or_if and _np_saw_call[0] == _call_before:
+            _np_plain_leaf_defs.add(_dnm)
         return _has_sub_or_if
 
     _np_roots = (
@@ -4297,6 +4336,8 @@ def _main_impl():
     # rather than assumed.
     fo4_state._W1_NEGATIVE_CACHE.clear()
     fo4_state._W2_DEEPFIND_CACHE.clear()
+    fo4_state._ALL_WIDTH_BODIES_CACHE.clear()
+    fo4_state._INST_ALL_PARAMS_CACHE.clear()
     fo4_state._W1_GENERATION[0] += 1
     logger.info(f"[DIAG] eager-compose (P1.4 Option B): {_eager_sites} armed sites composed, "
                 f"+{len(global_signal_map) - _eager_before} keys, "

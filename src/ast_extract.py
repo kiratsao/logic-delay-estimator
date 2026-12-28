@@ -1,6 +1,7 @@
 import re
 import logging
 import copy
+import time
 from types import MappingProxyType
 import fo4_state
 
@@ -4405,11 +4406,20 @@ def _apply_param_decl_type(val, type_node, const_map=None):
     return masked - (1 << bw) if masked >= (1 << (bw - 1)) else masked
 
 
+_PARAM_WALK_SKIP_KINDS = frozenset((
+    "ContinuousAssign", "DataDeclaration", "NetDeclaration", "PortDeclaration",
+    "HierarchyInstantiation", "FunctionDeclaration", "TaskDeclaration",
+    "TypedefDeclaration", "GenvarDeclaration", "AnsiPortList", "NonAnsiPortList",
+    "EmptyMember", "ModportDeclaration", "ClockingDeclaration",
+    "ConcurrentAssertionMember", "ModportPort", "TimeUnitsDeclaration",
+    "DPIImport", "DPIExport", "AssertionItemPortList",
+))
+
+
 def extract_param_types(mod_json, const_map=None):
     """Collect module-scope parameter/localparam (width, is_signed) metadata."""
     out = {}
-    _skip = frozenset((
-        "FunctionDeclaration", "TaskDeclaration",
+    _skip = _PARAM_WALK_SKIP_KINDS | frozenset((
         "LoopGenerate", "GenerateBlock", "IfGenerate", "CaseGenerate",
     ))
 
@@ -4448,8 +4458,8 @@ def extract_param_types(mod_json, const_map=None):
                     if dt is not None:
                         out[nm] = dt
                 return
-            for v in n.values():
-                if isinstance(v, (dict, list)):
+            for kk, v in n.items():
+                if kk != "trivia" and isinstance(v, (dict, list)):
                     walk(v)
         elif isinstance(n, list):
             for it in n:
@@ -4524,6 +4534,8 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
         def _collect_own_names(n):
             if isinstance(n, dict):
                 kind = n.get("kind", "")
+                if kind in _PARAM_WALK_SKIP_KINDS:
+                    return
                 if "Parameter" in kind and "Declaration" in kind:
                     for d in n.get("declarators", []) or []:
                         if isinstance(d, dict):
@@ -4531,11 +4543,13 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
                             if nm:
                                 _own_decl_names.add(nm)
                     return
-                for v in n.values():
-                    _collect_own_names(v)
+                for kk, v in n.items():
+                    if kk != "trivia" and isinstance(v, (dict, list)):
+                        _collect_own_names(v)
             elif isinstance(n, list):
                 for i in n:
-                    _collect_own_names(i)
+                    if isinstance(i, (dict, list)):
+                        _collect_own_names(i)
         _collect_own_names(mod_json)
         eval_env = {k: v for k, v in scope_defaults.items() if k not in _own_decl_names}
         eval_env.update(params)
@@ -4544,6 +4558,8 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
     def walk(n):
         if isinstance(n, dict):
             kind = n.get("kind", "")
+            if kind in _PARAM_WALK_SKIP_KINDS:
+                return
             if "Parameter" in kind and "Declaration" in kind:
                 for d in n.get("declarators", []) or []:
                     if isinstance(d, dict):
@@ -4594,9 +4610,13 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
                                 else:
                                     _pu_rec["events"] += 1
                 return
-            for v in n.values(): walk(v)
+            for kk, v in n.items():
+                if kk != "trivia" and isinstance(v, (dict, list)):
+                    walk(v)
         elif isinstance(n, list):
-            for i in n: walk(i)
+            for i in n:
+                if isinstance(i, (dict, list)):
+                    walk(i)
     walk(mod_json)
     return params
 
@@ -8393,6 +8413,58 @@ def _mux_jump_snaps(cur_vars, exits, skip_names, lhs_bases, decl_meta=None,
     return True
 
 
+def _apply_inline_iter_jumps(cur_vars, iter_jctx, all_brk_exits, skip_names, decl_meta,
+                             dag_budget, ssa_bindings, nonfold_ids, no_inv_ids):
+    """Apply per-iteration break/continue exits for exact-unrolled loops.
+
+    Returns (ok, stop_loop).
+    """
+    cont_exits = iter_jctx["cont"]
+    brk_exits = iter_jctx["brk"]
+    stopped = iter_jctx["stopped"]
+    stop_emitted = bool(iter_jctx.get("stop_emitted"))
+    if stopped == "brk":
+        if cont_exits:
+            all_brk_exits.extend(brk_exits)
+            cur_vars.clear()
+            cur_vars.update(cont_exits[-1][1])
+            if len(cont_exits) > 1:
+                if not _mux_jump_snaps(
+                    cur_vars, cont_exits[:-1], skip_names, None,
+                    decl_meta=decl_meta, dag_budget=dag_budget,
+                    ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                ):
+                    return False, False
+            return True, False
+        if stop_emitted and brk_exits:
+            cur_vars.clear()
+            cur_vars.update(brk_exits[-1][1])
+            all_brk_exits.extend(brk_exits[:-1])
+        else:
+            all_brk_exits.extend(brk_exits)
+        return True, True
+    if brk_exits:
+        all_brk_exits.extend(brk_exits)
+    if stopped == "cont" and stop_emitted and cont_exits:
+        cur_vars.clear()
+        cur_vars.update(cont_exits[-1][1])
+        if len(cont_exits) > 1:
+            if not _mux_jump_snaps(
+                cur_vars, cont_exits[:-1], skip_names, None,
+                decl_meta=decl_meta, dag_budget=dag_budget,
+                ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+            ):
+                return False, False
+    elif cont_exits:
+        if not _mux_jump_snaps(
+            cur_vars, cont_exits, skip_names, None,
+            decl_meta=decl_meta, dag_budget=dag_budget,
+            ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+        ):
+            return False, False
+    return True, False
+
+
 def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_map,
                           param_types, unroll_const_map, fn_const_map, fn_param_types,
                           fn_unroll_const_map, body_decls, loop_var=None,
@@ -10697,6 +10769,9 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
 
             _size_capped = False
             _done_iters = 0
+            _has_jumps = bool(_stmt_jump_kinds(body_stmt))
+            _all_brk_exits = []
+            _brk_stopped = False
             if len(distinct_cands) > 1:
                 run_tuple = tuple(_run_vals)
                 if all(vs == run_tuple[:len(vs)] for vs in distinct_cands):
@@ -10712,13 +10787,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             dict(hdr_pt),
                             _bind_unroll_var(hdr_ucm, loop_var, i),
                         ]
+                        _iter_jctx = {"cont": [], "brk": [], "stopped": None} if _has_jumps else None
                         _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                              fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
                                              size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                              nonconst_memo=nonconst_memo, dag_budget=loop_budget,
                                              ssa_bindings=ssa_bindings,
-                                             decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                             decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                             jump_ctx=_iter_jctx)
                         if loop_budget[2] is None and loop_budget[7] > _FN_INLINE_CALL_CAP:
                             loop_budget[6] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
                             loop_budget[2] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
@@ -10731,9 +10808,37 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                 local_vars.update(pre_iter_vars)
                             _size_capped = True
                             break
+                        _jstop = False
+                        if _has_jumps:
+                            _jok, _jstop = _apply_inline_iter_jumps(
+                                local_vars, _iter_jctx, _all_brk_exits, _hdr_decls, decl_meta,
+                                loop_budget, ssa_bindings, nonfold_ids, no_inv_ids,
+                            )
+                            if not _jok:
+                                if _done_iters > 0:
+                                    local_vars.clear()
+                                    local_vars.update(pre_iter_vars)
+                                _size_capped = True
+                                break
+                        if idx_n in snap_lens or (_jstop and any(sl >= idx_n for sl in snap_lens)):
+                            _snap_c = dict(local_vars)
+                            if _has_jumps and _all_brk_exits:
+                                if not _mux_jump_snaps(
+                                    _snap_c, _all_brk_exits, _hdr_decls, None,
+                                    decl_meta=decl_meta, dag_budget=loop_budget,
+                                    ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                                ):
+                                    if _done_iters > 0:
+                                        local_vars.clear()
+                                        local_vars.update(pre_iter_vars)
+                                    _size_capped = True
+                                    break
+                            snapshots.append(_snap_c)
                         _done_iters = idx_n
-                        if idx_n in snap_lens:
-                            snapshots.append(dict(local_vars))
+                        if _jstop:
+                            _brk_stopped = True
+                            _run_capped = False
+                            break
                     if not (_size_capped and _done_iters == 0):
                         if _size_capped or not snapshots:
                             snapshots.append(dict(local_vars))
@@ -10756,6 +10861,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     for vs in distinct_cands:
                         cand_vars = dict(local_vars)
                         cand_done = 0
+                        _cand_brk = []
                         for i in vs:
                             pre_iter_vars = dict(cand_vars)
                             cand_vars[loop_var] = _int_literal_node(i)
@@ -10764,13 +10870,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                 dict(hdr_pt),
                                 _bind_unroll_var(hdr_ucm, loop_var, i),
                             ]
+                            _iter_jctx = {"cont": [], "brk": [], "stopped": None} if _has_jumps else None
                             _process_stmt_inline(body_stmt, cand_vars, func_map, depth + 1,
                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                                  fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
                                                  size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                                  nonconst_memo=nonconst_memo, dag_budget=loop_budget,
                                                  ssa_bindings=ssa_bindings,
-                                                 decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                                 decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                                 jump_ctx=_iter_jctx)
                             if loop_budget[2] is None and loop_budget[7] > _FN_INLINE_CALL_CAP:
                                 loop_budget[6] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
                                 loop_budget[2] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
@@ -10781,7 +10889,26 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                 cand_vars = pre_iter_vars
                                 _size_capped = True
                                 break
+                            _jstop = False
+                            if _has_jumps:
+                                _jok, _jstop = _apply_inline_iter_jumps(
+                                    cand_vars, _iter_jctx, _cand_brk, _hdr_decls, decl_meta,
+                                    loop_budget, ssa_bindings, nonfold_ids, no_inv_ids,
+                                )
+                                if not _jok:
+                                    cand_vars = pre_iter_vars
+                                    _size_capped = True
+                                    break
                             cand_done += 1
+                            if _jstop:
+                                break
+                        if _has_jumps and _cand_brk and not _size_capped:
+                            if not _mux_jump_snaps(
+                                cand_vars, _cand_brk, _hdr_decls, None,
+                                decl_meta=decl_meta, dag_budget=loop_budget,
+                                ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                            ):
+                                _size_capped = True
                         if cand_done > _done_iters:
                             _done_iters = cand_done
                         snapshots.append(cand_vars)
@@ -10799,13 +10926,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         dict(hdr_pt),
                         _bind_unroll_var(hdr_ucm, loop_var, i),
                     ]
+                    _iter_jctx = {"cont": [], "brk": [], "stopped": None} if _has_jumps else None
                     _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                          fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
                                          size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                          nonconst_memo=nonconst_memo, dag_budget=loop_budget,
                                          ssa_bindings=ssa_bindings,
-                                         decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                         decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                         jump_ctx=_iter_jctx)
                     if loop_budget[2] is None and loop_budget[7] > _FN_INLINE_CALL_CAP:
                         loop_budget[6] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
                         loop_budget[2] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
@@ -10818,7 +10947,30 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             local_vars.update(pre_iter_vars)
                         _size_capped = True
                         break
+                    _jstop = False
+                    if _has_jumps:
+                        _jok, _jstop = _apply_inline_iter_jumps(
+                            local_vars, _iter_jctx, _all_brk_exits, _hdr_decls, decl_meta,
+                            loop_budget, ssa_bindings, nonfold_ids, no_inv_ids,
+                        )
+                        if not _jok:
+                            if _done_iters > 0:
+                                local_vars.clear()
+                                local_vars.update(pre_iter_vars)
+                            _size_capped = True
+                            break
                     _done_iters = idx_n
+                    if _jstop:
+                        _brk_stopped = True
+                        _run_capped = False
+                        break
+                if _has_jumps and _all_brk_exits and not _size_capped:
+                    if not _mux_jump_snaps(
+                        local_vars, _all_brk_exits, _hdr_decls, None,
+                        decl_meta=decl_meta, dag_budget=loop_budget,
+                        ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                    ):
+                        _size_capped = True
             if _size_capped:
                 _dag_budget_trip(
                     loop_budget, loop_var or "?", _loop_body_lhs_names(body_stmt),
@@ -10917,6 +11069,9 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             _run_capped = _max_c > max_iter
             _size_capped = False
             _done_iters = 0
+            _has_jumps = bool(_stmt_jump_kinds(body_stmt))
+            _all_brk_exits = []
+            _brk_stopped = False
             loop_entry_vars = dict(local_vars)
             loop_budget = _fork_loop_budget(dag_budget)
             try:
@@ -10928,13 +11083,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     for idx_n in range(1, _limit + 1):
                         pre_iter_vars = dict(local_vars)
                         iter_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
+                        _iter_jctx = {"cont": [], "brk": [], "stopped": None} if _has_jumps else None
                         _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                              fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
                                              size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                              nonconst_memo=nonconst_memo, dag_budget=loop_budget,
                                              ssa_bindings=ssa_bindings,
-                                             decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                             decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                             jump_ctx=_iter_jctx)
                         if loop_budget[2] is None and loop_budget[7] > _FN_INLINE_CALL_CAP:
                             loop_budget[6] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
                             loop_budget[2] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
@@ -10947,9 +11104,37 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                 local_vars.update(pre_iter_vars)
                             _size_capped = True
                             break
+                        _jstop = False
+                        if _has_jumps:
+                            _jok, _jstop = _apply_inline_iter_jumps(
+                                local_vars, _iter_jctx, _all_brk_exits, (), decl_meta,
+                                loop_budget, ssa_bindings, nonfold_ids, no_inv_ids,
+                            )
+                            if not _jok:
+                                if _done_iters > 0:
+                                    local_vars.clear()
+                                    local_vars.update(pre_iter_vars)
+                                _size_capped = True
+                                break
+                        if idx_n in snap_set or (_jstop and any(sl >= idx_n for sl in snap_set)):
+                            _snap_c = dict(local_vars)
+                            if _has_jumps and _all_brk_exits:
+                                if not _mux_jump_snaps(
+                                    _snap_c, _all_brk_exits, (), None,
+                                    decl_meta=decl_meta, dag_budget=loop_budget,
+                                    ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                                ):
+                                    if _done_iters > 0:
+                                        local_vars.clear()
+                                        local_vars.update(pre_iter_vars)
+                                    _size_capped = True
+                                    break
+                            snapshots.append(_snap_c)
                         _done_iters = idx_n
-                        if idx_n in snap_set:
-                            snapshots.append(dict(local_vars))
+                        if _jstop:
+                            _brk_stopped = True
+                            _run_capped = False
+                            break
                     if not (_size_capped and _done_iters == 0):
                         if _size_capped or not snapshots:
                             snapshots.append(dict(local_vars))
@@ -10958,13 +11143,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     for idx_n in range(1, _limit + 1):
                         pre_iter_vars = dict(local_vars)
                         iter_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
+                        _iter_jctx = {"cont": [], "brk": [], "stopped": None} if _has_jumps else None
                         _process_stmt_inline(body_stmt, local_vars, func_map, depth + 1,
                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                              fn_unroll_const_map=fn_unroll_const_map, scope=iter_scope,
                                              size_memo=size_memo, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
                                              nonconst_memo=nonconst_memo, dag_budget=loop_budget,
                                              ssa_bindings=ssa_bindings,
-                                             decl_meta=(dict(decl_meta) if decl_meta is not None else None))
+                                             decl_meta=(dict(decl_meta) if decl_meta is not None else None),
+                                             jump_ctx=_iter_jctx)
                         if loop_budget[2] is None and loop_budget[7] > _FN_INLINE_CALL_CAP:
                             loop_budget[6] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
                             loop_budget[2] = ("fn-inline-calls", _FN_INLINE_CALL_CAP)
@@ -10977,7 +11164,30 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                                 local_vars.update(pre_iter_vars)
                             _size_capped = True
                             break
+                        _jstop = False
+                        if _has_jumps:
+                            _jok, _jstop = _apply_inline_iter_jumps(
+                                local_vars, _iter_jctx, _all_brk_exits, (), decl_meta,
+                                loop_budget, ssa_bindings, nonfold_ids, no_inv_ids,
+                            )
+                            if not _jok:
+                                if _done_iters > 0:
+                                    local_vars.clear()
+                                    local_vars.update(pre_iter_vars)
+                                _size_capped = True
+                                break
                         _done_iters = idx_n
+                        if _jstop:
+                            _brk_stopped = True
+                            _run_capped = False
+                            break
+                    if _has_jumps and _all_brk_exits and not _size_capped:
+                        if not _mux_jump_snaps(
+                            local_vars, _all_brk_exits, (), None,
+                            decl_meta=decl_meta, dag_budget=loop_budget,
+                            ssa_bindings=ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids,
+                        ):
+                            _size_capped = True
                 if _size_capped:
                     _dag_budget_trip(
                         loop_budget, "repeat", _loop_body_lhs_names(body_stmt),
@@ -12939,6 +13149,68 @@ def _psig_resolve_count(ast_mod_type, field, reason=None):
 
 
 
+def _ensure_psig_built(mod_name, psig):
+    """Materialize a deferred per-psig signal/const map on demand from _PSIG_LAZY_RECIPES."""
+    if (mod_name, psig) in fo4_state._PSIG_MODULE_MAP and (mod_name, psig) in fo4_state._PSIG_CONST_MAPS:
+        return True
+    recipe = fo4_state._PSIG_LAZY_RECIPES.get(mod_name)
+    if recipe is None:
+        return False
+    mod_json, fmap, _def_ov, _mod_scope_base, _scope_ext, _by_psig = recipe
+    _rec = _by_psig.get(psig)
+    if _rec is None:
+        return False
+    _t0 = time.time()
+    _rp = _rec.get("params") or {}
+    _ov = dict(_def_ov)
+    _ov.update(_rp)
+    _skip_p = {_pk for _pk, _ in psig} - set(_rp.keys())
+    _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p,
+                               scope_defaults=_mod_scope_base)
+    _pt = extract_param_types(mod_json, _cm)
+    fo4_state._PSIG_CONST_MAPS[(mod_name, psig)] = (_cm, _pt)
+    _saved_mod = fo4_state._CUR_MODULE[0]
+    _saved_ctx = fo4_state._PSIG_CTX[0]
+    _saved_psym = fo4_state._PARAM_SYM_OUT[0]
+    _saved_freads = fo4_state._FOLDED_READS_OUT[0]
+    _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
+    _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+    _saved_cedepth = fo4_state._COND_ELSE_DEPTH[0]
+    _saved_td_stack = list(fo4_state._ENCL_TYPEDEF_STACK)
+    _fold_reads_p = set()
+    _opt_writes_p = set()
+    fo4_state._CUR_MODULE[0] = mod_name
+    fo4_state._PSIG_CTX[0] = (mod_name, psig)
+    fo4_state._PARAM_SYM_OUT[0] = None
+    fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
+    fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
+    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+    fo4_state._COND_ELSE_DEPTH[0] = 0
+    fo4_state._ENCL_TYPEDEF_STACK.clear()
+    _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
+    try:
+        _pm = {}
+        walk_json_for_assignments(mod_json, _pm, func_map=fmap,
+                                  const_map=_psig_walk_cm, param_types=_pt)
+        fo4_state._PSIG_MODULE_MAP[(mod_name, psig)] = _pm
+        if _fold_reads_p:
+            fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
+        if _opt_writes_p:
+            fo4_state._SIGMAP_OPT_WRITES[id(_pm)] = frozenset(_opt_writes_p)
+    finally:
+        fo4_state._CUR_MODULE[0] = _saved_mod
+        fo4_state._PSIG_CTX[0] = _saved_ctx
+        fo4_state._PARAM_SYM_OUT[0] = _saved_psym
+        fo4_state._FOLDED_READS_OUT[0] = _saved_freads
+        fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
+        fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
+        fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth
+        fo4_state._ENCL_TYPEDEF_STACK[:] = _saved_td_stack
+    fo4_state._PSIG_STATS[1] += 1
+    fo4_state._PSIG_STATS[2] += time.time() - _t0
+    return True
+
+
 def _resolve_module_signals(ast_mod_type, module_map, elaborator_body):
     """SINGLE chokepoint for per-def vs per-psig signal-map resolution.
     Hit defs (bare param-conditional if-generate, per-psig map built) resolve
@@ -12963,6 +13235,8 @@ def _resolve_module_signals(ast_mod_type, module_map, elaborator_body):
                 _psig_resolve_count(ast_mod_type, "fb_nopsig", f"psig error {_pe!r}")
             if psig is not None:
                 m = fo4_state._PSIG_MODULE_MAP.get((ast_mod_type, psig))
+                if m is None and _ensure_psig_built(ast_mod_type, psig):
+                    m = fo4_state._PSIG_MODULE_MAP.get((ast_mod_type, psig))
                 if m is not None:
                     _psig_resolve_count(ast_mod_type, "hit")
                     return m
@@ -12981,6 +13255,8 @@ def _resolve_module_const_map(ast_mod_type, elaborator_body):
             psig = None
         if psig is not None:
             pair = fo4_state._PSIG_CONST_MAPS.get((ast_mod_type, psig))
+            if pair is None and _ensure_psig_built(ast_mod_type, psig):
+                pair = fo4_state._PSIG_CONST_MAPS.get((ast_mod_type, psig))
             if pair is not None:
                 return pair
     pair = fo4_state._MODULE_CONST_MAPS.get(ast_mod_type)
@@ -13066,13 +13342,19 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
     _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_keys,
                                scope_defaults=_mod_scope_base)
     _pt = extract_param_types(mod_json, _cm)
+    _lazy_recipe = fo4_state._PSIG_LAZY_RECIPES.get(ast_mod_type)
+    _lazy_by_psig = _lazy_recipe[5] if _lazy_recipe is not None else None
     _ucm_list = []
     for _ps_b in _sorted_psigs:
         _pair_b = fo4_state._PSIG_CONST_MAPS.get((ast_mod_type, _ps_b))
         if _pair_b is not None and isinstance(_pair_b[0], dict):
             _ucm_list.append(_pair_b[0])
         else:
-            _rp_b = _int_params_of_body(_psig_to_body[_ps_b])
+            _lrec = _lazy_by_psig.get(_ps_b) if _lazy_by_psig is not None else None
+            if _lrec is not None and isinstance(_lrec.get("params"), dict):
+                _rp_b = _lrec["params"]
+            else:
+                _rp_b = _int_params_of_body(_psig_to_body[_ps_b])
             _uov = dict(_def_ov)
             _uov.update(_rp_b)
             _uskip = {_pk for _pk, _ in _ps_b} - set(_rp_b.keys())
