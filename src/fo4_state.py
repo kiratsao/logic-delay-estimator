@@ -13,6 +13,7 @@ containers, and exception classes.
 from dataclasses import dataclass
 from types import MappingProxyType
 from knobs import env_present, env_raw
+import bisect
 import re
 import sys
 import time
@@ -1599,6 +1600,151 @@ def opt_overlapping_siblings(opt_key, candidates):
         if ok and (any_range or has_opt_range or len(toks_c) != n_o):
             out.append(cand)
     return out
+
+
+def build_opt_bucket_info(prefix, candidates):
+    """Pre-parse and interval-index one _ARRAY_BASE_INDEX bucket for fast overlap queries."""
+    if not prefix or not candidates:
+        return ((), False, {})
+    br = len(prefix) - 1
+    pt_raw = []
+    rng_raw = []
+    other = []
+    has_nested_brk = False
+    dot_map = {}
+    has_range_or_multi = False
+    orig_i = 0
+    for cand in candidates:
+        if not cand.startswith(prefix):
+            continue
+        tail_c = cand[br:]
+        if tail_c.find('[', 1) >= 0:
+            has_nested_brk = True
+        if '.' in tail_c:
+            pos = br
+            while True:
+                di = cand.find('.', pos)
+                if di < 0:
+                    break
+                dot_map.setdefault(cand[:di], []).append(cand)
+                pos = di + 1
+        toks_c = _parse_select_tokens(tail_c)
+        if not toks_c:
+            continue
+        parsed_c = tuple(
+            (k, _lit_bracket_range_ext(v) if k == "idx" else v,
+             (':' in v) if k == "idx" else False)
+            for k, v in toks_c
+        )
+        if len(parsed_c) == 1 and parsed_c[0][0] == "idx" and parsed_c[0][1] is not None:
+            lo, hi = parsed_c[0][1]
+            vc_colon = parsed_c[0][2]
+            if vc_colon or hi > lo:
+                has_range_or_multi = True
+                rng_raw.append((lo, hi, orig_i, cand, vc_colon))
+            else:
+                pt_raw.append((lo, orig_i, cand))
+        else:
+            has_range_or_multi = True
+            other.append((orig_i, cand, ':' in tail_c, parsed_c))
+        orig_i += 1
+    if not pt_raw and not rng_raw and not other:
+        return ((), has_nested_brk, dot_map)
+    pt_raw.sort(key=lambda t: (t[0], t[1]))
+    pt_pos = tuple(t[0] for t in pt_raw)
+    rng_raw.sort(key=lambda t: (t[0], t[1], t[2]))
+    rng_los = tuple(t[0] for t in rng_raw)
+    rng_max_hi = []
+    cur_m = None
+    for t in rng_raw:
+        hi = t[1]
+        if cur_m is None or hi > cur_m:
+            cur_m = hi
+        rng_max_hi.append(cur_m)
+    pbucket = (
+        prefix,
+        tuple(pt_raw), pt_pos,
+        tuple(rng_raw), rng_los, tuple(rng_max_hi),
+        tuple(other), has_range_or_multi,
+    )
+    return (pbucket, has_nested_brk, dot_map)
+
+
+def opt_overlapping_siblings_bucket(opt_key, pbucket):
+    """Return overlapping sibling keys for `opt_key` using an interval-indexed bucket tuple."""
+    if not opt_key or '[' not in opt_key or not pbucket:
+        return ()
+    b_prefix, pt_raw, pt_pos, rng_raw, rng_los, rng_max_hi, other, has_range_or_multi = pbucket
+    br = opt_key.find('[')
+    prefix = opt_key[:br] + "["
+    if prefix != b_prefix:
+        return ()
+    toks_o = _parse_select_tokens(opt_key[br:])
+    if not toks_o:
+        return ()
+    parsed_o = [(k, _lit_bracket_range_ext(v) if k == "idx" else v) for k, v in toks_o]
+    is_point = all(k != "idx" or (':' not in raw_v and v is not None and v[0] == v[1]) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    has_opt_range = any(k == "idx" and (':' in raw_v or (v is not None and v[1] > v[0])) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    n_o = len(parsed_o)
+    if not has_range_or_multi and is_point and n_o == 1:
+        return ()
+    hits = []
+    ko0, vo0 = parsed_o[0]
+    if pt_raw and not (is_point and n_o == 1):
+        if ko0 != "idx":
+            for _, oi, cand in pt_raw:
+                if cand != opt_key:
+                    hits.append((oi, cand))
+        elif vo0 is not None and (has_opt_range or n_o != 1):
+            q_lo, q_hi = vo0
+            start = bisect.bisect_left(pt_pos, q_lo)
+            end = bisect.bisect_right(pt_pos, q_hi)
+            for j in range(start, end):
+                _, oi, cand = pt_raw[j]
+                if cand != opt_key:
+                    hits.append((oi, cand))
+    if rng_raw:
+        if ko0 != "idx":
+            for _, _, oi, cand, _ in rng_raw:
+                if cand != opt_key:
+                    hits.append((oi, cand))
+        elif vo0 is not None:
+            q_lo, q_hi = vo0
+            start = bisect.bisect_left(rng_max_hi, q_lo)
+            end = bisect.bisect_right(rng_los, q_hi)
+            for j in range(start, end):
+                lo, hi, oi, cand, hc = rng_raw[j]
+                if hi < q_lo or cand == opt_key:
+                    continue
+                if is_point and n_o == 1 and not hc:
+                    continue
+                hits.append((oi, cand))
+    for oi, cand, has_colon_tail, parsed_c in other:
+        if cand == opt_key:
+            continue
+        if is_point and n_o == 1 and not has_colon_tail:
+            continue
+        ok = True
+        any_range = False
+        for (ko, vo), (kc, rc, vc_colon) in zip(parsed_o, parsed_c):
+            if ko != kc:
+                any_range = True
+                break
+            if ko == "fld":
+                if vo != rc:
+                    ok = False
+                    break
+            else:
+                if vo is None or rc is None or vo[1] < rc[0] or rc[1] < vo[0]:
+                    ok = False
+                    break
+                if rc[1] > rc[0] or vc_colon:
+                    any_range = True
+        if ok and (any_range or has_opt_range or len(parsed_c) != n_o):
+            hits.append((oi, cand))
+    if len(hits) > 1:
+        hits.sort(key=lambda t: t[0])
+    return tuple(c for _, c in hits)
 
 
 def index_partial_override_key(k):
