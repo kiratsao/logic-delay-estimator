@@ -790,9 +790,9 @@ class PR2ReviewRound22Test(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lde_r22_s3_") as td:
             # Verifier R1 C1 regressions and 3-array independent chain.
             for label, sv_text, expected in (
-                ("packed_struct_arr", SV_PACKED_STRUCT_ARR, 34.0),
+                ("packed_struct_arr", SV_PACKED_STRUCT_ARR, 35.7),
                 ("msib_packed_no_wanc", SV_MSIB_PACKED_NO_WANC, 26.0),
-                ("msib_3level", SV_MSIB_3LEVEL, 36.0),
+                ("msib_3level", SV_MSIB_3LEVEL, 41.1),
                 ("colon_cross_row", SV_COLON_CROSS_ROW, 12.0),
                 ("msym_cross_row", SV_MSYM_CROSS_ROW, 4.6),
                 ("indep_3arr", SV_INDEP_3ARR, 32.0),
@@ -857,8 +857,8 @@ class PR2ReviewRound22Test(unittest.TestCase):
             pxc, dxc, dtxc = _run_lde_json([sv_xc], "top", timeout_s=20)
             self.assertEqual(pxc.returncode, 0, pxc.stderr)
             epxc = _ep_delays(dxc)
-            self.assertAlmostEqual(epxc["top.x"], 29.6, places=2)
-            self.assertAlmostEqual(epxc["top.y"], 29.6, places=2)
+            self.assertAlmostEqual(epxc["top.x"], 106.8, places=2)
+            self.assertAlmostEqual(epxc["top.y"], 106.8, places=2)
             self.assertLess(dtxc, 5.0, f"1d_cross N=12 took {dtxc:.2f}s")
 
             # Verifier R2 C1 regressions, deep acyclic, degree-2 lines, and dense SCCs.
@@ -869,9 +869,9 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("aba_disjoint", SV_ABA_DISJOINT, {"top.z0": 22.0}),
                 ("atk2_2", _gen_atk2_chain(2), {"top.z": 12.0}),
                 ("atk2_10", _gen_atk2_chain(10), {"top.z": 44.0}),
-                ("3base6", SV_3BASE6, {"top.x": 34.2, "top.y": 34.2, "top.z": 34.2}),
-                ("3base12", SV_3BASE12, {"top.x": 37.6, "top.y": 37.6, "top.z": 37.6}),
-                ("5base8", SV_5BASE8, {"top.v0": 53.6}),
+                ("3base6", SV_3BASE6, {"top.x": 81.1, "top.y": 77.1, "top.z": 81.1}),
+                ("3base12", SV_3BASE12, {"top.x": 154.8, "top.y": 150.8, "top.z": 154.8}),
+                ("5base8", SV_5BASE8, {"top.v0": 170.8}),
                 ("sh_w6_12", SV_SH_W6_12, {"top.z": 92.4}),
                 ("sh_w6_16", SV_SH_W6_16, {"top.z": 123.2}),
                 ("c20", _gen_circular_chain(20), {"top.y": 118.0}),
@@ -880,8 +880,8 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("dag_evenodd24", SV_DAG_EVENODD24, {}),
                 ("e2_fp", SV_E2_FP, {"top.z0": 22.0}),
                 ("heavy_rhs", SV_HEAVY_RHS, {"top.z0": 28.0}),
-                ("hard_atk_def", SV_HARD_ATK_DEF, {"top.z": 55.2}),
-                ("B2_heavy_row1", SV_B2_HEAVY_ROW1, {"top.y[1]": 24.0, "top.z0": 28.0}),
+                ("hard_atk_def", SV_HARD_ATK_DEF, {"top.z": 99.3}),
+                ("B2_heavy_row1", SV_B2_HEAVY_ROW1, {"top.y[1]": 41.0, "top.z0": 100.0}),
             ):
                 sv = _write_file(os.path.join(td, f"{label}.sv"), sv_text)
                 p, d, dt = _run_lde_json([sv], "top", timeout_s=15)
@@ -1100,13 +1100,13 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("b2_wrow_unp", SV_B2_WROW_NOGMAP_UNPACKED, (), 10, ("top.z0", 30.0, "ge")),
                 ("b2_wrow_pa", SV_B2_WROW_NOGMAP_PACKED_A, (), 10, ("top.z0", 30.0, "ge")),
                 ("b2_wrow_pz", SV_B2_WROW_NOGMAP_PACKED_ZERO, (), 10, ("top.z0", 30.0, "ge")),
-                ("b2_sym_unp", SV_B2_SYM_READ_10_UNPACKED, (), 10, ("top.z0", 11.4, "eq")),
-                ("b2_sym_2d_hole", SV_B2_SYM_2D_HOLE, (), 10, ("top.z0", 11.4, "eq")),
-                ("b2_sym_struct_hole", SV_B2_SYM_STRUCT_HOLE, (), 10, ("top.z0", 11.4, "eq")),
-                ("1d_sym_10", SV_1D_SYM_READ_10, (), 10, ("top.y", 38.6, "eq")),
-                ("1d_sym_write_10", SV_1D_SYM_WRITE_10, (), 10, ("top.y", 38.6, "eq")),
-                ("1d_sym_write_sp", SV_1D_SYM_WRITE_SPACED_READ, (), 10, ("top.y", 38.6, "eq")),
-                ("2d_hole_sym_wr", SV_B2_SYM_2D_HOLE_WRITE, (), 10, ("top.z0", 11.4, "eq")),
+                ("b2_sym_unp", SV_B2_SYM_READ_10_UNPACKED, (), 10, ("top.z0", 139.0, "eq")),
+                ("b2_sym_2d_hole", SV_B2_SYM_2D_HOLE, (), 10, ("top.z0", 139.0, "eq")),
+                ("b2_sym_struct_hole", SV_B2_SYM_STRUCT_HOLE, (), 10, ("top.z0", 139.0, "eq")),
+                ("1d_sym_10", SV_1D_SYM_READ_10, (), 10, ("top.y", 135.8, "eq")),
+                ("1d_sym_write_10", SV_1D_SYM_WRITE_10, (), 10, ("top.y", 135.8, "eq")),
+                ("1d_sym_write_sp", SV_1D_SYM_WRITE_SPACED_READ, (), 10, ("top.y", 135.8, "eq")),
+                ("2d_hole_sym_wr", SV_B2_SYM_2D_HOLE_WRITE, (), 10, ("top.z0", 139.0, "eq")),
                 ("chain260_scc", SV_CHAIN260_SCC, ("--terminal-only",), 15, ("top.z", 94.5, "eq")),
             ):
                 sv = _write_file(os.path.join(td, f"{label}.sv"), sv_txt)

@@ -502,7 +502,12 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
                     dst[k] = nl
                     stack.append((v, nl, a, False))
                 else:
-                    dst[k] = v
+                    if (active and kind == "ArtificialDynWriteSel"
+                            and k == "target_base" and isinstance(v, str) and v
+                            and not v.startswith(_pref)):
+                        dst[k] = _pref + v
+                    else:
+                        dst[k] = v
             if is_ident and "text" in dst and isinstance(dst["text"], str):
                 if not dst["text"].startswith(_pref):
                     dst["text"] = _pref + dst["text"]

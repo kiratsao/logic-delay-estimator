@@ -293,16 +293,26 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
         if '[' not in fk or fk.endswith("_dpin"):
             continue
         _folded_by_pfx.setdefault(fk[:fk.find('[') + 1], []).append(fk)
+    _csr_buckets = {}
+
+    def _csr_bucket(pfx, keys):
+        pb = _csr_buckets.get(pfx)
+        if pb is None:
+            pb = fo4_state.build_opt_bucket_info(pfx, keys)[0]
+            _csr_buckets[pfx] = pb
+        return pb
+
     for pfx, fks in _folded_by_pfx.items():
         _indexed_f = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
         if _indexed_f:
+            _pb_f = _csr_bucket(pfx, _indexed_f)
             for fk in fks:
                 _fk_brk = fk + "["
                 _fk_dot = fk + "."
                 for k in _indexed_f:
                     if k.startswith(_fk_brk) or k.startswith(_fk_dot):
                         edges.append((k, fk))
-                for _sib in fo4_state.opt_overlapping_siblings(fk, _indexed_f):
+                for _sib in fo4_state.opt_overlapping_siblings_bucket(fk, _pb_f):
                     edges.append((_sib, fk))
         sym_keys = fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
         if not sym_keys:
@@ -326,8 +336,9 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
                 edges.append((sk, stok))
             for k in sub_keys:
                 edges.append((stok, k))
+        _pb_s = _csr_bucket(pfx, keys)
         for k in sub_keys:
-            for _sib in fo4_state.opt_overlapping_siblings(k, keys):
+            for _sib in fo4_state.opt_overlapping_siblings_bucket(k, _pb_s):
                 edges.append((_sib, k))
     for ok in fo4_state._OPTIONAL_WRITE_KEYS:
         if ok.endswith("_dpin"):
@@ -386,12 +397,9 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
         _indexed = fo4_state._ARRAY_BASE_INDEX.get(_opfx, ())
         if not _indexed:
             continue
-        _plen = len(_opfx)
-        _range_sibs = [c for c in _indexed if ':' in c[_plen:]]
+        _pb_o = _csr_bucket(_opfx, _indexed)
         for ok in _oks:
-            _tail = ok[_plen:]
-            _cands = _indexed if (':' in _tail or '][' in _tail or '.' in _tail) else _range_sibs
-            for _sib in fo4_state.opt_overlapping_siblings(ok, _cands):
+            for _sib in fo4_state.opt_overlapping_siblings_bucket(ok, _pb_o):
                 edges.append((_sib, ok))
     for xbase, keys in fo4_state._STRUCT_MEMBER_CHILDREN.items():
         tok = "\x01st:" + xbase

@@ -522,6 +522,8 @@ def _collect_select_signals_where(node, pred, descend_selectors=False, _depth=0,
         return out
     _visited.add(nid)
     kind = node.get("kind", "")
+    if not kind or kind in _SUBST_LEAF_KINDS:
+        return out
     if kind in ("IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
                 "ElementSelectExpression", "ElementSelect", "ScopedName"):
         if pred(node):
@@ -533,7 +535,7 @@ def _collect_select_signals_where(node, pred, descend_selectors=False, _depth=0,
                 out.extend(_collect_select_signals_where(sel, pred, True, _depth + 1, _visited))
         return out
     for k, v in node.items():
-        if k in ("kind", "operator", "operatorToken", "attributes", "type", "selector", "name", "key", "port", "port_name"):
+        if k in _SUBST_SKIP_KEYS or k in ("kind", "operator", "attributes", "type", "selector", "name", "key", "port", "port_name"):
             continue
         if isinstance(v, dict):
             out.extend(_collect_select_signals_where(v, pred, descend_selectors, _depth + 1, _visited))
@@ -586,10 +588,21 @@ def _stamp_folded_select_lit(expr, val):
 def _fold_const_selects(node, const_map, param_types=None):
     """Fold constant BitSelect and range-select endpoints in AST JSON."""
     if isinstance(node, list):
-        return [_fold_const_selects(x, const_map, param_types) for x in node]
+        out_l = None
+        for idx, x in enumerate(node):
+            fx = _fold_const_selects(x, const_map, param_types)
+            if fx is not x:
+                if out_l is None:
+                    out_l = list(node[:idx])
+                out_l.append(fx)
+            elif out_l is not None:
+                out_l.append(x)
+        return node if out_l is None else out_l
     if not isinstance(node, dict):
         return node
     k = node.get("kind", "")
+    if not k or k in _SUBST_LEAF_KINDS:
+        return node
     if k == "BitSelect":
         expr = node.get("expr")
         if isinstance(expr, dict):
@@ -601,8 +614,7 @@ def _fold_const_selects(node, const_map, param_types=None):
                 out["expr"] = _stamp_folded_select_lit(expr, val)
                 return out
     if k in _RANGE_SELECT_KINDS:
-        out = dict(node)
-        changed = False
+        out = None
         for side in ("left", "right"):
             ep = node.get(side)
             if isinstance(ep, dict):
@@ -610,14 +622,16 @@ def _fold_const_selects(node, const_map, param_types=None):
                     continue
                 val = _eval_select_index(ep, const_map, param_types)
                 if val is not None:
+                    if out is None:
+                        out = dict(node)
                     out[side] = _stamp_folded_select_lit(ep, val)
-                    changed = True
                 else:
                     sub_ep = _fold_const_selects(ep, const_map, param_types)
                     if sub_ep is not ep:
+                        if out is None:
+                            out = dict(node)
                         out[side] = sub_ep
-                        changed = True
-        return out if changed else node
+        return node if out is None else out
     if const_map and k == "SequentialBlockStatement":
         items = node.get("items")
         if isinstance(items, list):
@@ -708,13 +722,17 @@ def _fold_const_selects(node, const_map, param_types=None):
                 else:
                     out[kk] = vv
             return out
-    out = {}
+    out = None
     for kk, vv in node.items():
+        if kk in _SUBST_SKIP_KEYS:
+            continue
         if isinstance(vv, (dict, list)):
-            out[kk] = _fold_const_selects(vv, const_map, param_types)
-        else:
-            out[kk] = vv
-    return out
+            nv = _fold_const_selects(vv, const_map, param_types)
+            if nv is not vv:
+                if out is None:
+                    out = dict(node)
+                out[kk] = nv
+    return node if out is None else out
 
 
 def _strip_shadow(mapping, names):
@@ -1144,13 +1162,31 @@ def _call_may_mutate_arg_bases(inv_node, func_map=None):
     return out
 
 
+_SUBST_SKIP_KEYS = frozenset((
+    "trivia", "operatorToken", "openBrace", "closeBrace",
+    "openParen", "closeParen", "openBracket", "closeBracket",
+    "comma", "semicolon", "colon", "question", "dot",
+))
+_SUBST_LEAF_KINDS = frozenset((
+    "IntegerLiteralExpression", "RealLiteralExpression",
+    "StringLiteralExpression", "UnbasedUnsizedLiteralExpression",
+    "IntegerVectorExpression",
+))
+_POISON_SKIP_KEYS = _SUBST_SKIP_KEYS | frozenset(("identifier", "literal"))
+
+
 def _poison_modified_scalars(node, scalar_env, func_map=None):
     """Mark any tracked scalar modified inside an unresolvable branch as None (fail-closed)."""
+    if (not scalar_env or node is None
+            or not any(isinstance(v, int) and not isinstance(v, bool) for v in scalar_env.values())):
+        return
     stack = [node]
     while stack:
         cur = stack.pop()
         if isinstance(cur, dict):
             k = cur.get("kind", "")
+            if k in _SUBST_LEAF_KINDS or (not k and "text" in cur and "trivia" in cur):
+                continue
             if k in _CONST_FOR_INC_DEC_KINDS:
                 base_nm = _scalar_base_name(extract_single_name(cur.get("operand")))
                 if base_nm in scalar_env:
@@ -1164,8 +1200,8 @@ def _poison_modified_scalars(node, scalar_env, func_map=None):
                 for base_nm in _call_may_mutate_arg_bases(cur, func_map):
                     if base_nm in scalar_env:
                         scalar_env[base_nm] = None
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
+            for kk, v in cur.items():
+                if kk not in _POISON_SKIP_KEYS and isinstance(v, (dict, list)):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
@@ -1206,6 +1242,8 @@ def _collect_proc_written_bases(node, func_map=None):
         cur = stack.pop()
         if isinstance(cur, dict):
             k = cur.get("kind", "")
+            if k in _SUBST_LEAF_KINDS or (not k and "text" in cur and "trivia" in cur):
+                continue
             if k in _CONST_FOR_INC_DEC_KINDS:
                 bn = _scalar_base_name(extract_single_name(cur.get("operand")))
                 if bn:
@@ -1216,8 +1254,8 @@ def _collect_proc_written_bases(node, func_map=None):
                     out.add(bn)
             elif k == "InvocationExpression":
                 out.update(_call_may_mutate_arg_bases(cur, func_map))
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
+            for kk, v in cur.items():
+                if kk not in _POISON_SKIP_KEYS and isinstance(v, (dict, list)):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
@@ -1226,10 +1264,12 @@ def _collect_proc_written_bases(node, func_map=None):
     return out
 
 
-def _collect_proc_reassignment_info(node):
-    """Return (reassigned_bases, has_task_call) for a procedural block."""
+def _collect_proc_block_info(node):
+    """Return (reassigned_bases, has_task_call, needs_proc_const) for a procedural block."""
     counts = {}
     has_task_call = False
+    needs_proc_const = False
+    _pc_loop_kinds = ("LoopStatement", "DoWhileStatement", "WhileLoopStatement", "DoWhileLoopStatement")
     _loop_kinds = (
         "ForLoopStatement",
         "LoopStatement",
@@ -1244,6 +1284,13 @@ def _collect_proc_reassignment_info(node):
         cur, in_loop = stack.pop()
         if isinstance(cur, dict):
             k = cur.get("kind", "")
+            if k in _SUBST_LEAF_KINDS or (not k and "text" in cur and "trivia" in cur):
+                continue
+            if not needs_proc_const and (
+                k in _pc_loop_kinds
+                or (k == "ForLoopStatement" and not cur.get("steps"))
+            ):
+                needs_proc_const = True
             weight = 2 if in_loop else 1
             if k in ("ExpressionStatement", "VoidCastedCallStatement"):
                 inner = cur.get("expr")
@@ -1296,7 +1343,7 @@ def _collect_proc_reassignment_info(node):
                 continue
             child_loop = in_loop or (k in _loop_kinds)
             for kk, v in cur.items():
-                if kk in ("kind", "attributes", "type"):
+                if kk in ("kind", "attributes", "type") or kk in _SUBST_SKIP_KEYS:
                     continue
                 if isinstance(v, (dict, list)):
                     stack.append((v, child_loop))
@@ -1304,7 +1351,13 @@ def _collect_proc_reassignment_info(node):
             for it in cur:
                 if isinstance(it, (dict, list)):
                     stack.append((it, in_loop))
-    return {bn for bn, c in counts.items() if c >= 2}, has_task_call
+    return {bn for bn, c in counts.items() if c >= 2}, has_task_call, needs_proc_const
+
+
+def _collect_proc_reassignment_info(node):
+    """Return (reassigned_bases, has_task_call) for a procedural block."""
+    reassigned, has_task_call, _ = _collect_proc_block_info(node)
+    return reassigned, has_task_call
 
 
 def _collect_proc_reassigned_bases(node):
@@ -1731,13 +1784,18 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
     if k == "ConditionalStatement":
         _poison_modified_scalars(item.get("predicate"), scalar_env, func_map=func_map)
         _poison_proc_const(item.get("predicate"), proc_const, func_map=func_map)
-        eff_cm = dict(_strip_shadow(const_map, shadow_decls) or {})
-        eff_pt = dict(_strip_shadow(param_types, shadow_decls) or {})
-        for sn, sv in scalar_env.items():
-            if isinstance(sv, int):
-                eff_cm[sn] = sv
-                if sn in scalar_ptypes:
-                    eff_pt[sn] = scalar_ptypes[sn]
+        _no_sc_sh = not shadow_decls and not scalar_env and not scalar_decls
+        if _no_sc_sh:
+            eff_cm = const_map or {}
+            eff_pt = param_types
+        else:
+            eff_cm = dict(_strip_shadow(const_map, shadow_decls) or {})
+            eff_pt = dict(_strip_shadow(param_types, shadow_decls) or {})
+            for sn, sv in scalar_env.items():
+                if isinstance(sv, int):
+                    eff_cm[sn] = sv
+                    if sn in scalar_ptypes:
+                        eff_pt[sn] = scalar_ptypes[sn]
         cv = _eval_const_cond_stmt(item, eff_cm, eff_pt)
         if cv == 1:
             _walk_const_for_item(item.get("statement"), local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
@@ -1759,17 +1817,22 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         # Runtime condition: poison modified scalars and fall back to normal walk.
         _poison_modified_scalars(item.get("statement"), scalar_env, func_map=func_map)
         _poison_modified_scalars(item.get("elseClause"), scalar_env, func_map=func_map)
-        _cond_cm = dict(_strip_shadow(const_map, scalar_decls | shadow_decls) or {})
-        _cond_pt = dict(_strip_shadow(param_types, scalar_decls | shadow_decls) or {})
-        _scalar_ints = {sn: sv for sn, sv in scalar_env.items() if isinstance(sv, int)}
-        for sn, sv in _scalar_ints.items():
-            _cond_cm[sn] = sv
-            if sn in scalar_ptypes:
-                _cond_pt[sn] = scalar_ptypes[sn]
-        _cond_ucm = _merge_unroll_dict(
-            _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls),
-            _scalar_ints,
-        )
+        if _no_sc_sh:
+            _cond_cm = const_map or {}
+            _cond_pt = param_types
+            _cond_ucm = unroll_const_map
+        else:
+            _cond_cm = dict(_strip_shadow(const_map, scalar_decls | shadow_decls) or {})
+            _cond_pt = dict(_strip_shadow(param_types, scalar_decls | shadow_decls) or {})
+            _scalar_ints = {sn: sv for sn, sv in scalar_env.items() if isinstance(sv, int)}
+            for sn, sv in _scalar_ints.items():
+                _cond_cm[sn] = sv
+                if sn in scalar_ptypes:
+                    _cond_pt[sn] = scalar_ptypes[sn]
+            _cond_ucm = _merge_unroll_dict(
+                _strip_shadow_unroll(unroll_const_map, scalar_decls | shadow_decls),
+                _scalar_ints,
+            )
         walk_json_for_assignments(item, local_map, active_conds, func_map, _cond_cm, param_types=_cond_pt,
                                   fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                   unroll_const_map=_cond_ucm, proc_const=proc_const)
@@ -1901,6 +1964,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(body))
                 fo4_state._LOOP_JUMP_STACK.append([[], []])
                 _poisoned_opt = False
+                _loop_nf = {}
                 try:
                     for i in _run_vals:
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
@@ -1927,7 +1991,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             iter_pt.pop(loop_var, None)
                         # Substitute ONLY loop_var across the body so mutable tracked
                         # scalars (e.g. `idx++`) remain writable identifiers.
-                        subst_body = _substitute_idents(body, {loop_var: _typed_int_literal_node(i, _lv_type)})
+                        subst_body = _substitute_idents(
+                            body, {loop_var: _typed_int_literal_node(i, _lv_type)},
+                            nonfold_ids=_loop_nf, _has_brk_keys=False, cow=True,
+                        )
                         iter_saved = {}
                         iter_pc_saved = {} if proc_const is not None else None
                         _pre_opt_pc = dict(proc_const) if (_is_opt and proc_const is not None) else None
@@ -1969,10 +2036,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
-                                if _mv.get("__snap_frozen"):
-                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                else:
-                                    _mv["__capped"] = _site
+                                local_map[_mk] = {**_mv, "__capped": _site}
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -2037,10 +2101,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
                                 if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                    if _mv.get("__snap_frozen"):
-                                        local_map[_mk] = {**_mv, "__capped": _site}
-                                    else:
-                                        _mv["__capped"] = _site
+                                    local_map[_mk] = {**_mv, "__capped": _site}
                         return
                 fo4_state._FOR_LOOP_DEPTH[0] += 1
                 fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
@@ -2072,10 +2133,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                if _mv.get("__snap_frozen"):
-                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                else:
-                                    _mv["__capped"] = _site
+                                local_map[_mk] = {**_mv, "__capped": _site}
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -2149,10 +2207,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                 for _mk, _mv in local_map.items():
                                     if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                        if _mv.get("__snap_frozen"):
-                                            local_map[_mk] = {**_mv, "__capped": _site}
-                                        else:
-                                            _mv["__capped"] = _site
+                                        local_map[_mk] = {**_mv, "__capped": _site}
                         return
                 _saw_brk = False
                 fo4_state._FOR_LOOP_DEPTH[0] += 1
@@ -2206,10 +2261,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                if _mv.get("__snap_frozen"):
-                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                else:
-                                    _mv["__capped"] = _site
+                                local_map[_mk] = {**_mv, "__capped": _site}
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -2297,6 +2349,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         return
 
     kind = json_node.get("kind", "")
+    if not kind or kind in _SUBST_LEAF_KINDS:
+        return
     if kind == "ModuleDeclaration" and param_types is None:
         param_types = extract_param_types(json_node, const_map)
     if fn_const_map is None:
@@ -2409,8 +2463,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _p_stmt = json_node.get("statement")
         if not isinstance(_p_stmt, dict):
             return
-        _proc_pc = {}
-        _reassigned, _has_task_call = _collect_proc_reassignment_info(_p_stmt)
+        _reassigned, _has_task_call, _needs_pc = _collect_proc_block_info(_p_stmt)
+        _proc_pc = {} if _needs_pc else None
         if not _reassigned and not _has_task_call:
             walk_json_for_assignments(_p_stmt, local_map, active_conds, func_map, const_map, param_types=param_types,
                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
@@ -2423,6 +2477,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         walk_json_for_assignments(_p_stmt, local_map, active_conds, func_map, const_map, param_types=param_types,
                                   fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                   unroll_const_map=unroll_const_map, proc_const=_proc_pc)
+        _sel_hit_cache = {}
         for _ak, _av in local_map.items():
             if not isinstance(_av, dict):
                 continue
@@ -2440,8 +2495,18 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _seen.add(_cid)
                 if _cur.get("kind") == "ArtificialMux":
                     _sels = _cur.get("selects") or ()
-                    if _has_task_call or any(_collect_all_idents(_sel) & _reassigned for _sel in _sels):
+                    if _has_task_call:
                         _cur["__reassigned_select"] = True
+                    else:
+                        for _sel in _sels:
+                            _sid = id(_sel)
+                            _hit = _sel_hit_cache.get(_sid)
+                            if _hit is None:
+                                _hit = _ast_mentions_any_ident(_sel, _reassigned)
+                                _sel_hit_cache[_sid] = _hit
+                            if _hit:
+                                _cur["__reassigned_select"] = True
+                                break
                     for _br in _cur.get("branches") or ():
                         if isinstance(_br, dict):
                             _stack.append(_br)
@@ -2449,7 +2514,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         if isinstance(_sel, dict):
                             _stack.append(_sel)
                 else:
-                    for _vv in _cur.values():
+                    for _kk, _vv in _cur.items():
+                        if _kk in _SUBST_SKIP_KEYS:
+                            continue
                         if isinstance(_vv, dict):
                             _stack.append(_vv)
                         elif isinstance(_vv, list):
@@ -2911,9 +2978,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _run_capped = bool(_tmp_n >= max_iter and _loop_continues(_tmp_i, bound, cmp_op))
                     n = 0
                     _dbg = logging.getLogger(__name__)
+                    _loop_nf = {}
                     for i in _run_vals:
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
-                        substituted = _substitute_idents(body, {loop_var: _int_literal_node(i)})
+                        substituted = _substitute_idents(
+                            body, {loop_var: _int_literal_node(i)},
+                            nonfold_ids=_loop_nf, _has_brk_keys=False, cow=True,
+                        )
                         if _dbg.isEnabledFor(logging.DEBUG):
                             sample_lhs = []
                             def _collect_lhs(n_):
@@ -2963,10 +3034,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
-                                if _mv.get("__snap_frozen"):
-                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                else:
-                                    _mv["__capped"] = _site
+                                local_map[_mk] = {**_mv, "__capped": _site}
                         _psig_warn_once(("unroll-cap", "behavioral-for", loop_var),
                                         "behavioral for-loop unroll hit the %d cap "
                                         "-- iterations beyond the cap DROPPED (under-count)"
@@ -3079,10 +3147,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                         for _mk, _mv in local_map.items():
                                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                                if _mv.get("__snap_frozen"):
-                                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                                else:
-                                                    _mv["__capped"] = _site
+                                                local_map[_mk] = {**_mv, "__capped": _site}
                                     return
                             _saw_brk = False
                             fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
@@ -3123,10 +3188,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                     for _mk, _mv in local_map.items():
                                         if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                            if _mv.get("__snap_frozen"):
-                                                local_map[_mk] = {**_mv, "__capped": _site}
-                                            else:
-                                                _mv["__capped"] = _site
+                                            local_map[_mk] = {**_mv, "__capped": _site}
                             finally:
                                 fo4_state._LOOP_JUMP_STACK.pop()
                                 fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -3205,10 +3267,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
                                 if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                    if _mv.get("__snap_frozen"):
-                                        local_map[_mk] = {**_mv, "__capped": _site}
-                                    else:
-                                        _mv["__capped"] = _site
+                                    local_map[_mk] = {**_mv, "__capped": _site}
                         return
                 fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
                 fo4_state._LOOP_ACC_FLAGS_STACK.append(_analyze_loop_body_accum(_lbody))
@@ -3235,10 +3294,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                if _mv.get("__snap_frozen"):
-                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                else:
-                                    _mv["__capped"] = _site
+                                local_map[_mk] = {**_mv, "__capped": _site}
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -3314,10 +3370,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                 for _mk, _mv in local_map.items():
                                     if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                        if _mv.get("__snap_frozen"):
-                                            local_map[_mk] = {**_mv, "__capped": _site}
-                                        else:
-                                            _mv["__capped"] = _site
+                                        local_map[_mk] = {**_mv, "__capped": _site}
                         return
                 _saw_brk = False
                 fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
@@ -3357,10 +3410,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
-                                if _mv.get("__snap_frozen"):
-                                    local_map[_mk] = {**_mv, "__capped": _site}
-                                else:
-                                    _mv["__capped"] = _site
+                                local_map[_mk] = {**_mv, "__capped": _site}
                 finally:
                     fo4_state._LOOP_JUMP_STACK.pop()
                     fo4_state._LOOP_ACC_FLAGS_STACK.pop()
@@ -3750,6 +3800,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             # flag is up and the generic all-arms behavior is preserved.
             fo4_state._PSIG_IN_LOOP[0] += 1
             n = 0
+            _loop_nf = {}
             try:
                 for i in _run_vals:
                     _is_opt = i in _opt_iters
@@ -3916,7 +3967,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     if local_sigs and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
                                         continue
                                     _sub_node = (_gen_subst_locals(m, subst, local_names)
-                                                 if local_names else _substitute_idents(m, subst))
+                                                 if local_names else _substitute_idents(
+                                                     m, subst, nonfold_ids=_loop_nf,
+                                                     _has_brk_keys=False, cow=True,
+                                                 ))
                                     _sub_m = _fold_const_selects(_sub_node, _m_cm, _m_pt)
                                     walk_json_for_assignments(_sub_m,
                                                               local_map, active_conds, func_map, _m_cm,
@@ -3950,10 +4004,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                     for _mk, _mv in local_map.items():
                         if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
-                            if _mv.get("__snap_frozen"):
-                                local_map[_mk] = {**_mv, "__capped": _site}
-                            else:
-                                _mv["__capped"] = _site
+                            local_map[_mk] = {**_mv, "__capped": _site}
                     _psig_warn_once(("unroll-cap", "loop-generate", gv),
                                     "generate-for unroll hit the %d cap -- "
                                     "slots beyond the cap DROPPED (under-count)"
@@ -4049,10 +4100,12 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _record_param_sym_reads(_fe, const_map, unroll_const_map)
                         pred_conds.append(_fe)
         if isinstance(pred, dict):
-            _poison_proc_const(pred, proc_const, func_map=func_map)
-            walk_json_for_assignments(pred, local_map, active_conds, func_map, const_map, param_types=param_types,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                      unroll_const_map=unroll_const_map)
+            if proc_const is not None:
+                _poison_proc_const(pred, proc_const, func_map=func_map)
+            if _has_side_effect_expr(pred):
+                walk_json_for_assignments(pred, local_map, active_conds, func_map, const_map, param_types=param_types,
+                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                          unroll_const_map=unroll_const_map)
         _base_pc = dict(proc_const) if proc_const is not None else None
         _then_pc = dict(_base_pc) if _base_pc is not None else None
         _else_pc = dict(_base_pc) if _base_pc is not None else None
@@ -4080,6 +4133,91 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _opt_set.discard(_nm_bu)
         return
 
+    def _extract_dyn_write_part_sels(lhs_node, lhs_name):
+        """Return (dyn_base_exprs, target_base) for dynamic +:/-: LHS part-selects."""
+        if not isinstance(lhs_node, dict) or not lhs_name:
+            return ([], "")
+        dyn_sels = []
+        stack = [lhs_node]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, list):
+                for it in reversed(cur):
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+                continue
+            if not isinstance(cur, dict):
+                continue
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            ck = cur.get("kind", "")
+            if ck in ("AscendingRangeSelect", "DescendingRangeSelect"):
+                lp = cur.get("left")
+                if isinstance(lp, dict) and _eval_const_int(lp, const_map) is None:
+                    dyn_sels.append(lp)
+            elif ck in ("ElementSelect", "BitSelect"):
+                inner = cur.get("selector") or cur.get("expr")
+                if isinstance(inner, dict) and inner.get("kind") in (
+                    "AscendingRangeSelect", "DescendingRangeSelect",
+                ):
+                    stack.append(inner)
+            elif ck == "IdentifierSelectName":
+                sels = cur.get("selectors")
+                if isinstance(sels, list):
+                    stack.append(sels)
+            elif ck == "ElementSelectExpression":
+                sel = cur.get("selector")
+                if isinstance(sel, dict) and sel.get("kind") in (
+                    "ElementSelect", "BitSelect", "AscendingRangeSelect", "DescendingRangeSelect",
+                ):
+                    stack.append(sel)
+                base_n = cur.get("left") or cur.get("value") or cur.get("expr")
+                if isinstance(base_n, dict):
+                    stack.append(base_n)
+            elif ck in ("ScopedName", "ClassScopedName"):
+                for sk in ("right", "left"):
+                    sn = cur.get(sk)
+                    if isinstance(sn, dict):
+                        stack.append(sn)
+            elif ck == "MemberAccessExpression":
+                bn = cur.get("value") or cur.get("expression") or cur.get("expr") or cur.get("left")
+                if isinstance(bn, dict):
+                    stack.append(bn)
+        if not dyn_sels:
+            return ([], "")
+        target_base = lhs_name
+        if lhs_name.endswith(']') and '[' in lhs_name:
+            depth = 0
+            last_open = -1
+            for _i in range(len(lhs_name) - 1, -1, -1):
+                _ch = lhs_name[_i]
+                if _ch == ']':
+                    depth += 1
+                elif _ch == '[':
+                    depth -= 1
+                    if depth == 0:
+                        last_open = _i
+                        break
+            if last_open > 0:
+                _tail = lhs_name[last_open + 1:-1]
+                if "+:" in _tail or "-:" in _tail:
+                    target_base = lhs_name[:last_open]
+        return (dyn_sels, target_base)
+
+    def _wrap_dyn_write_rhs(rhs_node, lhs_node, lhs_name):
+        dyn_sels, target_base = _extract_dyn_write_part_sels(lhs_node, lhs_name)
+        if not dyn_sels or not isinstance(rhs_node, dict):
+            return rhs_node
+        return {
+            "kind": "ArtificialDynWriteSel",
+            "expr": rhs_node,
+            "selectors": dyn_sels,
+            "target_base": target_base,
+        }
+
     if kind == "ContinuousAssign":
         for assign in json_node.get("assignments", []):
             if isinstance(assign, dict):
@@ -4094,13 +4232,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _lhs_u = _unwrap_prop_seq(lhs_f)
                 while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
                     _lhs_u = _unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
-                _rhs_reg = ({**rhs, "__concat_lhs": True}
-                            if (isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                                and len(_lhs_sigs) > 1 and isinstance(rhs, dict))
-                            else rhs)
+                _is_concat_lhs = (
+                    isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
+                    and len(_lhs_sigs) > 1 and isinstance(rhs, dict)
+                )
+                _rhs_reg = {**rhs, "__concat_lhs": True} if _is_concat_lhs else rhs
                 for lhs_name in _lhs_sigs:
-                    _record_param_sym_lhs(lhs_name, _rhs_reg, const_map, unroll_const_map, is_ff=False, lhs_node=lhs_f)
-                    _register_assignment_expand(lhs_name, _rhs_reg, local_map, active_conds)
+                    _rhs_eff = _rhs_reg if _is_concat_lhs else _wrap_dyn_write_rhs(_rhs_reg, lhs_f, lhs_name)
+                    _record_param_sym_lhs(lhs_name, _rhs_eff, const_map, unroll_const_map, is_ff=False, lhs_node=lhs_f)
+                    _register_assignment_expand(lhs_name, _rhs_eff, local_map, active_conds)
         return
 
     # Compound assignments (`|=`, `&=`, `+=`, ...) have their own AST kind
@@ -4132,8 +4272,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             caller_ucm=unroll_const_map, fn_unroll_const_map=fn_unroll_const_map,
         )
         for lhs_name in extract_signals(lhs_node):
-            _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=False, lhs_node=lhs_node)
-            register_assignment(lhs_name, rhs, local_map, active_conds)
+            _rhs_eff = _wrap_dyn_write_rhs(rhs, lhs_node, lhs_name)
+            _record_param_sym_lhs(lhs_name, _rhs_eff, const_map, unroll_const_map, is_ff=False, lhs_node=lhs_node)
+            register_assignment(lhs_name, _rhs_eff, local_map, active_conds)
         return
 
     if kind in ("AssignmentExpression", "NonblockingAssignmentExpression"):
@@ -4173,13 +4314,16 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _lhs_u = _unwrap_prop_seq(lhs_f)
         while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
             _lhs_u = _unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
-        _rhs_reg = ({**rhs, "__concat_lhs": True}
-                    if (isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                        and len(_lhs_sigs) > 1 and isinstance(rhs, dict))
-                    else rhs)
+        _is_concat_lhs = (
+            isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
+            and len(_lhs_sigs) > 1 and isinstance(rhs, dict)
+        )
+        _rhs_reg = {**rhs, "__concat_lhs": True} if _is_concat_lhs else rhs
         for lhs_name in _lhs_sigs:
-            _record_param_sym_lhs(lhs_name, _rhs_reg, const_map, unroll_const_map, is_ff=is_ff, lhs_node=lhs_f)
-            _register_assignment_expand(lhs_name, _rhs_reg, local_map, active_conds, is_ff=is_ff)
+            _rhs_eff = (_rhs_reg if (is_ff or _is_concat_lhs)
+                        else _wrap_dyn_write_rhs(_rhs_reg, lhs_f, lhs_name))
+            _record_param_sym_lhs(lhs_name, _rhs_eff, const_map, unroll_const_map, is_ff=is_ff, lhs_node=lhs_f)
+            _register_assignment_expand(lhs_name, _rhs_eff, local_map, active_conds, is_ff=is_ff)
         return
 
     if kind == "VariableDeclarator":
@@ -4224,7 +4368,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             _poison_proc_const(json_node.get("operand"), proc_const, func_map=func_map)
 
     for k, v in json_node.items():
-        if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
+        if k not in ("kind", "operator", "attributes", "type") and k not in _SUBST_SKIP_KEYS and isinstance(v, (dict, list)):
             walk_json_for_assignments(v, local_map, active_conds, func_map, const_map, param_types=param_types,
                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                       unroll_const_map=unroll_const_map,
@@ -5892,21 +6036,29 @@ def _merge_scoped_local_siblings(full_key, left_key, val, var_map, share_refs):
     return base_expr
 
 
-def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
+def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_brk_keys=None, cow=False):
     """Deep-copy node with identifiers replaced when their text matches var_map.
     Handles IdentifierName as well as IdentifierSelectName (replaces base name, recurses into selectors).
     W19: member-name positions are NEVER substituted (_member_position_guard).
     When `share_refs=True`, replacement nodes from `var_map` are shared by reference
     (callers must treat them as immutable) to avoid exponential copying in loops.
+    When `cow=True`, unchanged subtrees are returned by reference without allocating copies.
     When `nonfold_ids` is a dict, records nodes proven non-foldable under const_map=None
     so repeated loop iterations skip O(N) fold/cast/signed rescans in O(1)."""
     if not isinstance(node, dict): return node
+    kind = node.get("kind", "")
+    if cow:
+        if kind in _SUBST_LEAF_KINDS:
+            return node
+        if not kind and "text" in node and "trivia" in node:
+            return node
+    if _has_brk_keys is None:
+        _has_brk_keys = any('[' in _vk for _vk in var_map) if var_map else False
     def _is_nonfold(n):
         return isinstance(n, dict) and (
             n.get("kind", "") in _NEVER_FOLD_KINDS
             or (nonfold_ids is not None and id(n) in nonfold_ids)
         )
-    kind = node.get("kind", "")
     if kind in ("ScopedName", "ClassScopedName"):
         sep_node = node.get("separator")
         is_scope_res = (kind == "ClassScopedName") or (
@@ -6130,18 +6282,38 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                         return _merge_scoped_local_siblings(full_key, left_key, mem_expr, var_map, share_refs)
                     else:
                         break
-        out = {}
+        out = None if cow else {}
         for k, v in node.items():
             if k == "right":
-                out[k] = _member_position_guard(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(v, dict) else v
+                nv = _member_position_guard(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(v, dict) else v
             elif is_scope_res and k == "left":
-                out[k] = copy.deepcopy(v) if isinstance(v, dict) else v
+                nv = v if cow else (copy.deepcopy(v) if isinstance(v, dict) else v)
+            elif cow and k in _SUBST_SKIP_KEYS:
+                nv = v
             elif isinstance(v, dict):
-                out[k] = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
+                nv = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
             elif isinstance(v, list):
-                out[k] = [_substitute_idents(i, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(i, dict) else i for i in v]
+                _nl = None
+                for _li, _it in enumerate(v):
+                    if isinstance(_it, dict):
+                        _ni = _substitute_idents(_it, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
+                        if _ni is not _it:
+                            if _nl is None:
+                                _nl = list(v[:_li])
+                            _nl.append(_ni)
+                        elif _nl is not None:
+                            _nl.append(_it)
+                    elif _nl is not None:
+                        _nl.append(_it)
+                nv = v if _nl is None else _nl
             else:
-                out[k] = v
+                nv = v
+            if nv is not v and out is None:
+                out = dict(node)
+            if out is not None:
+                out[k] = nv
+        if out is None:
+            return node
         if not is_scope_res:
             new_left = out.get("left")
             if isinstance(new_left, dict) and (
@@ -6154,19 +6326,39 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                 )
         return out
     if kind == "MemberAccessExpression":
-        out = {}
+        out = None if cow else {}
         base_key = None
         for k, v in node.items():
             if k == "name":
-                out[k] = copy.deepcopy(v)               # member position
+                nv = v if cow else copy.deepcopy(v)               # member position
+            elif cow and k in _SUBST_SKIP_KEYS:
+                nv = v
             elif isinstance(v, dict):
                 if k in ("value", "expression", "expr", "left") and base_key is None:
                     base_key = k
-                out[k] = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
+                nv = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
             elif isinstance(v, list):
-                out[k] = [_substitute_idents(i, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(i, dict) else i for i in v]
+                _nl = None
+                for _li, _it in enumerate(v):
+                    if isinstance(_it, dict):
+                        _ni = _substitute_idents(_it, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
+                        if _ni is not _it:
+                            if _nl is None:
+                                _nl = list(v[:_li])
+                            _nl.append(_ni)
+                        elif _nl is not None:
+                            _nl.append(_it)
+                    elif _nl is not None:
+                        _nl.append(_it)
+                nv = v if _nl is None else _nl
             else:
-                out[k] = v
+                nv = v
+            if nv is not v and out is None:
+                out = dict(node)
+            if out is not None:
+                out[k] = nv
+        if out is None:
+            return node
         if base_key is not None:
             new_base = out.get(base_key)
             if isinstance(new_base, dict) and (
@@ -6183,56 +6375,68 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
         nm = ident.get("text", "") if isinstance(ident, dict) else ""
         if nm in var_map:
             return _with_newer_sub_keys(nm, var_map[nm], var_map, share_refs)
+        if cow:
+            return node
     elif kind == "IdentifierSelectName":
         ident = node.get("identifier", {})
         nm = ident.get("text", "") if isinstance(ident, dict) else ""
-        subst_sels = [
-            _substitute_idents(s, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
-            for s in node.get("selectors", [])
-        ]
-        for k_len in range(len(subst_sels), 0, -1):
-            cand = get_node_name({
-                "kind": "IdentifierSelectName",
-                "identifier": ident,
-                "selectors": subst_sels[:k_len],
-            })
-            if cand and cand in var_map:
-                v = var_map[cand]
-                if k_len == len(subst_sels):
-                    return _merge_local_sibling_writes(cand, nm, v, var_map, share_refs)
-                tail_sels = subst_sels[k_len:]
-                brk_subs = sorted(k for k in var_map if k.startswith(cand + "["))
-                dot_subs = sorted(k for k in var_map if k.startswith(cand + "."))
-                p_base = nm + "["
-                p_brk = cand + "["
-                p_dot = cand + "."
-                cand_has_brk = "[" in cand
-                sib_keys = [
-                    sk for sk in sorted(var_map)
-                    if (sk != cand and sk.startswith(p_base)
-                        and not sk.startswith(p_brk) and not sk.startswith(p_dot)
-                        and ((fo4_state.has_symbolic_bracket(sk) and fo4_state.sym_key_may_alias(cand, sk))
-                             or (cand_has_brk and fo4_state.opt_overlapping_siblings(cand, (sk,)))))
-                ]
-                extra_keys = []
-                if brk_subs and (
-                    _extract_nonconst_sel_exprs(tail_sels)
-                    or _selector_has_range(tail_sels)
-                    or any(":" in sk for sk in brk_subs)
-                ):
-                    extra_keys.extend(brk_subs)
-                if dot_subs:
-                    extra_keys.extend(dot_subs)
-                if sib_keys:
-                    extra_keys.extend(sib_keys)
-                if extra_keys:
-                    base_v = v if share_refs else copy.deepcopy(v)
-                    sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sorted(set(extra_keys))]
-                    merged = {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals}
+        orig_sels = node.get("selectors", [])
+        subst_sels = None
+        for _si, s in enumerate(orig_sels):
+            ns = _substitute_idents(s, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
+            if ns is not s:
+                if subst_sels is None:
+                    subst_sels = list(orig_sels[:_si])
+                subst_sels.append(ns)
+            elif subst_sels is not None:
+                subst_sels.append(s)
+        _sels_changed = subst_sels is not None
+        if subst_sels is None:
+            subst_sels = orig_sels
+        if _has_brk_keys:
+            for k_len in range(len(subst_sels), 0, -1):
+                cand = get_node_name({
+                    "kind": "IdentifierSelectName",
+                    "identifier": ident,
+                    "selectors": subst_sels[:k_len],
+                })
+                if cand and cand in var_map:
+                    v = var_map[cand]
+                    if k_len == len(subst_sels):
+                        return _merge_local_sibling_writes(cand, nm, v, var_map, share_refs)
+                    tail_sels = subst_sels[k_len:]
+                    brk_subs = sorted(k for k in var_map if k.startswith(cand + "["))
+                    dot_subs = sorted(k for k in var_map if k.startswith(cand + "."))
+                    p_base = nm + "["
+                    p_brk = cand + "["
+                    p_dot = cand + "."
+                    cand_has_brk = "[" in cand
+                    sib_keys = [
+                        sk for sk in sorted(var_map)
+                        if (sk != cand and sk.startswith(p_base)
+                            and not sk.startswith(p_brk) and not sk.startswith(p_dot)
+                            and ((fo4_state.has_symbolic_bracket(sk) and fo4_state.sym_key_may_alias(cand, sk))
+                                 or (cand_has_brk and fo4_state.opt_overlapping_siblings(cand, (sk,)))))
+                    ]
+                    extra_keys = []
+                    if brk_subs and (
+                        _extract_nonconst_sel_exprs(tail_sels)
+                        or _selector_has_range(tail_sels)
+                        or any(":" in sk for sk in brk_subs)
+                    ):
+                        extra_keys.extend(brk_subs)
+                    if dot_subs:
+                        extra_keys.extend(dot_subs)
                     if sib_keys:
-                        merged["slot_tag"] = {"kind": "ArtificialTag", "text": cand}
-                    return _apply_select_to_expr(merged, tail_sels, node, share_refs)
-                return _apply_select_to_expr(v, tail_sels, node, share_refs)
+                        extra_keys.extend(sib_keys)
+                    if extra_keys:
+                        base_v = v if share_refs else copy.deepcopy(v)
+                        sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sorted(set(extra_keys))]
+                        merged = {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals}
+                        if sib_keys:
+                            merged["slot_tag"] = {"kind": "ArtificialTag", "text": cand}
+                        return _apply_select_to_expr(merged, tail_sels, node, share_refs)
+                    return _apply_select_to_expr(v, tail_sels, node, share_refs)
         if nm in var_map:
             val = var_map[nm]
             if isinstance(val, dict) and val.get("__uninit_decl"):
@@ -6311,18 +6515,68 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                     cover = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
                     return _apply_select_to_expr(cover, subst_sels, node, share_refs)
             return _apply_select_to_expr(val, subst_sels, node, share_refs)
-        return {**node, "selectors": subst_sels}
-    out = {}
+        return node if (cow and not _sels_changed) else {**node, "selectors": subst_sels}
+    out = None if cow else {}
+    changed = False
     for k, v in node.items():
-        if isinstance(v, dict): out[k] = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
-        elif isinstance(v, list): out[k] = [_substitute_idents(i, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(i, dict) else i for i in v]
-        else: out[k] = v
+        if cow and k in _SUBST_SKIP_KEYS:
+            if out is not None:
+                out[k] = v
+        elif isinstance(v, dict):
+            nv = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
+            if nv is not v:
+                changed = True
+                if out is None:
+                    out = dict(node)
+            if out is not None:
+                out[k] = nv
+        elif isinstance(v, list):
+            nl = None
+            for _li, _it in enumerate(v):
+                if isinstance(_it, dict):
+                    ni = _substitute_idents(_it, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow)
+                    if ni is not _it:
+                        if nl is None:
+                            nl = list(v[:_li])
+                        nl.append(ni)
+                    elif nl is not None:
+                        nl.append(_it)
+                elif nl is not None:
+                    nl.append(_it)
+            if nl is not None:
+                changed = True
+                if out is None:
+                    out = dict(node)
+                out[k] = nl
+            elif out is not None:
+                out[k] = v
+        else:
+            if out is not None:
+                out[k] = v
     if kind == "BitSelect":
+        if out is None:
+            _expr = node.get("expr")
+            if not isinstance(_expr, dict) or _is_canon_int_lit(_expr) or _is_nonfold(node):
+                return node
+            _folded = eval_const_sv_cond(_expr)
+            if _folded is None:
+                if nonfold_ids is not None:
+                    nonfold_ids[id(node)] = node
+                return node
+            _lit = _int_literal_node(_folded)
+            for _dk, _dv in _expr.items():
+                if _dk.startswith("__"):
+                    _lit[_dk] = _dv
+            out = dict(node)
+            out["expr"] = _lit
+            return out
         _expr = out.get("expr")
         if isinstance(_expr, dict):
+            _orig = node.get("expr")
+            if _expr is _orig and _is_canon_int_lit(_expr):
+                return out
             _folded = eval_const_sv_cond(_expr)
             if _folded is not None:
-                _orig = node.get("expr")
                 _changed = (_expr is not _orig) and (_canonical_ast(_expr) != _canonical_ast(_orig))
                 _lit = _int_literal_node(_folded)
                 for _dk, _dv in _expr.items():
@@ -6331,12 +6585,34 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
                 out["expr"] = _lit
         return out
     if kind in _RANGE_SELECT_KINDS:
+        if out is None:
+            if _is_nonfold(node):
+                return node
+            for _side in ("left", "right"):
+                _ep = node.get(_side)
+                if isinstance(_ep, dict) and not _is_canon_int_lit(_ep):
+                    _folded = eval_const_sv_cond(_ep)
+                    if _folded is not None:
+                        _lit = _int_literal_node(_folded)
+                        for _dk, _dv in _ep.items():
+                            if _dk.startswith("__"):
+                                _lit[_dk] = _dv
+                        if out is None:
+                            out = dict(node)
+                        out[_side] = _lit
+            if out is None:
+                if nonfold_ids is not None:
+                    nonfold_ids[id(node)] = node
+                return node
+            return out
         for _side in ("left", "right"):
             _ep = out.get(_side)
             if isinstance(_ep, dict):
+                _orig = node.get(_side)
+                if _ep is _orig and _is_canon_int_lit(_ep):
+                    continue
                 _folded = eval_const_sv_cond(_ep)
                 if _folded is not None:
-                    _orig = node.get(_side)
                     _changed = (_ep is not _orig) and (_canonical_ast(_ep) != _canonical_ast(_orig))
                     _lit = _int_literal_node(_folded)
                     for _dk, _dv in _ep.items():
@@ -6358,56 +6634,59 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None):
     # NO const_map, so a surviving symbolic identifier (anything var_map
     # left untouched) makes the fold fail closed instead of guessing.
     # Never strip casts, signedness, or sized/based literals (context widths).
-    _okind = out.get("kind", "")
-    _oleft = out.get("left")
-    _oright = out.get("right")
+    _tgt = node if out is None else out
+    _okind = _tgt.get("kind", "")
+    _oleft = _tgt.get("left")
+    _oright = _tgt.get("right")
     if (_okind != "CastExpression"
             and isinstance(_oleft, dict)
             and isinstance(_oright, dict)):
+        if out is None and _is_nonfold(_tgt):
+            return _tgt
         if _okind == "ConditionalExpression":
-            _skip_fold = _is_nonfold(out.get("predicate")) or (
+            _skip_fold = _is_nonfold(_tgt.get("predicate")) or (
                 _is_nonfold(_oleft) and _is_nonfold(_oright)
             )
         else:
             _skip_fold = _is_nonfold(_oleft) or _is_nonfold(_oright)
         if _skip_fold:
             if nonfold_ids is not None:
-                nonfold_ids[id(out)] = out
-            return out
-        _folded = _eval_const_int(out)
+                nonfold_ids[id(_tgt)] = _tgt
+            return _tgt
+        _folded = _eval_const_int(_tgt)
         if _folded is None:
             if nonfold_ids is not None:
-                nonfold_ids[id(out)] = out
-            return out
+                nonfold_ids[id(_tgt)] = _tgt
+            return _tgt
         _blocked = (
-            contains_cast_expression(out)
-            or contains_signed_syntax(out)
-            or _has_sized_or_based_lit(out)
+            contains_cast_expression(_tgt)
+            or contains_signed_syntax(_tgt)
+            or _has_sized_or_based_lit(_tgt)
         )
         if _blocked:
             if nonfold_ids is not None:
-                nonfold_ids[id(out)] = out
-            return out
+                nonfold_ids[id(_tgt)] = _tgt
+            return _tgt
         if -(1 << 31) <= _folded < (1 << 31):
             _lit = _int_literal_node(_folded)
-            for _dk, _dv in out.items():          # preserve dunder stamps
+            for _dk, _dv in _tgt.items():          # preserve dunder stamps
                 if _dk.startswith("__"):
                     _lit[_dk] = _dv
             return _lit
-        return out
+        return _tgt
     if nonfold_ids is not None:
         if _okind in ("ParenthesizedExpression", "ConditionalPattern"):
-            _inner = out.get("expression") or out.get("expr")
+            _inner = _tgt.get("expression") or _tgt.get("expr")
             if _is_nonfold(_inner):
-                nonfold_ids[id(out)] = out
-        elif isinstance(out.get("operand"), dict) and _oleft is None and _oright is None:
-            if _is_nonfold(out.get("operand")):
-                nonfold_ids[id(out)] = out
+                nonfold_ids[id(_tgt)] = _tgt
+        elif isinstance(_tgt.get("operand"), dict) and _oleft is None and _oright is None:
+            if _is_nonfold(_tgt.get("operand")):
+                nonfold_ids[id(_tgt)] = _tgt
         elif _okind == "ConditionalPredicate":
-            _conds = out.get("conditions") or ()
+            _conds = _tgt.get("conditions") or ()
             if len(_conds) == 1 and _is_nonfold(_conds[0]):
-                nonfold_ids[id(out)] = out
-    return out
+                nonfold_ids[id(_tgt)] = _tgt
+    return _tgt
 
 
 def _extract_step_value(step_node, loop_var, const_map=None):
@@ -6882,9 +7161,11 @@ def _w31_stamp(before, local_map, site, unmerged=()):
     stamped = 0
     for k, v in local_map.items():
         if before.get(k) is not v and isinstance(v, dict):
-            v["__w31lp"] = True
+            nv = dict(v)
+            nv["__w31lp"] = True
             if unmerged and k.split('[', 1)[0] in unmerged:
-                v["__w31um"] = True
+                nv["__w31um"] = True
+            local_map[k] = nv
             stamped += 1
     s = fo4_state._DIAG_W31["looplp_sites"]
     s[site] = max(s.get(site, 0), stamped)
@@ -9361,6 +9642,8 @@ def _collect_all_idents(root):
         visited.add(cid)
         if isinstance(cur, dict):
             ck = cur.get("kind", "")
+            if ck in _SUBST_LEAF_KINDS or (not ck and "text" in cur and "trivia" in cur):
+                continue
             if ck in ("IdentifierName", "IdentifierSelectName"):
                 nm = get_text_safe(cur.get("identifier", ""))
                 if nm:
@@ -9369,7 +9652,9 @@ def _collect_all_idents(root):
                 left_nm = _bare_ident_name(cur.get("left"))
                 if left_nm:
                     out.add(left_nm)
-            for vv in cur.values():
+            for kk, vv in cur.items():
+                if kk in _SUBST_SKIP_KEYS:
+                    continue
                 if isinstance(vv, (dict, list)):
                     stack.append(vv)
         elif isinstance(cur, list):
@@ -9381,6 +9666,42 @@ def _collect_all_idents(root):
         if base:
             out.add(base)
     return out
+
+
+def _ast_mentions_any_ident(root, target_set):
+    """Return True as soon as any identifier or ScopedName base in subtree is in target_set."""
+    if root is None or not target_set:
+        return False
+    visited = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        if isinstance(cur, dict):
+            ck = cur.get("kind", "")
+            if ck in _SUBST_LEAF_KINDS or not ck:
+                continue
+            if ck in ("IdentifierName", "IdentifierSelectName"):
+                nm = get_text_safe(cur.get("identifier", ""))
+                if nm in target_set:
+                    return True
+            elif ck == "ScopedName":
+                left_nm = _bare_ident_name(cur.get("left"))
+                if left_nm in target_set:
+                    return True
+            for kk, vv in cur.items():
+                if kk in _SUBST_SKIP_KEYS:
+                    continue
+                if isinstance(vv, (dict, list)):
+                    stack.append(vv)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+    return False
 
 
 def _has_side_effect_expr(root):
@@ -9404,9 +9725,13 @@ def _has_side_effect_expr(root):
         visited.add(cid)
         if isinstance(cur, dict):
             ck = cur.get("kind", "")
+            if not ck or ck in _SUBST_LEAF_KINDS:
+                continue
             if ck in incdec_or_call or ck.endswith("AssignmentExpression"):
                 return True
-            for vv in cur.values():
+            for kk, vv in cur.items():
+                if kk in _SUBST_SKIP_KEYS:
+                    continue
                 if isinstance(vv, (dict, list)):
                     stack.append(vv)
         elif isinstance(cur, list):
@@ -12790,6 +13115,25 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                          node.get("kind") if isinstance(node, dict) else "?",
                          _idents), file=_ts.stderr)
 
+    if not skip_base_strip and not lhs_name.endswith("_dpin") and lhs_name.endswith(']') and lhs_name.count('[') >= 2:
+        _bdepth = 0
+        _last_open = -1
+        for _bi in range(len(lhs_name) - 1, -1, -1):
+            _bc = lhs_name[_bi]
+            if _bc == ']':
+                _bdepth += 1
+            elif _bc == '[':
+                _bdepth -= 1
+                if _bdepth == 0:
+                    _last_open = _bi
+                    break
+        if _last_open > 0:
+            _parent_name = lhs_name[:_last_open]
+            _tail = lhs_name[_last_open + 1:-1].strip()
+            if _parent_name and ('+:' in _tail or '-:' in _tail) and fo4_state._lit_bracket_range_ext(_tail) is None:
+                register_assignment(_parent_name, rhs_json, local_map, active_conds)
+                return
+
     _add_to_map(lhs_name, rhs_json, active_conds)
     if skip_base_strip:
         return
@@ -12839,6 +13183,60 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
             except Exception:
                 pass
             _add_to_map(base_name, rhs_json, active_conds)
+        if not lhs_name.endswith("_dpin") and lhs_name.endswith(']') and lhs_name.count('[') >= 2:
+            _bdepth = 0
+            _last_open = -1
+            for _bi in range(len(lhs_name) - 1, -1, -1):
+                _bc = lhs_name[_bi]
+                if _bc == ']':
+                    _bdepth += 1
+                elif _bc == '[':
+                    _bdepth -= 1
+                    if _bdepth == 0:
+                        _last_open = _bi
+                        break
+            if _last_open > 0:
+                _parent_name = lhs_name[:_last_open]
+                _tail = lhs_name[_last_open + 1:-1].strip()
+                if _parent_name and ':' in _tail:
+                    _r = fo4_state._lit_bracket_range_ext(_tail)
+                    if _r is not None and _r[1] > _r[0]:
+                        _is_cond_or_ps = (
+                            bool(active_conds)
+                            or (isinstance(rhs_json, dict) and rhs_json.get("kind") == "ConditionalExpression")
+                            or ('+:' in _tail)
+                            or ('-:' in _tail)
+                        )
+                        _pm_key = (id(local_map), _parent_name)
+                        _entry = fo4_state._PENDING_2D_RANGE_MERGES.get(_pm_key)
+                        if _entry is None or _entry[0] is not local_map:
+                            _entry = [local_map, [], False]
+                            fo4_state._PENDING_2D_RANGE_MERGES[_pm_key] = _entry
+                        _pending = _entry[1]
+                        _cond_copy = list(active_conds) if active_conds is not None else None
+
+                        def _merge_parent_slice(_rhs_m, _conds_m, _mark_opt=False):
+                            _opt_s = fo4_state._OPT_WRITE_OUT[0]
+                            _keep_opt = (_opt_s is not None and (_mark_opt or _parent_name in _opt_s))
+                            _add_to_map(_parent_name, _rhs_m, _conds_m)
+                            if _keep_opt and not _parent_name.endswith("_dpin"):
+                                _opt_s.add(_parent_name)
+
+                        if _entry[2]:
+                            _merge_parent_slice(rhs_json, active_conds)
+                            _pending.append((_r, rhs_json, _cond_copy, _is_cond_or_ps))
+                        else:
+                            if any(
+                                _r != _rp and _r[0] <= _rp[1] and _rp[0] <= _r[1]
+                                and (_is_cond_or_ps or _cp)
+                                for _rp, _, _, _cp in _pending
+                            ):
+                                _entry[2] = True
+                                _parent_was_new = (_parent_name not in local_map)
+                                for _, _rhs_p, _conds_p, _ in _pending:
+                                    _merge_parent_slice(_rhs_p, _conds_p, _mark_opt=_parent_was_new)
+                                _merge_parent_slice(rhs_json, active_conds, _mark_opt=_parent_was_new)
+                            _pending.append((_r, rhs_json, _cond_copy, _is_cond_or_ps))
 
 
 def _register_assignment_expand(lhs_name, rhs, local_map, active_conds=None, is_ff=False):

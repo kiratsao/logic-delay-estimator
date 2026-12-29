@@ -1375,6 +1375,7 @@ _WHILE_FB_DEPTH = [0]
 _ENCL_TYPEDEF_STACK = []
 _SIGMAP_OPT_WRITES = {}
 _OPTIONAL_WRITE_KEYS = set()
+_PENDING_2D_RANGE_MERGES = {}
 _DOT_CHILD_BASES = set()
 
 _LIT_BRACKET_RE = re.compile(r'^-?\d+(?:\s*:\s*-?\d+)?$')
@@ -1529,8 +1530,8 @@ def sym_key_may_alias(read_key, cand_key):
             if vr != vs:
                 return False
         else:
-            rr = _lit_bracket_range(vr)
-            rs = _lit_bracket_range(vs)
+            rr = _lit_bracket_range_ext(vr)
+            rs = _lit_bracket_range_ext(vs)
             if rr is not None and rs is not None and (rr[1] < rs[0] or rs[1] < rr[0]):
                 return False
     return True
@@ -1610,6 +1611,9 @@ def build_opt_bucket_info(prefix, candidates):
     pt_raw = []
     rng_raw = []
     other = []
+    other_by_pt0_mut = {}
+    other_pt0_pure_dim = {}
+    other_wild = []
     has_nested_brk = False
     dot_map = {}
     has_range_or_multi = False
@@ -1646,7 +1650,27 @@ def build_opt_bucket_info(prefix, candidates):
                 pt_raw.append((lo, orig_i, cand))
         else:
             has_range_or_multi = True
-            other.append((orig_i, cand, ':' in tail_c, parsed_c))
+            ent = (orig_i, cand, ':' in tail_c, parsed_c)
+            other.append(ent)
+            kc0, rc0, cc0 = parsed_c[0]
+            if kc0 == "idx" and rc0 is not None and not cc0 and rc0[0] == rc0[1]:
+                k0 = rc0[0]
+                other_by_pt0_mut.setdefault(k0, []).append(ent)
+                is_pure_pt = all(
+                    tk == "idx" and tr is not None and not tc and tr[0] == tr[1]
+                    for tk, tr, tc in parsed_c
+                )
+                if is_pure_pt:
+                    dim_len = len(parsed_c)
+                    prev_dim = other_pt0_pure_dim.get(k0)
+                    if prev_dim is None:
+                        other_pt0_pure_dim[k0] = dim_len
+                    elif prev_dim != dim_len:
+                        other_pt0_pure_dim[k0] = -1
+                else:
+                    other_pt0_pure_dim[k0] = -1
+            else:
+                other_wild.append(ent)
         orig_i += 1
     if not pt_raw and not rng_raw and not other:
         return ((), has_nested_brk, dot_map)
@@ -1661,20 +1685,49 @@ def build_opt_bucket_info(prefix, candidates):
         if cur_m is None or hi > cur_m:
             cur_m = hi
         rng_max_hi.append(cur_m)
+    other_pt0_keys = tuple(sorted(other_by_pt0_mut))
+    other_by_pt0 = {k0: tuple(v0) for k0, v0 in other_by_pt0_mut.items()}
     pbucket = (
         prefix,
         tuple(pt_raw), pt_pos,
         tuple(rng_raw), rng_los, tuple(rng_max_hi),
-        tuple(other), has_range_or_multi,
+        tuple(other), other_by_pt0, other_pt0_keys, other_pt0_pure_dim, tuple(other_wild),
+        has_range_or_multi,
     )
     return (pbucket, has_nested_brk, dot_map)
+
+
+def build_deeper_brk_map(prefix, candidates):
+    """Map every nested top-level bracket prefix under `prefix` to its matching candidates in O(M)."""
+    if not prefix or not candidates:
+        return {}
+    br = len(prefix) - 1
+    deeper_map = {}
+    for cand in candidates:
+        if not cand.startswith(prefix):
+            continue
+        depth = 0
+        n_c = len(cand)
+        for i in range(br, n_c):
+            ch = cand[i]
+            if ch == '[':
+                if depth == 0 and i > br:
+                    deeper_map.setdefault(cand[:i + 1], []).append(cand)
+                depth += 1
+            elif ch == ']' and depth > 0:
+                depth -= 1
+    return deeper_map
 
 
 def opt_overlapping_siblings_bucket(opt_key, pbucket):
     """Return overlapping sibling keys for `opt_key` using an interval-indexed bucket tuple."""
     if not opt_key or '[' not in opt_key or not pbucket:
         return ()
-    b_prefix, pt_raw, pt_pos, rng_raw, rng_los, rng_max_hi, other, has_range_or_multi = pbucket
+    (
+        b_prefix, pt_raw, pt_pos, rng_raw, rng_los, rng_max_hi,
+        other, other_by_pt0, other_pt0_keys, other_pt0_pure_dim, other_wild,
+        has_range_or_multi,
+    ) = pbucket
     br = opt_key.find('[')
     prefix = opt_key[:br] + "["
     if prefix != b_prefix:
@@ -1685,11 +1738,18 @@ def opt_overlapping_siblings_bucket(opt_key, pbucket):
     parsed_o = [(k, _lit_bracket_range_ext(v) if k == "idx" else v) for k, v in toks_o]
     is_point = all(k != "idx" or (':' not in raw_v and v is not None and v[0] == v[1]) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
     has_opt_range = any(k == "idx" and (':' in raw_v or (v is not None and v[1] > v[0])) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    is_pure_pt_o = all(
+        k == "idx" and ':' not in raw_v and v is not None and v[0] == v[1]
+        for (k, raw_v), (_, v) in zip(toks_o, parsed_o)
+    )
     n_o = len(parsed_o)
     if not has_range_or_multi and is_point and n_o == 1:
         return ()
-    hits = []
     ko0, vo0 = parsed_o[0]
+    if (is_pure_pt_o and not pt_raw and not rng_raw and not other_wild
+            and other_pt0_pure_dim.get(vo0[0]) == n_o):
+        return ()
+    hits = []
     if pt_raw and not (is_point and n_o == 1):
         if ko0 != "idx":
             for _, oi, cand in pt_raw:
@@ -1719,29 +1779,49 @@ def opt_overlapping_siblings_bucket(opt_key, pbucket):
                 if is_point and n_o == 1 and not hc:
                     continue
                 hits.append((oi, cand))
-    for oi, cand, has_colon_tail, parsed_c in other:
-        if cand == opt_key:
-            continue
-        if is_point and n_o == 1 and not has_colon_tail:
-            continue
-        ok = True
-        any_range = False
-        for (ko, vo), (kc, rc, vc_colon) in zip(parsed_o, parsed_c):
-            if ko != kc:
-                any_range = True
-                break
-            if ko == "fld":
-                if vo != rc:
-                    ok = False
-                    break
+    if other:
+        if ko0 == "idx" and vo0 is not None:
+            q_lo, q_hi = vo0
+            if q_lo == q_hi:
+                if is_pure_pt_o and other_pt0_pure_dim.get(q_lo) == n_o:
+                    other_groups = (other_wild,) if other_wild else ()
+                else:
+                    grp = other_by_pt0.get(q_lo)
+                    other_groups = (grp, other_wild) if (grp and other_wild) else ((grp,) if grp else ((other_wild,) if other_wild else ()))
             else:
-                if vo is None or rc is None or vo[1] < rc[0] or rc[1] < vo[0]:
-                    ok = False
-                    break
-                if rc[1] > rc[0] or vc_colon:
-                    any_range = True
-        if ok and (any_range or has_opt_range or len(parsed_c) != n_o):
-            hits.append((oi, cand))
+                other_groups = []
+                start_o = bisect.bisect_left(other_pt0_keys, q_lo)
+                end_o = bisect.bisect_right(other_pt0_keys, q_hi)
+                for j in range(start_o, end_o):
+                    other_groups.append(other_by_pt0[other_pt0_keys[j]])
+                if other_wild:
+                    other_groups.append(other_wild)
+        else:
+            other_groups = (other,)
+        for grp in other_groups:
+            for oi, cand, has_colon_tail, parsed_c in grp:
+                if cand == opt_key:
+                    continue
+                if is_point and n_o == 1 and not has_colon_tail:
+                    continue
+                ok = True
+                any_range = False
+                for (ko, vo), (kc, rc, vc_colon) in zip(parsed_o, parsed_c):
+                    if ko != kc:
+                        any_range = True
+                        break
+                    if ko == "fld":
+                        if vo != rc:
+                            ok = False
+                            break
+                    else:
+                        if vo is None or rc is None or vo[1] < rc[0] or rc[1] < vo[0]:
+                            ok = False
+                            break
+                        if rc[1] > rc[0] or vc_colon:
+                            any_range = True
+                if ok and (any_range or has_opt_range or len(parsed_c) != n_o):
+                    hits.append((oi, cand))
     if len(hits) > 1:
         hits.sort(key=lambda t: t[0])
     return tuple(c for _, c in hits)
@@ -2058,6 +2138,7 @@ def reset_global_state():
     _ENCL_TYPEDEF_STACK.clear()
     _SIGMAP_OPT_WRITES.clear()
     _OPTIONAL_WRITE_KEYS.clear()
+    _PENDING_2D_RANGE_MERGES.clear()
     _DOT_CHILD_BASES.clear()
     _NODE_CONST_CACHE.clear()
     _BIT_WIDTH_CACHE.clear()
@@ -2951,6 +3032,7 @@ STATE_REGISTRY = MappingProxyType({
     '_PARAM_UNRESOLVED': StateSpec('_PARAM_UNRESOLVED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARTIAL_PSIG_CACHE': StateSpec('_PARTIAL_PSIG_CACHE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PATH_PSIG_BODIES': StateSpec('_PATH_PSIG_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PENDING_2D_RANGE_MERGES': StateSpec('_PENDING_2D_RANGE_MERGES', 'clear_per_run', 'worker_private', 'frontend'),
     '_PKG_EXPORT_NAMES': StateSpec('_PKG_EXPORT_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PKG_PARAMS': StateSpec('_PKG_PARAMS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PLAIN_REACHABLE': StateSpec('_PLAIN_REACHABLE', 'clear_per_run', 'shard_merged', 'frontend'),
