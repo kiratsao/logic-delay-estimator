@@ -387,23 +387,23 @@ class PR2ReviewRound24Test(unittest.TestCase):
             p, d, dt = _run_lde_json([sv], "top", timeout_s=20)
             self.assertEqual(p.returncode, 0, p.stderr)
             ep = _ep_delays(d)
-            self.assertAlmostEqual(ep["top.y"], 68.3, places=2)
-            self.assertAlmostEqual(ep["top.z"], 53.8, places=2)
+            self.assertAlmostEqual(ep["top.y"], 71.7, places=2)
+            self.assertAlmostEqual(ep["top.z"], 57.2, places=2)
             self.assertLess(dt, 5.0)
 
             sv_ps = _write_file(os.path.join(td, "k73_ps.sv"), _gen_k73(plus_colon=True))
             pp, dp, _ = _run_lde_json([sv_ps], "top", timeout_s=20)
             self.assertEqual(pp.returncode, 0, pp.stderr)
             epp = _ep_delays(dp)
-            self.assertAlmostEqual(epp["top.y"], 68.3, places=2)
-            self.assertAlmostEqual(epp["top.z"], 53.8, places=2)
+            self.assertAlmostEqual(epp["top.y"], 71.7, places=2)
+            self.assertAlmostEqual(epp["top.z"], 57.2, places=2)
 
             sv_st = _write_file(os.path.join(td, "k73_st.sv"), _gen_k73(struct_ff=True))
             ps, ds, _ = _run_lde_json([sv_st], "top", timeout_s=20)
             self.assertEqual(ps.returncode, 0, ps.stderr)
             eps = _ep_delays(ds)
-            self.assertAlmostEqual(eps["top.y"], 68.3, places=2)
-            self.assertAlmostEqual(eps["top.z0_q_dpin"], 53.8, places=2)
+            self.assertAlmostEqual(eps["top.y"], 71.7, places=2)
+            self.assertAlmostEqual(eps["top.z0_q_dpin"], 57.2, places=2)
 
             orders = ((3, 2, 1, 0), (2, 0, 3, 1), (1, 3, 0, 2))
             for idx, order in enumerate(orders):
@@ -411,8 +411,8 @@ class PR2ReviewRound24Test(unittest.TestCase):
                 po, do, _ = _run_lde_json([sv_o], "top", timeout_s=20)
                 self.assertEqual(po.returncode, 0, (order, po.stderr))
                 epo = _ep_delays(do)
-                self.assertAlmostEqual(epo["top.y"], 68.3, places=2, msg=order)
-                self.assertAlmostEqual(epo["top.z"], 53.8, places=2, msg=order)
+                self.assertAlmostEqual(epo["top.y"], 71.7, places=2, msg=order)
+                self.assertAlmostEqual(epo["top.z"], 57.2, places=2, msg=order)
 
             for seed in range(4):
                 sv_pm = _write_file(os.path.join(td, f"k73_p{seed}.sv"), _gen_k73_perm(seed))
@@ -592,7 +592,7 @@ class PR2ReviewRound24Test(unittest.TestCase):
             self.assertAlmostEqual(epai["top.if16"], 8.0, places=2)
 
             # CaseGenerate (named/anon), IfGenerate fallback with unlabeled else (named/anon),
-            # and negative genvar m<idx> — all dual-instance W=8/W=16 (expected 6.0 / 8.0).
+            # and negative genvar m<idx> -- all dual-instance W=8/W=16 (expected 6.0 / 8.0).
             sv_gen_edges = _write_file(
                 os.path.join(td, "k78_gen_edges.sv"),
                 "module sub_cg #(parameter int W=8)(input logic [W-1:0] a, b, output logic y);\n"

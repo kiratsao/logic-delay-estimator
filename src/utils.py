@@ -138,11 +138,36 @@ def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
 def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     if _depth > fo4_state._NAME_MAX_DEPTH: return ""
     if not isinstance(node, dict): return ""
+    kind = node.get("kind", "")
+    if _visited is None and _depth == 0:
+        if kind == "IdentifierName":
+            ident = node.get("identifier")
+            if isinstance(ident, dict):
+                t = ident.get("text")
+                if isinstance(t, str):
+                    return t.strip()
+        elif kind == "IdentifierSelectName" and not use_orig:
+            sels = node.get("selectors")
+            if (isinstance(sels, list) and len(sels) == 1
+                    and isinstance(sels[0], dict) and sels[0].get("kind") == "ElementSelect"):
+                sel = sels[0].get("selector")
+                if isinstance(sel, dict) and sel.get("kind") == "BitSelect":
+                    expr = sel.get("expr")
+                    if isinstance(expr, dict) and expr.get("kind") == "IntegerLiteralExpression":
+                        ident = node.get("identifier")
+                        lit = expr.get("literal")
+                        if isinstance(ident, dict) and isinstance(lit, dict):
+                            base = ident.get("text")
+                            idx = lit.get("text")
+                            if isinstance(base, str) and isinstance(idx, str):
+                                base_s = base.strip()
+                                idx_s = idx.strip()
+                                if base_s and idx_s:
+                                    return f"{base_s}[{idx_s}]"
     if _visited is None: _visited = set()
     nid = id(node)
     if nid in _visited: return ""
     _visited.add(nid)
-    kind = node.get("kind", "")
     if kind == "ArtificialExprSelect" and not node.get("selectors") and isinstance(node.get("expr"), dict):
         return get_node_name(node["expr"], _depth + 1, _visited, use_orig=use_orig)
 
@@ -305,6 +330,9 @@ def _first_signal_name(node, _depth=0, _visited=None):
 
 
 def extract_single_name(node):
+    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+        ident = node.get("identifier")
+        return ident.get("text", "") if isinstance(ident, dict) else ""
     return _first_signal_name(node)
 
 
@@ -392,18 +420,48 @@ def _astdepth_measure(node, _shared_memo=None):
                         memo[cid] = 3
                         val_stack.append(3)
                         continue
-            in_progress.add(cid)
             if isinstance(cur, dict):
-                children = [v for v in cur.values() if isinstance(v, (dict, list))]
+                n_ch = 0
+                marker_idx = -1
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        if n_ch == 0:
+                            in_progress.add(cid)
+                            marker_idx = len(frames)
+                            frames.append(None)
+                        frames.append((0, v))
+                        n_ch += 1
+                if n_ch == 0:
+                    memo[cid] = 1
+                    val_stack.append(1)
+                    continue
+                frames[marker_idx] = (1, (cid, n_ch))
             else:
-                children = [v for v in cur if isinstance(v, (dict, list))]
-            frames.append((1, (cid, len(children))))
-            for ch in reversed(children):
-                frames.append((0, ch))
+                n_ch = 0
+                marker_idx = -1
+                for v in cur:
+                    if isinstance(v, (dict, list)):
+                        if n_ch == 0:
+                            in_progress.add(cid)
+                            marker_idx = len(frames)
+                            frames.append(None)
+                        frames.append((0, v))
+                        n_ch += 1
+                if n_ch == 0:
+                    memo[cid] = 1
+                    val_stack.append(1)
+                    continue
+                frames[marker_idx] = (1, (cid, n_ch))
         else:
             cid, n_ch = cur
             in_progress.discard(cid)
-            if n_ch:
+            if n_ch == 1:
+                h = 1 + val_stack.pop()
+            elif n_ch == 2:
+                _hb = val_stack.pop()
+                _ha = val_stack.pop()
+                h = 1 + (_ha if _ha >= _hb else _hb)
+            elif n_ch:
                 heights = val_stack[len(val_stack) - n_ch:]
                 del val_stack[len(val_stack) - n_ch:]
                 h = 1 + max(heights)
@@ -494,7 +552,11 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
             _is_identifier_node = active and kind in ("IdentifierName",
                                                       "IdentifierSelectName")
             for k, v in src.items():
-                if isinstance(v, dict):
+                if k == "trivia":
+                    dst[k] = v
+                elif active and k == "__opt_hold_parent" and isinstance(v, str) and v:
+                    dst[k] = v if v.startswith(_pref) else (_pref + v)
+                elif isinstance(v, dict):
                     a = (active and k == "left") if kind == "ScopedName" else active
                     ci = _is_identifier_node and k == "identifier"
                     if not ci and "text" in v:
@@ -512,15 +574,10 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
                                     dst[k] = cloned[ck]
                                     continue
                                 nd = dict(v)
-                                if _tr is not None:
-                                    nd["trivia"] = [dict(_ti) for _ti in _tr]
                                 cloned[ck] = nd
                                 dst[k] = nd
                                 continue
-                            nd = dict(v)
-                            if _tr is not None:
-                                nd["trivia"] = [dict(_ti) for _ti in _tr]
-                            dst[k] = nd
+                            dst[k] = dict(v)
                             continue
                     if cloned is not None:
                         ck = (id(v), a, ci)
@@ -671,7 +728,14 @@ def _normalize_brackets(name):
 
     Example: `mod.arr[mod.g_id]` -> `mod.arr[g_id]`.
     Comma-separated bracket items are each leaf-stripped individually."""
-    if not name or '[' not in name: return name
+    if not name:
+        return name
+    bpos = name.find('[')
+    if bpos < 0:
+        return name
+    tail_b = name[bpos:]
+    if '.' not in tail_b and ' ' not in tail_b and '\t' not in tail_b and '\n' not in tail_b:
+        return name
     def _repl(m):
         items = []
         for p in m.group(1).split(','):

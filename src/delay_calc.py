@@ -2475,6 +2475,9 @@ _W31_PURE_TOKEN_KEYS = frozenset((
     "trivia", "operatorToken", "openBrace", "closeBrace",
     "openParen", "closeParen", "openBracket", "closeBracket",
     "comma", "question", "colon", "dot", "member_tag", "slot_tag",
+    "semicolon", "equals", "keyword", "ifKeyword", "elseKeyword",
+    "begin", "end", "forKeyword", "attributes", "label", "separator",
+    "openParenthesis", "closeParenthesis",
 ))
 
 
@@ -2548,7 +2551,11 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                         step_of[cid] = 0
                         in_progress.discard(cid)
                         cycle_flags.pop()
-                        nm = extract_single_name(cur)
+                        if k == "IdentifierName":
+                            _id_d = cur.get("identifier")
+                            nm = _id_d.get("text", "") if isinstance(_id_d, dict) else ""
+                        else:
+                            nm = extract_single_name(cur)
                         if nm:
                             local_nm = {nm: 0}
                             local_deep = -1
@@ -4054,8 +4061,16 @@ def _diag_record_miss(cls, name, norm_name, global_signal_map):
             _samps.append((name, _near, _children))
             return
         else:
-            _near = next((k for k in global_signal_map
-                          if k.rsplit('.', 1)[-1].split('[')[0] == _leaf), "")
+            _ck = (id(global_signal_map), len(global_signal_map))
+            _lmap = fo4_state._MISS_LEAF_FIRST_CACHE.get(_ck)
+            if _lmap is None:
+                _lmap = {}
+                for _gk in global_signal_map:
+                    _gl = _gk.rsplit('.', 1)[-1].split('[')[0]
+                    if _gl not in _lmap:
+                        _lmap[_gl] = _gk
+                fo4_state._MISS_LEAF_FIRST_CACHE[_ck] = _lmap
+            _near = _lmap.get(_leaf, "")
         _samps.append((name, _near))
 
 
@@ -5661,33 +5676,29 @@ def _slot_at_gen_index(gba, target_idx):
     """Return the instantiated GenerateBlock entry of `gba` matching `target_idx`."""
     if getattr(gba, "isUninstantiated", False):
         return None
+    cache = fo4_state._GEN_SLOT_INDEX_CACHE
+    gid = id(gba)
+    cent = cache.get(gid)
+    if cent is not None and cent[0] is gba:
+        return cent[1].get(target_idx)
     entries = getattr(gba, "entries", None)
     if entries is None:
         try:
             entries = [e for e in gba if _is_gen_block(e) and not getattr(e, "isUninstantiated", False)]
         except TypeError:
             return None
-    n_ent = len(entries)
-    if n_ent == 0:
-        return None
-    try:
-        a0 = int(entries[0].arrayIndex)
-        for cand_pos in (target_idx - a0, a0 - target_idx):
-            if 0 <= cand_pos < n_ent:
-                ent = entries[cand_pos]
-                if not getattr(ent, "isUninstantiated", False) and int(ent.arrayIndex) == target_idx:
-                    return ent
-    except (AttributeError, TypeError, ValueError):
-        pass
+    idx_map = {}
     for ent in entries:
         if getattr(ent, "isUninstantiated", False):
             continue
         try:
-            if int(ent.arrayIndex) == target_idx:
-                return ent
+            ai = int(ent.arrayIndex)
         except (AttributeError, TypeError, ValueError):
             continue
-    return None
+        if ai not in idx_map:
+            idx_map[ai] = ent
+    cache[gid] = (gba, idx_map)
+    return idx_map.get(target_idx)
 
 
 def _find_gen_slot_scopes(scope, steps, step_idx=0, _depth=0):
@@ -5866,6 +5877,22 @@ def _gen_mangled_r3_width(nm, elaborator_inst_map=None):
     if not nm or "S" not in nm:
         return 0
     cleaned, nesting, saw_range = strip_top_level_brackets(nm)
+    cache = fo4_state._GEN_MANGLED_WIDTH_CACHE
+    ck = (
+        id(elaborator_inst_map),
+        fo4_state._W1_GENERATION[0],
+        cleaned,
+        nesting,
+        saw_range,
+        fo4_state._R3_SCOPE[0],
+        fo4_state._R3_TOP[0],
+    )
+    if ck in cache:
+        cv = cache[ck]
+        if cv is not None:
+            return cv
+        w, _k, _r = _r3_resolve(nm)
+        return w if isinstance(w, int) and w > 1 else 0
     parts = cleaned.split(".")
     parsed = None
     m_idx = -1
@@ -5876,6 +5903,7 @@ def _gen_mangled_r3_width(nm, elaborator_inst_map=None):
             m_idx = k
             break
     if parsed is None:
+        cache[ck] = 0
         return 0
     steps, sig_name = parsed
     inst_path = ".".join(parts[:m_idx]) or fo4_state._R3_SCOPE[0] or fo4_state._R3_TOP[0]
@@ -5924,16 +5952,21 @@ def _gen_mangled_r3_width(nm, elaborator_inst_map=None):
                 resolved_widths.append(b_ws[0])
         if resolved_widths:
             w = max(resolved_widths)
-            return w if w > 1 else 0
+            res_w = w if w > 1 else 0
+            cache[ck] = res_w
+            return res_w
         if pdname:
             if pdname in fo4_state._PSIG_LAZY_RECIPES:
+                cache[ck] = 0
                 return 0
             spec_cnt = sum(
                 1 for _k in fo4_state._PSIG_MODULE_MAP
                 if isinstance(_k, tuple) and _k and _k[0] == pdname
             )
             if spec_cnt > 1:
+                cache[ck] = 0
                 return 0
+    cache[ck] = None
     w, _k, _r = _r3_resolve(nm)
     return w if isinstance(w, int) and w > 1 else 0
 
@@ -6609,13 +6642,17 @@ def _parse_static_slice_bounds(name):
     base, rest = name.split("[", 1)
     if not base:
         return None
-    m1 = re.fullmatch(r"(0|[1-9][0-9]*)\]", rest)
-    if m1:
-        b = int(m1.group(1))
-        return (base, b, b)
-    m2 = re.fullmatch(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)\]", rest)
-    if m2:
-        hi, lo = int(m2.group(1)), int(m2.group(2))
+    inner = rest[:-1]
+    if ":" not in inner:
+        if inner and inner.isascii() and inner.isdigit() and (len(inner) == 1 or inner[0] != "0"):
+            b = int(inner)
+            return (base, b, b)
+        return None
+    hi_s, sep, lo_s = inner.partition(":")
+    if (sep and ":" not in lo_s
+            and hi_s and hi_s.isascii() and hi_s.isdigit() and (len(hi_s) == 1 or hi_s[0] != "0")
+            and lo_s and lo_s.isascii() and lo_s.isdigit() and (len(lo_s) == 1 or lo_s[0] != "0")):
+        hi, lo = int(hi_s), int(lo_s)
         if hi >= lo:
             return (base, hi, lo)
     return None
@@ -7126,6 +7163,12 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
     """Conservative runtime-selector check shared by IdentifierSelectName and ArtificialExprSelect."""
     if not isinstance(expr, dict):
         return False
+    if expr.get("kind") == "IntegerLiteralExpression":
+        _lt = expr.get("literal")
+        if isinstance(_lt, dict):
+            _txt = _lt.get("text", "")
+            if _txt and _txt.isascii() and _txt.isdigit():
+                return False
     if _eval_const_int(expr) is not None:
         return False
     _stk = [expr]
@@ -7237,17 +7280,18 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
     identifier-kind node, its M2 frame; both close on every exit (an
     exception exit closes the M2 frame as aborted). Knob off: two tests."""
     _capped_tag = node.get("__capped") if isinstance(node, dict) else None
-    _x_dag_ok = (
-        fo4_state._O1_MEMO_ON[0]
-        and not _M2_ON
-        and not _M3_ON
-        and not _W27_AGREE_ON
-        and not _PERF2B_CHECK
-        and not _W30_IN[0]
-        and _W30_PI[0] is None
-        and fo4_state._DYN_TRACKER[0] is None
-    )
+    _x_dag_ok = False
     if _depth == 0:
+        _x_dag_ok = (
+            fo4_state._O1_MEMO_ON[0]
+            and not _M2_ON
+            and not _M3_ON
+            and not _W27_AGREE_ON
+            and not _PERF2B_CHECK
+            and not _W30_IN[0]
+            and _W30_PI[0] is None
+            and fo4_state._DYN_TRACKER[0] is None
+        )
         _cur_dm_ctx = (
             fo4_state._R3_SCOPE[0],
             fo4_state._W1_GENERATION[0],
@@ -7262,19 +7306,28 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
             ctx.sg_target_memo.clear()
             ctx.ast_has_sg_memo.clear()
             ctx.dag_memo_ctx = _cur_dm_ctx
-        elif not _x_dag_ok or len(ctx.dag_memo) > 16384:
-            ctx.dag_memo.clear()
-            ctx.ssa_env_ids.clear()
-        ctx.canon_memo.clear()
-        ctx.const_int_memo.clear()
-        if ctx.signed_gen != fo4_state._W1_GENERATION[0] or len(ctx.signed_memo) > 16384:
-            ctx.signed_memo.clear()
-            ctx.signed_path_memo.clear()
-            ctx.signed_ssa_memo.clear()
+        elif not _x_dag_ok or len(ctx.dag_memo) > 131072:
+            if ctx.dag_memo:
+                ctx.dag_memo.clear()
+            if ctx.ssa_env_ids:
+                ctx.ssa_env_ids.clear()
+        if ctx.canon_memo:
+            ctx.canon_memo.clear()
+        if ctx.const_int_memo:
+            ctx.const_int_memo.clear()
+        if ctx.signed_gen != fo4_state._W1_GENERATION[0] or len(ctx.signed_memo) > 65536:
+            if ctx.signed_memo:
+                ctx.signed_memo.clear()
+            if ctx.signed_path_memo:
+                ctx.signed_path_memo.clear()
+            if ctx.signed_ssa_memo:
+                ctx.signed_ssa_memo.clear()
         elif len(ctx.signed_ssa_memo) > 256:
             ctx.signed_ssa_memo.clear()
-        ctx.gf2_skip_ids.clear()
-        ctx.ssa_frame_ids.clear()
+        if ctx.gf2_skip_ids:
+            ctx.gf2_skip_ids.clear()
+        if ctx.ssa_frame_ids:
+            ctx.ssa_frame_ids.clear()
         ctx.signed_gen = fo4_state._W1_GENERATION[0]
     _use_dag_memo = (
         (_depth > 0 or _x_dag_ok)
@@ -9515,7 +9568,12 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             # drives the identical-branch mux collapse) is provably unaffected by
             # the display-only compound-snippet change.
             return (k, _operand_snippet(b, _keying=True))
-        if len(branches) > 1:
+        _opt_hold_on = bool(node.get("__opt_implicit_hold"))
+        if _opt_hold_on:
+            _hold_par = node.get("__opt_hold_parent")
+            if _hold_par and _hold_par in current_path:
+                _opt_hold_on = False
+        if len(branches) > 1 and not _opt_hold_on:
             _bk0 = _branch_key(branches[0])
             if all(_branch_key(b) == _bk0 for b in branches[1:]):
                 if _mt: _mt("identical-branch-collapse")
@@ -9578,8 +9636,21 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if _mt: _mt("all-const-fold")
             return (0.0, [_make_stage(0.0, "Const/Param", signal="[const-mux]")])
 
-        # P0.2: a 1-branch (or 0-branch) ArtificialMux has no actual mux structure.
+        # P0.2: a 1-branch (or 0-branch) ArtificialMux has no actual mux structure,
+        # except when it represents a conditional range-slice write over an existing parent value.
         if len(branches) <= 1:
+            if (len(branches) == 1 and selects
+                    and _opt_hold_on
+                    and not node.get("compound_op")
+                    and not node.get("is_case")):
+                layer_delay = fo4_state.MUX_DELAY
+                label = "Mux 2:1 (priority)"
+                out = list(worst_st)
+                _sig = LazySignal(_mux_signal, selects, branches, label)
+                out.append(_make_stage(layer_delay, label, signal=_sig, capped=_capped_site))
+                if _mt: _mt("priority:" + label, 1, layer_delay)
+                if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
+                return (worst_d + layer_delay, out)
             if _mt: _mt("single-branch")
             if _M3_ON: _m3_keep(_m3w); _m3_keepB_from(_m3ix, _m3w)
             return (worst_d, list(worst_st))
@@ -11732,6 +11803,49 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True
     return 0
 
 
+# Expression kinds whose RESULT is intrinsically 1-bit, regardless of
+# operand width. Without this short-circuit, an operand like `(x == y)`
+# inside an `&& / ||` tree reported its OPERAND width (8 for an 8-bit
+# comparison), which silently disabled the all-1-bit bitwise fast
+# path and billed the entire tree at the logical 1.5 FO4/layer rate.
+_NW_ONE_BIT_RESULT_KINDS = frozenset((
+    "EqualityExpression", "InequalityExpression",
+    "CaseEqualityExpression", "CaseInequalityExpression",
+    "WildcardEqualityExpression", "WildcardInequalityExpression",
+    "LessThanExpression", "GreaterThanExpression",
+    "LessThanEqualExpression", "GreaterThanEqualExpression",
+    "LogicalAndExpression", "LogicalOrExpression",
+    "LogicalImplicationExpression", "LogicalEquivalenceExpression",
+    "UnaryLogicalNotExpression",
+    "UnaryBitwiseAndExpression", "UnaryBitwiseOrExpression",
+    "UnaryBitwiseXorExpression", "UnaryBitwiseNandExpression",
+    "UnaryBitwiseNorExpression", "UnaryBitwiseXnorExpression",
+))
+_NW_ONE_BIT_BINARY_OPS = frozenset(("==", "!=", "===", "!==",
+                                    "<", ">", "<=", ">=", "&&", "||",
+                                    "->", "<->"))
+_NW_ONE_BIT_UNARY_OPS = frozenset(("!", "|", "&", "^", "~|", "~&", "~^", "^~"))
+_NW_SHIFT_KINDS = frozenset((
+    "LogicalShiftLeftExpression", "LogicalShiftRightExpression",
+    "ArithmeticShiftLeftExpression", "ArithmeticShiftRightExpression",
+))
+_NW_SHIFT_OPS = frozenset(("<<", ">>", "<<<", ">>>"))
+_NW_SKIP_META_KEYS = frozenset((
+    "kind", "operator", "operatorToken", "type", "attributes",
+    "trivia", "openBrace", "closeBrace", "openParen", "closeParen",
+    "openBracket", "closeBracket", "comma", "question", "colon",
+    "semicolon", "dot",
+))
+_NW_SIG_LEAF_KINDS = frozenset((
+    "IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
+    "ElementSelectExpression", "ElementSelect", "ScopedName",
+))
+_NW_SIG_SKIP_KEYS = frozenset((
+    "kind", "operator", "operatorToken", "attributes", "type",
+    "selector", "name", "key", "port", "port_name",
+))
+
+
 def _node_width(node, global_signal_map, elaborator_inst_map):
     """Best-effort width of an expression node by probing operand signal names.
 
@@ -11751,54 +11865,56 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         if cached is not None: return cached
     # W22 A1 (log-only instrument): a real (first-visit) width probe.
     fo4_state._W22["width_probes"] += 1
+    if isinstance(node, dict) and node.get("kind", "") in _NW_ONE_BIT_RESULT_KINDS:
+        fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = False
+        if _wsig == 0 or len(fo4_state._NODE_WIDTH_CACHE) < 65536:
+            fo4_state._NODE_WIDTH_CACHE[_wkey] = 1
+        return 1
+    _nw_nk = None
+    elab_id = id(elaborator_inst_map)
+    if (not _is_ssa_slot and not fo4_state._SSA_WIDTH_STACK
+            and fo4_state._WIDTH_DUMP is None and isinstance(node, dict)
+            and not any(k.startswith("__") for k in node)):
+        _nk = node.get("kind", "")
+        if _nk == "IdentifierName":
+            _id_d = node.get("identifier")
+            _nm = _id_d.get("text", "") if isinstance(_id_d, dict) else ""
+            if _nm:
+                _nw_nk = ("I", _nm, elab_id, fo4_state._W1_GENERATION[0], fo4_state._R3_SCOPE[0], _wsig)
+        elif _nk == "IdentifierSelectName":
+            _sels = node.get("selectors")
+            if (isinstance(_sels, list) and len(_sels) == 1
+                    and isinstance(_sels[0], dict) and _sels[0].get("kind") == "ElementSelect"):
+                _sel = _sels[0].get("selector")
+                if isinstance(_sel, dict) and _sel.get("kind") == "BitSelect":
+                    _expr = _sel.get("expr")
+                    if isinstance(_expr, dict) and _expr.get("kind") == "IntegerLiteralExpression":
+                        _id_d = node.get("identifier")
+                        _lit_d = _expr.get("literal")
+                        _bnm = _id_d.get("text", "") if isinstance(_id_d, dict) else ""
+                        _itxt = _lit_d.get("text", "") if isinstance(_lit_d, dict) else ""
+                        if _bnm and _itxt:
+                            _nw_nk = ("B", _bnm, _itxt, elab_id, fo4_state._W1_GENERATION[0], fo4_state._R3_SCOPE[0], _wsig)
+        if _nw_nk is not None:
+            _nwc = fo4_state._NODE_NAME_WIDTH_CACHE.get(_nw_nk)
+            if _nwc is not None:
+                _res_w, _was_def = _nwc
+                fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = _was_def
+                if _wsig == 0 or len(fo4_state._NODE_WIDTH_CACHE) < 65536:
+                    fo4_state._NODE_WIDTH_CACHE[_wkey] = _res_w
+                return _res_w
 
-    # Expression kinds whose RESULT is intrinsically 1-bit, regardless of
-    # operand width. Without this short-circuit, an operand like `(x == y)`
-    # inside an `&& / ||` tree reported its OPERAND width (8 for an 8-bit
-    # comparison), which silently disabled the all-1-bit bitwise fast
-    # path and billed the entire tree at the logical 1.5 FO4/layer rate.
-    _ONE_BIT_RESULT_KINDS = frozenset((
-        "EqualityExpression", "InequalityExpression",
-        "CaseEqualityExpression", "CaseInequalityExpression",
-        "WildcardEqualityExpression", "WildcardInequalityExpression",
-        "LessThanExpression", "GreaterThanExpression",
-        "LessThanEqualExpression", "GreaterThanEqualExpression",
-        "LogicalAndExpression", "LogicalOrExpression",
-        "LogicalImplicationExpression", "LogicalEquivalenceExpression",
-        "UnaryLogicalNotExpression",
-        "UnaryBitwiseAndExpression", "UnaryBitwiseOrExpression",
-        "UnaryBitwiseXorExpression", "UnaryBitwiseNandExpression",
-        "UnaryBitwiseNorExpression", "UnaryBitwiseXnorExpression",
-    ))
-    _ONE_BIT_BINARY_OPS = frozenset(("==", "!=", "===", "!==",
-                                      "<", ">", "<=", ">=", "&&", "||",
-                                      "->", "<->"))
-    _ONE_BIT_UNARY_OPS = frozenset(("!", "|", "&", "^", "~|", "~&", "~^", "^~"))
-
-    _SHIFT_KINDS = frozenset((
-        "LogicalShiftLeftExpression", "LogicalShiftRightExpression",
-        "ArithmeticShiftLeftExpression", "ArithmeticShiftRightExpression",
-    ))
-    _SHIFT_OPS = frozenset(("<<", ">>", "<<<", ">>>"))
-    _SKIP_META_KEYS = frozenset((
-        "kind", "operator", "operatorToken", "type", "attributes",
-        "trivia", "openBrace", "closeBrace", "openParen", "closeParen",
-        "openBracket", "closeBracket", "comma", "question", "colon",
-        "semicolon", "dot",
-    ))
-
-    _SIG_LEAF_KINDS = frozenset((
-        "IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
-        "ElementSelectExpression", "ElementSelect", "ScopedName",
-    ))
-    _SIG_SKIP_KEYS = frozenset((
-        "kind", "operator", "operatorToken", "attributes", "type",
-        "selector", "name", "key", "port", "port_name",
-    ))
+    _ONE_BIT_RESULT_KINDS = _NW_ONE_BIT_RESULT_KINDS
+    _ONE_BIT_BINARY_OPS = _NW_ONE_BIT_BINARY_OPS
+    _ONE_BIT_UNARY_OPS = _NW_ONE_BIT_UNARY_OPS
+    _SHIFT_KINDS = _NW_SHIFT_KINDS
+    _SHIFT_OPS = _NW_SHIFT_OPS
+    _SKIP_META_KEYS = _NW_SKIP_META_KEYS
+    _SIG_LEAF_KINDS = _NW_SIG_LEAF_KINDS
+    _SIG_SKIP_KEYS = _NW_SIG_SKIP_KEYS
     mux_memo = fo4_state._NODE_MUX_CACHE
     ws_memo = fo4_state._NODE_WIDE_SIG_CACHE
     p_memo = fo4_state._NODE_PROBE_CACHE
-    elab_id = id(elaborator_inst_map)
 
     def _contains_mux_expr(root):
         if not isinstance(root, (dict, list)):
@@ -12253,6 +12369,8 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         fo4_state._DIAG_WIDTH_UNRES["nodewidth_default"] += 1
     if not _is_ssa_slot and (_wsig == 0 or len(fo4_state._NODE_WIDTH_CACHE) < 65536):
         fo4_state._NODE_WIDTH_CACHE[_wkey] = result
+    if _nw_nk is not None and len(fo4_state._NODE_NAME_WIDTH_CACHE) < 65536:
+        fo4_state._NODE_NAME_WIDTH_CACHE[_nw_nk] = (result, w <= 0)
     return result
 
 fo4_state._OP_LABELS = {
@@ -13746,11 +13864,14 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
             continue
         seen.add(cid)
         if isinstance(cur, dict):
-            if cur.get("kind") in _OPT_REF_KS:
+            ck = cur.get("kind")
+            if ck in _OPT_REF_KS:
                 nm = get_node_name(cur)
                 if nm:
                     nn = _normalize_brackets(nm) if '[' in nm else nm
+                    _resolved_in_gmap = False
                     if nm in gmap:
+                        _resolved_in_gmap = True
                         out.add(nm)
                         if '[' not in nm and (
                             not (isinstance(gmap[nm], dict) and gmap[nm].get("kind") == "ArtificialMux")
@@ -13765,6 +13886,7 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                                 if s in opt_set:
                                     out.add(s)
                     elif nn in gmap:
+                        _resolved_in_gmap = True
                         out.add(nn)
                     elif '[' in nm:
                         b = nm.split('[', 1)[0]
@@ -13797,18 +13919,49 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                                     if s in opt_set:
                                         out.add(s)
                             else:
-                                ck = (nn, pfx, id(opt_set)) if sym_alias_cache is not None else None
-                                matched = sym_alias_cache.get(ck) if ck is not None else None
+                                ck_alias = (nn, pfx, id(opt_set)) if sym_alias_cache is not None else None
+                                matched = sym_alias_cache.get(ck_alias) if ck_alias is not None else None
                                 if matched is None:
                                     pool = opt_by_pfx.get(pfx, ()) if opt_by_pfx is not None else idx[:64]
                                     matched = tuple(
                                         s for s in pool
                                         if s in opt_set and fo4_state.sym_key_may_alias(nn, s, ext_part_sel=True)
                                     )
-                                    if ck is not None:
-                                        sym_alias_cache[ck] = matched
+                                    if ck_alias is not None:
+                                        sym_alias_cache[ck_alias] = matched
                                 for s in matched:
                                     out.add(s)
+                    if (_resolved_in_gmap
+                            and ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression", "ScopedName")):
+                        chain_stk = [cur]
+                        while chain_stk:
+                            chain = chain_stk.pop()
+                            if not isinstance(chain, dict):
+                                continue
+                            chk = chain.get("kind", "")
+                            if chk == "DynSel":
+                                for sk in ("index", "selectors", "selector"):
+                                    sv = chain.get(sk)
+                                    if isinstance(sv, (dict, list)):
+                                        stack.append(sv)
+                            elif chk == "ElementSelectExpression":
+                                sv = chain.get("selector")
+                                if isinstance(sv, (dict, list)):
+                                    stack.append(sv)
+                                chain_stk.append(chain.get("left") or chain.get("value") or chain.get("expr"))
+                            elif chk == "IdentifierSelectName":
+                                sv = chain.get("selectors")
+                                if isinstance(sv, (dict, list)):
+                                    stack.append(sv)
+                            elif chk == "MemberAccessExpression":
+                                chain_stk.append(
+                                    chain.get("value") or chain.get("expression")
+                                    or chain.get("expr") or chain.get("left")
+                                )
+                            elif chk == "ScopedName":
+                                chain_stk.append(chain.get("left"))
+                                chain_stk.append(chain.get("right"))
+                        continue
             for kk, vv in cur.items():
                 if kk not in _OPT_SKIP_KS and isinstance(vv, (dict, list)):
                     stack.append(vv)
@@ -13825,14 +13978,12 @@ def _opt_dense_scc_info(ctx):
     if cached is not None:
         return cached
     empty = ({}, {}, {}, {}, None)
-    if len(fo4_state._OPTIONAL_WRITE_KEYS) <= 3:
-        ctx.opt_scc_map = empty
-        return empty
     gmap = ctx.signal_map
     by_pfx = {}
-    for k in fo4_state._OPTIONAL_WRITE_KEYS:
-        if '[' in k and not k.endswith("_dpin") and k in gmap:
-            by_pfx.setdefault(k[:k.find('[') + 1], []).append(k)
+    if fo4_state._OPTIONAL_WRITE_KEYS:
+        for k in fo4_state._OPTIONAL_WRITE_KEYS:
+            if '[' in k and not k.endswith("_dpin") and k in gmap:
+                by_pfx.setdefault(k[:k.find('[') + 1], []).append(k)
     cand_sibs = {}
     for pfx in sorted(by_pfx):
         idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
@@ -13852,6 +14003,15 @@ def _opt_dense_scc_info(ctx):
             if sibs:
                 cand_sibs[u] = sibs
     for u in list(cand_sibs):
+        pfx_u = u[:u.find('[') + 1]
+        idx_u = fo4_state._ARRAY_BASE_INDEX.get(pfx_u, ())
+        for s in cand_sibs[u]:
+            if s not in cand_sibs and not s.endswith("_dpin") and '[' in s and s in gmap:
+                cand_sibs[s] = (
+                    [s2 for s2 in _opt_overlapping_siblings_cached(ctx, s, idx_u) if s2 in gmap]
+                    if idx_u else []
+                )
+    for u in list(cand_sibs):
         cand = u
         while cand.endswith(']'):
             nxt = _strip_trailing_bracket_group(cand)
@@ -13862,6 +14022,22 @@ def _opt_dense_scc_info(ctx):
                     and '[' in cand and isinstance(gmap[cand], dict)
                     and gmap[cand].get("kind") == "ArtificialMux"):
                 cand_sibs[cand] = ()
+    for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
+        idx = fo4_state._ARRAY_BASE_INDEX[pfx]
+        if len(idx) < 4:
+            continue
+        dyn_keys = []
+        for k in idx:
+            if k in cand_sibs or k.endswith("_dpin") or k not in gmap:
+                continue
+            node_k = gmap[k]
+            if (isinstance(node_k, dict) and node_k.get("kind") == "ArtificialMux"
+                    and any(isinstance(b, dict) and b.get("kind") == "ArtificialDynWriteSel"
+                            for b in (node_k.get("branches") or ()))):
+                dyn_keys.append(k)
+        if len(dyn_keys) >= 4:
+            for k in dyn_keys:
+                cand_sibs[k] = ()
     if len(cand_sibs) <= 3:
         ctx.opt_scc_map = empty
         return empty
@@ -14429,9 +14605,17 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                                         for s in _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ()):
                                             if s in comp:
                                                 comp_refs.add(s)
-                        if ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression"):
-                            chain = cur
-                            while isinstance(chain, dict):
+                        if ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression", "ScopedName"):
+                            chain_stk = [cur]
+                            chain_seen = set()
+                            while chain_stk:
+                                chain = chain_stk.pop()
+                                if not isinstance(chain, dict):
+                                    continue
+                                _chid = id(chain)
+                                if _chid in chain_seen:
+                                    continue
+                                chain_seen.add(_chid)
                                 chk = chain.get("kind", "")
                                 if chk == "DynSel":
                                     has_dynsel = True
@@ -14439,22 +14623,23 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                                         sv = chain.get(sk)
                                         if isinstance(sv, (dict, list)):
                                             stack.append(sv)
-                                    break
-                                if chk == "ElementSelectExpression":
+                                elif chk == "ElementSelectExpression":
                                     sv = chain.get("selector")
                                     if isinstance(sv, (dict, list)):
                                         stack.append(sv)
-                                    chain = chain.get("left") or chain.get("value") or chain.get("expr")
+                                    chain_stk.append(chain.get("left") or chain.get("value") or chain.get("expr"))
                                 elif chk == "IdentifierSelectName":
                                     sv = chain.get("selectors")
                                     if isinstance(sv, (dict, list)):
                                         stack.append(sv)
-                                    break
                                 elif chk == "MemberAccessExpression":
-                                    chain = (chain.get("value") or chain.get("expression")
-                                             or chain.get("expr") or chain.get("left"))
-                                else:
-                                    break
+                                    chain_stk.append(
+                                        chain.get("value") or chain.get("expression")
+                                        or chain.get("expr") or chain.get("left")
+                                    )
+                                elif chk == "ScopedName":
+                                    chain_stk.append(chain.get("left"))
+                                    chain_stk.append(chain.get("right"))
                             continue
                 for kk, vv in cur.items():
                     if kk not in _OPT_SKIP_KS and isinstance(vv, (dict, list)):
@@ -14987,6 +15172,27 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
         return (cur_d, cur_st, win_kid)
     global_signal_map = ctx.signal_map
     current_path = ctx.current_path
+    if '[' in lookup_name and lookup_name.endswith(']') and lookup_name.count('[') == 1:
+        _bpos = lookup_name.find('[')
+        _base0 = lookup_name[:_bpos]
+        _pfx0 = lookup_name[:_bpos + 1]
+        if _base0 and '.' in _base0:
+            _ps0 = _base0.split('.')
+            _has_dot_p = any('.'.join(_ps0[:_i0]) in global_signal_map for _i0 in range(len(_ps0) - 1, 0, -1))
+        else:
+            _has_dot_p = False
+        if (not _has_dot_p
+                and not fo4_state._STRUCT_MEMBER_CHILDREN.get(lookup_name)
+                and (_base0 not in global_signal_map or _base0 in current_path)):
+            _indexed0 = fo4_state._ARRAY_BASE_INDEX.get(_pfx0, ())
+            _pb0, _has_nested0, _dot_map0 = _opt_bucket_info(ctx, _pfx0, _indexed0)
+            _inner0 = lookup_name[_bpos + 1:-1]
+            if (not _has_nested0
+                    and not _dot_map0.get(lookup_name)
+                    and (not _pb0
+                         or (not _pb0[11] and _inner0 and _inner0.isascii() and _inner0.isdigit())
+                         or not _opt_overlapping_siblings_cached(ctx, lookup_name, _indexed0))):
+                return (cur_d, cur_st, win_kid)
     smap, agg_smap, comp_by_tag, safe_cache, wire_ctx = _opt_dense_scc_info(ctx)
     _scc_step = ctx.scc_step
     best_d, best_st = cur_d, cur_st

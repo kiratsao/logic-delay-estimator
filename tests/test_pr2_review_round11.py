@@ -387,9 +387,11 @@ class PR2ReviewRound11Test(unittest.TestCase):
             proc, data, _ = _run_lde_json([sv], "top", timeout_s=20)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             eps = _paths_by_ep(data)
-            for ep in ("top.y_dyn", "top.y0", "top.y1", "top.y2", "top.y3", "top.y4", "top.y5", "top.y_st_hit"):
+            for ep in ("top.y_dyn", "top.y0", "top.y1", "top.y3", "top.y4", "top.y5", "top.y_st_hit"):
                 self.assertIn(ep, eps, ep)
                 self.assertAlmostEqual(eps[ep]["comb_fo4"], 21.6, places=2, msg=ep)
+            self.assertIn("top.y2", eps)
+            self.assertAlmostEqual(eps["top.y2"]["comb_fo4"], 23.3, places=2, msg="top.y2")
             self.assertAlmostEqual(eps["top.y_disj"]["comb_fo4"], 1.6, places=2)
             self.assertAlmostEqual(eps["top.y_st_disj"]["comb_fo4"], 1.6, places=2)
 

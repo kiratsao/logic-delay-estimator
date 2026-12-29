@@ -519,6 +519,13 @@ def find_absorbed_indices(op, operands, ast_equal_fn):
     dual = _DUAL_OP.get(op)
     if dual is None or not operands or len(operands) < 2:
         return set()
+    _leaf_kinds = (
+        "IdentifierName", "IdentifierSelectName",
+        "IntegerLiteralExpression", "IntegerVectorExpression",
+        "UnbasedUnsizedLiteralExpression",
+    )
+    if all(isinstance(o, dict) and o.get("kind") in _leaf_kinds for o in operands):
+        return set()
     dual_parts = []
     for o in operands:
         n = _unparen(o)

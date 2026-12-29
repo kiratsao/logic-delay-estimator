@@ -638,6 +638,67 @@ def _sized_literal_width(node):
 _CONST_IN_PROGRESS = object()
 
 
+def _eval_const_expr_select(node, const_map=None, param_types=None, _memo=None):
+    """Evaluate constant ArtificialExprSelect with one BitSelect or constant range select.
+
+    Returns (val, width, is_signed) or None (fail-closed).
+    """
+    if not isinstance(node, dict) or node.get("kind") != "ArtificialExprSelect":
+        return None
+    sels = node.get("selectors")
+    if not isinstance(sels, list) or len(sels) != 1:
+        return None
+    es = sels[0]
+    if not isinstance(es, dict) or es.get("kind") != "ElementSelect":
+        return None
+    sel = es.get("selector")
+    if not isinstance(sel, dict):
+        return None
+    base_expr = node.get("expr")
+    if not isinstance(base_expr, dict):
+        return None
+    base_info = _sv_self_info(base_expr, const_map, param_types or {})
+    if base_info is not None and base_info[0] is not None:
+        base_val = _eval_const_int(base_expr, const_map, _memo=_memo)
+        base_w = base_info[0]
+    else:
+        base_val = _eval_const_int(base_expr, const_map, _memo=_memo)
+        base_w = None
+    if base_val is None:
+        return None
+    if base_val < 0:
+        if base_w is None or base_w <= 0:
+            return None
+        base_u = base_val & ((1 << base_w) - 1)
+    else:
+        base_u = base_val
+    sk = sel.get("kind", "")
+    if sk == "BitSelect":
+        idx = _eval_const_int(sel.get("expr"), const_map, _memo=_memo)
+        if idx is None or idx < 0:
+            return None
+        if base_w is not None and idx >= base_w:
+            return None
+        return ((base_u >> idx) & 1, 1, False)
+    if sk in ("SimpleRangeSelect", "AscendingRangeSelect", "DescendingRangeSelect"):
+        lv = _eval_const_int(sel.get("left"), const_map, _memo=_memo)
+        rv = _eval_const_int(sel.get("right"), const_map, _memo=_memo)
+        if lv is None or rv is None:
+            return None
+        if sk == "AscendingRangeSelect":
+            lo, width = lv, rv
+        elif sk == "DescendingRangeSelect":
+            lo, width = lv - rv + 1, rv
+        else:
+            lo, width = min(lv, rv), abs(lv - rv) + 1
+        if lo < 0 or width < 1 or width > 1024:
+            return None
+        if base_w is not None and lo + width > base_w:
+            return None
+        return ((base_u >> lo) & ((1 << width) - 1), width, False)
+    return None
+
+
 def _eval_const_int(node, const_map=None, _memo=None):
     """Best-effort constant-int evaluator for loop bounds and substituted indices.
     `const_map` lets IdentifierName references resolve via known module parameters."""
@@ -672,6 +733,9 @@ def _eval_const_int(node, const_map=None, _memo=None):
         return val
 
     k = node.get("kind", "")
+    if k == "ArtificialExprSelect":
+        es_res = _eval_const_expr_select(node, const_map, _memo=_memo)
+        return _done(es_res[0] if es_res is not None else None)
     if k == "IdentifierName":
         if const_map:
             ident = node.get("identifier", {})
@@ -1106,8 +1170,25 @@ def _sv_parse_lit(n):
             return None
         return (_mask_sv_val(v, sw, is_s), sw, is_s)
     if k == "IntegerLiteralExpression":
-        lit = n.get("literal", {})
-        text = (lit.get("text", "") if isinstance(lit, dict) else str(lit)).strip().replace("_", "")
+        lit = n.get("literal")
+        raw = lit.get("text") if isinstance(lit, dict) else (lit if isinstance(lit, str) else "")
+        if isinstance(raw, str) and raw:
+            if raw.isascii() and raw.isdigit():
+                return (_mask_sv_val(int(raw), 32, True), 32, True)
+            ap = raw.find("'")
+            if ap > 0 and raw[:ap].isascii() and raw[:ap].isdigit():
+                rest = raw[ap + 1:]
+                if len(rest) >= 2 and rest[0] == "d" and rest[1:].isascii() and rest[1:].isdigit():
+                    sw = int(raw[:ap])
+                    if 0 < sw <= 1024:
+                        return (_mask_sv_val(int(rest[1:]), sw, False), sw, False)
+                if len(rest) >= 3 and rest[0] == "s" and rest[1] == "d" and rest[2:].isascii() and rest[2:].isdigit():
+                    sw = int(raw[:ap])
+                    if 0 < sw <= 1024:
+                        return (_mask_sv_val(int(rest[2:]), sw, True), sw, True)
+        text = (raw if isinstance(raw, str) else str(lit)).strip().replace("_", "")
+        if not text.isascii():
+            return None
         if "'" in text:
             try:
                 size_text, val = text.split("'", 1)
@@ -1161,6 +1242,9 @@ def _sv_self_info(n, const_map, ptypes):
     if k in ("UnbasedUnsizedLiteralExpression", "IntegerVectorExpression", "IntegerLiteralExpression"):
         pl = _sv_parse_lit(n)
         return None if pl is None else (pl[1], pl[2])
+    if k == "ArtificialExprSelect":
+        es_res = _eval_const_expr_select(n, const_map, ptypes)
+        return None if es_res is None else (es_res[1], es_res[2])
     if k == "IdentifierName":
         nm = get_text_safe(n.get("identifier", ""))
         if _sv_lookup_val(nm, const_map) is None:
@@ -1312,6 +1396,11 @@ def eval_const_sv_cond(node, const_map=None, param_types=None):
             if pl is None:
                 return None
             return _convert(pl[0], pl[1], pl[2], ctx_w, ctx_s)
+        if k == "ArtificialExprSelect":
+            es_res = _eval_const_expr_select(n, const_map, ptypes)
+            if es_res is None:
+                return None
+            return _convert(es_res[0], es_res[1], es_res[2], ctx_w, ctx_s)
         if k == "IdentifierName":
             nm = get_text_safe(n.get("identifier", ""))
             raw_v = _sv_lookup_val(nm, const_map)
@@ -1469,15 +1558,46 @@ def eval_const_sv_cond(node, const_map=None, param_types=None):
                 else: b = int(lv >= rv)
                 return _convert(b, 1, False, ctx_w, ctx_s)
             if op_t in ("&&", "||"):
-                li = _self_info(left)
-                ri = _self_info(right)
-                if li is None or ri is None:
+                def _is_tiny_const_expr(x):
+                    x = _unwrap_prop_seq_expr(x)
+                    if not isinstance(x, dict):
+                        return False
+                    xk = x.get("kind", "")
+                    if xk in ("UnbasedUnsizedLiteralExpression", "IntegerVectorExpression", "IntegerLiteralExpression", "ArtificialExprSelect"):
+                        return True
+                    if isinstance(x.get("operand"), dict) and x.get("left") is None and x.get("right") is None:
+                        ok_op = get_text_safe(x.get("operatorToken", {}))
+                        if ok_op in ("!", "~"):
+                            opnd = _unwrap_prop_seq_expr(x.get("operand"))
+                            return isinstance(opnd, dict) and opnd.get("kind", "") in (
+                                "UnbasedUnsizedLiteralExpression", "IntegerVectorExpression",
+                                "IntegerLiteralExpression", "ArtificialExprSelect",
+                            )
+                    return False
+
+                def _eval_one(side):
+                    si = _self_info(side)
+                    if si is None:
+                        return None
+                    return _eval_ctx(side, si[0], si[1]) if si[0] is not None else _safe_untyped_fallback(side)
+
+                if _is_tiny_const_expr(right) and not _is_tiny_const_expr(left):
+                    first, second = right, left
+                else:
+                    first, second = left, right
+                v1 = _eval_one(first)
+                if op_t == "&&" and v1 == 0:
+                    return _convert(0, 1, False, ctx_w, ctx_s)
+                if op_t == "||" and v1 is not None and v1 != 0:
+                    return _convert(1, 1, False, ctx_w, ctx_s)
+                v2 = _eval_one(second)
+                if op_t == "&&" and v2 == 0:
+                    return _convert(0, 1, False, ctx_w, ctx_s)
+                if op_t == "||" and v2 is not None and v2 != 0:
+                    return _convert(1, 1, False, ctx_w, ctx_s)
+                if v1 is None or v2 is None:
                     return None
-                lv = _eval_ctx(left, li[0], li[1]) if li[0] is not None else _safe_untyped_fallback(left)
-                rv = _eval_ctx(right, ri[0], ri[1]) if ri[0] is not None else _safe_untyped_fallback(right)
-                if lv is None or rv is None:
-                    return None
-                b = int(bool(lv and rv)) if op_t == "&&" else int(bool(lv or rv))
+                b = int(bool(v1 and v2)) if op_t == "&&" else int(bool(v1 or v2))
                 return _convert(b, 1, False, ctx_w, ctx_s)
         return None
 

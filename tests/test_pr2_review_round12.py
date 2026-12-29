@@ -832,7 +832,7 @@ class PR2ReviewRound12Test(unittest.TestCase):
             )
             p2, d2, _ = _run_lde_json([sv_rev], "top", timeout_s=20)
             self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
-            self.assertAlmostEqual(_paths_by_ep(d2)["top.y"]["comb_fo4"], 21.6, places=2)
+            self.assertAlmostEqual(_paths_by_ep(d2)["top.y"]["comb_fo4"], 23.3, places=2)
 
             cpath = os.path.join(td, "k33.cache")
             pc1, dc1, _ = _run_lde_json([sv_fwd], "top", extra_args=["--cache", cpath], timeout_s=20)

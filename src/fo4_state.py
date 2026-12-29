@@ -184,6 +184,7 @@ _FOR_LOOP_DEPTH = [0]
 _LOOP_LOCAL_FRAMES = []
 _LOOP_JUMP_STACK = []
 _LOOP_ACC_FLAGS_STACK = []
+_PROC_DIRTY_KEYS_STACK = []
 # W21b (ledger 43.4): every successfully-parsed loop-induction name --
 # procedural for and genvar alike -- collected at the two bounds-extractor
 # chokepoints. Consumed ONLY by the fanout dump flush (is_loopvar marking,
@@ -214,6 +215,8 @@ _PSIG_CONFLICT_DROPPED = []
 _PSIG_IN_LOOP = [0]
 _GEN_SCOPE_STACK = []
 _GEN_ANON_SEQ = [0]
+_GEN_SLOT_INDEX_CACHE = {}
+_GEN_MANGLED_WIDTH_CACHE = {}
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
@@ -593,6 +596,8 @@ def _census_record_ref_node(bucket, site, module, node, failed):
 
 _BRACKET_RE = re.compile(r'\[([^\[\]]*)\]')
 _NODE_WIDTH_CACHE = {}
+_NODE_NAME_WIDTH_CACHE = {}
+_MISS_LEAF_FIRST_CACHE = {}
 _NODE_MUX_CACHE = {}
 _NODE_PROBE_CACHE = {}
 _NODE_WIDE_SIG_CACHE = {}
@@ -1733,6 +1738,10 @@ def opt_overlapping_siblings_bucket(opt_key, pbucket):
     prefix = opt_key[:br] + "["
     if prefix != b_prefix:
         return ()
+    if not has_range_or_multi and opt_key[-1] == ']':
+        _inner = opt_key[br + 1:-1]
+        if _inner and _inner.isascii() and _inner.isdigit():
+            return ()
     toks_o = _parse_select_tokens(opt_key[br:])
     if not toks_o:
         return ()
@@ -2147,6 +2156,8 @@ def reset_global_state():
     _SCAN_BODY_INDEX.clear()
     _SCAN_CACHE_STAT[0] = _SCAN_CACHE_STAT[1] = 0
     _NODE_WIDTH_CACHE.clear()
+    _NODE_NAME_WIDTH_CACHE.clear()
+    _MISS_LEAF_FIRST_CACHE.clear()
     _NODE_MUX_CACHE.clear()
     _NODE_PROBE_CACHE.clear()
     _NODE_WIDE_SIG_CACHE.clear()
@@ -2167,6 +2178,7 @@ def reset_global_state():
     _FN_INLINE_TEMPLATE_CACHE.clear()
     del _LOOP_JUMP_STACK[:]
     del _LOOP_ACC_FLAGS_STACK[:]
+    del _PROC_DIRTY_KEYS_STACK[:]
 
     # W22 A1/A2/A3
     for _k22 in _W22:
@@ -2305,6 +2317,8 @@ def reset_global_state():
     _PSIG_IN_LOOP[0] = 0
     _GEN_SCOPE_STACK.clear()
     _GEN_ANON_SEQ[0] = 0
+    _GEN_SLOT_INDEX_CACHE.clear()
+    _GEN_MANGLED_WIDTH_CACHE.clear()
 
     _PSIG_WIDTH_BODIES.clear()
 
@@ -2979,8 +2993,10 @@ STATE_REGISTRY = MappingProxyType({
     '_FS_INTERN_CACHE': StateSpec('_FS_INTERN_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GENERIC_EXPR_KINDS_SEEN': StateSpec('_GENERIC_EXPR_KINDS_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_GEN_ANON_SEQ': StateSpec('_GEN_ANON_SEQ', 'clear_per_run', 'worker_private', 'frontend'),
+    '_GEN_MANGLED_WIDTH_CACHE': StateSpec('_GEN_MANGLED_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GEN_NOBLOCK_SEEN': StateSpec('_GEN_NOBLOCK_SEEN', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GEN_SCOPE_STACK': StateSpec('_GEN_SCOPE_STACK', 'clear_per_run', 'worker_private', 'frontend'),
+    '_GEN_SLOT_INDEX_CACHE': StateSpec('_GEN_SLOT_INDEX_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GLOBAL_PARAM_LEAVES': StateSpec('_GLOBAL_PARAM_LEAVES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GLOBAL_PARAM_LEAVES_BUILT': StateSpec('_GLOBAL_PARAM_LEAVES_BUILT', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GLOBAL_PARAM_VALUES': StateSpec('_GLOBAL_PARAM_VALUES', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -3012,6 +3028,7 @@ STATE_REGISTRY = MappingProxyType({
     '_LOOP_LOCAL_FRAMES': StateSpec('_LOOP_LOCAL_FRAMES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_MAP_LEAF_INDEX': StateSpec('_MAP_LEAF_INDEX', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_MAP_ROW_PARENTS': StateSpec('_MAP_ROW_PARENTS', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_MISS_LEAF_FIRST_CACHE': StateSpec('_MISS_LEAF_FIRST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_MISS_RECORDS': StateSpec('_MISS_RECORDS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_MODULE_CONST_MAPS': StateSpec('_MODULE_CONST_MAPS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_MODULE_WALK_SPEC': StateSpec('_MODULE_WALK_SPEC', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -3023,6 +3040,7 @@ STATE_REGISTRY = MappingProxyType({
     '_NODE_PROBE_CACHE': StateSpec('_NODE_PROBE_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_SNIPPET_CACHE': StateSpec('_NODE_SNIPPET_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDE_SIG_CACHE': StateSpec('_NODE_WIDE_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_NAME_WIDTH_CACHE': StateSpec('_NODE_NAME_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NONPARAM_LEAF_NAMES': StateSpec('_NONPARAM_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_O1_MEMO_ON': StateSpec('_O1_MEMO_ON', 'clear_per_run', 'worker_private', 'delay_walk'),
@@ -3052,6 +3070,7 @@ STATE_REGISTRY = MappingProxyType({
     '_PORT_DROP_INSTANCE': StateSpec('_PORT_DROP_INSTANCE', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_DROP_TAGS': StateSpec('_PORT_DROP_TAGS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_LEDGER_EXPECTED': StateSpec('_PORT_LEDGER_EXPECTED', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PROC_DIRTY_KEYS_STACK': StateSpec('_PROC_DIRTY_KEYS_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_PSIG_ACTIVE_DEFS': StateSpec('_PSIG_ACTIVE_DEFS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_CONFLICT_DROPPED': StateSpec('_PSIG_CONFLICT_DROPPED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_CONST_MAPS': StateSpec('_PSIG_CONST_MAPS', 'clear_per_run', 'shard_merged', 'frontend'),

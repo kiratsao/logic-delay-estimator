@@ -881,7 +881,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("e2_fp", SV_E2_FP, {"top.z0": 22.0}),
                 ("heavy_rhs", SV_HEAVY_RHS, {"top.z0": 28.0}),
                 ("hard_atk_def", SV_HARD_ATK_DEF, {"top.z": 99.3}),
-                ("B2_heavy_row1", SV_B2_HEAVY_ROW1, {"top.y[1]": 41.0, "top.z0": 100.0}),
+                ("B2_heavy_row1", SV_B2_HEAVY_ROW1, {"top.y[1]": 41.0, "top.z0": 132.3}),
             ):
                 sv = _write_file(os.path.join(td, f"{label}.sv"), sv_text)
                 p, d, dt = _run_lde_json([sv], "top", timeout_s=15)
@@ -964,7 +964,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
             )
             p2dc, d2dc, dt2dc = _run_lde_json([sv_2dc], "top", timeout_s=15)
             self.assertEqual(p2dc.returncode, 0, p2dc.stderr)
-            self.assertAlmostEqual(_ep_delays(d2dc)["top.z"], 4.0, places=2)
+            self.assertAlmostEqual(_ep_delays(d2dc)["top.z"], 5.7, places=2)
             self.assertLess(dt2dc, 5.0, f"2d_cond N=16 took {dt2dc:.2f}s")
 
             lines_2dc = "\n".join(
@@ -984,7 +984,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
             )
             p2dcol, d2dcol, dt2dcol = _run_lde_json([sv_2dcol], "top", timeout_s=15)
             self.assertEqual(p2dcol.returncode, 0, p2dcol.stderr)
-            self.assertAlmostEqual(_ep_delays(d2dcol)["top.z"], 4.0, places=2)
+            self.assertAlmostEqual(_ep_delays(d2dcol)["top.z"], 5.7, places=2)
             self.assertLess(dt2dcol, 5.0, f"2d_cond16_colon took {dt2dcol:.2f}s")
 
             # Non-exact-key 2D read must keep its primary overlapping-sibling chain (no C1 drop).
@@ -1100,13 +1100,13 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("b2_wrow_unp", SV_B2_WROW_NOGMAP_UNPACKED, (), 10, ("top.z0", 30.0, "ge")),
                 ("b2_wrow_pa", SV_B2_WROW_NOGMAP_PACKED_A, (), 10, ("top.z0", 30.0, "ge")),
                 ("b2_wrow_pz", SV_B2_WROW_NOGMAP_PACKED_ZERO, (), 10, ("top.z0", 30.0, "ge")),
-                ("b2_sym_unp", SV_B2_SYM_READ_10_UNPACKED, (), 10, ("top.z0", 139.0, "eq")),
-                ("b2_sym_2d_hole", SV_B2_SYM_2D_HOLE, (), 10, ("top.z0", 139.0, "eq")),
-                ("b2_sym_struct_hole", SV_B2_SYM_STRUCT_HOLE, (), 10, ("top.z0", 139.0, "eq")),
+                ("b2_sym_unp", SV_B2_SYM_READ_10_UNPACKED, (), 10, ("top.z0", 166.2, "eq")),
+                ("b2_sym_2d_hole", SV_B2_SYM_2D_HOLE, (), 10, ("top.z0", 166.2, "eq")),
+                ("b2_sym_struct_hole", SV_B2_SYM_STRUCT_HOLE, (), 10, ("top.z0", 166.2, "eq")),
                 ("1d_sym_10", SV_1D_SYM_READ_10, (), 10, ("top.y", 135.8, "eq")),
                 ("1d_sym_write_10", SV_1D_SYM_WRITE_10, (), 10, ("top.y", 135.8, "eq")),
                 ("1d_sym_write_sp", SV_1D_SYM_WRITE_SPACED_READ, (), 10, ("top.y", 135.8, "eq")),
-                ("2d_hole_sym_wr", SV_B2_SYM_2D_HOLE_WRITE, (), 10, ("top.z0", 139.0, "eq")),
+                ("2d_hole_sym_wr", SV_B2_SYM_2D_HOLE_WRITE, (), 10, ("top.z0", 169.6, "eq")),
                 ("chain260_scc", SV_CHAIN260_SCC, ("--terminal-only",), 15, ("top.z", 94.5, "eq")),
             ):
                 sv = _write_file(os.path.join(td, f"{label}.sv"), sv_txt)

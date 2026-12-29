@@ -5332,8 +5332,10 @@ def _main_impl():
                 _p2b_open = signal_name
             fo4_state._TERMINAL_T0[0] = t_start
             fo4_state._NEXT_HEARTBEAT[0] = t_start + fo4_state._HEARTBEAT_PERIOD[0]
-            logger.info(f"[TERMINAL-START] {idx+1}/{n_roots} {signal_name}")
-            sys.stdout.flush()
+            if (n_roots <= 256 or logger.isEnabledFor(logging.DEBUG)
+                    or idx == 0 or (idx + 1) % (progress_every or 256) == 0 or idx + 1 == n_roots):
+                logger.info(f"[TERMINAL-START] {idx+1}/{n_roots} {signal_name}")
+                sys.stdout.flush()
             rhs_node = global_signal_map[signal_name]
             _profile_this = _profiler is not None and _profile_n_remaining > 0
             if _profile_this: _profiler.enable()

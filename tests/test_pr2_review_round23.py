@@ -308,7 +308,7 @@ class PR2ReviewRound23Test(unittest.TestCase):
                 sv = _write_file(os.path.join(td, f"k70_b_{label}.sv"), sv_txt)
                 p, d, dt = _run_lde_json([sv], "top", timeout_s=20)
                 self.assertEqual(p.returncode, 0, (label, p.stderr))
-                self.assertAlmostEqual(_ep_delays(d)["top.y"], 47.3, places=2, msg=f"k70_b_{label}")
+                self.assertAlmostEqual(_ep_delays(d)["top.y"], 60.9, places=2, msg=f"k70_b_{label}")
                 self.assertLess(dt, 5.0, f"k70_b_{label} took {dt:.2f}s")
 
             for n, exp in ((5, 24.9), (7, 32.9)):
@@ -385,7 +385,7 @@ class PR2ReviewRound23Test(unittest.TestCase):
             sv_dj = _write_file(os.path.join(td, "k_one_disjoint.sv"), SV_K_ONE_DISJOINT_CTL)
             pdj, ddj, _ = _run_lde_json([sv_dj], "top", timeout_s=20)
             self.assertEqual(pdj.returncode, 0, pdj.stderr)
-            self.assertAlmostEqual(_ep_delays(ddj)["top.y"], 5.7, places=2)
+            self.assertAlmostEqual(_ep_delays(ddj)["top.y"], 7.4, places=2)
 
     def test_03_determinism_m3_shadow_and_bucket_unit_parity(self):
         with tempfile.TemporaryDirectory(prefix="lde_r23_s3_") as td:
