@@ -558,7 +558,9 @@ class TestPr2ReviewRound14(unittest.TestCase):
             for ep in ("top.y1", "top.y2", "top.y3", "top.y4", "top.y5", "top.y7"):
                 self.assertIn(ep, eps, ep)
                 self.assertAlmostEqual(eps[ep]["comb_fo4"], 20.0, places=2, msg=ep)
-            self.assertNotIn("top.y6", eps)
+            # Uninitialized st r; return r.p * w; carries __uninit_decl (not proven zero), so Mul bills 20.0.
+            self.assertIn("top.y6", eps)
+            self.assertAlmostEqual(eps["top.y6"]["comb_fo4"], 20.0, places=2)
 
     def test_determinism_and_cache_parity(self):
         with tempfile.TemporaryDirectory(prefix="lde_r14_det_") as td:

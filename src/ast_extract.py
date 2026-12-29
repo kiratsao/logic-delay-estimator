@@ -412,7 +412,7 @@ _RANGE_SELECT_KINDS = (
 
 def _is_canon_int_lit(expr):
     """True iff expr is already a canonical decimal IntegerLiteralExpression without __orig_src."""
-    if expr.get("kind") != "IntegerLiteralExpression" or "__orig_src" in expr:
+    if expr.get("kind") != "IntegerLiteralExpression" or "__orig_src" in expr or expr.get("__uninit_decl"):
         return False
     lit = expr.get("literal")
     txt = lit.get("text", "") if isinstance(lit, dict) else ""
@@ -7065,7 +7065,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                         return res
                     return _copy_dunders(
                         b_val,
-                        {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}},
+                        {
+                            "kind": "IntegerLiteralExpression",
+                            "literal": {"kind": "IntegerLiteral", "text": "0"},
+                            "__uninit_decl": True,
+                        },
                     )
             if full_key and not _extract_nonconst_sel_exprs(lhs_view):
                 for p_nm in _parent_prefixes(full_key):
@@ -7118,7 +7122,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                             return _copy_dunders(p_val, arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms})
                         _z = _copy_dunders(
                             p_val,
-                            {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}},
+                            {
+                                "kind": "IntegerLiteralExpression",
+                                "literal": {"kind": "IntegerLiteral", "text": "0"},
+                                "__uninit_decl": True,
+                            },
                         )
                         return _merge_scoped_local_siblings(full_key, left_key, _z, var_map, share_refs)
                     elif p_nm == left_key:
@@ -14257,8 +14265,6 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                         _is_cond_or_ps = (
                             bool(active_conds)
                             or (isinstance(rhs_json, dict) and rhs_json.get("kind") == "ConditionalExpression")
-                            or ('+:' in _tail)
-                            or ('-:' in _tail)
                         )
                         _pm_key = (id(local_map), _parent_name)
                         _entry = fo4_state._PENDING_2D_RANGE_MERGES.get(_pm_key)

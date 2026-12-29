@@ -751,7 +751,8 @@ class PR2ReviewRound10Test(unittest.TestCase):
             self.assertAlmostEqual(eps["top.y_arr_ow"]["comb_fo4"], 1.6, places=2)
             self.assertAlmostEqual(eps["top.y_nest_ow"]["comb_fo4"], 1.6, places=2)
             self.assertAlmostEqual(eps["top.y_pw"]["comb_fo4"], 20.0, places=2)
-            self.assertAlmostEqual(eps["top.y_sib"]["comb_fo4"], 1.6, places=2)
+            # Uninitialized r.q carries __uninit_decl (not proven zero), so r.q ^ (d ^ a) = 3.2; still decoupled from r.p (20.0).
+            self.assertAlmostEqual(eps["top.y_sib"]["comb_fo4"], 3.2, places=2)
 
         # Unit checks for KEEP-R10-1 (exact-depth truncated dag_memo) and KEEP-R10-5 (_W1_GENERATION bump).
         if SRC not in sys.path:
@@ -1022,8 +1023,10 @@ class PR2ReviewRound10Test(unittest.TestCase):
             self.assertAlmostEqual(eps["top.y_arr_ow_p"]["comb_fo4"], 1.7, places=2)
             self.assertAlmostEqual(eps["top.y_arr_ow_q"]["comb_fo4"], 21.7, places=2)
 
-            self.assertAlmostEqual(eps["top.y_nest_sib"]["comb_fo4"], 1.6, places=2)
-            self.assertAlmostEqual(eps["top.y_nest_arr_sib"]["comb_fo4"], 1.6, places=2)
+            # Uninitialized o.sub.q carries __uninit_decl (not proven zero), so o.sub.q ^ (a ^ d) = 3.2; still decoupled from o.sub.p (20.0).
+            self.assertAlmostEqual(eps["top.y_nest_sib"]["comb_fo4"], 3.2, places=2)
+            # Uninitialized arr[0].q carries __uninit_decl (not proven zero), so arr[0].q ^ (a ^ d) = 3.2; still decoupled from arr[0].p (20.0).
+            self.assertAlmostEqual(eps["top.y_nest_arr_sib"]["comb_fo4"], 3.2, places=2)
             self.assertAlmostEqual(eps["top.y_nest_arr_hit"]["comb_fo4"], 21.7, places=2)
 
             self.assertAlmostEqual(eps["top.y_par_c0"]["comb_fo4"], 4.4, places=2)

@@ -101,7 +101,7 @@ class RunCtx:
         "sg_target_memo", "ast_has_sg_memo", "gf2_flatten_memo", "dag_memo_ctx",
         "signed_path_memo", "ssa_env_ids", "signed_ssa_memo",
         "opt_sib_memo", "opt_bucket_memo", "opt_scc_map",
-        "opt_deeper_memo", "opt_scc_vals", "scc_step",
+        "opt_deeper_memo", "opt_scc_vals", "scc_step", "mux_nosel_memo",
     )
 
     def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False):
@@ -134,6 +134,7 @@ class RunCtx:
         self.opt_deeper_memo = {}
         self.opt_scc_vals = {}
         self.scc_step = None
+        self.mux_nosel_memo = {}
 
 
 class DepSet(set):
@@ -7164,6 +7165,8 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
     """Conservative runtime-selector check shared by IdentifierSelectName and ArtificialExprSelect."""
     if not isinstance(expr, dict):
         return False
+    if expr.get("__uninit_decl"):
+        return True
     if expr.get("kind") == "IntegerLiteralExpression":
         _lt = expr.get("literal")
         if isinstance(_lt, dict):
@@ -7181,7 +7184,7 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
             continue
         _seen.add(_cid)
         if isinstance(_cur, dict):
-            if _cur.get("kind") == "ArtificialSsaSlot":
+            if _cur.get("kind") == "ArtificialSsaSlot" or _cur.get("__uninit_decl"):
                 return True
             for _kk, _vv in _cur.items():
                 if _kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(_vv, (dict, list)):
@@ -7595,6 +7598,10 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     if kind in ("IntegerLiteralExpression", "IntegerVectorExpression",
                 "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
                 "TimeLiteralExpression", "StringLiteralExpression"):
+        if node.get("__uninit_decl"):
+            return (0.0, [_make_stage(0.0, "Startpoint",
+                                      signal=LazySignal(_sig_operand, node),
+                                      stop={"cls": "TRUNCATION", "raw": "<uninit_decl>"})])
         return (0.0, [_make_stage(0.0, "Const/Param",
                                   signal=LazySignal(_sig_operand, node))])
 
@@ -7945,6 +7952,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     _sel_norm = _normalize_brackets(_sel_nm) if _sel_nm else ""
                     if _sel_nm and (_sel_nm in global_signal_map or _sel_norm in global_signal_map):
                         return calculate_tree_delay(_sel_cand, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+        _eval_inner = inner
         if (kind == "ArtificialExprMember"
                 and isinstance(inner, dict)
                 and inner.get("kind") in ("IdentifierName", "IdentifierSelectName", "ScopedName", "MemberAccessExpression")):
@@ -7964,21 +7972,62 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 )
                 if _is_real_mem:
                     _sels_m = node.get("selectors")
-                    if _sels_m:
-                        _m_node = {
-                            "kind": "IdentifierSelectName",
-                            "identifier": {"kind": "Identifier", "text": _cand_mem},
-                            "selectors": _sels_m,
-                        }
+                    _inner_head = inner
+                    for _ in range(8):
+                        if isinstance(_inner_head, dict) and _inner_head.get("kind") == "ScopedName":
+                            _inner_head = _inner_head.get("left")
+                        else:
+                            break
+                    _head_has_dyn = False
+                    if isinstance(_inner_head, dict) and _inner_head.get("kind") in ("IdentifierSelectName", "ElementSelectExpression"):
+                        _h_sels = []
+                        if _inner_head.get("kind") == "IdentifierSelectName":
+                            for _hs in (_inner_head.get("selectors") or ()):
+                                _h_sels.extend(_collect_dyn_sels_from_sel(_hs))
+                        else:
+                            _eh = _inner_head
+                            for _ in range(8):
+                                if isinstance(_eh, dict) and _eh.get("kind") == "ElementSelectExpression":
+                                    _h_sels.extend(_collect_dyn_sels_from_sel(_eh.get("selector")))
+                                    _eh = _eh.get("left") or _eh.get("value") or _eh.get("expr")
+                                else:
+                                    break
+                        _head_has_dyn = any(
+                            _is_runtime_selector_expr(_se, elaborator_inst_map)
+                            for _se in _h_sels
+                        )
+                    if _head_has_dyn:
+                        _m_node = inner
+                        for _seg in _m_tag_chk.split("."):
+                            if _seg:
+                                _m_node = {
+                                    "kind": "ScopedName",
+                                    "left": _m_node,
+                                    "separator": {"kind": "Dot", "text": "."},
+                                    "right": {
+                                        "kind": "IdentifierName",
+                                        "identifier": {"kind": "Identifier", "text": _seg},
+                                    },
+                                }
+                        if not _sels_m:
+                            return calculate_tree_delay(_m_node, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+                        _eval_inner = _m_node
                     else:
-                        _m_node = {
-                            "kind": "IdentifierName",
-                            "identifier": {"kind": "Identifier", "text": _cand_mem},
-                        }
-                    return calculate_tree_delay(_m_node, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+                        if _sels_m:
+                            _m_node = {
+                                "kind": "IdentifierSelectName",
+                                "identifier": {"kind": "Identifier", "text": _cand_mem},
+                                "selectors": _sels_m,
+                            }
+                        else:
+                            _m_node = {
+                                "kind": "IdentifierName",
+                                "identifier": {"kind": "Identifier", "text": _cand_mem},
+                            }
+                        return calculate_tree_delay(_m_node, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
         if _M3_ON: _m3w = None; _m3s = None; _m3ix = []
-        if isinstance(inner, dict):
-            base_d, base_st = calculate_tree_delay(inner, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+        if isinstance(_eval_inner, dict):
+            base_d, base_st = calculate_tree_delay(_eval_inner, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
             if _M3_ON:
                 _m3w = _m3_kid()
                 _m3ix.append(_m3w)
@@ -8206,6 +8255,14 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if isinstance(head, dict) and head.get("kind") == "IdentifierSelectName":
                 for s in head.get("selectors", []) or []:
                     sel_exprs.extend(_collect_dyn_sels_from_sel(s))
+            elif isinstance(head, dict) and head.get("kind") == "ElementSelectExpression":
+                _eh = head
+                for _ in range(8):
+                    if isinstance(_eh, dict) and _eh.get("kind") == "ElementSelectExpression":
+                        sel_exprs.extend(_collect_dyn_sels_from_sel(_eh.get("selector")))
+                        _eh = _eh.get("left") or _eh.get("value") or _eh.get("expr")
+                    else:
+                        break
         else:
             sel_exprs.extend(_collect_dyn_sels_from_sel(node.get("selector", {})))
 
@@ -10105,27 +10162,33 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 # Catches the stmt-origin `x = x | t1; x = x | t2` form
                 # that produces NO LoopBreak (the selfref_notloop gate);
                 # conservative on same-vector sibling reads (stays OVER).
-                _is_selfref = False
-                if _own:
-                    for _b3 in branches:
-                        for _idt in mux_trace_idents(_b3):
-                            _ib = _idt
-                            while "[" in _ib:
-                                _lb = _ib.find("["); _rb = _ib.find("]", _lb)
-                                if _rb < 0: break
-                                _ib = _ib[:_lb] + _ib[_rb + 1:]
-                            # Namespace-tolerant match: the stamp is the
-                            # REGISTRATION-time name (often unprefixed)
-                            # while walked identifiers are composed/
-                            # prefixed. Dot-boundary suffix match, both
-                            # directions; a false positive only widens the
-                            # exclusion (stays OVER -- safe direction).
-                            if (_ib == _own
-                                    or _ib.endswith("." + _own)
-                                    or _own.endswith("." + _ib)):
-                                _is_selfref = True
-                                break
-                        if _is_selfref: break
+                _sr_k = (0, id(node), _own)
+                _sr_ent = ctx.mux_nosel_memo.get(_sr_k)
+                if _sr_ent is not None and _sr_ent[0] is node:
+                    _is_selfref = _sr_ent[1]
+                else:
+                    _is_selfref = False
+                    if _own:
+                        for _b3 in branches:
+                            for _idt in mux_trace_idents(_b3):
+                                _ib = _idt
+                                while "[" in _ib:
+                                    _lb = _ib.find("["); _rb = _ib.find("]", _lb)
+                                    if _rb < 0: break
+                                    _ib = _ib[:_lb] + _ib[_rb + 1:]
+                                # Namespace-tolerant match: the stamp is the
+                                # REGISTRATION-time name (often unprefixed)
+                                # while walked identifiers are composed/
+                                # prefixed. Dot-boundary suffix match, both
+                                # directions; a false positive only widens the
+                                # exclusion (stays OVER -- safe direction).
+                                if (_ib == _own
+                                        or _ib.endswith("." + _own)
+                                        or _own.endswith("." + _ib)):
+                                    _is_selfref = True
+                                    break
+                            if _is_selfref: break
+                    ctx.mux_nosel_memo[_sr_k] = (node, _is_selfref)
                 _has_lb = _branch_hit_cp or any(
                     isinstance(_s0, dict) and _s0.get("operator") == "LoopBreak"
                     for _d0, _st0 in all_chains for _s0 in _st0)
@@ -10170,60 +10233,69 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             #                  unruled. Both stay at the conservative
             #                  priority cost, counted as unmodeled.
             if _excl is not None:
-                _acc_op = compound_op if _excl == "compound" else None
-                _terms, _shape_ok, _inits = [], True, 0
-                _full_lhs = ""
-                _carried_dep = False
-                for _b4 in branches:
-                    if isinstance(_b4, dict) and _b4.get("__concat_lhs"):
-                        _carried_dep = True
-                    if not isinstance(_b4, dict) or (
-                            _b4.get("left") is None or _b4.get("right") is None):
-                        _inits += 1
-                        continue
-                    _bop = ((_b4.get("operatorToken") or {}).get("text", "")
-                            or _b4.get("operator", "") or "").strip()
-                    if _acc_op is None:
-                        _acc_op = _bop
-                    if _bop != _acc_op:
-                        _shape_ok = False
-                        break
-                    # exactly one side must be the bare self reference
-                    _side_term = None
-                    for _sd, _ot in (("left", "right"), ("right", "left")):
-                        _sn = _b4.get(_sd)
-                        _ids = mux_trace_idents(_sn) if isinstance(_sn, dict) else []
-                        if len(_ids) == 1:
-                            _ib4 = _ids[0]
-                            while "[" in _ib4:
-                                _lb = _ib4.find("["); _rb = _ib4.find("]", _lb)
-                                if _rb < 0: break
-                                _ib4 = _ib4[:_lb] + _ib4[_rb + 1:]
-                            if _own and (_ib4 == _own
-                                         or _ib4.endswith("." + _own)
-                                         or _own.endswith("." + _ib4)):
-                                _sn_u = _unwrap_parens_shallow(_sn)
-                                if (not isinstance(_sn_u, dict)
-                                        or _sn_u.get("kind") not in ("IdentifierName", "MemberAccessExpression", "ScopedName")):
+                _rm_k = (1, id(node), _own, _excl, compound_op)
+                _rm_ent = ctx.mux_nosel_memo.get(_rm_k)
+                if _rm_ent is not None and _rm_ent[0] is node:
+                    _, _shape_ok, _acc_op, _terms_t, _inits, _full_lhs, _carried_dep = _rm_ent
+                    _terms = list(_terms_t)
+                else:
+                    _acc_op = compound_op if _excl == "compound" else None
+                    _terms, _shape_ok, _inits = [], True, 0
+                    _full_lhs = ""
+                    _carried_dep = False
+                    for _b4 in branches:
+                        if isinstance(_b4, dict) and _b4.get("__concat_lhs"):
+                            _carried_dep = True
+                        if not isinstance(_b4, dict) or (
+                                _b4.get("left") is None or _b4.get("right") is None):
+                            _inits += 1
+                            continue
+                        _bop = ((_b4.get("operatorToken") or {}).get("text", "")
+                                or _b4.get("operator", "") or "").strip()
+                        if _acc_op is None:
+                            _acc_op = _bop
+                        if _bop != _acc_op:
+                            _shape_ok = False
+                            break
+                        # exactly one side must be the bare self reference
+                        _side_term = None
+                        for _sd, _ot in (("left", "right"), ("right", "left")):
+                            _sn = _b4.get(_sd)
+                            _ids = mux_trace_idents(_sn) if isinstance(_sn, dict) else []
+                            if len(_ids) == 1:
+                                _ib4 = _ids[0]
+                                while "[" in _ib4:
+                                    _lb = _ib4.find("["); _rb = _ib4.find("]", _lb)
+                                    if _rb < 0: break
+                                    _ib4 = _ib4[:_lb] + _ib4[_rb + 1:]
+                                if _own and (_ib4 == _own
+                                             or _ib4.endswith("." + _own)
+                                             or _own.endswith("." + _ib4)):
+                                    _sn_u = _unwrap_parens_shallow(_sn)
+                                    if (not isinstance(_sn_u, dict)
+                                            or _sn_u.get("kind") not in ("IdentifierName", "MemberAccessExpression", "ScopedName")):
+                                        _carried_dep = True
+                                    if not _full_lhs or ("." in _ib4 and len(_ib4) > len(_full_lhs)):
+                                        _full_lhs = _ib4
+                                    _side_term = _b4.get(_ot)
+                                    break
+                        if _side_term is None:
+                            _inits += 1
+                            continue
+                        if _own and isinstance(_side_term, dict):
+                            for _st_id in mux_trace_idents(_side_term):
+                                _stb = _st_id
+                                while "[" in _stb:
+                                    _lb = _stb.find("["); _rb = _stb.find("]", _lb)
+                                    if _rb < 0: break
+                                    _stb = _stb[:_lb] + _stb[_rb + 1:]
+                                if _stb == _own or _stb.endswith("." + _own) or _own.endswith("." + _stb):
                                     _carried_dep = True
-                                if not _full_lhs or ("." in _ib4 and len(_ib4) > len(_full_lhs)):
-                                    _full_lhs = _ib4
-                                _side_term = _b4.get(_ot)
-                                break
-                    if _side_term is None:
-                        _inits += 1
-                        continue
-                    if _own and isinstance(_side_term, dict):
-                        for _st_id in mux_trace_idents(_side_term):
-                            _stb = _st_id
-                            while "[" in _stb:
-                                _lb = _stb.find("["); _rb = _stb.find("]", _lb)
-                                if _rb < 0: break
-                                _stb = _stb[:_lb] + _stb[_rb + 1:]
-                            if _stb == _own or _stb.endswith("." + _own) or _own.endswith("." + _stb):
-                                _carried_dep = True
-                                break
-                    _terms.append(_side_term)
+                                    break
+                        _terms.append(_side_term)
+                    ctx.mux_nosel_memo[_rm_k] = (
+                        node, _shape_ok, _acc_op, tuple(_terms), _inits, _full_lhs, _carried_dep
+                    )
                 if (_shape_ok and _acc_op in ("+", "-", "*")
                         and len(_terms) >= 2 and _inits <= 1):
                     _mg["remodeled"] += 1
@@ -11973,6 +12045,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                         "ConditionalExpression", "ArtificialMux",
                         "ArtificialCoverMax", "InlinedStructReturn",
                         "ArtificialSeqGraph", "ArtificialSsaSlot",
+                        "ArtificialExprMember",
                     ):
                         in_progress.discard(cid)
                         cycle_flags.pop()
@@ -12837,8 +12910,9 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
     if kind in ("IntegerLiteralExpression", "IntegerVectorExpression",
                 "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
                 "TimeLiteralExpression", "StringLiteralExpression"):
-        fo4_state._NODE_CONST_CACHE[nid] = True
-        return True
+        rv = not bool(node.get("__uninit_decl"))
+        fo4_state._NODE_CONST_CACHE[nid] = rv
+        return rv
 
     if kind == "ArtificialCoverMax":
         rv = (
@@ -14037,6 +14111,43 @@ def _opt_dense_scc_info(ctx):
                     [s2 for s2 in _opt_overlapping_siblings_cached(ctx, s, idx_u) if s2 in gmap]
                     if idx_u else []
                 )
+    for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
+        idx = fo4_state._ARRAY_BASE_INDEX[pfx]
+        if len(idx) < 4:
+            continue
+        dyn_keys = []
+        ov_keys = []
+        for k in idx:
+            if k in cand_sibs or k.endswith("_dpin") or k not in gmap:
+                continue
+            node_k = gmap[k]
+            if (isinstance(node_k, dict) and node_k.get("kind") == "ArtificialMux"
+                    and any(isinstance(b, dict) and b.get("kind") == "ArtificialDynWriteSel"
+                            for b in (node_k.get("branches") or ()))):
+                dyn_keys.append(k)
+            elif ':' in k and isinstance(node_k, dict) and node_k.get("kind") == "ArtificialMux":
+                sibs = [
+                    s for s in _opt_overlapping_siblings_cached(ctx, k, idx)
+                    if s in gmap and ':' in s
+                ]
+                if sibs:
+                    ov_keys.append((k, sibs))
+        if len(dyn_keys) >= 4:
+            for k in dyn_keys:
+                cand_sibs[k] = ()
+        if len(ov_keys) >= 4:
+            for k, sibs in ov_keys:
+                cand_sibs[k] = sibs
+            for _, sibs in ov_keys:
+                for s in sibs:
+                    if (s not in cand_sibs and not s.endswith("_dpin")
+                            and '[' in s and ':' in s and s in gmap
+                            and isinstance(gmap[s], dict)
+                            and gmap[s].get("kind") == "ArtificialMux"):
+                        cand_sibs[s] = [
+                            s2 for s2 in _opt_overlapping_siblings_cached(ctx, s, idx)
+                            if s2 in gmap and ':' in s2
+                        ]
     for u in list(cand_sibs):
         cand = u
         while cand.endswith(']'):
@@ -14048,22 +14159,6 @@ def _opt_dense_scc_info(ctx):
                     and '[' in cand and isinstance(gmap[cand], dict)
                     and gmap[cand].get("kind") == "ArtificialMux"):
                 cand_sibs[cand] = ()
-    for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
-        idx = fo4_state._ARRAY_BASE_INDEX[pfx]
-        if len(idx) < 4:
-            continue
-        dyn_keys = []
-        for k in idx:
-            if k in cand_sibs or k.endswith("_dpin") or k not in gmap:
-                continue
-            node_k = gmap[k]
-            if (isinstance(node_k, dict) and node_k.get("kind") == "ArtificialMux"
-                    and any(isinstance(b, dict) and b.get("kind") == "ArtificialDynWriteSel"
-                            for b in (node_k.get("branches") or ()))):
-                dyn_keys.append(k)
-        if len(dyn_keys) >= 4:
-            for k in dyn_keys:
-                cand_sibs[k] = ()
     if len(cand_sibs) <= 3:
         ctx.opt_scc_map = empty
         return empty
@@ -14625,12 +14720,45 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                                     pfx = nn[:nn.find('[') + 1]
                                     idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
                                     if idx:
-                                        for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
+                                        deeper_hits = _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ())
+                                        for s in deeper_hits:
                                             if s in comp:
                                                 comp_refs.add(s)
-                                        for s in _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ()):
-                                            if s in comp:
-                                                comp_refs.add(s)
+                                        _is_sub_b = False
+                                        if '.' in nn:
+                                            _parts_nn = nn.split('.')
+                                            for _pi in range(len(_parts_nn) - 1, 0, -1):
+                                                _pref_nn = '.'.join(_parts_nn[:_pi])
+                                                if _pref_nn in gmap:
+                                                    if ('[' in _pref_nn
+                                                            and (nn.endswith(']') or '.' in nn[len(_pref_nn):])):
+                                                        _is_sub_b = True
+                                                    break
+                                        _base_arr = None
+                                        _cand_b = nn
+                                        while _cand_b.endswith(']'):
+                                            _nxt_b = _strip_trailing_bracket_group(_cand_b)
+                                            if not _nxt_b:
+                                                break
+                                            _cand_b = _nxt_b
+                                            if _cand_b in gmap:
+                                                _base_arr = _cand_b
+                                                break
+                                        if _base_arr is None:
+                                            _fb_b = nn.split('[', 1)[0]
+                                            if _fb_b in gmap:
+                                                _base_arr = _fb_b
+                                        if (deeper_hits
+                                                or _is_sub_b
+                                                or _is_folded_select_read(nn)
+                                                or _base_arr is None
+                                                or '[' in _base_arr
+                                                or _base_arr in fo4_state._OPTIONAL_WRITE_KEYS
+                                                or nm in fo4_state._OPTIONAL_WRITE_KEYS
+                                                or nn in fo4_state._OPTIONAL_WRITE_KEYS):
+                                            for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
+                                                if s in comp:
+                                                    comp_refs.add(s)
                         if ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression", "ScopedName"):
                             chain_stk = [cur]
                             chain_seen = set()
@@ -14875,6 +15003,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                 sub_ctx.opt_deeper_memo = ctx.opt_deeper_memo
                 sub_ctx.opt_scc_map = ctx.opt_scc_map
                 sub_ctx.opt_scc_vals = ctx.opt_scc_vals
+                sub_ctx.mux_nosel_memo = ctx.mux_nosel_memo
                 sub_ctx.scc_step = (
                     tag, comp, cur_v, ready, comp_by_tag, safe_cache,
                     wire_ctx, smap, ext_ancs_set, ext_val_cache, outer_blocked,
@@ -15132,13 +15261,19 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                         reverse=True,
                     )
                     best1 = scored[0][2]
-                    best2 = None
-                    for _, _, o in scored[1:]:
-                        if o[0] != best1[0] and o[-1] != best1[-1]:
-                            best2 = o
-                            break
-                    if best2 is None:
-                        best2 = tuple(reversed(best1))
+                    if (len(sc) >= 4
+                            and best1[-1] in d_pred[best1[0]]
+                            and all(len(d_pred[u]) == 1 and len(d_succ[u]) == 1 for u in sc)):
+                        _half = len(sc) // 2
+                        best2 = best1[_half:] + best1[:_half]
+                    else:
+                        best2 = None
+                        for _, _, o in scored[1:]:
+                            if o[0] != best1[0] and o[-1] != best1[-1]:
+                                best2 = o
+                                break
+                        if best2 is None:
+                            best2 = tuple(reversed(best1))
                     extra = None
                     if hot_entries:
                         e0 = hot_entries[0]
