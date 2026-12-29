@@ -14659,7 +14659,9 @@ def _interleaved_scc_order(comp_ordered):
     return tuple(out)
 
 
-def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
+def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
+                          scc_tag=None, comp_by_tag=None, safe_cache=None, wire_ctx=None,
+                          outer_blocked=frozenset(), tested_out=None, ext_cands_out=None):
     """Build non-DynSel direct/overlapping-sibling dependency graph (preds, succs, has_dynsel) over `comp`."""
     comp_idx = {u: i for i, u in enumerate(comp_ordered)}
     comp_by_pfx = {}
@@ -14668,12 +14670,28 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
             comp_by_pfx.setdefault(u[:u.find('[') + 1], []).append(u)
     has_dynsel = False
 
-    def _collect_direct_refs(node):
+    def _ext_anc_walks_full(name):
+        if scc_tag is None or name not in gmap:
+            return False
+        if tested_out is not None:
+            tested_out.add(name)
+        if _M3_ON and _M3_STACK:
+            _M3_STACK[-1][0].add(name)
+            _M3_STACK[-1][5].add(name)
+        if name in outer_blocked:
+            return False
+        safe = _safe_anc_default_node(
+            ctx, name, scc_tag, comp_by_tag, safe_cache, wire_ctx=wire_ctx
+        )
+        return safe is None or safe[0] != "full"
+
+    def _collect_direct_refs(node, allow_ext_anc=True):
         nonlocal has_dynsel
         if not isinstance(node, (dict, list)):
-            return ((), ())
+            return ((), (), ())
         comp_refs = set()
         wire_refs = set()
+        ext_refs = set()
         stack = [node]
         seen = set()
         while stack:
@@ -14712,53 +14730,71 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                             elif nn in comp:
                                 comp_refs.add(nn)
                             else:
-                                if nm in gmap and nm not in ext_ancs_set:
-                                    wire_refs.add(nm)
-                                elif nn in gmap and nn not in ext_ancs_set:
-                                    wire_refs.add(nn)
+                                _direct_hit = nm if nm in gmap else (nn if nn in gmap else None)
+                                if _direct_hit is not None:
+                                    if _direct_hit not in ext_ancs_set:
+                                        wire_refs.add(_direct_hit)
+                                    elif allow_ext_anc and _ext_anc_walks_full(_direct_hit):
+                                        ext_refs.add(_direct_hit)
+                                _is_sub_b = False
+                                _dot_hit = None
+                                if '.' in nn:
+                                    _parts_nn = nn.split('.')
+                                    for _pi in range(len(_parts_nn) - 1, 0, -1):
+                                        _pref_nn = '.'.join(_parts_nn[:_pi])
+                                        if _pref_nn in gmap:
+                                            _dot_hit = _pref_nn
+                                            if ('[' in _pref_nn
+                                                    and (nn.endswith(']') or '.' in nn[len(_pref_nn):])):
+                                                _is_sub_b = True
+                                            break
                                 if '[' in nn:
                                     pfx = nn[:nn.find('[') + 1]
                                     idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
+                                    deeper_hits = ()
                                     if idx:
                                         deeper_hits = _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ())
                                         for s in deeper_hits:
                                             if s in comp:
                                                 comp_refs.add(s)
-                                        _is_sub_b = False
-                                        if '.' in nn:
-                                            _parts_nn = nn.split('.')
-                                            for _pi in range(len(_parts_nn) - 1, 0, -1):
-                                                _pref_nn = '.'.join(_parts_nn[:_pi])
-                                                if _pref_nn in gmap:
-                                                    if ('[' in _pref_nn
-                                                            and (nn.endswith(']') or '.' in nn[len(_pref_nn):])):
-                                                        _is_sub_b = True
-                                                    break
-                                        _base_arr = None
-                                        _cand_b = nn
-                                        while _cand_b.endswith(']'):
-                                            _nxt_b = _strip_trailing_bracket_group(_cand_b)
-                                            if not _nxt_b:
-                                                break
-                                            _cand_b = _nxt_b
-                                            if _cand_b in gmap:
-                                                _base_arr = _cand_b
-                                                break
-                                        if _base_arr is None:
-                                            _fb_b = nn.split('[', 1)[0]
-                                            if _fb_b in gmap:
-                                                _base_arr = _fb_b
-                                        if (deeper_hits
-                                                or _is_sub_b
-                                                or _is_folded_select_read(nn)
-                                                or _base_arr is None
-                                                or '[' in _base_arr
-                                                or _base_arr in fo4_state._OPTIONAL_WRITE_KEYS
-                                                or nm in fo4_state._OPTIONAL_WRITE_KEYS
-                                                or nn in fo4_state._OPTIONAL_WRITE_KEYS):
-                                            for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
-                                                if s in comp:
-                                                    comp_refs.add(s)
+                                    _base_arr = None
+                                    _cand_b = nn
+                                    while _cand_b.endswith(']'):
+                                        _nxt_b = _strip_trailing_bracket_group(_cand_b)
+                                        if not _nxt_b:
+                                            break
+                                        _cand_b = _nxt_b
+                                        if _cand_b in gmap:
+                                            _base_arr = _cand_b
+                                            break
+                                    if _base_arr is None:
+                                        _fb_b = nn.split('[', 1)[0]
+                                        if _fb_b in gmap:
+                                            _base_arr = _fb_b
+                                else:
+                                    idx = ()
+                                    deeper_hits = ()
+                                    _base_arr = None
+                                if _direct_hit is None:
+                                    _fb_tgt = _dot_hit if _dot_hit is not None else (None if deeper_hits else _base_arr)
+                                    if _fb_tgt is not None:
+                                        if _fb_tgt in comp:
+                                            comp_refs.add(_fb_tgt)
+                                        elif _fb_tgt not in ext_ancs_set:
+                                            wire_refs.add(_fb_tgt)
+                                        elif allow_ext_anc and _ext_anc_walks_full(_fb_tgt):
+                                            ext_refs.add(_fb_tgt)
+                                if idx and (deeper_hits
+                                        or _is_sub_b
+                                        or _is_folded_select_read(nn)
+                                        or _base_arr is None
+                                        or '[' in _base_arr
+                                        or _base_arr in fo4_state._OPTIONAL_WRITE_KEYS
+                                        or nm in fo4_state._OPTIONAL_WRITE_KEYS
+                                        or nn in fo4_state._OPTIONAL_WRITE_KEYS):
+                                    for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
+                                        if s in comp:
+                                            comp_refs.add(s)
                         if ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression", "ScopedName"):
                             chain_stk = [cur]
                             chain_seen = set()
@@ -14802,7 +14838,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                 for it in cur:
                     if isinstance(it, (dict, list)):
                         stack.append(it)
-        return (comp_refs, wire_refs)
+        return (comp_refs, wire_refs, ext_refs)
 
     comp_direct_mask = {}
     comp_wire_refs = {}
@@ -14810,23 +14846,56 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
     wire_adj = {}
     wire_seen = set()
     wire_nodes = []
+    ext_queue = []
+    ext_seen = set()
     for v in comp_ordered:
-        crefs, wrefs = _collect_direct_refs(gmap.get(v))
+        crefs, wrefs, erefs = _collect_direct_refs(gmap.get(v), allow_ext_anc=True)
         dm = 0
         for r in crefs:
             dm |= (1 << comp_idx[r])
         comp_direct_mask[v] = dm
-        comp_wire_refs[v] = list(wrefs)
+        comp_wire_refs[v] = list(wrefs) + list(erefs)
         for w in wrefs:
             if w not in wire_seen:
                 wire_seen.add(w)
                 wire_nodes.append(w)
+        for ea in erefs:
+            if ea not in ext_seen:
+                ext_seen.add(ea)
+                ext_queue.append(ea)
 
     wi = 0
     while wi < len(wire_nodes):
         w = wire_nodes[wi]
         wi += 1
-        crefs, wrefs = _collect_direct_refs(gmap.get(w))
+        crefs, wrefs, erefs = _collect_direct_refs(gmap.get(w), allow_ext_anc=True)
+        dm = 0
+        for r in crefs:
+            dm |= (1 << comp_idx[r])
+        wire_direct_mask[w] = dm
+        nxt_ws = []
+        for nw in wrefs:
+            nxt_ws.append(nw)
+            if nw not in wire_seen:
+                wire_seen.add(nw)
+                wire_nodes.append(nw)
+        for ea in erefs:
+            nxt_ws.append(ea)
+            if ea not in ext_seen:
+                ext_seen.add(ea)
+                ext_queue.append(ea)
+        wire_adj[w] = nxt_ws
+
+    # Phase 2: scan ext_anc nodes (and any newly reached wires) with allow_ext_anc=False
+    # matching runtime in_ext_tok re-entry prevention.
+    for ea in ext_queue:
+        if ea not in wire_seen:
+            wire_seen.add(ea)
+            wire_nodes.append(ea)
+    while wi < len(wire_nodes):
+        w = wire_nodes[wi]
+        wi += 1
+        crefs, wrefs, _ = _collect_direct_refs(gmap.get(w), allow_ext_anc=False)
         dm = 0
         for r in crefs:
             dm |= (1 << comp_idx[r])
@@ -14841,6 +14910,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
 
     # Condense the induced wire subgraph via iterative Tarjan SCC (no hop cap).
     wire_reach = {}
+    wire_has_ext = {}
     w_cnt = 0
     w_indices = {}
     w_low = {}
@@ -14883,13 +14953,21 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                             break
                     wcomp_set = set(wcomp)
                     cmask = 0
+                    cext = False
                     for ww in wcomp:
                         cmask |= wire_direct_mask[ww]
+                        if ww in ext_seen:
+                            cext = True
                         for nxt in wire_adj[ww]:
                             if nxt not in wcomp_set:
                                 cmask |= wire_reach[nxt]
+                                if wire_has_ext[nxt]:
+                                    cext = True
+                    if cmask == 0:
+                        cext = True
                     for ww in wcomp:
                         wire_reach[ww] = cmask
+                        wire_has_ext[ww] = cext
 
     dir_preds = {}
     dir_succs = {u: [] for u in comp_ordered}
@@ -14897,6 +14975,12 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
         rm = comp_direct_mask[v]
         for w in comp_wire_refs[v]:
             rm |= wire_reach[w]
+            if ext_cands_out is not None and wire_has_ext[w]:
+                ext_cands_out.add(v)
+        if ext_cands_out is not None:
+            nv = gmap.get(v)
+            if isinstance(nv, dict) and nv.get("kind") == "ArtificialMux" and len(nv.get("branches") or ()) >= 2:
+                ext_cands_out.add(v)
         rm &= ~(1 << comp_idx[v])
         preds = set()
         m = rm
@@ -15061,7 +15145,12 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
         combined = dict(val_fwd)
         _merge_pass(combined, val_rev)
         ran_orders = {interleaved_ordered, interleaved_rev}
-        dir_preds, dir_succs, _has_dynsel = _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap)
+        _ext_entry_cands = set()
+        dir_preds, dir_succs, _has_dynsel = _scc_direct_dep_graph(
+            ctx, comp, comp_ordered, ext_ancs_set, gmap,
+            scc_tag=tag, comp_by_tag=comp_by_tag, safe_cache=safe_cache, wire_ctx=wire_ctx,
+            outer_blocked=outer_blocked, tested_out=col_frame[1], ext_cands_out=_ext_entry_cands,
+        )
         has_dir_edges = any(dir_preds.values())
         if not has_dir_edges:
             _promote_c4_group(combined, comp_ordered)
@@ -15208,16 +15297,19 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                             u for u, w in sorted(entry_weights.items(), key=lambda kv: (-kv[1], rank_fwd[kv[0]]))
                             if w >= 0.0
                         ][:2]
+                    max_in = max(sc, key=lambda u: (len(d_pred[u]), -len(d_succ[u]), -rank_fwd[u]))
+                    hub_seed = [max_in] if len(d_pred[max_in]) > 1 else []
                     if len(sc) <= 128:
                         raw_seeds = (
                             [end_a, end_b, start0]
                             + list(u_adj_sorted[end_a][:3])
                             + list(u_adj_sorted[end_b][:3])
                             + [min(sc, key=lambda u: (len(d_succ[u]), len(u_adj[u]), rank_fwd[u]))]
+                            + hub_seed
                             + hot_entries
                         )
                     else:
-                        raw_seeds = [end_a, end_b] + hot_entries[:1]
+                        raw_seeds = [end_a, end_b] + hub_seed + hot_entries[:1]
                     seeds = []
                     for s in raw_seeds:
                         if s not in seeds:
@@ -15274,19 +15366,46 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                                 break
                         if best2 is None:
                             best2 = tuple(reversed(best1))
-                    extra = None
+                    extras = []
                     if hot_entries:
                         e0 = hot_entries[0]
-                        q_end = max(1, len(sc) // 4)
-                        if e0 not in best1[:q_end] and e0 not in best2[:q_end]:
+                        if e0 != best1[0] and e0 != best2[0]:
                             e_cands = [o for _, _, o in scored if o[0] == e0]
-                            extra = e_cands[0] if e_cands else _dir_walk(e0, d_succ, d_pred)
-                    return (best1, best2, extra)
+                            extras.append(e_cands[0] if e_cands else _dir_walk(e0, d_succ, d_pred))
+                    if (len(d_pred[max_in]) >= 3
+                            and len(d_succ[max_in]) == 1
+                            and max_in in _ext_entry_cands
+                            and max_in != best1[0]
+                            and max_in != best2[0]
+                            and all(max_in != ex[0] for ex in extras)):
+                        h_cands = [o for _, _, o in scored if o[0] == max_in]
+                        extras.append(h_cands[0] if h_cands else _dir_walk(max_in, d_succ, d_pred))
+                    return (best1, best2, extras)
+
+                def _probe_ext_weights(sc, seed_in):
+                    w_map = {
+                        u: max((seed_in[p][0] for p in dir_preds[u] if p in seed_in), default=-1.0)
+                        for u in sc
+                    }
+                    probe_us = list(sc) if len(sc) <= 64 else [u for u in sc if u in _ext_entry_cands]
+                    if len(probe_us) > 64:
+                        probe_us = sorted(probe_us, key=lambda u: (-len(dir_preds[u]), rank_fwd[u]))[:64]
+                    for u in probe_us:
+                        res_u = _eval_pass((u,), initial_ready=seed_in)
+                        du = res_u[u][0]
+                        if du > w_map[u]:
+                            w_map[u] = du
+                    return w_map
 
                 if len(dir_sccs) == 1:
                     sc = dir_sccs[0]
-                    ca, cb, _ = _cyclic_sc_orders(sc)
-                    for sc_ord in (ca, cb):
+                    entry_w = _probe_ext_weights(sc, {})
+                    ca, cb, extras = _cyclic_sc_orders(sc, entry_weights=entry_w)
+                    sc_orders = [ca] if cb == ca else [ca, cb]
+                    for ex in extras:
+                        if ex not in sc_orders:
+                            sc_orders.append(ex)
+                    for sc_ord in sc_orders:
                         if sc_ord not in ran_orders:
                             ran_orders.add(sc_ord)
                             _merge_pass(combined, _eval_pass(sc_ord))
@@ -15298,14 +15417,12 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                         if len(sc) == 1:
                             _merge_pass(topo_vals, _eval_pass(sc, initial_ready=seed_in))
                         else:
-                            entry_w = {
-                                u: max((seed_in[p][0] for p in dir_preds[u] if p in seed_in), default=-1.0)
-                                for u in sc
-                            }
-                            ca, cb, extra = _cyclic_sc_orders(sc, entry_weights=entry_w)
+                            entry_w = _probe_ext_weights(sc, seed_in)
+                            ca, cb, extras = _cyclic_sc_orders(sc, entry_weights=entry_w)
                             sc_orders = [ca] if cb == ca else [ca, cb]
-                            if extra is not None and extra not in sc_orders:
-                                sc_orders.append(extra)
+                            for ex in extras:
+                                if ex not in sc_orders:
+                                    sc_orders.append(ex)
                             for sc_ord in sc_orders:
                                 _merge_pass(topo_vals, _eval_pass(sc_ord, initial_ready=seed_in))
                             _promote_c4_group(topo_vals, sc)

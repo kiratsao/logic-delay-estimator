@@ -18,9 +18,6 @@ for _p in (SRC, TESTS):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import cli
-import delay_calc
-import fo4_state
 import test_pr2_review_round25 as r25
 import test_pr2_review_round26 as r26
 
@@ -42,6 +39,9 @@ def _run_sv_cache(sv_text, top="top", timeout_s=60):
 
 
 def _run_sv_with_mti(sv_text, top="top"):
+    import cli
+    import delay_calc
+    import fo4_state
     with tempfile.TemporaryDirectory(prefix="lde_pr2r27m_") as td:
         fp = os.path.join(td, "design.sv")
         out_j = os.path.join(td, "out.json")
@@ -633,6 +633,8 @@ class PR2ReviewRound27Test(unittest.TestCase):
             self.assertEqual(_ep_comb(d1), _ep_comb(dc2), f"{name} cache2 mismatch")
 
     def test_06_verifier_r1_regressions(self):
+        import delay_calc
+        import fo4_state
         # Finding #1: Site B struct-member slice overlapping sibling edge in _scc_direct_dep_graph.
         fo4_state.reset_global_state()
         try:
