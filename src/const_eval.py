@@ -655,7 +655,7 @@ def _eval_const_expr_select(node, const_map=None, param_types=None, _memo=None):
     if not isinstance(sel, dict):
         return None
     base_expr = node.get("expr")
-    if not isinstance(base_expr, dict):
+    if not isinstance(base_expr, dict) or base_expr.get("__uninit_decl"):
         return None
     base_info = _sv_self_info(base_expr, const_map, param_types or {})
     if base_info is not None and base_info[0] is not None:
@@ -732,6 +732,8 @@ def _eval_const_int(node, const_map=None, _memo=None):
             _memo[orig_id] = (orig_node, val)
         return val
 
+    if node.get("__uninit_decl"):
+        return _done(None)
     k = node.get("kind", "")
     if k == "ArtificialExprSelect":
         es_res = _eval_const_expr_select(node, const_map, _memo=_memo)
@@ -1131,6 +1133,8 @@ def _sv_lookup_type(nm, ptypes):
 
 
 def _sv_parse_lit(n):
+    if not isinstance(n, dict) or n.get("__uninit_decl"):
+        return None
     k = n.get("kind", "")
     if k == "UnbasedUnsizedLiteralExpression":
         lit = n.get("literal", {})

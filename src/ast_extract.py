@@ -430,7 +430,7 @@ _ONE_BIT_LOGICAL_KINDS = frozenset((
 
 def _fast_plain_lit_info(node):
     """Return (val, width, is_signed) for plain decimal or <w>'d/<w>'sd literals without full SV eval."""
-    if not isinstance(node, dict):
+    if not isinstance(node, dict) or node.get("__uninit_decl"):
         return None
     k = node.get("kind", "")
     if k == "IntegerLiteralExpression":
@@ -3002,16 +3002,94 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
     return (dyn_sels, target_base)
 
 
+def _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map):
+    """Return (dyn_elem_exprs, parent_base) for fixed-bit/slice writes into dynamically indexed elements."""
+    if (not isinstance(lhs_node, dict) or not lhs_name
+            or not lhs_name.endswith(']') or lhs_name.count('[') < 2):
+        return ([], "")
+    bdepth = 0
+    last_open = -1
+    for i in range(len(lhs_name) - 1, -1, -1):
+        ch = lhs_name[i]
+        if ch == ']':
+            bdepth += 1
+        elif ch == '[':
+            bdepth -= 1
+            if bdepth == 0:
+                last_open = i
+                break
+    if last_open <= 0:
+        return ([], "")
+    parent_name = lhs_name[:last_open]
+    tail = lhs_name[last_open + 1:-1].strip()
+    if '[' not in parent_name or fo4_state._lit_bracket_range_ext(tail) is None:
+        return ([], "")
+    all_sels = []
+
+    def _collect_lhs_sels(n):
+        if not isinstance(n, dict):
+            return
+        nk = n.get("kind", "")
+        if nk == "ParenthesizedExpression":
+            _collect_lhs_sels(n.get("expression") or n.get("expr"))
+        elif nk in ("ScopedName", "ClassScopedName"):
+            _collect_lhs_sels(n.get("left"))
+            _collect_lhs_sels(n.get("right"))
+        elif nk == "MemberAccessExpression":
+            _collect_lhs_sels(n.get("value") or n.get("expression") or n.get("expr") or n.get("left"))
+            _collect_lhs_sels(n.get("right") or n.get("name") or n.get("member"))
+        elif nk == "ElementSelectExpression":
+            _collect_lhs_sels(n.get("left") or n.get("value") or n.get("expr"))
+            sel = n.get("selector")
+            if isinstance(sel, dict):
+                all_sels.append(sel)
+        elif nk == "IdentifierSelectName":
+            for s in (n.get("selectors") or ()):
+                if isinstance(s, dict):
+                    all_sels.append(s)
+
+    _collect_lhs_sels(lhs_node)
+    if len(all_sels) < 2:
+        return ([], "")
+    dyn_sels = []
+    for sel in all_sels[:-1]:
+        cur = sel
+        if cur.get("kind") == "ElementSelect":
+            cur = cur.get("selector")
+        if isinstance(cur, dict) and cur.get("kind") == "BitSelect":
+            cur = cur.get("expr")
+        if (isinstance(cur, dict)
+                and cur.get("kind") not in (
+                    "SimpleRangeSelect", "RangeSelect",
+                    "AscendingRangeSelect", "DescendingRangeSelect",
+                )
+                and _eval_const_int(cur, const_map) is None):
+            dyn_sels.append(cur)
+    return (dyn_sels, parent_name) if dyn_sels else ([], "")
+
+
 def _wrap_dyn_write_rhs(rhs_node, lhs_node, lhs_name, const_map):
-    dyn_sels, target_base = _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map)
-    if not dyn_sels or not isinstance(rhs_node, dict):
+    if not isinstance(rhs_node, dict):
         return rhs_node
-    return {
-        "kind": "ArtificialDynWriteSel",
-        "expr": rhs_node,
-        "selectors": dyn_sels,
-        "target_base": target_base,
-    }
+    dyn_sels, target_base = _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map)
+    if dyn_sels:
+        return {
+            "kind": "ArtificialDynWriteSel",
+            "expr": rhs_node,
+            "selectors": dyn_sels,
+            "target_base": target_base,
+        }
+    elem_sels, parent_base = _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map)
+    if elem_sels:
+        return {
+            "kind": "ArtificialDynWriteSel",
+            "expr": rhs_node,
+            "selectors": elem_sels,
+            "target_base": parent_base,
+            "__mux_width": 2,
+            "__dyn_elem_decode": True,
+        }
+    return rhs_node
 
 
 def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=None, const_map=None, param_types=None,
@@ -14211,6 +14289,9 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                             _opt_s = fo4_state._OPT_WRITE_OUT[0]
                             _keep_opt = (_opt_s is not None and (_mark_opt or _parent_name in _opt_s))
                             _add_to_map(_parent_name, _rhs_m, _conds_m)
+                            _p_node = local_map.get(_parent_name)
+                            if isinstance(_p_node, dict) and _p_node.get("kind") == "ArtificialMux":
+                                _p_node["__opt_is_hold_parent"] = _parent_name
                             if _keep_opt and not _parent_name.endswith("_dpin"):
                                 _opt_s.add(_parent_name)
 

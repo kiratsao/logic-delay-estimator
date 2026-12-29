@@ -554,7 +554,7 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
             for k, v in src.items():
                 if k == "trivia":
                     dst[k] = v
-                elif active and k == "__opt_hold_parent" and isinstance(v, str) and v:
+                elif active and k in ("__opt_hold_parent", "__opt_is_hold_parent") and isinstance(v, str) and v:
                     dst[k] = v if v.startswith(_pref) else (_pref + v)
                 elif isinstance(v, dict):
                     a = (active and k == "left") if kind == "ScopedName" else active

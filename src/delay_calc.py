@@ -3547,6 +3547,7 @@ def _w31_range(txt, pm):
 _W31B = {}           # 'base[' -> {row tuple: [(lo, hi, key), ...]}, D
 _W31B_KEYS = set()   # every key of an eligible base
 _W31B_ANC = "\x01w31anc:"
+_HOLD_PAR_ACTIVE = "\x01holdpar:"
 _W31B_OFFM = "\x01w31off"
 _W31B_INM = "\x01w31in"
 _W31C_MUTE = [0]
@@ -7893,10 +7894,17 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if tw < 1 and isinstance(inner, dict):
                 tw = _node_width(inner, global_signal_map, elaborator_inst_map)
             mux_w = tw if tw > 1 else 2
+        _dyn_elem_dec = bool(node.get("__dyn_elem_decode"))
         sel_max_d, sel_max_st = 0.0, []
         for s in dynamic_sels:
             sd, sst = calculate_tree_delay(s, ctx, _depth + 1)
             if _M3_ON: _m3ix.append(_m3_kid())
+            if _dyn_elem_dec:
+                _sw = max(1, _node_width(s, global_signal_map, elaborator_inst_map))
+                _dec_d = op_fo4("==", _sw)
+                sd = sd + _dec_d
+                sst = list(sst) + [_make_stage(_dec_d, f"DynWriteDec ({_sw}b)",
+                                               signal=_operand_snippet(s), bit_width=_sw)]
             if sd > sel_max_d:
                 sel_max_d, sel_max_st = sd, sst
                 if _M3_ON: _m3s = _m3_kid()
@@ -9571,13 +9579,31 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         _opt_hold_on = bool(node.get("__opt_implicit_hold"))
         if _opt_hold_on:
             _hold_par = node.get("__opt_hold_parent")
-            if _hold_par and _hold_par in current_path:
+            if _hold_par and (_HOLD_PAR_ACTIVE + _hold_par) in current_path:
                 _opt_hold_on = False
+        _hp_tok = None
+        _is_hp = node.get("__opt_is_hold_parent")
+        if isinstance(_is_hp, str) and _is_hp:
+            _cand_hp = _HOLD_PAR_ACTIVE + _is_hp
+            if not set.__contains__(current_path, _cand_hp):
+                _hp_tok = _cand_hp
+
+        def _calc_hp(_expr, _d_next, _cs=None):
+            if _hp_tok is not None:
+                current_path.add(_hp_tok)
+                try:
+                    return (calculate_tree_delay(_expr, ctx, _d_next) if _cs is None
+                            else calculate_tree_delay(_expr, ctx, _d_next, _ctx_signed=_cs))
+                finally:
+                    current_path.discard(_hp_tok)
+            return (calculate_tree_delay(_expr, ctx, _d_next) if _cs is None
+                    else calculate_tree_delay(_expr, ctx, _d_next, _ctx_signed=_cs))
+
         if len(branches) > 1 and not _opt_hold_on:
             _bk0 = _branch_key(branches[0])
             if all(_branch_key(b) == _bk0 for b in branches[1:]):
                 if _mt: _mt("identical-branch-collapse")
-                _cd, _cst = calculate_tree_delay(branches[0], ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+                _cd, _cst = _calc_hp(branches[0], _depth + 1, _eff_ctx_signed)
                 # W23-LOOPFORM verifier fix V2a: a capped loop whose minted
                 # arms are STRUCTURALLY identical (e.g. `x = c ? a : x` with
                 # no lane index inside the ternary) collapses here with NO
@@ -9597,7 +9623,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         _tstack_top = fo4_state._TAINT_STACK[-1] if fo4_state._TAINT_STACK else None
         _pre_br_tested = set(_tstack_top[1]) if _tstack_top is not None else None
         for op in list(branches):
-            d, st = calculate_tree_delay(op, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
+            d, st = _calc_hp(op, _depth + 1, _eff_ctx_signed)
             all_chains.append((d, st))
             if _M3_ON: _m3ix.append(_m3_kid())
             if d > worst_d:
@@ -9609,7 +9635,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if _br_new:
                 _branch_hit_cp = any(set.__contains__(current_path, _t) for _t in _br_new)
         for op in list(selects):
-            d, st = calculate_tree_delay(op, ctx, _depth + 1, _ctx_signed=False)
+            d, st = _calc_hp(op, _depth + 1, False)
             all_chains.append((d, st))
             if _M3_ON: _m3ix.append(_m3_kid())
             if d > worst_d:
@@ -9620,7 +9646,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if not isinstance(op, dict) or id(op) in _seen_sel_ids:
                 continue
             _seen_sel_ids.add(id(op))
-            d, st = calculate_tree_delay(op, ctx, _depth + 1, _ctx_signed=False)
+            d, st = _calc_hp(op, _depth + 1, False)
             all_chains.append((d, st))
             if _M3_ON: _m3ix.append(_m3_kid())
             if (d > worst_d
@@ -9876,7 +9902,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 if n_inputs <= 1:
                     # Single real term -- no tree, no per-input gate.
                     # The term's own chain stands in.
-                    d, st = calculate_tree_delay(terms[0], ctx, _depth + 1)
+                    d, st = _calc_hp(terms[0], _depth + 1)
                     if _M3_ON: _m3_keep(_m3_kid()); _m3_keepB_from(_m3ix + [_m3_kid()], _m3_kid())
                     return (max(0.0, d), st or list(worst_st))
 
@@ -9888,7 +9914,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _live_exprs = []
                 if _M3_ON: _m3w = None
                 for t in terms:
-                    d, st = calculate_tree_delay(t, ctx, _depth + 1)
+                    d, st = _calc_hp(t, _depth + 1)
                     if _M3_ON: _m3ix.append(_m3_kid())
                     if compound_op in ("^", "|") and _is_proven_const_zero(t, st, global_signal_map):
                         continue
@@ -9901,7 +9927,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 _red_guards = node.get("__loop_jump_conds") or ()
                 for _gc in _red_guards:
                     if isinstance(_gc, dict):
-                        _gd, _gst = calculate_tree_delay(_gc, ctx, _depth + 1)
+                        _gd, _gst = _calc_hp(_gc, _depth + 1)
                         if _M3_ON: _m3ix.append(_m3_kid())
                         if (_gd > red_worst_d
                                 or (_gd == red_worst_d and _is_const_only(red_worst_st) and not _is_const_only(_gst))):
@@ -10216,8 +10242,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                         _synth["guard_conds"] = list(node["__loop_jump_conds"])
                     if _mt: _mt("accum-tree:" + _acc_op, None, None)
                     if _M3_ON:
-                        return _m3_new_kid_union(calculate_tree_delay(_synth, ctx, _depth + 1))
-                    return calculate_tree_delay(_synth, ctx, _depth + 1)
+                        return _m3_new_kid_union(_calc_hp(_synth, _depth + 1))
+                    return _calc_hp(_synth, _depth + 1)
                 _mg["unmodeled"] += 1
         # W8-M(a) [ARMRES] probe (numeric-neutral): an arm condition built
         # only from parameters, genvars and constants is settled at
@@ -14963,52 +14989,168 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                     ran_orders.add(topo_fwd)
                     _merge_pass(combined, _eval_pass(topo_fwd))
             else:
-                def _cyclic_sc_orders(sc):
+                def _cyclic_sc_orders(sc, entry_weights=None):
                     sc_set = set(sc)
-                    u_adj = {u: set() for u in sc}
-                    for u in sc:
-                        for p in dir_preds[u]:
-                            if p in sc_set and p != u:
-                                u_adj[u].add(p)
-                                u_adj[p].add(u)
-                    u_adj_sorted = {u: sorted(nbs, key=lambda x: (len(u_adj[x]), rank_fwd[x])) for u, nbs in u_adj.items()}
-                    start0 = min(sc, key=lambda u: (len(dir_preds[u] & sc_set), len(u_adj[u]), rank_fwd[u]))
-                    bq = deque([(start0, 0)])
-                    bseen = {start0}
-                    end_a = start0
-                    best_dist = -1
-                    while bq:
-                        cur_u, dist_u = bq.popleft()
-                        if dist_u > best_dist or (dist_u == best_dist and rank_fwd[cur_u] < rank_fwd[end_a]):
-                            best_dist = dist_u
-                            end_a = cur_u
-                        for nb in u_adj_sorted[cur_u]:
-                            if nb not in bseen:
-                                bseen.add(nb)
-                                bq.append((nb, dist_u + 1))
-                    # Iterative DFS from diameter endpoint yields Hamiltonian order on paths and rings.
-                    visited_order = []
-                    dfs_seen = set()
-                    dfs_stk = [end_a]
-                    while dfs_stk:
-                        cur_u = dfs_stk.pop()
-                        if cur_u in dfs_seen:
-                            continue
-                        dfs_seen.add(cur_u)
-                        visited_order.append(cur_u)
-                        for nb in reversed(u_adj_sorted[cur_u]):
-                            if nb not in dfs_seen:
-                                dfs_stk.append(nb)
-                    for u in sc:
-                        if u not in dfs_seen:
-                            visited_order.append(u)
-                    chain_a = tuple(visited_order)
-                    chain_b = tuple(reversed(chain_a))
-                    return (chain_a, chain_b)
+                    d_succ = {
+                        u: sorted((v for v in dir_succs[u] if v in sc_set and v != u), key=lambda x: rank_fwd[x])
+                        for u in sc
+                    }
+                    d_pred = {
+                        u: sorted((p for p in dir_preds[u] if p in sc_set and p != u), key=lambda x: rank_fwd[x])
+                        for u in sc
+                    }
+                    u_adj = {u: set(d_succ[u]) | set(d_pred[u]) for u in sc}
+                    u_adj_sorted = {
+                        u: sorted(nbs, key=lambda x: (len(u_adj[x]), rank_fwd[x]))
+                        for u, nbs in u_adj.items()
+                    }
+
+                    def _bfs_far(src):
+                        bq = deque([(src, 0)])
+                        bseen = {src}
+                        far = src
+                        best_dist = -1
+                        while bq:
+                            cur_u, dist_u = bq.popleft()
+                            if dist_u > best_dist or (dist_u == best_dist and rank_fwd[cur_u] < rank_fwd[far]):
+                                best_dist = dist_u
+                                far = cur_u
+                            for nb in u_adj_sorted[cur_u]:
+                                if nb not in bseen:
+                                    bseen.add(nb)
+                                    bq.append((nb, dist_u + 1))
+                        return far
+
+                    start0 = min(sc, key=lambda u: (len(d_pred[u]), len(u_adj[u]), rank_fwd[u]))
+                    end_a = _bfs_far(start0)
+                    end_b = _bfs_far(end_a)
+
+                    def _undir_dfs(seed):
+                        visited_order = []
+                        dfs_seen = set()
+                        dfs_stk = [seed]
+                        while dfs_stk:
+                            cur_u = dfs_stk.pop()
+                            if cur_u in dfs_seen:
+                                continue
+                            dfs_seen.add(cur_u)
+                            visited_order.append(cur_u)
+                            for nb in reversed(u_adj_sorted[cur_u]):
+                                if nb not in dfs_seen:
+                                    dfs_stk.append(nb)
+                        for u in sc:
+                            if u not in dfs_seen:
+                                visited_order.append(u)
+                        return tuple(visited_order)
+
+                    def _dir_walk(seed, adj, rev_adj):
+                        out = []
+                        seen = set()
+                        unvis_out = {u: len(adj[u]) for u in sc}
+                        placed_in = {u: 0 for u in sc}
+                        unvis_list = list(sc)
+                        cur = seed
+                        while len(out) < len(sc):
+                            if cur is None or cur in seen:
+                                unvis_list = [u for u in unvis_list if u not in seen]
+                                cur = min(unvis_list, key=lambda u: (-placed_in[u], len(rev_adj[u]), rank_fwd[u]))
+                            seen.add(cur)
+                            out.append(cur)
+                            for p in rev_adj[cur]:
+                                unvis_out[p] -= 1
+                            for v in adj[cur]:
+                                placed_in[v] += 1
+                            nxt = None
+                            nxt_k = None
+                            for v in adj[cur]:
+                                if v in seen:
+                                    continue
+                                uo = unvis_out[v]
+                                k = (1 if uo == 0 else 0, uo, len(adj[v]), rank_fwd[v])
+                                if nxt is None or k < nxt_k:
+                                    nxt = v
+                                    nxt_k = k
+                            cur = nxt
+                        return tuple(out)
+
+                    hot_entries = []
+                    if entry_weights:
+                        hot_entries = [
+                            u for u, w in sorted(entry_weights.items(), key=lambda kv: (-kv[1], rank_fwd[kv[0]]))
+                            if w >= 0.0
+                        ][:2]
+                    if len(sc) <= 128:
+                        raw_seeds = (
+                            [end_a, end_b, start0]
+                            + list(u_adj_sorted[end_a][:3])
+                            + list(u_adj_sorted[end_b][:3])
+                            + [min(sc, key=lambda u: (len(d_succ[u]), len(u_adj[u]), rank_fwd[u]))]
+                            + hot_entries
+                        )
+                    else:
+                        raw_seeds = [end_a, end_b] + hot_entries[:1]
+                    seeds = []
+                    for s in raw_seeds:
+                        if s not in seeds:
+                            seeds.append(s)
+
+                    cands = []
+                    seen_ord = set()
+
+                    def _add_ord(ord_t):
+                        if ord_t not in seen_ord:
+                            seen_ord.add(ord_t)
+                            cands.append(ord_t)
+
+                    u_a = _undir_dfs(end_a)
+                    _add_ord(u_a)
+                    _add_ord(tuple(reversed(u_a)))
+                    nat_sc = tuple(sc)
+                    _add_ord(nat_sc)
+                    _add_ord(tuple(reversed(nat_sc)))
+                    for s in seeds:
+                        _add_ord(_dir_walk(s, d_succ, d_pred))
+                        _add_ord(tuple(reversed(_dir_walk(s, d_pred, d_succ))))
+
+                    def _score_ord(ord_t):
+                        dp = {}
+                        edges_ok = 0
+                        for u in ord_t:
+                            best_p = 0
+                            for p in d_pred[u]:
+                                pv = dp.get(p)
+                                if pv is not None:
+                                    edges_ok += 1
+                                    if pv > best_p:
+                                        best_p = pv
+                            dp[u] = best_p + 1
+                        return (max(dp.values(), default=0), sum(dp.values()), edges_ok)
+
+                    scored = sorted(
+                        ((_score_ord(o), i, o) for i, o in enumerate(cands)),
+                        key=lambda x: (x[0], -x[1]),
+                        reverse=True,
+                    )
+                    best1 = scored[0][2]
+                    best2 = None
+                    for _, _, o in scored[1:]:
+                        if o[0] != best1[0] and o[-1] != best1[-1]:
+                            best2 = o
+                            break
+                    if best2 is None:
+                        best2 = tuple(reversed(best1))
+                    extra = None
+                    if hot_entries:
+                        e0 = hot_entries[0]
+                        q_end = max(1, len(sc) // 4)
+                        if e0 not in best1[:q_end] and e0 not in best2[:q_end]:
+                            e_cands = [o for _, _, o in scored if o[0] == e0]
+                            extra = e_cands[0] if e_cands else _dir_walk(e0, d_succ, d_pred)
+                    return (best1, best2, extra)
 
                 if len(dir_sccs) == 1:
                     sc = dir_sccs[0]
-                    ca, cb = _cyclic_sc_orders(sc)
+                    ca, cb, _ = _cyclic_sc_orders(sc)
                     for sc_ord in (ca, cb):
                         if sc_ord not in ran_orders:
                             ran_orders.add(sc_ord)
@@ -15021,8 +15163,14 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                         if len(sc) == 1:
                             _merge_pass(topo_vals, _eval_pass(sc, initial_ready=seed_in))
                         else:
-                            ca, cb = _cyclic_sc_orders(sc)
+                            entry_w = {
+                                u: max((seed_in[p][0] for p in dir_preds[u] if p in seed_in), default=-1.0)
+                                for u in sc
+                            }
+                            ca, cb, extra = _cyclic_sc_orders(sc, entry_weights=entry_w)
                             sc_orders = [ca] if cb == ca else [ca, cb]
+                            if extra is not None and extra not in sc_orders:
+                                sc_orders.append(extra)
                             for sc_ord in sc_orders:
                                 _merge_pass(topo_vals, _eval_pass(sc_ord, initial_ready=seed_in))
                             _promote_c4_group(topo_vals, sc)
