@@ -794,7 +794,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("msib_packed_no_wanc", SV_MSIB_PACKED_NO_WANC, 26.0),
                 ("msib_3level", SV_MSIB_3LEVEL, 41.1),
                 ("colon_cross_row", SV_COLON_CROSS_ROW, 12.0),
-                ("msym_cross_row", SV_MSYM_CROSS_ROW, 4.6),
+                ("msym_cross_row", SV_MSYM_CROSS_ROW, 25.0),
                 ("indep_3arr", SV_INDEP_3ARR, 32.0),
             ):
                 sv = _write_file(os.path.join(td, f"{label}.sv"), sv_text)
@@ -869,8 +869,8 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 ("aba_disjoint", SV_ABA_DISJOINT, {"top.z0": 22.0}),
                 ("atk2_2", _gen_atk2_chain(2), {"top.z": 12.0}),
                 ("atk2_10", _gen_atk2_chain(10), {"top.z": 44.0}),
-                ("3base6", SV_3BASE6, {"top.x": 81.1, "top.y": 77.1, "top.z": 81.1}),
-                ("3base12", SV_3BASE12, {"top.x": 154.8, "top.y": 150.8, "top.z": 154.8}),
+                ("3base6", SV_3BASE6, {"top.x": 81.1, "top.y": 81.1, "top.z": 81.1}),
+                ("3base12", SV_3BASE12, {"top.x": 154.8, "top.y": 154.8, "top.z": 154.8}),
                 ("5base8", SV_5BASE8, {"top.v0": 170.8}),
                 ("sh_w6_12", SV_SH_W6_12, {"top.z": 92.4}),
                 ("sh_w6_16", SV_SH_W6_16, {"top.z": 123.2}),

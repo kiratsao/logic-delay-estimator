@@ -1513,7 +1513,7 @@ def _lit_bracket_range(tok):
     return (iv, iv)
 
 
-def sym_key_may_alias(read_key, cand_key):
+def sym_key_may_alias(read_key, cand_key, ext_part_sel=True):
     """True iff two indexed keys sharing a base may overlap at runtime."""
     if read_key == cand_key:
         return False
@@ -1523,6 +1523,7 @@ def sym_key_may_alias(read_key, cand_key):
         return False
     toks_r = _parse_select_tokens(read_key[br_r:])
     toks_s = _parse_select_tokens(cand_key[br_s:])
+    _range_fn = _lit_bracket_range_ext if ext_part_sel else _lit_bracket_range
     for (kr, vr), (ks, vs) in zip(toks_r, toks_s):
         if kr != ks:
             return True
@@ -1530,8 +1531,8 @@ def sym_key_may_alias(read_key, cand_key):
             if vr != vs:
                 return False
         else:
-            rr = _lit_bracket_range_ext(vr)
-            rs = _lit_bracket_range_ext(vs)
+            rr = _range_fn(vr)
+            rs = _range_fn(vs)
             if rr is not None and rs is not None and (rr[1] < rs[0] or rs[1] < rr[0]):
                 return False
     return True
@@ -2555,6 +2556,18 @@ _SHARD_SCAFFOLD = frozenset((
     "_PARAM_SYM_OUT", "_SIGMAP_PARAM_SYM",
     "_FOLDED_READS_OUT", "_SIGMAP_FOLDED_READS",
     "_OPT_WRITE_OUT", "_OPTIONAL_WRITE_DEPTH", "_COND_ELSE_DEPTH", "_SIGMAP_OPT_WRITES",
+    # Non-census pre-walk index/metadata tables and lazily populated per-walk
+    # caches/indices excluded from shard census merging.
+    "_ARRAY_BASE_INDEX", "_ARRAY_PARAM_SYM_INDEX", "_ARRAY_SYM_INDEX",
+    "_DOT_CHILD_BASES", "_DPIN_ARRAY_BASES", "_MAP_ROW_PARENTS",
+    "_R3_DECL", "_R3_TYPES",
+    "_OPTIONAL_WRITE_KEYS", "_FOLDED_SELECT_READS",
+    "_PARAM_SYM_KEYS", "_PARAM_SYM_READS",
+    "_SIGNAL_LEAF_NAMES", "_NONPARAM_LEAF_NAMES",
+    "_PSIG_MODULE_MAP", "_PSIG_LAZY_RECIPES", "_PSIG_CONST_MAPS",
+    "_PSIG_WIDTH_BODIES", "_PATH_PSIG_BODIES",
+    "_MODULE_CONST_MAPS", "_MODULE_WALK_SPEC", "_PACKAGE_BODIES",
+    "_SITEFOLD_ALT_BODIES", "_SCAN_BODY_INDEX", "_PARAM_REF_NODE_KEEPALIVE",
     "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY",
 ))
 

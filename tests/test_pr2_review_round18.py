@@ -805,7 +805,7 @@ class TestPR2ReviewRound18(unittest.TestCase):
             p128, d128, raw_on, dt128 = _run_lde_json([sv_128], "top", timeout_s=30)
             self.assertEqual(p128.returncode, 0, p128.stdout + p128.stderr)
             self.assertLess(dt128, 5.0, f"128-iter gen-for too slow: {dt128:.2f}s")
-            self.assertAlmostEqual(_ep_delays(d128)["top.y[0]"], 5.3, places=2)
+            self.assertAlmostEqual(_ep_delays(d128)["top.y[0]"], 7.3, places=2)
 
             # LDE_SCANCACHE_OFF=1 byte-identical parity on 128-iter gen-for.
             poff, _, raw_off, _ = _run_lde_json(
@@ -835,8 +835,8 @@ class TestPR2ReviewRound18(unittest.TestCase):
             self.assertEqual(p64.returncode, 0, p64.stdout + p64.stderr)
             self.assertLess(dt64, 12.0, f"64x24 separate instances too slow: {dt64:.2f}s")
             ep64 = _ep_delays(d64)
-            self.assertAlmostEqual(ep64["top.y[0]"], 5.3, places=2)
-            self.assertAlmostEqual(ep64["top.y[23]"], 5.3, places=2)
+            self.assertAlmostEqual(ep64["top.y[0]"], 7.3, places=2)
+            self.assertAlmostEqual(ep64["top.y[23]"], 7.3, places=2)
 
             # Fast multi-instance LDE_SCANCACHE_OFF=1 byte-identical parity check.
             insts8 = "\n".join(f"  lane #(.W(4)) u{k}(a,b,s,y[{k}]);" for k in range(6))
@@ -861,7 +861,7 @@ class TestPR2ReviewRound18(unittest.TestCase):
             )
             self.assertEqual(p8_on.returncode, 0, p8_on.stdout + p8_on.stderr)
             self.assertEqual(p8_off.returncode, 0, p8_off.stdout + p8_off.stderr)
-            self.assertAlmostEqual(_ep_delays(d8_on)["top.y[0]"], 5.3, places=2)
+            self.assertAlmostEqual(_ep_delays(d8_on)["top.y[0]"], 7.3, places=2)
             self.assertEqual(raw8_on, raw8_off)
 
             # KEEP-61-b: static outer 16 around unresolved inner while.

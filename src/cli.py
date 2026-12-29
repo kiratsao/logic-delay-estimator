@@ -3570,6 +3570,31 @@ def _main_impl():
     # Printed by the process that writes the report (unsharded, or the
     # merge), never by a --shard-out worker.
     ast_extract._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
+    def _has_any_ifgen(root):
+        if not isinstance(root, (dict, list)):
+            return False
+        stack = [root]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if not isinstance(cur, (dict, list)):
+                continue
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if isinstance(cur, dict):
+                if cur.get("kind") == "IfGenerate":
+                    return True
+                for _v in cur.values():
+                    if isinstance(_v, (dict, list)):
+                        stack.append(_v)
+            else:
+                for _it in cur:
+                    if isinstance(_it, (dict, list)):
+                        stack.append(_it)
+        return False
+
     for _t_idx, tree in enumerate(_syntax_trees):
         def extract_nodes(node):
             if node is None: return
@@ -3736,6 +3761,9 @@ def _main_impl():
                         if (_def_ucm is not None and _scope_ext)
                         else _def_ucm
                     )
+                    _anon_seq_before = fo4_state._GEN_ANON_SEQ[0]
+                    _gen_bound_before = len(fo4_state._DIAG_GEN_BOUND)
+                    _gen_noblock_before = len(fo4_state._DIAG_GEN_NOBLOCK)
                     try:
                         walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
                                                   const_map=_walk_cm, param_types=_def_pt,
@@ -3793,6 +3821,7 @@ def _main_impl():
                             fo4_state._PSIG_STATS[0] += 1
                         else:
                             _t_psig = time.time()
+                            _has_ifgen_any = _has_bare_ig or _has_any_ifgen(mod_json)
                             for _ps, _rec in _by_psig.items():
                                 _rp = _rec.get('params') or {}
                                 _ov = dict(_def_ov)
@@ -3802,6 +3831,20 @@ def _main_impl():
                                                            scope_defaults=_mod_scope_base)
                                 _pt = extract_param_types(mod_json, _cm)
                                 fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
+                                _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
+                                if (not _ov_keys and not _has_ifgen_any
+                                        and not (_rec.get('sel') or _rec.get('unsel')
+                                                 or _rec.get('loop_sel') or _rec.get('loop_unsel'))
+                                        and _psig_walk_cm == _walk_cm and _pt == _def_pt
+                                        and fo4_state._GEN_ANON_SEQ[0] == _anon_seq_before
+                                        and len(fo4_state._DIAG_GEN_BOUND) == _gen_bound_before
+                                        and len(fo4_state._DIAG_GEN_NOBLOCK) == _gen_noblock_before
+                                        and not _WALK_TRACE_ON[0]
+                                        and not env_raw("LDE_SURVEY_DUMP")
+                                        and fo4_state._WIDTH_DUMP is None
+                                        and not fo4_state._MUX_TRACE):
+                                    fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = module_map[mod_name]
+                                    continue
                                 fo4_state._PSIG_CTX[0] = (mod_name, _ps)
                                 _saved_freads_p = fo4_state._FOLDED_READS_OUT[0]
                                 _saved_owrite_p = fo4_state._OPT_WRITE_OUT[0]
@@ -3813,7 +3856,6 @@ def _main_impl():
                                 fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
                                 fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
                                 fo4_state._COND_ELSE_DEPTH[0] = 0
-                                _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
                                 try:
                                     _pm = {}
                                     walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_psig_walk_cm, param_types=_pt)
@@ -4933,8 +4975,10 @@ def _main_impl():
                     if isinstance(_wm, dict):
                         _wm.clear()
 
+                _worker_prev_snap = [fo4_state._shard_snapshot()]
+
                 def _walk_chunk(chunk_roots):
-                    _csnap0 = fo4_state._shard_snapshot()
+                    _csnap0 = _worker_prev_snap[0]
                     _rf0 = len(fo4_state._RUN_FAILURES)
                     c_delays = {}
                     c_to = []
@@ -5072,7 +5116,9 @@ def _main_impl():
                                 logger.info(delay_calc._perf2b_line(_cp2b))
                                 sys.stdout.flush()
                     _c_fails = list(fo4_state._RUN_FAILURES[_rf0:])
-                    _cd, _cbad = fo4_state._shard_delta(_csnap0, fo4_state._shard_snapshot())
+                    _csnap1 = fo4_state._shard_snapshot()
+                    _cd, _cbad = fo4_state._shard_delta(_csnap0, _csnap1)
+                    _worker_prev_snap[0] = _csnap1
                     _c_cross = bool(
                         fo4_state._DIAG_DEPTHMEMO["eps"]
                         or fo4_state._DIAG_DYNSELMEMO["eps"]

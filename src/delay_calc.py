@@ -2273,6 +2273,20 @@ _W31_PARKED = {"U1": {}, "U2": {}, "U3": {}}
 _W31_IDENT_ONLY = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)\]$")
 
 
+_W31_PARKED_LEAF_KINDS = frozenset((
+    "IntegerLiteralExpression", "IdentifierName", "RealLiteralExpression",
+    "StringLiteralExpression", "UnbasedUnsizedLiteralExpression",
+    "IntegerVectorExpression",
+))
+_W31_LIT_EXPR_KINDS = frozenset((
+    "IntegerLiteralExpression",
+    "UnbasedUnsizedLiteralExpression",
+    "RealLiteralExpression",
+    "StringLiteralExpression",
+    "TimeLiteralExpression",
+))
+
+
 def _w31_parked_scan(gmap, em):
     """_W31_PARKED for the frozen map (see the block comment)."""
     unp = {}
@@ -2352,11 +2366,25 @@ def _w31_parked_scan(gmap, em):
                             ch.append(it)
                 elif isinstance(n, dict):
                     k = n.get("kind")
-                    if not k:
+                    if not k or k in _W31_PARKED_LEAF_KINDS or "text" in n:
                         ch = []
                     else:
                         if k == "IdentifierSelectName":
-                            sels = [x for x in (n.get("selectors") or ())
+                            _raw_sels = n.get("selectors")
+                            if (not sym2 and isinstance(_raw_sels, list)
+                                    and len(_raw_sels) == 1
+                                    and isinstance(_raw_sels[0], dict)
+                                    and _raw_sels[0].get("kind") == "ElementSelect"):
+                                _es_sel = _raw_sels[0].get("selector")
+                                if (isinstance(_es_sel, dict)
+                                        and _es_sel.get("kind") == "BitSelect"
+                                        and isinstance(_es_sel.get("expr"), dict)
+                                        and _es_sel["expr"].get("kind") == "IntegerLiteralExpression"):
+                                    local_hit[nid] = False
+                                    dead_ids.add(nid)
+                                    val_stack.append(False)
+                                    continue
+                            sels = [x for x in (_raw_sels or ())
                                     if isinstance(x, dict)]
                             nm = extract_single_name(n) or ""
                             if nm and nm not in gmap:
@@ -2387,8 +2415,14 @@ def _w31_parked_scan(gmap, em):
                                         d = _W31_PARKED["U3"]
                                         d[nm] = d.get(nm, 0) + 1
                         for kk, v in n.items():
-                            if kk not in _W31_PURE_TOKEN_KEYS and isinstance(v, (dict, list)):
+                            if kk in _W31_PURE_TOKEN_KEYS:
+                                continue
+                            if isinstance(v, list):
                                 ch.append(v)
+                            elif isinstance(v, dict):
+                                _vk = v.get("kind")
+                                if _vk and _vk not in _W31_PARKED_LEAF_KINDS and "text" not in v:
+                                    ch.append(v)
                 else:
                     val_stack.append(False)
                     continue
@@ -2505,7 +2539,7 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                 cycle_flags.append(False)
                 if isinstance(cur, dict):
                     k = cur.get("kind")
-                    if not k:
+                    if not k or "text" in cur:
                         nm_flag = False
                         s_flag = 0
                         ch = []
@@ -2524,6 +2558,17 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                         for key in ("selectors", "select"):
                             v = cur.get(key)
                             if isinstance(v, (dict, list)):
+                                if (isinstance(v, list) and len(v) == 1
+                                        and isinstance(v[0], dict)
+                                        and v[0].get("kind") == "ElementSelect"):
+                                    _es_s = v[0].get("selector")
+                                    if (isinstance(_es_s, dict)
+                                            and _es_s.get("kind") == "BitSelect"
+                                            and isinstance(_es_s.get("expr"), dict)
+                                            and _es_s["expr"].get("kind") == "IntegerLiteralExpression"):
+                                        if 1 > local_deep:
+                                            local_deep = 1
+                                        continue
                                 sg_has, sg_deep, sg_nm = _run_dag(v, in_sel_group=True)
                                 if sg_nm:
                                     if not local_nm:
@@ -2540,6 +2585,15 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                         if _dag_cache is not None:
                             dag_cache[cid] = (cur, val, True, 0)
                         continue
+                    elif k in _W31_LIT_EXPR_KINDS:
+                        is_name[cid] = False
+                        step_of[cid] = 1
+                        in_progress.discard(cid)
+                        cycle_flags.pop()
+                        val = (False, False, 0, {})
+                        local_res[cid] = val
+                        dag_cache[cid] = (cur, val, False, 1)
+                        continue
                     else:
                         nm_flag = False
                         s_flag = 1 if (
@@ -2548,7 +2602,11 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                         ) else 0
                         ch = [
                             v for key, v in cur.items()
-                            if key not in _W31_PURE_TOKEN_KEYS and isinstance(v, (dict, list))
+                            if key not in _W31_PURE_TOKEN_KEYS
+                            and (
+                                isinstance(v, list)
+                                or (isinstance(v, dict) and v.get("kind") and "text" not in v)
+                            )
                         ]
                 else:
                     nm_flag = False
@@ -2802,9 +2860,14 @@ def _w31_r2_static(gmap):
     cap = fo4_state._DELAY_MAX_DEPTH + 1
     _r2_sel_cache = {}
     _r2_dag_cache = {}
+    _r2_refs_cache = {}
 
     def refs(sig):
-        return _w31_refs(sig, gmap, _sel_cache=_r2_sel_cache, _dag_cache=_r2_dag_cache)
+        r = _r2_refs_cache.get(sig)
+        if r is None:
+            r = _w31_refs(sig, gmap, _sel_cache=_r2_sel_cache, _dag_cache=_r2_dag_cache)
+            _r2_refs_cache[sig] = r
+        return r
 
     for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
         keys = fo4_state._ARRAY_BASE_INDEX[pfx]
@@ -3131,13 +3194,30 @@ def _w31_dynsel_walk(base, indexed, enum_keys, ctx, _depth, m3ix, m3w):
     cw = None
     _scc_step = ctx.scc_step
     _smap = _opt_dense_scc_info(ctx)[0]
+    _ds_ready = _scc_step[3] if _scc_step is not None else None
+    _ds_ext_cache = _scc_step[9] if (_scc_step is not None and len(_scc_step) > 9) else None
+    _ds_fast = (_scc_step is not None and not (_M3_ON or _W27_AGREE_ON or _M23_ON or _M2_ON))
     for i, k in enumerate(enum_keys if (len(enum_keys) > 32 and
                                         _w31_uncap(len(indexed)))
                           else enum_keys[:32]):
         if i == 32:
             cw = worst_d
-        if _scc_step is not None and k in _scc_step[1] and k not in _scc_step[3]:
+        if _scc_step is not None and k in _scc_step[1] and k not in _ds_ready:
             continue
+        if _ds_fast:
+            if k in _ds_ready:
+                d, st = _ds_ready[k]
+                if d > worst_d:
+                    worst_d, worst_st = d, st
+                continue
+            if (_ds_ext_cache is not None and (k, "full") in _ds_ext_cache
+                    and k not in fo4_state._OPTIONAL_WRITE_KEYS):
+                d, st, _cspan = _ds_ext_cache[(k, "full")]
+                if fo4_state._TAINT_STACK and _depth + 1 + _cspan > fo4_state._TAINT_STACK[-1][3]:
+                    fo4_state._TAINT_STACK[-1][3] = _depth + 1 + _cspan
+                if d > worst_d:
+                    worst_d, worst_st = d, st
+                continue
         _k_start = len(_M3_STACK[-1][1]) if (m3ix is not None and _M3_STACK) else 0
         current_path.add(k)
         try:
@@ -5469,6 +5549,393 @@ def _r3_width_fallback(full_name, site):
         fo4_state._DIAG_R3["skip_samples"].append(
             (site, (full_name or "")[:60], reason))
     return None, None
+
+
+_GEN_MANGLED_HEAD_RE = re.compile(r"^S\d+_(?:[NB]\d+_|[ACK]\d+_)")
+_GENBLK_ANON_RE = re.compile(r"^genblk\d+$")
+
+
+def _parse_gen_mangled_leaf(leaf):
+    """Parse S<d>_(N<len>_<lbl>|B<len>_<lbl>|[ACK]<seq>)_<idx>_..._<sig> into (steps, sig_name)."""
+    if not leaf or not _GEN_MANGLED_HEAD_RE.match(leaf):
+        return None
+    n_len = len(leaf)
+    pos = 1
+    d_start = pos
+    while pos < n_len and leaf[pos].isdigit():
+        pos += 1
+    if pos == d_start or pos >= n_len or leaf[pos] != "_":
+        return None
+    depth_cnt = int(leaf[d_start:pos])
+    if depth_cnt < 1:
+        return None
+    pos += 1
+    steps = []
+    for _ in range(depth_cnt):
+        if pos >= n_len:
+            return None
+        tag = leaf[pos]
+        pos += 1
+        if tag in ("N", "B"):
+            step_kind = "arr" if tag == "N" else "blk"
+            ls = pos
+            while pos < n_len and leaf[pos].isdigit():
+                pos += 1
+            if pos == ls or pos >= n_len or leaf[pos] != "_":
+                return None
+            lbl_len = int(leaf[ls:pos])
+            pos += 1
+            lbl_end = pos + lbl_len
+            if lbl_len < 1 or lbl_end >= n_len or leaf[lbl_end] != "_":
+                return None
+            label = leaf[pos:lbl_end]
+            pos = lbl_end + 1
+        elif tag in ("A", "C", "K"):
+            step_kind = "arr" if tag == "A" else ("kblk" if tag == "K" else "blk")
+            as_ = pos
+            while pos < n_len and leaf[pos].isdigit():
+                pos += 1
+            if pos == as_ or pos >= n_len or leaf[pos] != "_":
+                return None
+            label = None
+            pos += 1
+        else:
+            return None
+        neg = False
+        if pos < n_len and leaf[pos] == "m":
+            neg = True
+            pos += 1
+        ix_s = pos
+        while pos < n_len and leaf[pos].isdigit():
+            pos += 1
+        if pos == ix_s or pos >= n_len or leaf[pos] != "_":
+            return None
+        idx_val = int(leaf[ix_s:pos])
+        if neg:
+            idx_val = -idx_val
+        steps.append((step_kind, label, idx_val))
+        pos += 1
+    if pos >= n_len:
+        return None
+    # Collapse runs of synthetic K<seq> wrappers (IEEE 1800 sec. 27.5: directly
+    # nested if/case generates share one GenerateBlock): drop all leading K
+    # steps before a B/C block and collapse adjacent K steps to one.
+    norm_steps = []
+    for st in steps:
+        if st[0] == "blk":
+            while norm_steps and norm_steps[-1][0] == "kblk":
+                norm_steps.pop()
+            norm_steps.append(st)
+        elif st[0] == "kblk":
+            if not norm_steps or norm_steps[-1][0] != "kblk":
+                norm_steps.append(st)
+        else:
+            norm_steps.append(st)
+    return norm_steps, leaf[pos:]
+
+
+def _is_gen_block_array(sym):
+    tp_name = type(sym).__name__
+    if "GenerateBlockArray" in tp_name:
+        return True
+    return "GenerateBlockArray" in str(getattr(sym, "kind", ""))
+
+
+def _is_gen_block(sym):
+    tp_name = type(sym).__name__
+    if "GenerateBlock" in tp_name:
+        return "GenerateBlockArray" not in tp_name
+    mkind = str(getattr(sym, "kind", ""))
+    return "GenerateBlock" in mkind and "GenerateBlockArray" not in mkind
+
+
+def _is_var_or_net(sym):
+    tp_name = type(sym).__name__
+    if "Variable" in tp_name or "Net" in tp_name:
+        return True
+    mkind = str(getattr(sym, "kind", ""))
+    return "Variable" in mkind or "Net" in mkind
+
+
+def _slot_at_gen_index(gba, target_idx):
+    """Return the instantiated GenerateBlock entry of `gba` matching `target_idx`."""
+    if getattr(gba, "isUninstantiated", False):
+        return None
+    entries = getattr(gba, "entries", None)
+    if entries is None:
+        try:
+            entries = [e for e in gba if _is_gen_block(e) and not getattr(e, "isUninstantiated", False)]
+        except TypeError:
+            return None
+    n_ent = len(entries)
+    if n_ent == 0:
+        return None
+    try:
+        a0 = int(entries[0].arrayIndex)
+        for cand_pos in (target_idx - a0, a0 - target_idx):
+            if 0 <= cand_pos < n_ent:
+                ent = entries[cand_pos]
+                if not getattr(ent, "isUninstantiated", False) and int(ent.arrayIndex) == target_idx:
+                    return ent
+    except (AttributeError, TypeError, ValueError):
+        pass
+    for ent in entries:
+        if getattr(ent, "isUninstantiated", False):
+            continue
+        try:
+            if int(ent.arrayIndex) == target_idx:
+                return ent
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return None
+
+
+def _find_gen_slot_scopes(scope, steps, step_idx=0, _depth=0):
+    """Walk elaborated generate block scopes according to parsed mangling steps."""
+    if scope is None or _depth > 16:
+        return []
+    if step_idx >= len(steps):
+        return [scope]
+    step_kind, label, target_idx = steps[step_idx]
+    if step_kind in ("blk", "kblk"):
+        if step_kind == "blk" and label is not None:
+            if hasattr(scope, "find"):
+                try:
+                    m = scope.find(label)
+                except Exception:
+                    m = None
+                if m is not None and _is_gen_block(m):
+                    if getattr(m, "isUninstantiated", False):
+                        return []
+                    return _find_gen_slot_scopes(m, steps, step_idx + 1, _depth + 1)
+            out = []
+            try:
+                members = list(scope)
+            except TypeError:
+                return out
+            for m in members:
+                if _is_gen_block(m) and not getattr(m, "isUninstantiated", False):
+                    out.extend(_find_gen_slot_scopes(m, steps, step_idx, _depth + 1))
+            return out
+        genblk_hits = []
+        other_hits = []
+        try:
+            members = list(scope)
+        except TypeError:
+            return []
+        for m in members:
+            if _is_gen_block(m) and not getattr(m, "isUninstantiated", False):
+                res = _find_gen_slot_scopes(m, steps, step_idx + 1, _depth + 1)
+                if res:
+                    if _GENBLK_ANON_RE.match(str(getattr(m, "name", ""))):
+                        genblk_hits.extend(res)
+                    else:
+                        other_hits.extend(res)
+        if genblk_hits:
+            return genblk_hits
+        if other_hits:
+            return other_hits
+        if step_kind == "kblk":
+            return _find_gen_slot_scopes(scope, steps, step_idx + 1, _depth + 1)
+        return []
+    if label is not None:
+        if hasattr(scope, "find"):
+            try:
+                m = scope.find(label)
+            except Exception:
+                m = None
+            if m is not None and _is_gen_block_array(m):
+                slot = _slot_at_gen_index(m, target_idx)
+                if slot is None:
+                    return []
+                return _find_gen_slot_scopes(slot, steps, step_idx + 1, _depth + 1)
+        out = []
+        try:
+            members = list(scope)
+        except TypeError:
+            return out
+        for m in members:
+            if _is_gen_block(m) and not getattr(m, "isUninstantiated", False):
+                out.extend(_find_gen_slot_scopes(m, steps, step_idx, _depth + 1))
+        return out
+    genblk_hits = []
+    other_hits = []
+    try:
+        members = list(scope)
+    except TypeError:
+        return []
+    for m in members:
+        if getattr(m, "isUninstantiated", False):
+            continue
+        if _is_gen_block_array(m):
+            slot = _slot_at_gen_index(m, target_idx)
+            if slot is not None:
+                res = _find_gen_slot_scopes(slot, steps, step_idx + 1, _depth + 1)
+                if res:
+                    if _GENBLK_ANON_RE.match(str(getattr(m, "name", ""))):
+                        genblk_hits.extend(res)
+                    else:
+                        other_hits.extend(res)
+        elif _is_gen_block(m):
+            sub = _find_gen_slot_scopes(m, steps, step_idx, _depth + 1)
+            if sub:
+                other_hits.extend(sub)
+    return genblk_hits if genblk_hits else other_hits
+
+
+def _find_var_in_gen_slot(slot_scope, sig_name, _depth=0):
+    """Locate Variable/Net `sig_name` within `slot_scope` (descending into GenerateBlocks only)."""
+    if slot_scope is None or _depth > 16:
+        return None
+    if hasattr(slot_scope, "find"):
+        try:
+            sym = slot_scope.find(sig_name)
+        except Exception:
+            sym = None
+        if sym is not None and _is_var_or_net(sym):
+            return sym
+    try:
+        members = list(slot_scope)
+    except TypeError:
+        return None
+    for m in members:
+        if _is_gen_block(m) and not getattr(m, "isUninstantiated", False):
+            found = _find_var_in_gen_slot(m, sig_name, _depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _type_bit_width_for_mangled(sym, member_tail, nesting, saw_range):
+    """Resolve bit width of `sym` after member drill and trailing index unwraps."""
+    t = getattr(sym, "type", None)
+    if t is None:
+        return None
+    rem = nesting
+    for nm in member_tail:
+        ct = getattr(t, "canonicalType", t)
+        while True:
+            is_array = getattr(ct, "isPackedArray", False) or getattr(ct, "isUnpackedArray", False)
+            if not is_array:
+                break
+            elem = getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
+            if elem is None:
+                break
+            if rem > 0:
+                rem -= 1
+            t = elem
+            ct = getattr(t, "canonicalType", t)
+        found = False
+        try:
+            for m in ct:
+                if getattr(m, "name", "") == nm:
+                    t = getattr(m, "type", t)
+                    found = True
+                    break
+        except Exception:
+            pass
+        if not found:
+            return None
+    for _ in range(rem):
+        ct = getattr(t, "canonicalType", t)
+        elem = (
+            getattr(ct, "arrayElementType", None)
+            or getattr(ct, "elementType", None)
+            or getattr(t, "arrayElementType", None)
+            or getattr(t, "elementType", None)
+        )
+        if elem is None:
+            _bw = getattr(ct, "bitWidth", None)
+            if _bw is None:
+                _bw = getattr(t, "bitWidth", None)
+            if (
+                not saw_range
+                and _bw is not None
+                and int(_bw) >= 1
+                and (getattr(ct, "isIntegral", False) or getattr(t, "isIntegral", False))
+            ):
+                return 1
+            return None
+        t = elem
+    bw = getattr(t, "bitWidth", None)
+    return int(bw) if bw is not None else None
+
+
+def _gen_mangled_r3_width(nm, elaborator_inst_map=None):
+    """Resolve width of a generate-mangled local signal from the exact elaborated slot first."""
+    if not nm or "S" not in nm:
+        return 0
+    cleaned, nesting, saw_range = strip_top_level_brackets(nm)
+    parts = cleaned.split(".")
+    parsed = None
+    m_idx = -1
+    for k in range(len(parts) - 1, -1, -1):
+        cand = _parse_gen_mangled_leaf(parts[k])
+        if cand is not None:
+            parsed = cand
+            m_idx = k
+            break
+    if parsed is None:
+        return 0
+    steps, sig_name = parsed
+    inst_path = ".".join(parts[:m_idx]) or fo4_state._R3_SCOPE[0] or fo4_state._R3_TOP[0]
+    member_tail = parts[m_idx + 1:]
+    primary_body = None
+    if inst_path:
+        if elaborator_inst_map is not None:
+            primary_body = elaborator_inst_map.get(inst_path)
+        if primary_body is None:
+            primary_body = fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+    bodies = []
+    pdname = ""
+    if primary_body is not None:
+        bodies.append(primary_body)
+        seen_ids = {id(primary_body)}
+        _pdefn = getattr(primary_body, "definition", None)
+        pdname = getattr(_pdefn, "name", "") if _pdefn is not None else ""
+        _alts = fo4_state._SITEFOLD_ALT_BODIES.get(inst_path)
+        _path_bodies = fo4_state._PATH_PSIG_BODIES.get((inst_path, pdname)) if pdname else None
+        for _src in (_alts or (), _path_bodies or ()):
+            for _b in _src:
+                if _b is None or id(_b) in seen_ids:
+                    continue
+                if pdname:
+                    _bdn = getattr(getattr(_b, "definition", None), "name", "")
+                    if _bdn and _bdn != pdname:
+                        continue
+                seen_ids.add(id(_b))
+                bodies.append(_b)
+    if bodies:
+        all_named = all(lbl is not None for _kt, lbl, _ix in steps)
+        resolved_widths = []
+        for _b in bodies:
+            b_ws = []
+            for slot_scope in _find_gen_slot_scopes(_b, steps):
+                sym = _find_var_in_gen_slot(slot_scope, sig_name)
+                if sym is not None:
+                    bw = _type_bit_width_for_mangled(sym, member_tail, nesting, saw_range)
+                    if bw is not None:
+                        b_ws.append(bw)
+            if not b_ws:
+                continue
+            if all_named:
+                resolved_widths.append(max(b_ws))
+            elif len(set(b_ws)) == 1:
+                resolved_widths.append(b_ws[0])
+        if resolved_widths:
+            w = max(resolved_widths)
+            return w if w > 1 else 0
+        if pdname:
+            if pdname in fo4_state._PSIG_LAZY_RECIPES:
+                return 0
+            spec_cnt = sum(
+                1 for _k in fo4_state._PSIG_MODULE_MAP
+                if isinstance(_k, tuple) and _k and _k[0] == pdname
+            )
+            if spec_cnt > 1:
+                return 0
+    w, _k, _r = _r3_resolve(nm)
+    return w if isinstance(w, int) and w > 1 else 0
 
 
 def _p1_is_ff_q(name, global_signal_map):
@@ -11429,6 +11896,8 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 if cur.get("kind", "") in _SIG_LEAF_KINDS:
                     nm = get_node_name(cur)
                     w = get_bit_width_from_elaborator(elaborator_inst_map, nm) if nm else 0
+                    if w <= 1 and nm:
+                        w = _gen_mangled_r3_width(nm, elaborator_inst_map)
                     res = w if w > 1 else 0
                     if fo4_state._W1_GENERATION[0] == gen_entry:
                         ws_memo[(cid, elab_id, gen_entry)] = (cur, elaborator_inst_map, res)
@@ -11724,15 +12193,21 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 for nm in extract_signals(n):
                     base = nm.split('[')[0] if '[' in nm else nm
                     w = get_bit_width_from_elaborator(elaborator_inst_map, base)
+                    if w <= 1 and base:
+                        w = _gen_mangled_r3_width(base, elaborator_inst_map)
                     if w > 1: return w
             for nm in extract_signals(n):
                 w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                if w <= 1 and nm:
+                    w = _gen_mangled_r3_width(nm, elaborator_inst_map)
                 if w > 1: return w
             return 0
         if kind == "IdentifierName":
             best = _decl_node_width(n)
             for nm in extract_signals(n):
                 w = get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                if w <= 1 and nm:
+                    w = _gen_mangled_r3_width(nm, elaborator_inst_map)
                 if w > best: best = w
             return best if best > 1 else 0
         if _contains_mux_expr(n):
@@ -13175,7 +13650,7 @@ def _get_sym_alias_keys(read_key, global_signal_map, include_dyn_sym=False):
         pool = fo4_state._ARRAY_PARAM_SYM_INDEX.get(pfx, ())
     if not pool:
         return ((), 0)
-    return ([k for k in pool if fo4_state.sym_key_may_alias(read_key, k)], len(pool))
+    return ([k for k in pool if fo4_state.sym_key_may_alias(read_key, k, ext_part_sel=True)], len(pool))
 
 
 _OPT_FB_SCC = "\x01opt_fb_scc:"
@@ -13300,7 +13775,7 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                             idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
                             if idx:
                                 for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
-                                    if s in opt_set:
+                                    if s in gmap and not s.endswith("_dpin"):
                                         out.add(s)
                     else:
                         pool = (
@@ -13315,18 +13790,25 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                         pfx = nn[:nn.find('[') + 1]
                         idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
                         if idx:
-                            ck = (nn, pfx, id(opt_set)) if sym_alias_cache is not None else None
-                            matched = sym_alias_cache.get(ck) if ck is not None else None
-                            if matched is None:
+                            b_nn = nn.split('[', 1)[0]
+                            if nm not in gmap and nn not in gmap and b_nn not in gmap:
                                 pool = opt_by_pfx.get(pfx, ()) if opt_by_pfx is not None else idx[:64]
-                                matched = tuple(
-                                    s for s in pool
-                                    if s in opt_set and fo4_state.sym_key_may_alias(nn, s)
-                                )
-                                if ck is not None:
-                                    sym_alias_cache[ck] = matched
-                            for s in matched:
-                                out.add(s)
+                                for s in pool:
+                                    if s in opt_set:
+                                        out.add(s)
+                            else:
+                                ck = (nn, pfx, id(opt_set)) if sym_alias_cache is not None else None
+                                matched = sym_alias_cache.get(ck) if ck is not None else None
+                                if matched is None:
+                                    pool = opt_by_pfx.get(pfx, ()) if opt_by_pfx is not None else idx[:64]
+                                    matched = tuple(
+                                        s for s in pool
+                                        if s in opt_set and fo4_state.sym_key_may_alias(nn, s, ext_part_sel=True)
+                                    )
+                                    if ck is not None:
+                                        sym_alias_cache[ck] = matched
+                                for s in matched:
+                                    out.add(s)
             for kk, vv in cur.items():
                 if kk not in _OPT_SKIP_KS and isinstance(vv, (dict, list)):
                     stack.append(vv)
@@ -13343,7 +13825,7 @@ def _opt_dense_scc_info(ctx):
     if cached is not None:
         return cached
     empty = ({}, {}, {}, {}, None)
-    if len(fo4_state._OPTIONAL_WRITE_KEYS) <= 6:
+    if len(fo4_state._OPTIONAL_WRITE_KEYS) <= 3:
         ctx.opt_scc_map = empty
         return empty
     gmap = ctx.signal_map
@@ -13369,7 +13851,18 @@ def _opt_dense_scc_info(ctx):
             sibs = [s for s in _opt_overlapping_siblings_cached(ctx, u, idx) if s in gmap]
             if sibs:
                 cand_sibs[u] = sibs
-    if len(cand_sibs) <= 6:
+    for u in list(cand_sibs):
+        cand = u
+        while cand.endswith(']'):
+            nxt = _strip_trailing_bracket_group(cand)
+            if not nxt:
+                break
+            cand = nxt
+            if (cand in gmap and cand not in cand_sibs and not cand.endswith("_dpin")
+                    and '[' in cand and isinstance(gmap[cand], dict)
+                    and gmap[cand].get("kind") == "ArtificialMux"):
+                cand_sibs[cand] = ()
+    if len(cand_sibs) <= 3:
         ctx.opt_scc_map = empty
         return empty
     cand_keys = sorted(cand_sibs)
@@ -13715,7 +14208,60 @@ def _scc_ext_ancestors(tag, comp, gmap, safe_cache):
     return res
 
 
-def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s_sc, s_wctx, s_ext_ancs):
+def _eval_safe_anc_cached(anc, safe, ctx, depth, s_tag, s_ext_ancs, s_ext_cache, s_outer_blocked, wrap_anc=False):
+    """Evaluate a safe non-SCC ancestor node with per-solve caching when context-safe."""
+    use_cache = (
+        not (_M3_ON or _W27_AGREE_ON)
+        and s_ext_cache is not None
+        and ("<scc-in-ext>", s_tag) not in ctx.current_path
+        and not any(
+            k in s_ext_ancs and k != anc and k not in s_outer_blocked
+            for k in set.__iter__(ctx.current_path)
+        )
+    )
+    if use_cache:
+        ek = (anc, safe[0])
+        ec = s_ext_cache.get(ek)
+        if ec is not None:
+            cd, cst, cspan = ec
+            if fo4_state._TAINT_STACK and depth + cspan > fo4_state._TAINT_STACK[-1][3]:
+                fo4_state._TAINT_STACK[-1][3] = depth + cspan
+            return (cd, cst)
+        tf0 = fo4_state._TAINT_STACK[-1] if fo4_state._TAINT_STACK else None
+        prev_trunc = tf0[2] if tf0 is not None else False
+        prev_maxd = tf0[3] if tf0 is not None else depth
+        if tf0 is not None:
+            tf0[2] = False
+            tf0[3] = depth
+        if wrap_anc:
+            ctx.current_path.add(anc)
+        try:
+            cd, cst = calculate_tree_delay(safe[1], ctx, depth, _ctx_signed=True)
+        finally:
+            if wrap_anc:
+                ctx.current_path.discard(anc)
+        if tf0 is not None:
+            sub_trunc = tf0[2]
+            sub_maxd = tf0[3]
+            cspan = max(0, sub_maxd - depth)
+            tf0[2] = prev_trunc or sub_trunc
+            tf0[3] = max(prev_maxd, sub_maxd)
+        else:
+            sub_trunc = False
+            cspan = 0
+        if not sub_trunc:
+            s_ext_cache[ek] = (cd, cst, cspan)
+        return (cd, cst)
+    if wrap_anc:
+        ctx.current_path.add(anc)
+    try:
+        return calculate_tree_delay(safe[1], ctx, depth, _ctx_signed=True)
+    finally:
+        if wrap_anc:
+            ctx.current_path.discard(anc)
+
+
+def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s_sc, s_wctx, s_ext_ancs, s_ext_cache=None, s_outer_blocked=frozenset()):
     """Evaluate pre-write value for a future dense-SCC member using ready siblings and safe ancestors."""
     gmap = ctx.signal_map
     current_path = ctx.current_path
@@ -13766,12 +14312,17 @@ def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s
         safe = _safe_anc_default_node(ctx, anc, s_tag, s_cbt, s_sc, wire_ctx=s_wctx)
         if safe is None:
             continue
-        current_path.add(anc)
-        try:
-            fd, fst = calculate_tree_delay(safe[1], ctx, depth + 1, _ctx_signed=True)
-        finally:
-            current_path.discard(anc)
+        fd, fst = _eval_safe_anc_cached(
+            anc, safe, ctx, depth + 1, s_tag, s_ext_ancs, s_ext_cache, s_outer_blocked, wrap_anc=True,
+        )
         _merge(fd, fst)
+    if isinstance(gmap.get(name), dict) and gmap[name].get("kind") == "ArtificialMux" and name not in current_path:
+        safe = _safe_anc_default_node(ctx, name, s_tag, s_cbt, s_sc, wire_ctx=s_wctx)
+        if safe is not None:
+            fd, fst = _eval_safe_anc_cached(
+                name, safe, ctx, depth + 1, s_tag, s_ext_ancs, s_ext_cache, s_outer_blocked, wrap_anc=True,
+            )
+            _merge(fd, fst)
     if not best_st:
         fo4_state._DIAG_LOOPBRK_MADE[0] += 1
         return (0.0, [_make_stage(0.0, "LoopBreak", signal=name,
@@ -13780,15 +14331,48 @@ def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s
     return (max(0.0, best_d), best_st)
 
 
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def _natural_sig_sort_key(s):
+    """Canonical natural sort key so dense-SCC order is independent of gmap insertion order."""
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in _NAT_SPLIT_RE.split(s))
+
+
+def _interleaved_scc_order(comp_ordered):
+    """Round-robin interleave multi-array or multi-row keys while keeping canonical natural order."""
+    groups = {}
+    for u in comp_ordered:
+        base = u.split('[', 1)[0] if '[' in u else u
+        groups.setdefault(base, []).append(u)
+    if len(groups) < 2:
+        groups = {}
+        for u in comp_ordered:
+            par = _strip_trailing_bracket_group(u) if u.endswith(']') else u
+            groups.setdefault(par or u, []).append(u)
+    if len(groups) < 2:
+        return comp_ordered
+    streams = [groups[k] for k in sorted(groups, key=_natural_sig_sort_key)]
+    out = []
+    max_len = max(len(st) for st in streams)
+    for i in range(max_len):
+        for st in streams:
+            if i < len(st):
+                out.append(st[i])
+    return tuple(out)
+
+
 def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
-    """Build non-DynSel direct/overlapping-sibling dependency graph (preds, succs) over `comp`."""
+    """Build non-DynSel direct/overlapping-sibling dependency graph (preds, succs, has_dynsel) over `comp`."""
     comp_idx = {u: i for i, u in enumerate(comp_ordered)}
     comp_by_pfx = {}
     for u in comp_ordered:
         if '[' in u:
             comp_by_pfx.setdefault(u[:u.find('[') + 1], []).append(u)
+    has_dynsel = False
 
     def _collect_direct_refs(node):
+        nonlocal has_dynsel
         if not isinstance(node, (dict, list)):
             return ((), ())
         comp_refs = set()
@@ -13806,6 +14390,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
             if isinstance(cur, dict):
                 ck = cur.get("kind", "")
                 if ck == "DynSel":
+                    has_dynsel = True
                     for sk in ("index", "selectors", "selector"):
                         sv = cur.get(sk)
                         if isinstance(sv, (dict, list)):
@@ -13819,33 +14404,37 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
                             pfx = nn[:nn.find('[') + 1]
                             pool = comp_by_pfx.get(pfx, ())
                             if pool:
-                                matched = [s for s in pool if fo4_state.sym_key_may_alias(nn, s)]
-                                if 0 < len(matched) * 2 < len(pool):
-                                    comp_refs.update(matched)
+                                matched = [s for s in pool if fo4_state.sym_key_may_alias(nn, s, ext_part_sel=True)]
+                                if matched:
+                                    has_dynsel = True
+                                    if 0 < len(matched) * 2 < len(pool):
+                                        comp_refs.update(matched)
                         else:
                             if nm in comp:
                                 comp_refs.add(nm)
                             elif nn in comp:
                                 comp_refs.add(nn)
-                            elif nm in gmap and nm not in ext_ancs_set:
-                                wire_refs.add(nm)
-                            elif nn in gmap and nn not in ext_ancs_set:
-                                wire_refs.add(nn)
-                            if '[' in nn:
-                                pfx = nn[:nn.find('[') + 1]
-                                idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
-                                if idx:
-                                    for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
-                                        if s in comp:
-                                            comp_refs.add(s)
-                                    for s in _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ()):
-                                        if s in comp:
-                                            comp_refs.add(s)
+                            else:
+                                if nm in gmap and nm not in ext_ancs_set:
+                                    wire_refs.add(nm)
+                                elif nn in gmap and nn not in ext_ancs_set:
+                                    wire_refs.add(nn)
+                                if '[' in nn:
+                                    pfx = nn[:nn.find('[') + 1]
+                                    idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
+                                    if idx:
+                                        for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
+                                            if s in comp:
+                                                comp_refs.add(s)
+                                        for s in _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ()):
+                                            if s in comp:
+                                                comp_refs.add(s)
                         if ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression"):
                             chain = cur
                             while isinstance(chain, dict):
                                 chk = chain.get("kind", "")
                                 if chk == "DynSel":
+                                    has_dynsel = True
                                     for sk in ("index", "selectors", "selector"):
                                         sv = chain.get(sk)
                                         if isinstance(sv, (dict, list)):
@@ -13979,7 +14568,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap):
             dir_succs[u].append(v)
             m ^= lsb
         dir_preds[v] = preds
-    return (dir_preds, dir_succs)
+    return (dir_preds, dir_succs, has_dynsel)
 
 
 def _scc_kahn_order(comp_ordered, dir_preds, dir_succs, tie_rank, seed_first=None):
@@ -14021,16 +14610,20 @@ def _scc_kahn_order(comp_ordered, dir_preds, dir_succs, tie_rank, seed_first=Non
 
 
 def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
-    """Solve dense SCC `tag` via forward/reverse + dependency-aware topological DAG DP passes."""
+    """Solve dense SCC `tag` via canonical direct-dep condensation, cyclic 2-BFS+DFS passes, and C4 group-max."""
     smap, _, comp_by_tag, safe_cache, wire_ctx = _opt_dense_scc_info(ctx)
     comp, _ = comp_by_tag[tag]
     gmap = ctx.signal_map
     ext_ancs = _scc_ext_ancestors(tag, comp, gmap, safe_cache)
     ext_ancs_set = frozenset(ext_ancs)
-    comp_ordered = tuple(u for u in gmap if u in comp)
+    comp_ordered = tuple(sorted(comp, key=_natural_sig_sort_key))
     rev_ordered = tuple(reversed(comp_ordered))
+    interleaved_ordered = _interleaved_scc_order(comp_ordered)
+    interleaved_rev = tuple(reversed(interleaved_ordered))
+    rank_fwd = {u: i for i, u in enumerate(comp_ordered)}
     active_tok = ("<scc-active>", tag)
     in_ext_tok = ("<scc-in-ext>", tag)
+    ext_val_cache = {}
 
     saved_taint = fo4_state._TAINT_STACK[:]
     fo4_state._TAINT_STACK.clear()
@@ -14056,8 +14649,8 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
     n_scc = frozenset()
     excl = comp | {in_ext_tok, active_tok}
     try:
-        def _eval_pass(order):
-            ready = {}
+        def _eval_pass(order, initial_ready=None):
+            ready = dict(initial_ready) if initial_ready is not None else {}
             for cur_v in order:
                 _sub_memo = {}
                 _sub_wmemo = {}
@@ -14073,7 +14666,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                 sub_ctx.opt_scc_vals = ctx.opt_scc_vals
                 sub_ctx.scc_step = (
                     tag, comp, cur_v, ready, comp_by_tag, safe_cache,
-                    wire_ctx, smap, ext_ancs_set,
+                    wire_ctx, smap, ext_ancs_set, ext_val_cache, outer_blocked,
                 )
                 fo4_state._W4_LHS[0] = cur_v
                 fo4_state._W4_RHS_ROOT[0] = gmap[cur_v]
@@ -14102,53 +14695,157 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
             return ready
 
         def _merge_pass(dst, pass_vals):
-            for v in comp_ordered:
+            for v, (dn, stn) in pass_vals.items():
+                if v not in dst:
+                    dst[v] = (dn, stn)
+                    continue
                 dc, stc = dst[v]
-                dn, stn = pass_vals[v]
                 if dn > dc or (dn == dc and _is_const_only(stc) and not _is_const_only(stn)):
                     dst[v] = (dn, stn)
 
-        val_fwd = _eval_pass(comp_ordered)
-        val_rev = _eval_pass(rev_ordered)
-        combined = {v: val_fwd[v] for v in comp_ordered}
+        def _promote_c4_group(dst, group):
+            best_d, best_st = -1.0, []
+            for u in group:
+                du, stu = dst[u]
+                if du > best_d or (du == best_d and _is_const_only(best_st) and not _is_const_only(stu)):
+                    best_d, best_st = du, stu
+            if best_d < 0.0:
+                return
+            for u in group:
+                du, stu = dst[u]
+                if best_d > du or (best_d == du and _is_const_only(stu) and not _is_const_only(best_st)):
+                    dst[u] = (best_d, _with_signal(best_st, u))
+
+        val_fwd = _eval_pass(interleaved_ordered)
+        val_rev = _eval_pass(interleaved_rev)
+        combined = dict(val_fwd)
         _merge_pass(combined, val_rev)
-        ran_orders = {comp_ordered, rev_ordered}
-        dir_preds, dir_succs = _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap)
-        if any(dir_preds.values()):
-            rank_fwd = {u: i for i, u in enumerate(comp_ordered)}
-            topo_fwd, had_cycle = _scc_kahn_order(comp_ordered, dir_preds, dir_succs, rank_fwd)
-            val_ref = val_fwd
-            ref_order = comp_ordered
-            if topo_fwd not in ran_orders:
-                ran_orders.add(topo_fwd)
-                val_topo = _eval_pass(topo_fwd)
-                _merge_pass(combined, val_topo)
-                val_ref = val_topo
-                ref_order = topo_fwd
-            if had_cycle:
-                rank_rev = {u: i for i, u in enumerate(rev_ordered)}
-                topo_rev, _ = _scc_kahn_order(comp_ordered, dir_preds, dir_succs, rank_rev)
-                if topo_rev not in ran_orders:
-                    ran_orders.add(topo_rev)
-                    _merge_pass(combined, _eval_pass(topo_rev))
-                ref_pos = {u: i for i, u in enumerate(ref_order)}
-                jump_map = {}
-                for u in comp_ordered:
-                    max_p = max(
-                        (val_ref[p][0] for p in dir_preds[u] if ref_pos[p] < ref_pos[u]),
-                        default=0.0,
-                    )
-                    jump_map[u] = round(val_ref[u][0] - max_p, 6)
-                u_seed = max(comp_ordered, key=lambda u: (jump_map[u], -rank_fwd[u]))
-                if u_seed != ref_order[0] and jump_map[u_seed] > 0.0:
-                    topo_seed, _ = _scc_kahn_order(
-                        comp_ordered, dir_preds, dir_succs, rank_fwd, seed_first=u_seed,
-                    )
-                    if topo_seed not in ran_orders:
-                        ran_orders.add(topo_seed)
-                        _merge_pass(combined, _eval_pass(topo_seed))
+        ran_orders = {interleaved_ordered, interleaved_rev}
+        dir_preds, dir_succs, _has_dynsel = _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap)
+        has_dir_edges = any(dir_preds.values())
+        if not has_dir_edges:
+            _promote_c4_group(combined, comp_ordered)
+        else:
+            # Iterative Tarjan following dir_preds emits sub-SCCs in topological dataflow order.
+            d_cnt = 0
+            d_idx = {}
+            d_low = {}
+            d_stk = []
+            d_on = set()
+            dir_sccs = []
+            for root in comp_ordered:
+                if root in d_idx:
+                    continue
+                d_cs = [(root, iter(sorted(dir_preds[root], key=lambda u: rank_fwd[u])))]
+                d_idx[root] = d_low[root] = d_cnt
+                d_cnt += 1
+                d_stk.append(root)
+                d_on.add(root)
+                while d_cs:
+                    dv, dit = d_cs[-1]
+                    try:
+                        dw = next(dit)
+                        if dw not in d_idx:
+                            d_idx[dw] = d_low[dw] = d_cnt
+                            d_cnt += 1
+                            d_stk.append(dw)
+                            d_on.add(dw)
+                            d_cs.append((dw, iter(sorted(dir_preds[dw], key=lambda u: rank_fwd[u]))))
+                        elif dw in d_on:
+                            if d_idx[dw] < d_low[dv]:
+                                d_low[dv] = d_idx[dw]
+                    except StopIteration:
+                        d_cs.pop()
+                        if d_cs:
+                            dpar = d_cs[-1][0]
+                            if d_low[dv] < d_low[dpar]:
+                                d_low[dpar] = d_low[dv]
+                        if d_low[dv] == d_idx[dv]:
+                            sc = []
+                            while True:
+                                dw = d_stk.pop()
+                                d_on.discard(dw)
+                                sc.append(dw)
+                                if dw == dv:
+                                    break
+                            sc.sort(key=lambda u: rank_fwd[u])
+                            dir_sccs.append(tuple(sc))
+
+            cyclic_sub_sccs = [sc for sc in dir_sccs if len(sc) >= 2]
+            if not cyclic_sub_sccs:
+                topo_fwd, _ = _scc_kahn_order(comp_ordered, dir_preds, dir_succs, rank_fwd)
+                if topo_fwd not in ran_orders:
+                    ran_orders.add(topo_fwd)
+                    _merge_pass(combined, _eval_pass(topo_fwd))
+            else:
+                def _cyclic_sc_orders(sc):
+                    sc_set = set(sc)
+                    u_adj = {u: set() for u in sc}
+                    for u in sc:
+                        for p in dir_preds[u]:
+                            if p in sc_set and p != u:
+                                u_adj[u].add(p)
+                                u_adj[p].add(u)
+                    u_adj_sorted = {u: sorted(nbs, key=lambda x: (len(u_adj[x]), rank_fwd[x])) for u, nbs in u_adj.items()}
+                    start0 = min(sc, key=lambda u: (len(dir_preds[u] & sc_set), len(u_adj[u]), rank_fwd[u]))
+                    bq = deque([(start0, 0)])
+                    bseen = {start0}
+                    end_a = start0
+                    best_dist = -1
+                    while bq:
+                        cur_u, dist_u = bq.popleft()
+                        if dist_u > best_dist or (dist_u == best_dist and rank_fwd[cur_u] < rank_fwd[end_a]):
+                            best_dist = dist_u
+                            end_a = cur_u
+                        for nb in u_adj_sorted[cur_u]:
+                            if nb not in bseen:
+                                bseen.add(nb)
+                                bq.append((nb, dist_u + 1))
+                    # Iterative DFS from diameter endpoint yields Hamiltonian order on paths and rings.
+                    visited_order = []
+                    dfs_seen = set()
+                    dfs_stk = [end_a]
+                    while dfs_stk:
+                        cur_u = dfs_stk.pop()
+                        if cur_u in dfs_seen:
+                            continue
+                        dfs_seen.add(cur_u)
+                        visited_order.append(cur_u)
+                        for nb in reversed(u_adj_sorted[cur_u]):
+                            if nb not in dfs_seen:
+                                dfs_stk.append(nb)
+                    for u in sc:
+                        if u not in dfs_seen:
+                            visited_order.append(u)
+                    chain_a = tuple(visited_order)
+                    chain_b = tuple(reversed(chain_a))
+                    return (chain_a, chain_b)
+
+                if len(dir_sccs) == 1:
+                    sc = dir_sccs[0]
+                    ca, cb = _cyclic_sc_orders(sc)
+                    for sc_ord in (ca, cb):
+                        if sc_ord not in ran_orders:
+                            ran_orders.add(sc_ord)
+                            _merge_pass(combined, _eval_pass(sc_ord))
+                    _promote_c4_group(combined, sc)
+                else:
+                    topo_vals = {}
+                    for sc in dir_sccs:
+                        seed_in = dict(topo_vals)
+                        if len(sc) == 1:
+                            _merge_pass(topo_vals, _eval_pass(sc, initial_ready=seed_in))
+                        else:
+                            ca, cb = _cyclic_sc_orders(sc)
+                            sc_orders = [ca] if cb == ca else [ca, cb]
+                            for sc_ord in sc_orders:
+                                _merge_pass(topo_vals, _eval_pass(sc_ord, initial_ready=seed_in))
+                            _promote_c4_group(topo_vals, sc)
+                    _merge_pass(combined, topo_vals)
+                    for sc in cyclic_sub_sccs:
+                        _promote_c4_group(combined, sc)
         scc_taint = frozenset(col_frame[0])
-        scc_tested = frozenset((col_frame[1] | ext_ancs_set) - excl)
+        scc_tested = frozenset(col_frame[1] - excl)
         scc_trunc = bool(col_frame[2])
         scc_span = max(0, col_frame[3] - start_depth)
         e_scc = scc_tested & outer_blocked
@@ -14242,7 +14939,7 @@ def _w4_scc_dispatch(name, node, ctx, depth):
         if tag is None or node is not gmap.get(name):
             return None
         return _run_scc(tag, comp_by_tag[tag][0])
-    s_tag, s_comp, s_cur_v, s_ready, s_cbt, s_sc, s_wctx, s_smap, s_ext_ancs = scc_step
+    s_tag, s_comp, s_cur_v, s_ready, s_cbt, s_sc, s_wctx, s_smap, s_ext_ancs, s_ext_cache, s_outer_blocked = scc_step
     if name in s_comp:
         rv = s_ready.get(name)
         if rv is not None:
@@ -14254,22 +14951,29 @@ def _w4_scc_dispatch(name, node, ctx, depth):
                                             "line": "dense-scc-self"})])
         return _eval_future_scc_prewrite(
             name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s_sc, s_wctx, s_ext_ancs,
+            s_ext_cache=s_ext_cache, s_outer_blocked=s_outer_blocked,
         )
     if name in s_ext_ancs:
         in_ext_tok = ("<scc-in-ext>", s_tag)
+        safe = _safe_anc_default_node(ctx, name, s_tag, s_cbt, s_sc, wire_ctx=s_wctx)
+        if safe is not None and (safe[0] == "full" or in_ext_tok in ctx.current_path):
+            return _eval_safe_anc_cached(
+                name, safe, ctx, depth, s_tag, s_ext_ancs, s_ext_cache, s_outer_blocked, wrap_anc=False,
+            )
         if in_ext_tok not in ctx.current_path and node is gmap.get(name):
             ctx.current_path.add(in_ext_tok)
             try:
                 return calculate_tree_delay(node, ctx, depth, _ctx_signed=True)
             finally:
                 ctx.current_path.discard(in_ext_tok)
-        safe = _safe_anc_default_node(ctx, name, s_tag, s_cbt, s_sc, wire_ctx=s_wctx)
         if safe is None:
             fo4_state._DIAG_LOOPBRK_MADE[0] += 1
             return (0.0, [_make_stage(0.0, "LoopBreak", signal=name,
                                       stop={"cls": "LOOPBRK", "raw": name,
                                             "line": "dense-scc-anc"})])
-        return calculate_tree_delay(safe[1], ctx, depth, _ctx_signed=True)
+        return _eval_safe_anc_cached(
+            name, safe, ctx, depth, s_tag, s_ext_ancs, s_ext_cache, s_outer_blocked, wrap_anc=False,
+        )
     if s_smap:
         tag2 = s_smap.get(name)
         if tag2 is not None and tag2 != s_tag and node is gmap.get(name):
@@ -14341,17 +15045,24 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
                     if not from_sib:
                         full_visited.add(anc)
                 _k0 = len(_M3_STACK[-1][1]) if (_M3_ON and _M3_STACK) else 0
-                current_path.add(anc)
-                try:
-                    if kind_s == "full":
-                        fd, fst = _w4_walk_signal(anc, snode, ctx, _depth + 1)
-                    else:
-                        fd, fst = calculate_tree_delay(snode, ctx, _depth + 1)
-                    sub_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
-                    if all_kids is not None and _M3_ON and _M3_STACK:
-                        all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
-                finally:
-                    current_path.discard(anc)
+                if _force_safe_scc and not (_M3_ON or _W27_AGREE_ON):
+                    fd, fst = _eval_safe_anc_cached(
+                        anc, safe, ctx, _depth + 1, _scc_step[0], _scc_step[8],
+                        _scc_step[9], _scc_step[10], wrap_anc=True,
+                    )
+                    sub_win = None
+                else:
+                    current_path.add(anc)
+                    try:
+                        if kind_s == "full":
+                            fd, fst = _w4_walk_signal(anc, snode, ctx, _depth + 1)
+                        else:
+                            fd, fst = calculate_tree_delay(snode, ctx, _depth + 1)
+                        sub_win = _m3_kid() if (_M3_ON and _M3_STACK and len(_M3_STACK[-1][1]) > _k0) else None
+                        if all_kids is not None and _M3_ON and _M3_STACK:
+                            all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
+                    finally:
+                        current_path.discard(anc)
                 _merge(fd, fst, sub_win)
                 if not _force_safe_scc and kind_s == "full" and anc in fo4_state._OPTIONAL_WRITE_KEYS:
                     worklist.append((anc, from_sib, False))

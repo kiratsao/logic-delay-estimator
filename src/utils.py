@@ -27,6 +27,10 @@ def setup_logger(verbose):
     # under `... > file 2>&1` they interleave mid-line (real-design log line
     # 75399 glued a path row into a log record). One stream = one buffer =
     # stable ordering.
+    logging._srcfile = None
+    logging.logThreads = False
+    logging.logProcesses = False
+    logging.logMultiprocessing = False
     logging.basicConfig(level=level, stream=sys.stdout,
                         format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
     return logging.getLogger(__name__)
@@ -372,6 +376,22 @@ def _astdepth_measure(node, _shared_memo=None):
             visits += 1
             if visits > _ASTDEPTH_VISIT_CAP:
                 return max(memo.values(), default=0), visits
+            if isinstance(cur, dict) and "text" in cur:
+                _tr = cur.get("trivia")
+                if _tr is None:
+                    if len(cur) <= 2:
+                        memo[cid] = 1
+                        val_stack.append(1)
+                        continue
+                elif isinstance(_tr, list) and len(cur) <= 3:
+                    if not _tr:
+                        memo[cid] = 2
+                        val_stack.append(2)
+                        continue
+                    if all(isinstance(_ti, dict) and "text" in _ti and len(_ti) <= 2 for _ti in _tr):
+                        memo[cid] = 3
+                        val_stack.append(3)
+                        continue
             in_progress.add(cid)
             if isinstance(cur, dict):
                 children = [v for v in cur.values() if isinstance(v, (dict, list))]
@@ -477,6 +497,31 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
                 if isinstance(v, dict):
                     a = (active and k == "left") if kind == "ScopedName" else active
                     ci = _is_identifier_node and k == "identifier"
+                    if not ci and "text" in v:
+                        _tr = v.get("trivia")
+                        _fast_tok = False
+                        if _tr is None and len(v) <= 2:
+                            _fast_tok = True
+                        elif (isinstance(_tr, list) and len(v) <= 3
+                              and all(isinstance(_ti, dict) and "text" in _ti and len(_ti) <= 2 for _ti in _tr)):
+                            _fast_tok = True
+                        if _fast_tok:
+                            if cloned is not None:
+                                ck = (id(v), a, False)
+                                if ck in cloned:
+                                    dst[k] = cloned[ck]
+                                    continue
+                                nd = dict(v)
+                                if _tr is not None:
+                                    nd["trivia"] = [dict(_ti) for _ti in _tr]
+                                cloned[ck] = nd
+                                dst[k] = nd
+                                continue
+                            nd = dict(v)
+                            if _tr is not None:
+                                nd["trivia"] = [dict(_ti) for _ti in _tr]
+                            dst[k] = nd
+                            continue
                     if cloned is not None:
                         ck = (id(v), a, ci)
                         if ck in cloned:
