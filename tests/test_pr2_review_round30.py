@@ -368,7 +368,7 @@ class TestPR2ReviewRound30(unittest.TestCase):
         self.assertEqual(p95.returncode, 0, p95.stderr)
         z2 = r27._ep_comb(d95)["top.z2"]
         self.assertGreaterEqual(z2, 41.9)
-        self.assertAlmostEqual(z2, 53.0, places=4)
+        self.assertAlmostEqual(z2, 45.3, places=4)
 
         p186, d186, _ = r27._run_sv_json(SV_N186)
         self.assertEqual(p186.returncode, 0, p186.stderr)
@@ -377,7 +377,7 @@ class TestPR2ReviewRound30(unittest.TestCase):
         self.assertAlmostEqual(e186["top.y1"], 24.8, places=4)
 
     def test_03_note185_linear_iq_scaling(self):
-        expected_gv = {4: 23.0, 8: 32.3, 16: 45.4, 32: 75.1, 64: 131.0}
+        expected_gv = {4: 23.0, 8: 33.3, 16: 48.4, 32: 79.1, 64: 135.0}
         prev_gv = 0.0
         for n in (4, 8, 16, 32, 64):
             p, d, dt = r27._run_sv_json(_make_iq(n, with_alloc=True), timeout_s=25)
@@ -393,7 +393,7 @@ class TestPR2ReviewRound30(unittest.TestCase):
         pna, dna, dtna = r27._run_sv_json(_make_iq(64, with_alloc=False), timeout_s=25)
         self.assertEqual(pna.returncode, 0, pna.stderr)
         self.assertLess(dtna, 8.0, f"N185_64_na took {dtna:.2f}s")
-        self.assertAlmostEqual(r27._ep_comb(dna)["top.gv"], 131.0, places=4)
+        self.assertAlmostEqual(r27._ep_comb(dna)["top.gv"], 135.0, places=4)
 
     def test_04_keep91_residual_three_slices_and_self_read(self):
         for label, sv in (("ps", SV_K91A_PS), ("col", SV_K91A_COL)):

@@ -333,7 +333,7 @@ class TestPR2ReviewRound29(unittest.TestCase):
         self.assertEqual(p0.returncode, 0, p0.stderr)
         z2 = r27._ep_comb(d0)["top.z2"]
         self.assertGreaterEqual(z2, 29.4)
-        self.assertAlmostEqual(z2, 32.2, places=4)
+        self.assertAlmostEqual(z2, 43.0, places=4)
 
         sv_2a = SV_K90.replace(
             "output logic [4:0] z2", "output logic [4:0] z1, output logic [4:0] z2"
