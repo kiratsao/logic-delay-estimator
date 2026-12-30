@@ -8582,7 +8582,7 @@ def _snapshot_mux_for_ssa(root, _memo=None):
                         if chg:
                             nd[k] = nv
                     if is_mux:
-                        for lk in ("branches", "selects", "branch_origins", "__loop_jump_conds"):
+                        for lk in ("branches", "selects", "branch_origins", "__loop_jump_conds", "__seq_non_else"):
                             if isinstance(nd.get(lk), list):
                                 nd[lk] = list(nd[lk])
                     if not hit_cycle:
@@ -14062,10 +14062,16 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                         ex["branch_origins"] = list(ex["branch_origins"])
                     if "__loop_jump_conds" in ex:
                         ex["__loop_jump_conds"] = list(ex["__loop_jump_conds"])
+                    if "__seq_non_else" in ex:
+                        ex["__seq_non_else"] = list(ex["__seq_non_else"])
                     ex.pop("__snap_frozen", None)
                     local_map[name] = ex
                 ex["branches"].append(node)
                 ex.setdefault("branch_origins", ["stmt"] * (len(ex["branches"]) - 1)).append(origin)
+                if (origin == "stmt" and fo4_state._COND_ELSE_DEPTH[0] == 0
+                        and not ex.get("is_case") and not compound_op
+                        and ('[' in name or '.' in name) and len(ex["branches"]) <= 16):
+                    ex.setdefault("__seq_non_else", []).append(len(ex["branches"]) - 1)
                 if _eff_conds:
                     _seen_sel = {id(_s) for _s in ex["selects"]}
                     for _c in _eff_conds:
@@ -14083,7 +14089,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                 _trace_act = "append-branch"
                 _stamp_key = True
             else:
-                local_map[name] = {
+                _new_pm = {
                     "kind": "ArtificialMux",
                     "branches": [ex, node],
                     "selects": list(_eff_conds or ()),
@@ -14094,6 +14100,10 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                     "branch_origins": ["stmt", origin],
                     "compound_op": compound_op,
                 }
+                if (origin == "stmt" and fo4_state._COND_ELSE_DEPTH[0] == 0
+                        and not compound_op and ('[' in name or '.' in name)):
+                    _new_pm["__seq_non_else"] = [1]
+                local_map[name] = _new_pm
                 _trace_act = "promote-to-mux"
                 _stamp_key = True
         else:
@@ -14286,6 +14296,8 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                                         _ex_k["branch_origins"] = list(_ex_k["branch_origins"])
                                     if "__loop_jump_conds" in _ex_k:
                                         _ex_k["__loop_jump_conds"] = list(_ex_k["__loop_jump_conds"])
+                                    if "__seq_non_else" in _ex_k:
+                                        _ex_k["__seq_non_else"] = list(_ex_k["__seq_non_else"])
                                     _ex_k.pop("__snap_frozen", None)
                                     _mark_proc_dirty(_sig_key)
                                     local_map[_sig_key] = _ex_k

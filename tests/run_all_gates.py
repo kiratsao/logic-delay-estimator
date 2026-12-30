@@ -54,13 +54,14 @@ MODULES = (
     "test_pr2_review_round27",
     "test_pr2_review_round28",
     "test_pr2_review_round29",
+    "test_pr2_review_round30",
 )
 
 PART1_MODULES = MODULES[:9]
-PART2_MODULES = MODULES[9:15]
-PART3_MODULES = MODULES[15:24]
-PART4_MODULES = MODULES[24:32]
-PART5_MODULES = MODULES[32:]
+PART2_MODULES = MODULES[9:16]
+PART3_MODULES = MODULES[16:26]
+PART4_MODULES = MODULES[26:36]
+PART5_MODULES = MODULES[36:]
 
 
 def main():

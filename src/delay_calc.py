@@ -102,7 +102,7 @@ class RunCtx:
         "signed_path_memo", "ssa_env_ids", "signed_ssa_memo",
         "opt_sib_memo", "opt_bucket_memo", "opt_scc_map",
         "opt_deeper_memo", "opt_scc_vals", "scc_step", "mux_nosel_memo",
-        "agg_self_vals", "agg_self_seq",
+        "agg_self_vals", "agg_self_seq", "agg_self_state_tok", "w4_lhs_tok",
     )
 
     def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False):
@@ -138,6 +138,8 @@ class RunCtx:
         self.mux_nosel_memo = {}
         self.agg_self_vals = {}
         self.agg_self_seq = 0
+        self.agg_self_state_tok = None
+        self.w4_lhs_tok = None
 
 
 class DepSet(set):
@@ -3213,7 +3215,7 @@ def _w31_dynsel_walk(base, indexed, enum_keys, ctx, _depth, m3ix, m3w):
                           else enum_keys[:32]):
         if i == 32:
             cw = worst_d
-        if _scc_step is not None and k in _scc_step[1] and not _scc_is_ready(k, current_path, _ds_ready):
+        if _scc_step is not None and k in _scc_step[1] and not _scc_is_ready(k, current_path, _ds_ready, _scc_step[11]):
             continue
         if _ds_fast:
             if k in _ds_ready:
@@ -3274,7 +3276,7 @@ def _w31_portagg_walk(name, base, indexed, enum_keys, blocks, ctx, _depth,
                     _w31_still_capped("port-agg", base, len(enum_keys))
                     break
                 cw = worst_d
-            if _scc_step is not None and k in _scc_step[1] and not _scc_is_ready(k, current_path, _scc_step[3]):
+            if _scc_step is not None and k in _scc_step[1] and not _scc_is_ready(k, current_path, _scc_step[3], _scc_step[11]):
                 continue
             if block_per_elem:
                 current_path.add(k)
@@ -5433,6 +5435,7 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
     # RHS is walked (the covering-write rung refuses it: a real cycle).
     if _W31B_KEYS and name in _W31B_KEYS:
         _w31b_enter(name, ctx)
+    _lhs_tok_fr = _swap_w4_lhs_tok(ctx, name)
     try:
         result = _w4_scc_dispatch(name, node, ctx, depth) if name else None
         if result is None:
@@ -5442,6 +5445,7 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
             _m23_abort(_m23f)
         raise
     finally:
+        _restore_w4_lhs_tok(ctx, _lhs_tok_fr)
         if _W31B_KEYS and name in _W31B_KEYS:
             _w31b_exit(ctx)
         _dyn_frame = _dt.pop_frame() if _dt is not None else None
@@ -5456,6 +5460,8 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
             fo4_state._TAINT_STACK[-1][3] = max(fo4_state._TAINT_STACK[-1][3], _frame[3])
         fo4_state._W4_LHS[0] = _prev
         fo4_state._W4_RHS_ROOT[0] = _prev_root
+    if name and result[1]:
+        result = (result[0], _tag_walk_sig(result[1], name))
     if _M23_ON:
         _m3fr = _m3_pop_merge(result) if _M3_ON else None
         if name:
@@ -7332,6 +7338,7 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
         and node is not _W30_RR[0]
         and node is not _W30_PI[0]
         and node.get("kind", "") not in _DAG_MEMO_SKIP_KINDS
+        and not (node is fo4_state._W4_RHS_ROOT[0] and node.get("kind") == "ArtificialMux" and node.get("__seq_non_else"))
     )
     if _use_dag_memo:
         _eff_s = (_depth == 0) if _ctx_signed is None else bool(_ctx_signed)
@@ -7343,6 +7350,7 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
     _dt = fo4_state._DYN_TRACKER[0]
     if _dt is not None:
         _dt.push_frame()
+    _root_lhs_fr = _swap_w4_lhs_tok(ctx, fo4_state._W4_LHS[0]) if (_depth == 0 and ctx.scc_step is None) else None
     try:
         _dag_hit = False
         if _use_dag_memo:
@@ -7447,6 +7455,8 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
             _m23_abort(_m23f)
         raise
     finally:
+        if _root_lhs_fr is not None:
+            _restore_w4_lhs_tok(ctx, _root_lhs_fr)
         if _dt is not None:
             _dt.pop_frame()
         _frame = fo4_state._TAINT_STACK.pop()
@@ -8341,7 +8351,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                         enum_keys = _w31b_unmarked(enum_keys, current_path)
                     if enum_keys and _ds_scc_step is not None:
                         _ds_comp, _ds_ready = _ds_scc_step[1], _ds_scc_step[3]
-                        enum_keys = [k for k in enum_keys if k not in _ds_comp or _scc_is_ready(k, current_path, _ds_ready)]
+                        enum_keys = [k for k in enum_keys if k not in _ds_comp or _scc_is_ready(k, current_path, _ds_ready, _ds_scc_step[11])]
                     if enum_keys:
                         if len(enum_keys) > 32 and not _w31_uncap(len(indexed)):
                             # P-1 (ledger 50.36), dynamic-select kind.
@@ -8485,39 +8495,108 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
 
             if name in current_path or norm_name in current_path:
                 _sv_k = None
-                if name.count('[') >= 2 and ("<agg-self>", name) in current_path:
+                if ("<agg-self>", name) in current_path:
                     _sv_k = name
-                elif norm_name != name and norm_name.count('[') >= 2 and ("<agg-self>", norm_name) in current_path:
+                elif norm_name != name and ("<agg-self>", norm_name) in current_path:
                     _sv_k = norm_name
                 if _sv_k is not None:
                     _sv = ctx.agg_self_vals.get(_sv_k)
-                    if _sv is not None and _sv[0] in current_path:
-                        _, _sv_d, _sv_st, _sv_taint, _sv_tested, _sv_m3, _sv_span = _sv
-                        if _depth + _sv_span > fo4_state._DELAY_MAX_DEPTH:
-                            fo4_state._DEPTH_LIMIT_HITS[0] += 1
-                            if fo4_state._TAINT_STACK:
-                                fo4_state._TAINT_STACK[-1][2] = True
-                            return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
-                                                      signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
-                        if _sv_taint:
-                            fo4_state._CAPPED_TAINT |= _sv_taint
-                        if fo4_state._TAINT_STACK:
-                            _tf_sv = fo4_state._TAINT_STACK[-1]
+                    if _sv is not None and _sv[0] in current_path and ("<agg-self-re>", _sv_k) not in current_path:
+                        _, _sv_d, _sv_st, _sv_taint, _sv_tested, _sv_m3, _sv_span, _sv_ws, _sv_reeval = _sv
+                        if not any(w in current_path for w in _sv_ws if w != _sv_k):
+                            if _depth + _sv_span > fo4_state._DELAY_MAX_DEPTH:
+                                fo4_state._DEPTH_LIMIT_HITS[0] += 1
+                                if fo4_state._TAINT_STACK:
+                                    fo4_state._TAINT_STACK[-1][2] = True
+                                return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
+                                                          signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
                             if _sv_taint:
-                                _tf_sv[0] |= _sv_taint
-                            if _sv_tested:
-                                if _W27_AGREE_ON:
-                                    _w27_merge(_tf_sv, _sv_tested)
-                                else:
-                                    _tf_sv[1] |= _sv_tested
-                            if _depth + _sv_span > _tf_sv[3]:
-                                _tf_sv[3] = _depth + _sv_span
-                        if _W30_BOOKL[0] and _depth + _sv_span > _W30_HW[0]:
-                            _W30_HW[0] = _depth + _sv_span
-                        if _M3_ON and _M3_STACK and _sv_m3 is not None:
-                            _M3_STACK[-1][0] |= _sv_m3[0]
-                            _M3_STACK[-1][5] |= _sv_m3[1]
-                        return (_sv_d, _with_signal(_sv_st, name))
+                                fo4_state._CAPPED_TAINT |= _sv_taint
+                            if fo4_state._TAINT_STACK:
+                                _tf_sv = fo4_state._TAINT_STACK[-1]
+                                if _sv_taint:
+                                    _tf_sv[0] |= _sv_taint
+                                if _sv_tested:
+                                    if _W27_AGREE_ON:
+                                        _w27_merge(_tf_sv, _sv_tested)
+                                    else:
+                                        _tf_sv[1] |= _sv_tested
+                                if _depth + _sv_span > _tf_sv[3]:
+                                    _tf_sv[3] = _depth + _sv_span
+                            if _W30_BOOKL[0] and _depth + _sv_span > _W30_HW[0]:
+                                _W30_HW[0] = _depth + _sv_span
+                            if _M3_ON and _M3_STACK and _sv_m3 is not None:
+                                _M3_STACK[-1][0] |= _sv_m3[0]
+                                _M3_STACK[-1][5] |= _sv_m3[1]
+                            return (_sv_d, _with_signal(_sv_st, name))
+                        if (_sv_reeval and ctx.scc_step is None and _sv_k in global_signal_map
+                                and ("<agg-self-re-active>",) not in current_path):
+                            _re_tok = ("<agg-self-re>", _sv_k)
+                            _ra_tok = ("<agg-self-re-active>",)
+                            current_path.add(_re_tok)
+                            current_path.add(_ra_tok)
+                            try:
+                                _rd, _rst = _w4_walk_signal(_sv_k, global_signal_map[_sv_k], ctx, _depth + 1)
+                            finally:
+                                current_path.discard(_ra_tok)
+                                current_path.discard(_re_tok)
+                            return (_rd, _with_signal(_rst, name))
+                if ctx.scc_step is None and name.count('[') >= 2 and ("<agg-self-re-active>",) not in current_path:
+                    _fb_key = None
+                    if name in global_signal_map and ("<w4-lhs-2d>", name) in current_path:
+                        _fb_key = name
+                    elif norm_name != name and norm_name in global_signal_map and ("<w4-lhs-2d>", norm_name) in current_path:
+                        _fb_key = norm_name
+                    if _fb_key is not None and ("<agg-self-any>",) in current_path:
+                        _st_tok = ctx.agg_self_state_tok
+                        if _st_tok is not None and _st_tok in current_path:
+                            _best_sv = None
+                            for _sk_v, _sv_e in ctx.agg_self_vals.items():
+                                if _sk_v == _fb_key or _sv_e[0] not in current_path:
+                                    continue
+                                if fo4_state.sym_key_may_alias(_fb_key, _sk_v, ext_part_sel=True):
+                                    if not any(w in current_path for w in _sv_e[7] if w != _sk_v):
+                                        if _best_sv is None or _sv_e[1] > _best_sv[1]:
+                                            _best_sv = _sv_e
+                            if _best_sv is not None:
+                                _, _sv_d, _sv_st, _sv_taint, _sv_tested, _sv_m3, _sv_span, _, _ = _best_sv
+                                if _depth + _sv_span > fo4_state._DELAY_MAX_DEPTH:
+                                    fo4_state._DEPTH_LIMIT_HITS[0] += 1
+                                    if fo4_state._TAINT_STACK:
+                                        fo4_state._TAINT_STACK[-1][2] = True
+                                    return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
+                                                              signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
+                                if _sv_taint:
+                                    fo4_state._CAPPED_TAINT |= _sv_taint
+                                if fo4_state._TAINT_STACK:
+                                    _tf_sv = fo4_state._TAINT_STACK[-1]
+                                    if _sv_taint:
+                                        _tf_sv[0] |= _sv_taint
+                                    if _sv_tested:
+                                        if _W27_AGREE_ON:
+                                            _w27_merge(_tf_sv, _sv_tested)
+                                        else:
+                                            _tf_sv[1] |= _sv_tested
+                                    if _depth + _sv_span > _tf_sv[3]:
+                                        _tf_sv[3] = _depth + _sv_span
+                                if _W30_BOOKL[0] and _depth + _sv_span > _W30_HW[0]:
+                                    _W30_HW[0] = _depth + _sv_span
+                                if _M3_ON and _M3_STACK and _sv_m3 is not None:
+                                    _M3_STACK[-1][0] |= _sv_m3[0]
+                                    _M3_STACK[-1][5] |= _sv_m3[1]
+                                return (_sv_d, _with_signal(_sv_st, name))
+                    if _fb_key is not None and ("<slice-self-fb>", _fb_key) not in current_path:
+                        _fb_tok = ("<slice-self-fb>", _fb_key)
+                        current_path.add(_fb_tok)
+                        try:
+                            _fd, _fst = _walk_partial_agg_enclosing(
+                                _fb_key, ctx, _depth, 0.0, [], skip_key=_fb_key,
+                                include_deeper=False, include_ancestors=True,
+                            )
+                        finally:
+                            current_path.discard(_fb_tok)
+                        if _fd > 0.0 and _fst:
+                            return (_fd, _with_signal(_fst, name))
                 fo4_state._DIAG_LOOPBRK_MADE[0] += 1
                 return (0.0, [_make_stage(0.0, "LoopBreak", signal=name,
                                           stop={"cls": "LOOPBRK", "raw": name,
@@ -8665,6 +8744,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                                 return (
                                     sub_d, sub_st,
                                     frozenset(_tf_s[0]), frozenset(_tf_s[1]), _sv_m3, _sv_span,
+                                    _extract_stage_sigs(sub_st, skip_cp=current_path),
                                 )
                             return None
                         sub_d, sub_st = _walk_sym_aliases(
@@ -8900,7 +8980,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     enum_keys = _w31b_unmarked(enum_keys, current_path)
                 if enum_keys and ctx.scc_step is not None:
                     _b3_comp, _b3_ready = ctx.scc_step[1], ctx.scc_step[3]
-                    enum_keys = [k for k in enum_keys if k not in _b3_comp or _scc_is_ready(k, current_path, _b3_ready)]
+                    enum_keys = [k for k in enum_keys if k not in _b3_comp or _scc_is_ready(k, current_path, _b3_ready, ctx.scc_step[11])]
                 # W28-M1 reroute site S6 (ledger 49.2; 2569 at 8979260): the
                 # stack emptied the sibling filter, so this read falls through
                 # to the later resolution rungs -- different keys.
@@ -9738,14 +9818,52 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         worst_d, worst_st = -1.0, []
         if _M3_ON: _m3w = None; _m3ix = []
         _tstack_top = fo4_state._TAINT_STACK[-1] if fo4_state._TAINT_STACK else None
+        _seq_ne = node.get("__seq_non_else")
+        _seq_lhs = fo4_state._W4_LHS[0]
+        _do_seq_chain = (
+            bool(_seq_ne)
+            and ctx.scc_step is None
+            and len(branches) <= 16
+            and not node.get("is_case")
+            and not node.get("compound_op")
+            and bool(_seq_lhs)
+            and ('[' in _seq_lhs or '.' in _seq_lhs)
+            and node is fo4_state._W4_RHS_ROOT[0]
+            and _seq_lhs in current_path
+        )
         _pre_br_tested = set(_tstack_top[1]) if _tstack_top is not None else None
-        for op in list(branches):
-            d, st = _calc_hp(op, _depth + 1, _eff_ctx_signed)
+        _seq_ne_set = set(_seq_ne) if _do_seq_chain else ()
+        _run_sv = None
+        for _bi, op in enumerate(list(branches)):
+            _seq_fr = None
+            if _do_seq_chain and _run_sv is not None and _bi in _seq_ne_set:
+                _seq_fr = _push_agg_self(ctx, _seq_lhs, _run_sv, allow_reeval=False)
+            try:
+                d, st = _calc_hp(op, _depth + 1, _eff_ctx_signed)
+            finally:
+                if _seq_fr is not None:
+                    _pop_agg_self(ctx, _seq_fr)
             all_chains.append((d, st))
             if _M3_ON: _m3ix.append(_m3_kid())
             if d > worst_d:
                 worst_d, worst_st = d, st
                 if _M3_ON: _m3w = _m3_kid()
+            if (_do_seq_chain and _tstack_top is not None and not _tstack_top[2]
+                    and (_run_sv is None or d > _run_sv[0])):
+                if _M3_ON and _M3_STACK:
+                    _fr_m3 = _M3_STACK[-1]
+                    _k_m3 = _fr_m3[1][_m3ix[-1]] if _m3ix else None
+                    _r_m3 = (
+                        frozenset(_fr_m3[0] | (_k_m3[0] if _k_m3 is not None else ())),
+                        frozenset(_fr_m3[5] | (_k_m3[1] if _k_m3 is not None else ())),
+                    )
+                else:
+                    _r_m3 = None
+                _run_sv = (
+                    d, st, frozenset(_tstack_top[0]), frozenset(_tstack_top[1]),
+                    _r_m3, max(0, _tstack_top[3] - _depth),
+                    _extract_stage_sigs(st, skip_cp=current_path),
+                )
         _branch_hit_cp = False
         if _pre_br_tested is not None:
             _br_new = _tstack_top[1] - _pre_br_tested
@@ -13311,8 +13429,134 @@ def _with_signal(stages, signal):
     """Return a new stages list with the last stage's signal field set."""
     if not stages: return stages
     out = list(stages)
-    out[-1] = {**out[-1], "signal": signal}
+    last = {**out[-1], "signal": signal}
+    prev_sig = out[-1].get("signal")
+    if isinstance(prev_sig, str) and prev_sig and prev_sig != signal:
+        ws = last.get("_wsigs")
+        if ws is None:
+            last["_wsigs"] = [prev_sig]
+        elif prev_sig not in ws:
+            last["_wsigs"] = list(ws) + [prev_sig]
+    out[-1] = last
     return out
+
+
+def _tag_walk_sig(stages, sig):
+    """Non-mutating append of walked signal name to the last stage's _wsigs list."""
+    if not stages or not sig:
+        return stages
+    last = stages[-1]
+    ws = last.get("_wsigs")
+    if ws is not None and sig in ws:
+        return stages
+    out = list(stages)
+    out[-1] = {**last, "_wsigs": [sig] if ws is None else (list(ws) + [sig])}
+    return out
+
+
+def _extract_stage_sigs(stages, skip_cp=None):
+    """Collect traversed signal names from stage signals and _wsigs, skipping non-walk stops."""
+    out = set()
+    for st in stages:
+        op = st.get("operator")
+        if op not in ("LoopBreak", "DEPTH_LIMIT", "Const/Param", "Empty"):
+            s = st.get("signal")
+            if isinstance(s, str) and s and (skip_cp is None or not set.__contains__(skip_cp, s)):
+                out.add(s)
+        ws = st.get("_wsigs")
+        if ws:
+            for w in ws:
+                if skip_cp is None or not set.__contains__(skip_cp, w):
+                    out.add(w)
+    return frozenset(out)
+
+
+def _extract_scc_ext_wires(stages, track_ext):
+    """Collect tracked external SCC feedback-hub wires traversed by a ready member's winning path."""
+    if not track_ext:
+        return frozenset()
+    out = set()
+    for st in stages:
+        op = st.get("operator")
+        if op not in ("LoopBreak", "DEPTH_LIMIT", "Const/Param", "Empty"):
+            s = st.get("signal")
+            if isinstance(s, str) and s in track_ext:
+                out.add(s)
+        ws = st.get("_wsigs")
+        if ws:
+            for w in ws:
+                if w in track_ext:
+                    out.add(w)
+    return frozenset(out)
+
+
+def _push_agg_self(ctx, key, self_val, allow_reeval=False):
+    """Push a scoped agg-self entry and rotate agg_self_state_tok on current_path."""
+    ctx.agg_self_seq += 1
+    sv_flag = ("<agg-self>", key)
+    sv_tok = ("<agg-self-v>", key, ctx.agg_self_seq)
+    prev_sv = ctx.agg_self_vals.get(key)
+    prev_st = ctx.agg_self_state_tok
+    new_st = ("<agg-self-st>", ctx.agg_self_seq)
+    ctx.agg_self_vals[key] = (sv_tok,) + self_val + (bool(allow_reeval),)
+    ctx.agg_self_state_tok = new_st
+    cp = ctx.current_path
+    cp.add(sv_flag)
+    if prev_sv is not None:
+        cp.discard(prev_sv[0])
+    cp.add(sv_tok)
+    cp.add(("<agg-self-any>",))
+    if prev_st is not None:
+        cp.discard(prev_st)
+    cp.add(new_st)
+    return (key, sv_flag, sv_tok, prev_sv, prev_st, new_st)
+
+
+def _pop_agg_self(ctx, frame):
+    """Restore the prior agg-self entry and agg_self_state_tok in strict LIFO order."""
+    key, sv_flag, sv_tok, prev_sv, prev_st, new_st = frame
+    cp = ctx.current_path
+    cp.discard(sv_tok)
+    cp.discard(new_st)
+    if prev_sv is None:
+        cp.discard(sv_flag)
+        ctx.agg_self_vals.pop(key, None)
+    else:
+        ctx.agg_self_vals[key] = prev_sv
+        cp.add(prev_sv[0])
+    ctx.agg_self_state_tok = prev_st
+    if prev_st is not None:
+        cp.add(prev_st)
+    if not ctx.agg_self_vals:
+        cp.discard(("<agg-self-any>",))
+
+
+def _swap_w4_lhs_tok(ctx, name):
+    """Rotate the DepSet-tracked 2-D LHS token on ctx.current_path and return restore frame."""
+    prev = ctx.w4_lhs_tok
+    nxt = ("<w4-lhs-2d>", name) if (name and name.count('[') >= 2) else None
+    if nxt == prev:
+        return None
+    cp = ctx.current_path
+    if prev is not None:
+        cp.discard(prev)
+    if nxt is not None:
+        cp.add(nxt)
+    ctx.w4_lhs_tok = nxt
+    return (prev, nxt)
+
+
+def _restore_w4_lhs_tok(ctx, frame):
+    """Restore the prior 2-D LHS token on ctx.current_path in strict LIFO order."""
+    if frame is None:
+        return
+    prev, nxt = frame
+    cp = ctx.current_path
+    if nxt is not None:
+        cp.discard(nxt)
+    if prev is not None:
+        cp.add(prev)
+    ctx.w4_lhs_tok = prev
 
 fo4_state._DELAY_MAX_DEPTH = 500
 fo4_state._CONST_OPS = ("Const/Param", "Empty")
@@ -13640,7 +13884,7 @@ def _aggregate_elem_max(base, ctx, _depth):
         _a_comp, _a_ready = _agg_scc_step[1], _agg_scc_step[3]
         deeper = [
             k for k in deeper_cands
-            if (k not in _a_comp or _scc_is_ready(k, current_path, _a_ready)) and k not in current_path
+            if (k not in _a_comp or _scc_is_ready(k, current_path, _a_ready, _agg_scc_step[11])) and k not in current_path
         ]
     else:
         deeper = [k for k in deeper_cands if k not in current_path]
@@ -14164,12 +14408,19 @@ def _opt_dense_scc_info(ctx):
         if not pbucket:
             continue
         keys_in_pfx = by_pfx[pfx]
-        sym_pool = [sk for sk in fo4_state._ARRAY_SYM_INDEX.get(pfx, ()) if sk in gmap and not sk.endswith("_dpin")]
+        _large_struct_arr = (sum(1 for _dk in dot_map if _dk in gmap) >= 32)
+        sym_pool = (
+            [
+                sk for sk in fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
+                if sk in gmap and not sk.endswith("_dpin") and _has_nonlit_opt_bracket(sk)
+            ]
+            if _large_struct_arr else []
+        )
         has_dot_rel = bool(dot_map) or any(
             '.' in u[u.find('['):] or fo4_state._STRUCT_MEMBER_CHILDREN.get(u)
             for u in keys_in_pfx
         )
-        if not pbucket[-1] and not sym_pool and not has_dot_rel and all(
+        if not pbucket[-1] and not sym_pool and not has_dot_rel and len(keys_in_pfx) < 16 and all(
             ':' not in u and u.count('[') == 1 and '.' not in u[u.find('['):]
             for u in keys_in_pfx
         ):
@@ -14203,7 +14454,7 @@ def _opt_dense_scc_info(ctx):
                         if sk not in seen_s and _sym_elem_alias(u, sk):
                             seen_s.add(sk)
                             sibs.append(sk)
-            if sibs:
+            if sibs or len(keys_in_pfx) >= 16:
                 cand_sibs[u] = sibs
     _q_expand = list(cand_sibs)
     _qi = 0
@@ -14228,7 +14479,9 @@ def _opt_dense_scc_info(ctx):
                     if dp not in s_seen and dp in gmap and not dp.endswith("_dpin") and '[' in dp:
                         s_seen.add(dp); s_sibs.append(dp)
                 cand_sibs[s] = s_sibs
-                _q_expand.append(s)
+                if (':' in u and ':' in s and u.count('[') == 1 and s.count('[') == 1
+                        and not _has_nonlit_opt_bracket(s)):
+                    _q_expand.append(s)
     for pfx in sorted(fo4_state._ARRAY_BASE_INDEX):
         idx = fo4_state._ARRAY_BASE_INDEX[pfx]
         if len(idx) < 4:
@@ -14273,6 +14526,39 @@ def _opt_dense_scc_info(ctx):
             for k in uncond_slice_keys:
                 if k not in cand_sibs:
                     cand_sibs[k] = ()
+        if len(idx) <= 32:
+            _sym_cl = [
+                sk for sk in fo4_state._ARRAY_SYM_INDEX.get(pfx, ())
+                if sk in gmap and not sk.endswith("_dpin") and _has_nonlit_opt_bracket(sk)
+            ]
+            if len(_sym_cl) >= 2:
+                _act_k = [k for k in idx if k in gmap and not k.endswith("_dpin")]
+                if len(_act_k) >= 7:
+                    _nonlit_rd_cnt = 0
+                    for _ak in _act_k:
+                        _an = gmap[_ak]
+                        if isinstance(_an, dict) and any(
+                            _has_nonlit_opt_bracket(r) for r in extract_signals(_an) if r.startswith(pfx)
+                        ):
+                            _nonlit_rd_cnt += 1
+                            if _nonlit_rd_cnt >= 2:
+                                break
+                    if _nonlit_rd_cnt >= 2:
+                        for _ak in _act_k:
+                            _cur_s = list(cand_sibs.get(_ak, ()))
+                            _cur_seen = set(_cur_s)
+                            _cur_seen.add(_ak)
+                            if _has_nonlit_opt_bracket(_ak):
+                                for _ok in _act_k:
+                                    if _ok not in _cur_seen and _sym_elem_alias(_ak, _ok):
+                                        _cur_seen.add(_ok)
+                                        _cur_s.append(_ok)
+                            else:
+                                for _sk in _sym_cl:
+                                    if _sk not in _cur_seen and _sym_elem_alias(_ak, _sk):
+                                        _cur_seen.add(_sk)
+                                        _cur_s.append(_sk)
+                            cand_sibs[_ak] = _cur_s
     for u in list(cand_sibs):
         cand = u
         while cand.endswith(']'):
@@ -14420,7 +14706,7 @@ def _opt_dense_scc_info(ctx):
         for s in cand_sibs[u]:
             if s in cand_idx:
                 sm |= rmask_by_cand[s]
-                if _u_nonlit or _has_nonlit_opt_bracket(s):
+                if _u_nonlit or _has_nonlit_opt_bracket(s) or s.startswith(u + ".") or u.startswith(s + "."):
                     sm |= (1 << cand_idx[s])
             else:
                 sm |= wire_reach.get(s, 0)
@@ -14481,6 +14767,9 @@ def _opt_dense_scc_info(ctx):
     smap = {}
     agg_smap = {}
     comp_by_tag = {}
+    safe_cache = {}
+    accepted = []
+    _pfx_to_acc = {}
     sid = 0
     for comp in sccs:
         if len(comp) <= 6:
@@ -14490,11 +14779,83 @@ def _opt_dense_scc_info(ctx):
             comp_mask |= (1 << cand_idx[u])
         if len(comp) < 32 and not any((step_mask[u] & comp_mask).bit_count() >= 2 for u in comp):
             continue
+        _bw_direct = set()
+        _bw_in = {}
+        _bw_src_all = 0
+        for u in comp:
+            _ub = 1 << cand_idx[u]
+            for _w in cand_wire_refs[u]:
+                if wire_reach[_w] & comp_mask:
+                    _bw_direct.add(_w)
+                    _bw_in[_w] = _bw_in.get(_w, 0) | _ub
+                    _bw_src_all |= _ub
+        if len(_bw_direct) >= 8:
+            continue
+        _bw_seen = set(_bw_direct)
+        _bw_q = list(_bw_direct)
+        _bw_exits = {_w for _w in _bw_direct if wire_direct_mask[_w] & comp_mask}
+        _bwi = 0
+        while _bwi < len(_bw_q) and len(_bw_exits) < 8:
+            _w = _bw_q[_bwi]
+            _bwi += 1
+            for _nw in wire_adj[_w]:
+                if _nw not in _bw_seen and (wire_reach[_nw] & comp_mask):
+                    _bw_seen.add(_nw)
+                    _bw_q.append(_nw)
+                    if wire_direct_mask[_nw] & comp_mask:
+                        _bw_exits.add(_nw)
+        if len(_bw_exits) >= 8:
+            continue
+        if _bw_src_all.bit_count() >= 4:
+            _pq = deque(_bw_direct)
+            _in_pq = set(_bw_direct)
+            while _pq:
+                _w = _pq.popleft()
+                _in_pq.discard(_w)
+                _im = _bw_in.get(_w, 0)
+                for _nw in wire_adj[_w]:
+                    if _nw in _bw_seen:
+                        _old = _bw_in.get(_nw, 0)
+                        _nv = _old | _im
+                        if _nv != _old:
+                            _bw_in[_nw] = _nv
+                            if _nw not in _in_pq:
+                                _in_pq.add(_nw)
+                                _pq.append(_nw)
+            _hub_wires = frozenset(_w for _w, _im in _bw_in.items() if _im.bit_count() >= 4)
+        else:
+            _hub_wires = frozenset()
         tag = f"{_OPT_FB_SCC}{sid}"
         sid += 1
-        comp_by_tag[tag] = (frozenset(comp), comp_mask)
+        safe_cache[("_hub_wires", tag)] = _hub_wires
+        _acc_idx = len(accepted)
+        accepted.append([tag, set(comp), comp_mask, comp])
+        _seen_pfxs = set()
         for u in comp:
             smap[u] = tag
+            if '[' in u:
+                _cpfx = u[:u.find('[') + 1]
+                if _cpfx not in _seen_pfxs:
+                    _seen_pfxs.add(_cpfx)
+                    _pfx_to_acc.setdefault(_cpfx, []).append(_acc_idx)
+    for _cpfx, _acc_idxs in _pfx_to_acc.items():
+        for _sk in fo4_state._ARRAY_SYM_INDEX.get(_cpfx, ()):
+            if (_sk in smap or _sk not in gmap
+                    or _sk.endswith("_dpin") or not _has_nonlit_opt_bracket(_sk)):
+                continue
+            _matches = [
+                _ai for _ai in _acc_idxs
+                if any(_sym_elem_alias(_sk, u) for u in accepted[_ai][3] if u.startswith(_cpfx))
+            ]
+            if len(_matches) == 1:
+                _entry = accepted[_matches[0]]
+                _entry[1].add(_sk)
+                smap[_sk] = _entry[0]
+                if _sk in cand_idx:
+                    _entry[2] |= (1 << cand_idx[_sk])
+    for tag, _comp_ext, comp_mask, _ in accepted:
+        comp_by_tag[tag] = (frozenset(_comp_ext), comp_mask)
+        for u in _comp_ext:
             cand = u
             while cand.endswith(']'):
                 nxt = _strip_trailing_bracket_group(cand)
@@ -14504,7 +14865,7 @@ def _opt_dense_scc_info(ctx):
                 if cand not in smap and '[' in cand:
                     agg_smap.setdefault(cand, tag)
     wire_ctx = (wire_reach, cand_keys, opt_by_pfx, {})
-    res = (smap, agg_smap, comp_by_tag, {}, wire_ctx)
+    res = (smap, agg_smap, comp_by_tag, safe_cache, wire_ctx)
     ctx.opt_scc_map = res
     return res
 
@@ -14588,6 +14949,14 @@ def _safe_anc_default_node(ctx, anc, tag, comp_by_tag, safe_cache, wire_ctx=None
                 del synth["branch_origins"]
             if "__loop_jump_conds" in synth or safe_ljc:
                 synth["__loop_jump_conds"] = safe_ljc
+            orig_sne = node.get("__seq_non_else")
+            if orig_sne:
+                idx_map = {oi: ni for ni, oi in enumerate(safe_idx)}
+                mapped_sne = [idx_map[oi] for oi in orig_sne if oi in idx_map]
+                if mapped_sne:
+                    synth["__seq_non_else"] = mapped_sne
+                else:
+                    synth.pop("__seq_non_else", None)
             if len(safe_brs) >= 2 and sels and not safe_sels:
                 # Preserve mux stage delay without polluting _DIAG_NOSEL_MUX.
                 synth["selects"] = [{"kind": "IntegerLiteralExpression", "literal": {"text": "1'b0"}}]
@@ -14686,12 +15055,20 @@ def _eval_safe_anc_cached(anc, safe, ctx, depth, s_tag, s_ext_ancs, s_ext_cache,
             ctx.current_path.discard(anc)
 
 
-def _scc_is_ready(k, current_path, s_ready):
+def _scc_is_ready(k, current_path, s_ready, s_ready_ext=None):
     """Test whether SCC member `k` is ready while recording the dependency on `current_path`."""
-    return ("<scc-ready>", k) in current_path and k in s_ready
+    if not (("<scc-ready>", k) in current_path and k in s_ready):
+        return False
+    if s_ready_ext is not None:
+        exts = s_ready_ext.get(k)
+        if exts:
+            for w in exts:
+                if w in current_path:
+                    return False
+    return True
 
 
-def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s_sc, s_wctx, s_ext_ancs, s_ext_cache=None, s_outer_blocked=frozenset()):
+def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s_sc, s_wctx, s_ext_ancs, s_ext_cache=None, s_outer_blocked=frozenset(), s_ready_ext=None):
     """Evaluate pre-write value for a future dense-SCC member using ready siblings and safe ancestors."""
     gmap = ctx.signal_map
     current_path = ctx.current_path
@@ -14709,7 +15086,7 @@ def _eval_future_scc_prewrite(name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s
         indexed = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
         if indexed:
             for sib in _opt_overlapping_siblings_cached(ctx, name, indexed):
-                if _scc_is_ready(sib, current_path, s_ready):
+                if _scc_is_ready(sib, current_path, s_ready, s_ready_ext):
                     rv = s_ready[sib]
                     _merge(rv[0], rv[1])
                 elif sib in s_ext_ancs and sib not in seen:
@@ -14851,104 +15228,108 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
                     nm = get_node_name(cur)
                     if nm:
                         nn = _normalize_brackets(nm) if '[' in nm else nm
-                        if _has_nonlit_opt_bracket(nn):
+                        if nm in comp:
+                            comp_refs.add(nm)
+                            if _has_nonlit_opt_bracket(nn):
+                                has_dynsel = True
+                        elif nn in comp:
+                            comp_refs.add(nn)
+                            if _has_nonlit_opt_bracket(nn):
+                                has_dynsel = True
+                        elif _has_nonlit_opt_bracket(nn):
                             pfx = nn[:nn.find('[') + 1]
                             pool = comp_by_pfx.get(pfx, ())
                             if pool:
                                 matched = [s for s in pool if fo4_state.sym_key_may_alias(nn, s, ext_part_sel=True)]
                                 if matched:
                                     has_dynsel = True
-                                    if 0 < len(matched) * 2 < len(pool):
+                                    if ((len(pool) <= 16 and any(_has_nonlit_opt_bracket(p) for p in pool))
+                                            or 0 < len(matched) * 2 < len(pool)):
                                         comp_refs.update(matched)
                         else:
-                            if nm in comp:
-                                comp_refs.add(nm)
-                            elif nn in comp:
-                                comp_refs.add(nn)
-                            else:
-                                _direct_hit = nm if nm in gmap else (nn if nn in gmap else None)
-                                if _direct_hit is not None:
-                                    if _direct_hit not in ext_ancs_set:
-                                        if not _wire_is_blocked(_direct_hit):
-                                            wire_refs.add(_direct_hit)
-                                    elif allow_ext_anc and _ext_anc_walks_full(_direct_hit):
-                                        ext_refs.add(_direct_hit)
-                                _is_sub_b = False
-                                _dot_hit = None
-                                if '.' in nn:
-                                    _parts_nn = nn.split('.')
-                                    for _pi in range(len(_parts_nn) - 1, 0, -1):
-                                        _pref_nn = '.'.join(_parts_nn[:_pi])
-                                        if _pref_nn in gmap:
-                                            _dot_hit = _pref_nn
-                                            if ('[' in _pref_nn
-                                                    and (nn.endswith(']') or '.' in nn[len(_pref_nn):])):
-                                                _is_sub_b = True
-                                            break
-                                if '[' in nn:
-                                    pfx = nn[:nn.find('[') + 1]
-                                    idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
-                                    deeper_hits = ()
-                                    if idx:
-                                        deeper_hits = _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ())
-                                        for s in deeper_hits:
-                                            if s in comp:
-                                                comp_refs.add(s)
-                                    _base_arr = None
-                                    _cand_b = nn
-                                    while _cand_b.endswith(']'):
-                                        _nxt_b = _strip_trailing_bracket_group(_cand_b)
-                                        if not _nxt_b:
-                                            break
-                                        _cand_b = _nxt_b
-                                        if _cand_b in gmap:
-                                            _base_arr = _cand_b
-                                            break
-                                    if _base_arr is None:
-                                        _fb_b = nn.split('[', 1)[0]
-                                        if _fb_b in gmap:
-                                            _base_arr = _fb_b
-                                else:
-                                    idx = ()
-                                    deeper_hits = ()
-                                    _base_arr = None
-                                    if not nn.endswith("_dpin"):
-                                        _arr_base_hits = fo4_state._ARRAY_BASE_INDEX.get(nn + "[", ())
-                                        if _arr_base_hits and (
-                                            _direct_hit is None
-                                            or _is_const_init_entry(gmap[_direct_hit])
-                                            or (isinstance(gmap[_direct_hit], dict)
-                                                and gmap[_direct_hit].get("kind") != "ArtificialMux")
-                                        ):
-                                            for s in _arr_base_hits:
-                                                if s in comp:
-                                                    comp_refs.add(s)
-                                if _direct_hit is None:
-                                    _fb_tgt = _dot_hit if _dot_hit is not None else _base_arr
-                                    if _fb_tgt is not None:
-                                        if _fb_tgt in comp:
-                                            comp_refs.add(_fb_tgt)
-                                        elif _fb_tgt not in ext_ancs_set:
-                                            if _dot_hit is not None or not _wire_is_blocked(_fb_tgt):
-                                                wire_refs.add(_fb_tgt)
-                                        elif allow_ext_anc and _ext_anc_walks_full(_fb_tgt, check_blocked=(_dot_hit is None)):
-                                            ext_refs.add(_fb_tgt)
-                                if idx and (deeper_hits
-                                        or _is_sub_b
-                                        or _is_folded_select_read(nn)
-                                        or (_direct_hit is None and (
-                                            _base_arr is None
-                                            or '[' in _base_arr
-                                            or _base_arr in fo4_state._OPTIONAL_WRITE_KEYS
-                                        ))
-                                        or (_direct_hit is not None and (
-                                            nn.count('[') >= 2
-                                            or nm in fo4_state._OPTIONAL_WRITE_KEYS
-                                            or nn in fo4_state._OPTIONAL_WRITE_KEYS
-                                        ))):
-                                    for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
+                            _direct_hit = nm if nm in gmap else (nn if nn in gmap else None)
+                            if _direct_hit is not None:
+                                if _direct_hit not in ext_ancs_set:
+                                    if not _wire_is_blocked(_direct_hit):
+                                        wire_refs.add(_direct_hit)
+                                elif allow_ext_anc and _ext_anc_walks_full(_direct_hit):
+                                    ext_refs.add(_direct_hit)
+                            _is_sub_b = False
+                            _dot_hit = None
+                            if '.' in nn:
+                                _parts_nn = nn.split('.')
+                                for _pi in range(len(_parts_nn) - 1, 0, -1):
+                                    _pref_nn = '.'.join(_parts_nn[:_pi])
+                                    if _pref_nn in gmap:
+                                        _dot_hit = _pref_nn
+                                        if ('[' in _pref_nn
+                                                and (nn.endswith(']') or '.' in nn[len(_pref_nn):])):
+                                            _is_sub_b = True
+                                        break
+                            if '[' in nn:
+                                pfx = nn[:nn.find('[') + 1]
+                                idx = fo4_state._ARRAY_BASE_INDEX.get(pfx, ())
+                                deeper_hits = ()
+                                if idx:
+                                    deeper_hits = _opt_deeper_map(ctx, pfx, idx).get(nn + "[", ())
+                                    for s in deeper_hits:
                                         if s in comp:
                                             comp_refs.add(s)
+                                _base_arr = None
+                                _cand_b = nn
+                                while _cand_b.endswith(']'):
+                                    _nxt_b = _strip_trailing_bracket_group(_cand_b)
+                                    if not _nxt_b:
+                                        break
+                                    _cand_b = _nxt_b
+                                    if _cand_b in gmap:
+                                        _base_arr = _cand_b
+                                        break
+                                if _base_arr is None:
+                                    _fb_b = nn.split('[', 1)[0]
+                                    if _fb_b in gmap:
+                                        _base_arr = _fb_b
+                            else:
+                                idx = ()
+                                deeper_hits = ()
+                                _base_arr = None
+                                if not nn.endswith("_dpin"):
+                                    _arr_base_hits = fo4_state._ARRAY_BASE_INDEX.get(nn + "[", ())
+                                    if _arr_base_hits and (
+                                        _direct_hit is None
+                                        or _is_const_init_entry(gmap[_direct_hit])
+                                        or (isinstance(gmap[_direct_hit], dict)
+                                            and gmap[_direct_hit].get("kind") != "ArtificialMux")
+                                    ):
+                                        for s in _arr_base_hits:
+                                            if s in comp:
+                                                comp_refs.add(s)
+                            if _direct_hit is None:
+                                _fb_tgt = _dot_hit if _dot_hit is not None else _base_arr
+                                if _fb_tgt is not None:
+                                    if _fb_tgt in comp:
+                                        comp_refs.add(_fb_tgt)
+                                    elif _fb_tgt not in ext_ancs_set:
+                                        if _dot_hit is not None or not _wire_is_blocked(_fb_tgt):
+                                            wire_refs.add(_fb_tgt)
+                                    elif allow_ext_anc and _ext_anc_walks_full(_fb_tgt, check_blocked=(_dot_hit is None)):
+                                        ext_refs.add(_fb_tgt)
+                            if idx and (deeper_hits
+                                    or _is_sub_b
+                                    or _is_folded_select_read(nn)
+                                    or (_direct_hit is None and (
+                                        _base_arr is None
+                                        or '[' in _base_arr
+                                        or _base_arr in fo4_state._OPTIONAL_WRITE_KEYS
+                                    ))
+                                    or (_direct_hit is not None and (
+                                        nn.count('[') >= 2
+                                        or nm in fo4_state._OPTIONAL_WRITE_KEYS
+                                        or nn in fo4_state._OPTIONAL_WRITE_KEYS
+                                    ))):
+                                for s in _opt_overlapping_siblings_cached(ctx, nn, idx):
+                                    if s in comp:
+                                        comp_refs.add(s)
                         if ck in ("ElementSelectExpression", "IdentifierSelectName", "MemberAccessExpression", "ScopedName"):
                             chain_stk = [cur]
                             chain_seen = set()
@@ -15283,8 +15664,11 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
     n_scc = frozenset()
     excl = comp | {in_ext_tok, active_tok}
     try:
+        track_ext = safe_cache.get(("_hub_wires", tag), frozenset()) - ext_ancs_set
+
         def _eval_pass(order, initial_ready=None, shared_memos=None):
             ready = dict(initial_ready) if initial_ready is not None else {}
+            ready_ext = {u: _extract_scc_ext_wires(v[1], track_ext) for u, v in ready.items()}
             ready_toks = {("<scc-ready>", u) for u in ready}
             _share_pass = (
                 shared_memos is None
@@ -15337,7 +15721,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                 sub_ctx.gf2_flatten_memo = ctx.gf2_flatten_memo
                 sub_ctx.scc_step = (
                     tag, comp, cur_v, ready, comp_by_tag, safe_cache,
-                    wire_ctx, smap, ext_ancs_set, ext_val_cache, outer_blocked,
+                    wire_ctx, smap, ext_ancs_set, ext_val_cache, outer_blocked, ready_ext,
                 )
                 fo4_state._W4_LHS[0] = cur_v
                 fo4_state._W4_RHS_ROOT[0] = gmap[cur_v]
@@ -15357,6 +15741,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                                 )
                         if cur_v in fo4_state._OPTIONAL_WRITE_KEYS:
                             d, st = _walk_optional_write_fallback(cur_v, sub_ctx, start_depth, d, st)
+                    ready_ext[cur_v] = _extract_scc_ext_wires(st, track_ext)
                     ready[cur_v] = (d, _with_signal(st, cur_v))
                     ready_toks.add(("<scc-ready>", cur_v))
                 finally:
@@ -15662,7 +16047,13 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                     probe_us = list(sc) if len(sc) <= 64 else [u for u in sc if u in _ext_entry_cands]
                     if len(probe_us) > 64:
                         probe_us = sorted(probe_us, key=lambda u: (-len(dir_preds[u]), rank_fwd[u]))[:64]
-                    _pmemos = ({}, {}) if not (_M3_ON or _W27_AGREE_ON or _M23_ON or _M2_ON) else None
+                    _pmemos = (
+                        ({}, {})
+                        if (fo4_state._O1_MEMO_ON[0]
+                            and not (_M3_ON or _W27_AGREE_ON or _M23_ON or _M2_ON
+                                     or _W30_IN[0] or _PERF2B_CHECK or fo4_state._DYN_TRACKER[0] is not None))
+                        else None
+                    )
                     for u in probe_us:
                         res_u = _eval_pass((u,), initial_ready=seed_in, shared_memos=_pmemos)
                         du = res_u[u][0]
@@ -15684,7 +16075,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                     _merge_pass(combined, _eval_pass(interleaved_rev))
                     ran_orders.add(interleaved_ordered)
                     ran_orders.add(interleaved_rev)
-                    if not (_is_dense_clique_sc(sc) and _has_dynsel):
+                    if not _is_dense_clique_sc(sc):
                         entry_w = _probe_ext_weights(sc, {})
                         ca, cb, extras = _cyclic_sc_orders(sc, entry_weights=entry_w)
                         sc_orders = [ca] if cb == ca else [ca, cb]
@@ -15698,8 +16089,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                     _promote_c4_group(combined, sc)
                 else:
                     _skip_pre_passes = (
-                        _has_dynsel
-                        and any(_is_dense_clique_sc(sc) for sc in cyclic_sub_sccs)
+                        any(_is_dense_clique_sc(sc) for sc in cyclic_sub_sccs)
                     )
                     if not _skip_pre_passes:
                         _merge_pass(combined, _eval_pass(interleaved_ordered))
@@ -15715,7 +16105,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                         if sing_batch:
                             _merge_pass(topo_vals, _eval_pass(tuple(sing_batch), initial_ready=topo_vals))
                             sing_batch = []
-                        if _is_dense_clique_sc(sc) and _has_dynsel:
+                        if _is_dense_clique_sc(sc):
                             seed_in = dict(topo_vals)
                             _merge_pass(topo_vals, _eval_pass(sc, initial_ready=seed_in))
                             _merge_pass(topo_vals, _eval_pass(tuple(reversed(sc)), initial_ready=seed_in))
@@ -15838,9 +16228,9 @@ def _w4_scc_dispatch(name, node, ctx, depth):
         if tag is None or node is not gmap.get(name):
             return None
         return _run_scc(tag, comp_by_tag[tag][0])
-    s_tag, s_comp, s_cur_v, s_ready, s_cbt, s_sc, s_wctx, s_smap, s_ext_ancs, s_ext_cache, s_outer_blocked = scc_step
+    s_tag, s_comp, s_cur_v, s_ready, s_cbt, s_sc, s_wctx, s_smap, s_ext_ancs, s_ext_cache, s_outer_blocked, s_ready_ext = scc_step
     if name in s_comp:
-        if _scc_is_ready(name, ctx.current_path, s_ready):
+        if _scc_is_ready(name, ctx.current_path, s_ready, s_ready_ext):
             return s_ready[name]
         if ("<scc-cur>", name) in ctx.current_path and name == s_cur_v:
             fo4_state._DIAG_LOOPBRK_MADE[0] += 1
@@ -15849,7 +16239,7 @@ def _w4_scc_dispatch(name, node, ctx, depth):
                                             "line": "dense-scc-self"})])
         return _eval_future_scc_prewrite(
             name, ctx, depth, s_tag, s_comp, s_ready, s_cbt, s_sc, s_wctx, s_ext_ancs,
-            s_ext_cache=s_ext_cache, s_outer_blocked=s_outer_blocked,
+            s_ext_cache=s_ext_cache, s_outer_blocked=s_outer_blocked, s_ready_ext=s_ready_ext,
         )
     if name in s_ext_ancs:
         in_ext_tok = ("<scc-in-ext>", s_tag)
@@ -16067,7 +16457,7 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
                     if sib in visited or sib in local_ancs or sib not in global_signal_map or sib in current_path:
                         continue
                     if _scc_step is not None:
-                        if sib in _scc_step[1] and not _scc_is_ready(sib, current_path, _scc_step[3]):
+                        if sib in _scc_step[1] and not _scc_is_ready(sib, current_path, _scc_step[3], _scc_step[11]):
                             continue
                         if sib in _scc_step[8]:
                             _walk_anc_guarded(sib, global_signal_map[sib], _scc_mk, True)
@@ -16084,7 +16474,7 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
                         current_path.discard(sib)
                     _merge(fd, fst, sub_win)
                     if (sib in fo4_state._OPTIONAL_WRITE_KEYS
-                            and not (_scc_step is not None and _scc_is_ready(sib, current_path, _scc_step[3]))):
+                            and not (_scc_step is not None and _scc_is_ready(sib, current_path, _scc_step[3], _scc_step[11]))):
                         worklist.append((sib, True, False))
 
         # 3a. Deeper array-element children (O(1) deeper_map lookup).
@@ -16132,7 +16522,7 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
         for ck in _st_kids:
             if ck in local_ancs or ck in current_path or ck not in global_signal_map:
                 continue
-            if _scc_step is not None and ck in _scc_step[1] and not _scc_is_ready(ck, current_path, _scc_step[3]):
+            if _scc_step is not None and ck in _scc_step[1] and not _scc_is_ready(ck, current_path, _scc_step[3], _scc_step[11]):
                 continue
             if ck in visited:
                 if not from_sib and ck not in full_visited and ck in fo4_state._OPTIONAL_WRITE_KEYS:
@@ -16216,7 +16606,7 @@ def _walk_deeper_partial_children(lookup_name, ctx, _depth, cur_d, cur_st, base_
         active = [
             ck for ck in cands
             if ck != lookup_name and ck in global_signal_map and ck not in current_path
-            and (ck not in _sc_comp or _scc_is_ready(ck, current_path, _sc_ready))
+            and (ck not in _sc_comp or _scc_is_ready(ck, current_path, _sc_ready, _scc_step[11]))
         ]
     else:
         active = [ck for ck in cands if ck != lookup_name and ck in global_signal_map and ck not in current_path]
@@ -16241,7 +16631,7 @@ def _walk_deeper_partial_children(lookup_name, ctx, _depth, cur_d, cur_st, base_
             if all_kids is not None and _M3_ON and _M3_STACK:
                 all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
             if (ck in fo4_state._OPTIONAL_WRITE_KEYS
-                    and not (_scc_step is not None and _scc_is_ready(ck, current_path, _scc_step[3]))):
+                    and not (_scc_step is not None and _scc_is_ready(ck, current_path, _scc_step[3], _scc_step[11]))):
                 fd, fst, sub_win = _walk_optional_write_fallback_m3(
                     ck, ctx, _depth, fd, fst, sub_win, all_kids=all_kids
                 )
@@ -16312,7 +16702,7 @@ def _walk_partial_agg_enclosing(read_key, ctx, _depth, cur_d, cur_st,
         active = [
             ck for ck in cands
             if ck != read_key and ck != skip_key and ck in global_signal_map and ck not in current_path
-            and (ck not in _sc_comp or _scc_is_ready(ck, current_path, _sc_ready))
+            and (ck not in _sc_comp or _scc_is_ready(ck, current_path, _sc_ready, _scc_step[11]))
         ]
     else:
         _sc_ext_ancs = ()
@@ -16357,21 +16747,10 @@ def _walk_partial_agg_enclosing(read_key, ctx, _depth, cur_d, cur_st,
             _use_sv = (
                 self_val is not None
                 and _scc_step is None
-                and ck not in self_val[3]
                 and not read_key.startswith(ck + "[")
                 and not read_key.startswith(ck + ".")
             )
-            _sv_tok = None
-            _sv_flag = None
-            _prev_sv = None
-            if _use_sv:
-                ctx.agg_self_seq += 1
-                _sv_flag = ("<agg-self>", read_key)
-                _sv_tok = ("<agg-self-v>", read_key, ctx.agg_self_seq)
-                _prev_sv = ctx.agg_self_vals.get(read_key)
-                ctx.agg_self_vals[read_key] = (_sv_tok,) + self_val
-                current_path.add(_sv_flag)
-                current_path.add(_sv_tok)
+            _sv_fr = _push_agg_self(ctx, read_key, self_val, allow_reeval=True) if _use_sv else None
             current_path.add(ck)
             try:
                 try:
@@ -16380,15 +16759,10 @@ def _walk_partial_agg_enclosing(read_key, ctx, _depth, cur_d, cur_st,
                     if all_kids is not None and _M3_ON and _M3_STACK:
                         all_kids.extend(range(_k0, len(_M3_STACK[-1][1])))
                 finally:
-                    if _sv_tok is not None:
-                        current_path.discard(_sv_tok)
-                        if _prev_sv is None:
-                            current_path.discard(_sv_flag)
-                            ctx.agg_self_vals.pop(read_key, None)
-                        else:
-                            ctx.agg_self_vals[read_key] = _prev_sv
+                    if _sv_fr is not None:
+                        _pop_agg_self(ctx, _sv_fr)
                 if (ck in fo4_state._OPTIONAL_WRITE_KEYS
-                        and not (_scc_step is not None and _scc_is_ready(ck, current_path, _scc_step[3]))):
+                        and not (_scc_step is not None and _scc_is_ready(ck, current_path, _scc_step[3], _scc_step[11]))):
                     fd, fst, sub_win = _walk_optional_write_fallback_m3(
                         ck, ctx, _depth, fd, fst, sub_win, all_kids=all_kids
                     )
@@ -16413,7 +16787,7 @@ def _walk_sym_aliases(read_key, ctx, _depth, cur_d, cur_st, base_kid=None, inclu
     _scc_step = ctx.scc_step
     if _scc_step is not None:
         _sc_comp, _sc_ready = _scc_step[1], _scc_step[3]
-        active = [sk for sk in cands if sk not in current_path and (sk not in _sc_comp or _scc_is_ready(sk, current_path, _sc_ready))]
+        active = [sk for sk in cands if sk not in current_path and (sk not in _sc_comp or _scc_is_ready(sk, current_path, _sc_ready, _scc_step[11]))]
     else:
         active = [sk for sk in cands if sk not in current_path]
     if not active:
@@ -16448,29 +16822,14 @@ def _walk_sym_aliases(read_key, ctx, _depth, cur_d, cur_st, base_kid=None, inclu
             and not read_key.startswith(sk + "[")
             and not read_key.startswith(sk + ".")
         )
-        _sv_tok = None
-        _sv_flag = None
-        _prev_sv = None
-        if _use_sv:
-            ctx.agg_self_seq += 1
-            _sv_flag = ("<agg-self>", read_key)
-            _sv_tok = ("<agg-self-v>", read_key, ctx.agg_self_seq)
-            _prev_sv = ctx.agg_self_vals.get(read_key)
-            ctx.agg_self_vals[read_key] = (_sv_tok,) + self_val
-            current_path.add(_sv_flag)
-            current_path.add(_sv_tok)
+        _sv_fr = _push_agg_self(ctx, read_key, self_val, allow_reeval=False) if _use_sv else None
         current_path.add(sk)
         try:
             sd, sst = _w4_walk_signal(sk, ctx.signal_map[sk], ctx, _depth + 1)
         finally:
             current_path.discard(sk)
-            if _sv_tok is not None:
-                current_path.discard(_sv_tok)
-                if _prev_sv is None:
-                    current_path.discard(_sv_flag)
-                    ctx.agg_self_vals.pop(read_key, None)
-                else:
-                    ctx.agg_self_vals[read_key] = _prev_sv
+            if _sv_fr is not None:
+                _pop_agg_self(ctx, _sv_fr)
         if _M3_ON:
             sk_kid = _m3_kid()
             all_kids.append(sk_kid)
@@ -17086,6 +17445,7 @@ def _w30_prefix(node, op, ctx, _depth):
     _m3ix, _m3w = [], None
     lk, d = top, _depth + 1
     _w30in = False
+    _w30_lhs_fr = None
     try:
         # Descend: lk reads element jkey, whose identifier today's walk
         # enters at depth d. Stop where today's route would not recurse
@@ -17159,6 +17519,7 @@ def _w30_prefix(node, op, ctx, _depth):
                 _w30_book_late()
         # The base: the operand read by lk -- an aggregate (an element's RHS
         # result, then the read's retag and stamp) or today's route.
+        _w30_lhs_fr = _swap_w4_lhs_tok(ctx, None)
         if got is not None:
             n, m_d, m_st, cons, b_d, b_st, b_c, csite, anytree = got[0]
             o = (b_d, _w30_opnd(b_st, name, lk[7]), b_c)
@@ -17242,6 +17603,7 @@ def _w30_prefix(node, op, ctx, _depth):
             upper = levels[-1][1] if levels else top
             o = (b_d, _w30_opnd(b_st, lv[2], upper[7]), b_c)
     finally:
+        _restore_w4_lhs_tok(ctx, _w30_lhs_fr)
         if _w30in:
             _W30_IN[0] -= 1
         if pend is not None:
