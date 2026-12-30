@@ -20,6 +20,7 @@ if SRC not in sys.path:
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util  # noqa: E402
 import knobs  # noqa: E402
 import parallel_fork  # noqa: E402
 from manifest import GOLDEN_CASES  # noqa: E402
@@ -33,12 +34,7 @@ def _case_by_id(case_id):
 
 
 def _run_lde(args_list, extra_env=None):
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if extra_env:
-        env.update(extra_env)
-    cmd = [sys.executable, "-B", os.path.join(SRC, "lde.py")] + list(args_list)
-    return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    return _test_util.run_lde(args_list, extra_env=extra_env, cwd=ROOT)
 
 
 def _run_case_fmt(case, workers, fmt, out_path, extra_env=None):
@@ -358,10 +354,9 @@ class Phase4BParallelLiveSTATest(unittest.TestCase):
                     "sys.stderr.write(f'__PYSLANG__={\"pyslang\" in sys.modules}\\n')\n"
                     "sys.exit(rc)\n"
                 )
-                env = os.environ.copy()
-                env["PYTHONDONTWRITEBYTECODE"] = "1"
+                env = _test_util.base_python_env()
                 p = subprocess.run(
-                    [sys.executable, "-B", "-c", probe],
+                    _test_util.python_cmd("-c", probe),
                     cwd=ROOT,
                     env=env,
                     capture_output=True,

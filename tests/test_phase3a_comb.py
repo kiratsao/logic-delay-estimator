@@ -19,6 +19,7 @@ if SRC not in sys.path:
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util  # noqa: E402
 import comb_models  # noqa: E402
 import pyslang  # noqa: E402
 import type_algebra  # noqa: E402
@@ -63,33 +64,16 @@ def _sv_expr_json(expr_text):
 def _run_lde(sv_text, top, extra_args=()):
     """Write sv_text to temp dir, run lde.py --format json, return (proc, json_dict)."""
     with tempfile.TemporaryDirectory(prefix=f"lde_p3a_{top}_") as tmpdir:
-        sv_path = os.path.join(tmpdir, f"{top}.sv")
-        out_json = os.path.join(tmpdir, f"{top}.json")
-        with open(sv_path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(sv_text)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        cmd = [
-            sys.executable,
-            "-B",
-            LDE,
-            "--top",
+        sv_path = _test_util.write_file(os.path.join(tmpdir, f"{top}.sv"), sv_text)
+        res = _test_util.run_lde_json(
+            [sv_path],
             top,
-            "--terminal-only",
-            "--no-report",
-            "--format",
-            "json",
-            "-o",
-            out_json,
-            *extra_args,
-            sv_path,
-        ]
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-        payload = None
-        if proc.returncode == 0 and os.path.isfile(out_json):
-            with open(out_json, "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-        return proc, payload
+            extra_args=extra_args,
+            terminal_only=True,
+            require_rc_zero=True,
+            temp_prefix=f"lde_p3a_out_{top}_",
+        )
+        return res["proc"], res["data"]
 
 
 def _path_by_ep(payload, substr):
@@ -123,41 +107,19 @@ def _ast_eq_json(a, b):
 
 def _run_verilator_tb(sv_text, top, cpp_tb):
     """Compile and run sv_text with Verilator 5.020 -Wall 2-state simulation."""
-    verilator = shutil.which("verilator")
-    if not verilator:
+    if not shutil.which("verilator"):
         raise unittest.SkipTest("verilator not available")
-    with tempfile.TemporaryDirectory(prefix=f"lde_veril_{top}_") as td:
-        sv_path = os.path.join(td, f"{top}.sv")
-        cpp_path = os.path.join(td, "tb.cpp")
-        with open(sv_path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(sv_text)
-        with open(cpp_path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(cpp_tb)
-        obj_dir = os.path.join(td, "obj")
-        build = subprocess.run(
-            [
-                verilator,
-                "--cc",
-                "--exe",
-                "--build",
-                "-Wall",
-                "-Wno-DECLFILENAME",
-                "-Wno-UNUSEDSIGNAL",
-                "--top-module",
-                top,
-                "--Mdir",
-                obj_dir,
-                sv_path,
-                cpp_path,
-            ],
-            capture_output=True,
-            text=True,
-        )
+    build, sim = _test_util.run_verilator_cached(
+        sv_text,
+        top,
+        cpp_tb,
+        ["-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "--top-module", top],
+        is_path=False,
+    )
+    if build is not None:
         assert build.returncode == 0, f"Verilator build failed:\n{build.stdout}\n{build.stderr}"
-        exe = os.path.join(obj_dir, f"V{top}")
-        run = subprocess.run([exe], capture_output=True, text=True)
-        assert run.returncode == 0, f"Verilator sim failed:\n{run.stdout}\n{run.stderr}"
-        return run.stdout
+    assert sim.returncode == 0, f"Verilator sim failed:\n{sim.stdout}\n{sim.stderr}"
+    return sim.stdout
 
 
 class Phase3ACombModelsTest(unittest.TestCase):
@@ -379,7 +341,7 @@ endmodule
         self.assertLessEqual(max(vals) - min(vals), 2.6 + 1e-9, f"4-style spread too wide: {vals}")
 
         yosys = shutil.which("yosys")
-        if yosys:
+        if yosys and not _test_util.is_fast_profile():
             s_gold = """
 module ref_m (input [1:0] sel, input [7:0] d0, d1, d2, d3, output [7:0] y);
   assign y = (sel == 2'd0) ? d0 : (sel == 2'd1) ? d1 : (sel == 2'd2) ? d2 : d3;
@@ -557,8 +519,9 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        out = _run_verilator_tb(sim_sv, "tb_shift", cpp_tb)
-        self.assertIn("SHIFT_OK", out)
+        if not _test_util.is_fast_profile():
+            out = _run_verilator_tb(sim_sv, "tb_shift", cpp_tb)
+            self.assertIn("SHIFT_OK", out)
 
     def test_05_const_mul_div_and_verilator(self):
         sv = """
@@ -649,8 +612,9 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        out = _run_verilator_tb(sim_sv, "tb_md", cpp_tb)
-        self.assertIn("MD_OK", out)
+        if not _test_util.is_fast_profile():
+            out = _run_verilator_tb(sim_sv, "tb_md", cpp_tb)
+            self.assertIn("MD_OK", out)
 
     def test_06_masked_eq_const0_pruning_and_ecc(self):
         # Unit checks on simplify_masked_eq including (P & ~M) != 0 prior check.
@@ -742,7 +706,8 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        self.assertIn("MEQ_OK", _run_verilator_tb(sim_sv, "tb_meq", cpp_tb))
+        if not _test_util.is_fast_profile():
+            self.assertIn("MEQ_OK", _run_verilator_tb(sim_sv, "tb_meq", cpp_tb))
 
     def test_07_root_self_hold_sync_clear_and_new_pulp_cores(self):
         # Root self-hold and sync-clear-wrapping-hold (EN = clr || en).
@@ -818,7 +783,8 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        self.assertIn("SCLR_OK", _run_verilator_tb(sim_sv, "tb_sclr", cpp_tb))
+        if not _test_util.is_fast_profile():
+            self.assertIn("SCLR_OK", _run_verilator_tb(sim_sv, "tb_sclr", cpp_tb))
 
         # 3 new PULP common_cells cores: truncation=0, zero [GEN-NOBLOCK], real depths.
         for cid, min_total in (

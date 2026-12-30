@@ -12,26 +12,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=(), max_paths="100000", timeout_s=45):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r17_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--max-paths", str(max_paths),
-            "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.run(
-            cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
-        )
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, max_paths=max_paths,
+        timeout_s=timeout_s, temp_prefix="lde_pr2r17_",
+    )
+    return res["proc"], res["data"]
 
 
 def _ep_delays(data):
@@ -47,8 +39,7 @@ def _ep_delays(data):
 
 
 def _write_file(path, text):
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    _test_util.write_file(path, text)
 
 
 class TestPR2ReviewRound17(unittest.TestCase):

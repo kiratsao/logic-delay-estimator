@@ -17,7 +17,10 @@ SRC = os.path.join(ROOT, "src")
 TESTS = os.path.dirname(os.path.abspath(__file__))
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
+if TESTS not in sys.path:
+    sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util
 import cache_contract
 import cache_store
 import fo4_state
@@ -26,12 +29,7 @@ import utils
 
 
 def _run_lde_cmd(args_list, extra_env=None, cwd=None):
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if extra_env:
-        env.update(extra_env)
-    cmd = [sys.executable, "-B", os.path.join(SRC, "lde.py")] + list(args_list)
-    return subprocess.run(cmd, cwd=cwd or ROOT, env=env, capture_output=True, text=True)
+    return _test_util.run_lde(args_list, extra_env=extra_env, cwd=cwd or ROOT)
 
 
 def _read_bytes(path):

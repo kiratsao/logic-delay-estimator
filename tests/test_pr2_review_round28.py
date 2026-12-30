@@ -13,6 +13,7 @@ TESTS = os.path.join(ROOT, "tests")
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util
 import test_pr2_review_round27 as r27
 
 SV_K88 = """\
@@ -258,8 +259,7 @@ def _gen_big_ps(n, is_ring=True):
 
 class TestPR2ReviewRound28(unittest.TestCase):
     def test_01_keep87_single_process_import_order(self):
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = _test_util.base_python_env()
         code_pair = (
             "import unittest, test_pr2_review_round27, test_architecture_gates; "
             "r = unittest.TextTestRunner(verbosity=2).run("
@@ -267,7 +267,7 @@ class TestPR2ReviewRound28(unittest.TestCase):
             "'test_architecture_gates.ArchitectureGatesTest.test_03_central_state_registry_coverage_and_cross_writes')); "
             "raise SystemExit(0 if r.wasSuccessful() else 1)"
         )
-        p1 = subprocess.run([sys.executable, "-B", "-c", code_pair], cwd=TESTS, env=env, capture_output=True, text=True)
+        p1 = subprocess.run(_test_util.python_cmd("-c", code_pair), cwd=TESTS, env=env, capture_output=True, text=True)
         self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
 
         code_all = (
@@ -278,7 +278,7 @@ class TestPR2ReviewRound28(unittest.TestCase):
             "'test_architecture_gates.ArchitectureGatesTest.test_03_central_state_registry_coverage_and_cross_writes')); "
             "raise SystemExit(0 if r.wasSuccessful() else 1)"
         )
-        p2 = subprocess.run([sys.executable, "-B", "-c", code_all], cwd=TESTS, env=env, capture_output=True, text=True)
+        p2 = subprocess.run(_test_util.python_cmd("-c", code_all), cwd=TESTS, env=env, capture_output=True, text=True)
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
 
     def test_02_keep88_strided_part_select_chains(self):

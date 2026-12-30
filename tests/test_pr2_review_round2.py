@@ -24,29 +24,22 @@ import sta_parser
 import ux_cli
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde(args, extra_env=None):
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if extra_env:
-        env.update(extra_env)
-    cmd = [sys.executable, "-B", os.path.join(SRC, "lde.py")] + list(args)
-    return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    return _test_util.run_lde(args, extra_env=extra_env)
 
 
 def _run_lde_json(sv_files, top, extra_args=(), terminal_only=False):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r2_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = ["--top", top, "--no-report", "--format", "json", "-o", out_j]
-        if terminal_only:
-            cmd.append("--terminal-only")
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        proc = _run_lde(cmd)
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, terminal_only=terminal_only,
+        temp_prefix="lde_pr2r2_",
+    )
+    return res["proc"], res["data"]
 
 
 def _paths_by_ep(data):
@@ -58,10 +51,7 @@ def _stage_ops(path_obj):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 class PR2ReviewRound2Test(unittest.TestCase):
@@ -398,16 +388,15 @@ class PR2ReviewRound2Test(unittest.TestCase):
             outc = os.path.join(td, "rc.json")
             log1_p = os.path.join(td, "r1.log")
 
-            env = os.environ.copy()
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env = _test_util.base_python_env()
             with open(log1_p, "w", encoding="utf-8") as log1:
                 p1 = subprocess.Popen(
-                    [
-                        sys.executable, "-B", os.path.join(SRC, "lde.py"),
+                    _test_util.python_cmd(
+                        os.path.join(SRC, "lde.py"),
                         "--no-report", "--top", "top", "--terminal-only",
                         "--cache", cache_p, "--format", "json", "-o", out1,
                         "-I", inc, big_sv,
-                    ],
+                    ),
                     cwd=ROOT, env=env, stdout=log1, stderr=subprocess.STDOUT,
                 )
                 removed = False

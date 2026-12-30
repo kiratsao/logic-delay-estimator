@@ -13,29 +13,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=(), max_paths="100000", timeout_s=45):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r15_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--max-paths", str(max_paths),
-            "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        proc = subprocess.run(
-            cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
-        )
-        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_s = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data, cpu_s
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, max_paths=max_paths,
+        timeout_s=timeout_s, measure="cpu", temp_prefix="lde_pr2r15_",
+    )
+    return res["proc"], res["data"], res["elapsed"]
 
 
 def _paths_by_ep(data):
@@ -51,10 +40,7 @@ def _paths_by_ep(data):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 class TestPr2ReviewRound15(unittest.TestCase):

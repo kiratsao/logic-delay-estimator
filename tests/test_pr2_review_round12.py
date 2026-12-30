@@ -14,31 +14,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=(), env_extra=None, timeout_s=60):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r12_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--max-paths", "100000",
-            "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if env_extra:
-            env.update(env_extra)
-        r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        proc = subprocess.run(
-            cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
-        )
-        r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_s = (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data, cpu_s
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, extra_env=env_extra,
+        max_paths="100000", timeout_s=timeout_s, measure="cpu",
+        temp_prefix="lde_pr2r12_",
+    )
+    return res["proc"], res["data"], res["elapsed"]
 
 
 def _paths_by_ep(data):
@@ -54,10 +42,7 @@ def _paths_by_ep(data):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 def _canonical_paths(data):
@@ -714,8 +699,8 @@ class PR2ReviewRound12Test(unittest.TestCase):
                 "assert ce._eval_const_int(big_cast) is None\n"
             ) % (SRC,)
             p_u = subprocess.run(
-                [sys.executable, "-B", "-c", unit_code],
-                cwd=ROOT, capture_output=True, text=True, timeout=20,
+                _test_util.python_cmd("-c", unit_code),
+                cwd=ROOT, env=_test_util.base_python_env(), capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(p_u.returncode, 0, (p_u.stdout, p_u.stderr))
 

@@ -18,6 +18,7 @@ if SRC not in sys.path:
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util  # noqa: E402
 import ast_extract  # noqa: E402
 import const_eval  # noqa: E402
 import fo4_state  # noqa: E402
@@ -64,33 +65,16 @@ def _sv_expr_json(expr_text):
 def _run_lde(sv_text, top, extra_args=()):
     """Write sv_text to temp dir, run lde.py --format json, return (proc, json_dict_or_none)."""
     with tempfile.TemporaryDirectory(prefix=f"lde_p2b_{top}_") as tmpdir:
-        sv_path = os.path.join(tmpdir, f"{top}.sv")
-        out_json = os.path.join(tmpdir, f"{top}.json")
-        with open(sv_path, "w", encoding="utf-8") as fh:
-            fh.write(sv_text)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        cmd = [
-            sys.executable,
-            "-B",
-            LDE,
-            "--top",
+        sv_path = _test_util.write_file(os.path.join(tmpdir, f"{top}.sv"), sv_text)
+        res = _test_util.run_lde_json(
+            [sv_path],
             top,
-            "--terminal-only",
-            "--no-report",
-            "--format",
-            "json",
-            "-o",
-            out_json,
-            *extra_args,
-            sv_path,
-        ]
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-        data = None
-        if proc.returncode == 0 and os.path.isfile(out_json):
-            with open(out_json, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data
+            extra_args=extra_args,
+            terminal_only=True,
+            require_rc_zero=True,
+            temp_prefix=f"lde_p2b_out_{top}_",
+        )
+        return res["proc"], res["data"]
 
 
 class Phase2BFrontendTest(unittest.TestCase):
@@ -411,6 +395,7 @@ class Phase2BFrontendTest(unittest.TestCase):
         self.assertNotIn("GEN-BOUND-UNRESOLVED", ph.stdout + ph.stderr)
         self.assertTrue(dh["paths"][0]["startpoint"].startswith("m_hb.a"), dh["paths"][0]["startpoint"])
 
+    @unittest.skipIf(_test_util.is_fast_profile(), "yosys equiv skipped in fast profile")
     @unittest.skipUnless(shutil.which("yosys"), "yosys not installed")
     def test_06_yosys_multi_style_equivalence_torture(self):
         styles = {
@@ -495,6 +480,7 @@ class Phase2BFrontendTest(unittest.TestCase):
         spread = max(depths.values()) - min(depths.values())
         self.assertLessEqual(spread, 3.5, f"Excessive style spread: {depths}")
 
+    @unittest.skipIf(_test_util.is_fast_profile(), "verilator crosscheck skipped in fast profile")
     @unittest.skipUnless(shutil.which("verilator"), "verilator not installed")
     def test_07_verilator_wave2b_crosscheck(self):
         sv_dut = (
@@ -537,23 +523,17 @@ class Phase2BFrontendTest(unittest.TestCase):
             '  return 0;\n'
             '}\n'
         )
-        with tempfile.TemporaryDirectory(prefix="lde_p2b_veril_") as td:
-            sv_path = os.path.join(td, "sv_w2b_chk.sv")
-            tb_path = os.path.join(td, "tb.cpp")
-            obj_dir = os.path.join(td, "obj")
-            with open(sv_path, "w", encoding="utf-8") as fh:
-                fh.write(sv_dut)
-            with open(tb_path, "w", encoding="utf-8") as fh:
-                fh.write(cpp_tb)
-            build = subprocess.run(
-                ["verilator", "--cc", "--exe", "--build", "-j", "0", "-Wall", "--Mdir", obj_dir, sv_path, tb_path],
-                capture_output=True,
-                text=True,
-            )
+        build, sim = _test_util.run_verilator_cached(
+            sv_dut,
+            "sv_w2b_chk",
+            cpp_tb,
+            ["-Wall"],
+            is_path=False,
+        )
+        if build is not None:
             self.assertEqual(build.returncode, 0, f"Verilator build failed:\n{build.stdout}\n{build.stderr}")
-            sim = subprocess.run([os.path.join(obj_dir, "Vsv_w2b_chk")], capture_output=True, text=True)
-            self.assertEqual(sim.returncode, 0, f"Verilator sim failed rc={sim.returncode}:\n{sim.stdout}\n{sim.stderr}")
-            self.assertIn("VERILATOR_W2B_OK", sim.stdout)
+        self.assertEqual(sim.returncode, 0, f"Verilator sim failed rc={sim.returncode}:\n{sim.stdout}\n{sim.stderr}")
+        self.assertIn("VERILATOR_W2B_OK", sim.stdout)
 
     def test_08_verifier_round1_keep_regressions(self):
         # KEEP #1: LHS and inc/dec operand embedded `idx2++` must poison scalar_env.

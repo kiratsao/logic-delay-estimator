@@ -19,6 +19,7 @@ if SRC not in sys.path:
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util  # noqa: E402
 import ast_extract  # noqa: E402
 import const_eval  # noqa: E402
 import eval_harness  # noqa: E402
@@ -31,19 +32,18 @@ import ux_cli  # noqa: E402
 
 def _run_lde_json(sv_text, top_name, terminal_only=True):
     with tempfile.TemporaryDirectory(prefix=f"lde_p5c_{top_name}_") as td:
-        sv_p = os.path.join(td, f"{top_name}.sv")
-        j_p = os.path.join(td, f"{top_name}.json")
-        with open(sv_p, "w", encoding="ascii", newline="\n") as fh:
-            fh.write(sv_text)
-        cmd = [sys.executable, "-B", os.path.join(SRC, "lde.py"), "--top", top_name, "--no-report", "--format", "json", "-o", j_p]
-        if terminal_only:
-            cmd.append("--terminal-only")
-        cmd.append(sv_p)
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-        if proc.returncode != 0 or not os.path.isfile(j_p):
+        sv_p = _test_util.write_file(os.path.join(td, f"{top_name}.sv"), sv_text)
+        res = _test_util.run_lde_json(
+            [sv_p],
+            top_name,
+            terminal_only=terminal_only,
+            require_rc_zero=True,
+            temp_prefix=f"lde_p5c_out_{top_name}_",
+        )
+        proc = res["proc"]
+        if proc.returncode != 0 or res["data"] is None:
             raise AssertionError(f"LDE failed for {top_name} (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
-        with open(j_p, "r", encoding="ascii") as fh:
-            return json.load(fh)
+        return res["data"]
 
 
 def _yosys_equiv(gold_sv, gold_top, gate_sv, gate_top):
@@ -175,8 +175,9 @@ class Phase5CModelingTest(unittest.TestCase):
             ),
         ]
         for ref_top, ref_sv, dut_top, dut_sv, expect in cases:
-            yp = _yosys_equiv(ref_sv, ref_top, dut_sv, dut_top)
-            self.assertEqual(yp.returncode, 0, f"Yosys equiv failed for {dut_top}: {yp.stderr}")
+            if not _test_util.is_fast_profile():
+                yp = _yosys_equiv(ref_sv, ref_top, dut_sv, dut_top)
+                self.assertEqual(yp.returncode, 0, f"Yosys equiv failed for {dut_top}: {yp.stderr}")
             rep_d = _run_lde_json(dut_sv, dut_top, terminal_only=False)
             comb_d = max(p["comb_fo4"] for p in rep_d["paths"])
             self.assertEqual(comb_d, expect, f"{dut_top}: {comb_d} != {expect}")
@@ -240,16 +241,17 @@ class Phase5CModelingTest(unittest.TestCase):
         self.assertEqual(adds_s4[-1]["bit_width"], 8)
 
         # Verilator 2-state simulation equivalence between style_assign and style_function (extra=True).
-        fam = sv_generators.gen_five_style_family(extra_stage=True)
-        hashes = {}
-        with tempfile.TemporaryDirectory(prefix="lde_p5c_vsim_") as td:
-            for sname in ("style_assign", "style_function"):
-                sv_p = os.path.join(td, f"{sname}.sv")
-                with open(sv_p, "w", encoding="ascii", newline="\n") as fh:
-                    fh.write(fam[sname])
-                tb_code = sv_generators.gen_five_style_verilator_tb(sname, n_vectors=256, seed=2026)
-                hashes[sname] = eval_harness._verilator_sim_hash(sv_p, sname, tb_code, td)
-        self.assertEqual(hashes["style_assign"], hashes["style_function"])
+        if not _test_util.is_fast_profile():
+            fam = sv_generators.gen_five_style_family(extra_stage=True)
+            hashes = {}
+            with tempfile.TemporaryDirectory(prefix="lde_p5c_vsim_") as td:
+                for sname in ("style_assign", "style_function"):
+                    sv_p = os.path.join(td, f"{sname}.sv")
+                    with open(sv_p, "w", encoding="ascii", newline="\n") as fh:
+                        fh.write(fam[sname])
+                    tb_code = sv_generators.gen_five_style_verilator_tb(sname, n_vectors=256, seed=2026)
+                    hashes[sname] = eval_harness._verilator_sim_hash(sv_p, sname, tb_code, td)
+            self.assertEqual(hashes["style_assign"], hashes["style_function"])
 
     def test_03_sticky_flag_priority_encoder_variants_and_yosys_equiv(self):
         # Scaling match across N = 4, 8, 16, 32 against rev_overwrite and break_loop.
@@ -300,8 +302,9 @@ class Phase5CModelingTest(unittest.TestCase):
         }
         gold_cache = {}
         for vname, (vsv, ref_sv) in variants.items():
-            yp = _yosys_equiv(base_rev, "cam_gold", vsv, "cam_v")
-            self.assertEqual(yp.returncode, 0, f"Yosys equiv failed for {vname}: {yp.stderr}")
+            if not _test_util.is_fast_profile():
+                yp = _yosys_equiv(base_rev, "cam_gold", vsv, "cam_v")
+                self.assertEqual(yp.returncode, 0, f"Yosys equiv failed for {vname}: {yp.stderr}")
             if ref_sv not in gold_cache:
                 gmap = _max_comb_by_ep(_run_lde_json(ref_sv, "cam_gold"))
                 gold_cache[ref_sv] = {k.split(".", 1)[1]: v for k, v in gmap.items()}
@@ -330,8 +333,9 @@ class Phase5CModelingTest(unittest.TestCase):
             "for (i = 0; i < 4; i = i + 1) begin\n      if (!hit && m[i]) begin",
             "for (i = 3; i >= 0; i = i - 1) begin\n      if (m[i]) begin",
         )
-        yp_ne = _yosys_equiv(sv_var_rev, "ce_var_rev", sv_var_lhs, "ce_var_lhs")
-        self.assertNotEqual(yp_ne.returncode, 0, "Expected loop-varying LHS to NOT be equivalent to rev_overwrite")
+        if not _test_util.is_fast_profile():
+            yp_ne = _yosys_equiv(sv_var_rev, "ce_var_rev", sv_var_lhs, "ce_var_lhs")
+            self.assertNotEqual(yp_ne.returncode, 0, "Expected loop-varying LHS to NOT be equivalent to rev_overwrite")
 
         counterexamples = {
             "var_lhs": sv_var_lhs,

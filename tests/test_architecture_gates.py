@@ -114,9 +114,14 @@ class ArchitectureGatesTest(unittest.TestCase):
                 f"import sys; sys.path.insert(0, {SRC!r})\n"
                 + "\n".join(f"import {m}" for m in order)
             )
+            tests_dir = os.path.dirname(os.path.abspath(__file__))
+            if tests_dir not in sys.path:
+                sys.path.insert(0, tests_dir)
+            import _lde_test_util as _test_util
             proc = subprocess.run(
-                [sys.executable, "-B", "-c", code],
+                _test_util.python_cmd("-c", code),
                 cwd=ROOT,
+                env=_test_util.base_python_env(),
                 capture_output=True,
                 text=True,
             )

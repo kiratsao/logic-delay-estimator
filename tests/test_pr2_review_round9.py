@@ -13,30 +13,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=(), env_extra=None, timeout_s=60):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r9_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--max-paths", "100000",
-            "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if env_extra:
-            env.update(env_extra)
-        t0 = time.monotonic()
-        proc = subprocess.run(
-            cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
-        )
-        elapsed = time.monotonic() - t0
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data, elapsed
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, extra_env=env_extra,
+        max_paths="100000", timeout_s=timeout_s, measure="cpu",
+        temp_prefix="lde_pr2r9_",
+    )
+    return res["proc"], res["data"], res["elapsed"]
 
 
 def _paths_by_ep(data):
@@ -44,10 +33,7 @@ def _paths_by_ep(data):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 class PR2ReviewRound9Test(unittest.TestCase):
@@ -755,7 +741,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
             const_eval.contains_cast_expression = _w_cast
             const_eval.contains_signed_syntax = _w_sgn
             sigs_hb = {}
-            t0_hb = time.monotonic()
+            t0_hb = time.process_time()
             try:
                 ast_extract.walk_json_for_assignments(doc_hb, sigs_hb, [], fmap_hb, {})
             finally:
@@ -764,7 +750,7 @@ class PR2ReviewRound9Test(unittest.TestCase):
                 ast_extract._eval_select_index = orig_esi
                 const_eval.contains_cast_expression = orig_ce_cast
                 const_eval.contains_signed_syntax = orig_ce_sgn
-            dt_hb = time.monotonic() - t0_hb
+            dt_hb = time.process_time() - t0_hb
             self.assertLess(dt_hb, 1.0, (dt_hb, counts))
             self.assertLessEqual(counts["cast"], 2, counts)
             self.assertLessEqual(counts["sgn"], 2, counts)

@@ -12,28 +12,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=(), env_extra=None, timeout_s=60):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r20_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--max-paths", "100000",
-            "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if env_extra:
-            env.update(env_extra)
-        proc = subprocess.run(
-            cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
-        )
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, extra_env=env_extra,
+        max_paths="100000", timeout_s=timeout_s, temp_prefix="lde_pr2r20_",
+    )
+    return res["proc"], res["data"]
 
 
 def _paths_by_ep(data):
@@ -49,10 +39,7 @@ def _ep_ops(path_obj):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 class PR2ReviewRound20Test(unittest.TestCase):
@@ -1071,7 +1058,7 @@ class PR2ReviewRound20Test(unittest.TestCase):
                 "print('__PATHS__' + json.dumps(seen))\n"
             )
             _spy_out = os.path.join(td, "spy_out.json")
-            _sp_p = subprocess.run([sys.executable, "-c", _spy_code, sv_plain, _spy_out], capture_output=True, text=True)
+            _sp_p = subprocess.run(_test_util.python_cmd("-c", _spy_code, sv_plain, _spy_out), env=_test_util.base_python_env(), capture_output=True, text=True)
             self.assertEqual(_sp_p.returncode, 0, _sp_p.stdout + _sp_p.stderr)
             _pline = [ln for ln in _sp_p.stdout.splitlines() if ln.startswith("__PATHS__")][0]
             _p_seen = json.loads(_pline[len("__PATHS__"):])
@@ -1107,7 +1094,7 @@ class PR2ReviewRound20Test(unittest.TestCase):
             self.assertAlmostEqual(ep_c["top.y3"], 1.6, places=2)
             self.assertAlmostEqual(ep_c["top.y4"], 1.6, places=2)
             self.assertAlmostEqual(ep_c["top.y5"], 10.0, places=2)
-            _sp_c = subprocess.run([sys.executable, "-c", _spy_code, sv_comp, _spy_out], capture_output=True, text=True)
+            _sp_c = subprocess.run(_test_util.python_cmd("-c", _spy_code, sv_comp, _spy_out), env=_test_util.base_python_env(), capture_output=True, text=True)
             self.assertEqual(_sp_c.returncode, 0, _sp_c.stdout + _sp_c.stderr)
             _cline = [ln for ln in _sp_c.stdout.splitlines() if ln.startswith("__PATHS__")][0]
             _c_seen = json.loads(_cline[len("__PATHS__"):])
@@ -1188,7 +1175,7 @@ class PR2ReviewRound20Test(unittest.TestCase):
                 self.assertAlmostEqual(ep_r3["top.y1"], 20.0, places=2, msg=fn_r3)
                 self.assertAlmostEqual(ep_r3["top.y2"], 10.0, places=2, msg=fn_r3)
                 self.assertAlmostEqual(ep_r3["top.y3"], 10.0, places=2, msg=fn_r3)
-                _sp_r3 = subprocess.run([sys.executable, "-c", _spy_code, sv_r3, _spy_out], capture_output=True, text=True)
+                _sp_r3 = subprocess.run(_test_util.python_cmd("-c", _spy_code, sv_r3, _spy_out), env=_test_util.base_python_env(), capture_output=True, text=True)
                 self.assertEqual(_sp_r3.returncode, 0, _sp_r3.stdout + _sp_r3.stderr)
                 _r3line = [ln for ln in _sp_r3.stdout.splitlines() if ln.startswith("__PATHS__")][0]
                 _r3_seen = json.loads(_r3line[len("__PATHS__"):])

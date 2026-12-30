@@ -19,23 +19,17 @@ for _p in (SRC, TESTS):
 import fo4_state
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=()):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r6_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, temp_prefix="lde_pr2r6_",
+    )
+    return res["proc"], res["data"]
 
 
 def _paths_by_ep(data):
@@ -43,10 +37,7 @@ def _paths_by_ep(data):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 class PR2ReviewRound6Test(unittest.TestCase):
