@@ -1,5 +1,8 @@
 import sys
 import os
+import gc
+import glob
+import hashlib
 import json
 import time
 import logging
@@ -11,30 +14,47 @@ import cProfile
 import pstats
 import argparse
 import statistics
-import pyslang
 import ast_extract
+import cache_contract
+import cache_store
 import delay_calc
 import fo4_state
 import hierarchy
+import incremental
 import knobs
+import parallel_fork
 import utils
-from const_eval import _eval_const_int
+from const_eval import _eval_const_int, _r3_eval, _r3_expr_text
+
+
+def _load_pyslang():
+    import pyslang
+    return pyslang
+
+
+def _pyslang_version_str():
+    import importlib.metadata
+    try:
+        return importlib.metadata.version("pyslang")
+    except Exception:
+        return _load_pyslang().__version__
 from knobs import (env_flag01 as _ef01, env_float_default as _env_float_default,
                    env_int_default as _env_int_default, env_raw)
 from reporting import (_report_sources_summary, _w31_cover_rows,
                        _w31_gen_bound_consumed, _write_report_file)
 from utils import (_build_path_records, _make_stage, _materialize_stages,
                    _print_path_block, _psig_warn_summary,
-                   _psig_warn_once, export_report, get_safe, setup_logger,
-                   AstDepthError)
+                   _psig_warn_once, export_report, get_safe, get_text_safe,
+                   setup_logger, AstDepthError)
 from delay_calc import (_hotspot_wrap, _operand_snippet,
                         _r3_chain, _w19_decl_leaf_blocklist,
                         calculate_tree_delay)
 from hierarchy import (_build_global_param_leaves, build_hybrid_hierarchy,
                        deepfind_census_line, scancache_census_line)
-from ast_extract import (extract_decl_widths, _int_params_of_body, _psig_of_body, _reachable_visit_key,
-                         _scan_bare_ifgen, extract_function_decls, extract_param_values,
-                         _census_scan_wrapper_params,
+from ast_extract import (extract_decl_widths, _has_loop_generate, _has_param_for_loop,
+                         _int_params_of_body, _psig_of_body, _reachable_visit_key,
+                         _scan_bare_ifgen, extract_function_decls, extract_param_types,
+                         extract_param_values, _census_scan_wrapper_params,
                          parse_module_interface, walk_json_for_assignments)
 
 __all__ = ['_build_arg_parser', 'main']
@@ -68,7 +88,7 @@ def _flist_resolve(p, base):
 _FLIST_ARG_OPTS = frozenset({"-timescale"})
 
 
-def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None):
+def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None, ylib_dirs=None):
     """Parse a Verilog command-file (.f): +incdir+ (one or many '+'-joined
     dirs), +define+, -y <dir>, -v <file>, nested -f/-F <file>, '//' and '#'
     comments, quoted paths (shlex), blank lines, and one-or-many tokens per
@@ -106,10 +126,15 @@ def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None):
                     defines.append(dfn)
         elif t in ("-f", "-F") and i + 1 < n:
             _flist_collect(_flist_resolve(toks[i + 1], base),
-                           incdirs, defines, sources, seen, logger)
+                           incdirs, defines, sources, seen, logger,
+                           ylib_dirs=ylib_dirs)
             i += 1
         elif t == "-y" and i + 1 < n:
-            incdirs.append(_flist_resolve(toks[i + 1], base)); i += 1
+            yd = _flist_resolve(toks[i + 1], base)
+            incdirs.append(yd)
+            if ylib_dirs is not None:
+                ylib_dirs.append(yd)
+            i += 1
         elif t == "-v" and i + 1 < n:
             sources.append(_flist_resolve(toks[i + 1], base)); i += 1
         elif t in _FLIST_ARG_OPTS and i + 1 < n:
@@ -142,6 +167,7 @@ def _build_single_unit_tree(filelists, cli_incdirs, cli_defines,
     read failure, a null tree, or any ERROR-severity parse diagnostic
     (structured codes, B1). `filelists` may be one path or a list (B2: EVERY
     -f/-F on the command line is loaded, in order)."""
+    pyslang = _load_pyslang()
     from pyslang.syntax import SyntaxTree
     incdirs = list(cli_incdirs)
     defines = list(cli_defines)
@@ -219,6 +245,7 @@ def _compile_single_unit_tree(tree, top, logger):
     """Compile stage of the programmatic single-unit build: root the
     compilation at `top` (which under autobind is the EFFECTIVE top, i.e. the
     auto-selected parent) and fail loud on an unresolved top."""
+    pyslang = _load_pyslang()
     copts = pyslang.ast.CompilationOptions()
     if top:
         copts.topModules = {top}                          # match command-line --top
@@ -267,6 +294,7 @@ def _fail_on_error_diags(comp, sm, phase, closure_files=None, cone_top=None,
     errs = [dg for dg in dl if dg.isError()]
     if not errs:
         return
+    pyslang = _load_pyslang()
     de = pyslang.DiagnosticEngine(sm) if sm is not None else None
 
     def _render(dg):
@@ -871,7 +899,15 @@ def _hier_resolve(top_instances, args, logger):
 def _build_arg_parser():
     """Construct the CLI argument parser. Extracted verbatim from main() so the
     CLI surface lives in one place and main() reads as orchestration."""
-    parser = argparse.ArgumentParser(description="Hybrid Elaboration-AST LDE (Logic Delay Estimator)")
+    parser = argparse.ArgumentParser(
+        description="Hybrid Elaboration-AST LDE (Logic Delay Estimator)",
+        epilog=(
+            "Offline zero-pyslang subcommands (pass as first argument): "
+            "doctor, summary, explain, diff, sta. "
+            "Run 'lde <subcommand> --help' for details."
+        ),
+    )
+    parser.add_argument("--version", action="version", version="LDE 0.5.0")
     parser.add_argument("--format", choices=['stdout', 'csv', 'json'], default='stdout')
     parser.add_argument("-o", "--output", default="timing_report.csv")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -1055,7 +1091,249 @@ def _build_arg_parser():
                         help="Print every Genvar symbol found by the visitor "
                              "(with hierarchical path) and the total count. Use "
                              "to verify which genvars the walker is reaching.")
+    parser.add_argument("--cache", type=str, default="", metavar="PATH",
+                        help="Path to seekable incremental cache file "
+                             "(Tier-1 warm hit and Tier-3 incremental recompute).")
+    parser.add_argument("--cache-readonly", action="store_true",
+                        help="Read cache if valid, never write or replace it.")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Disable reading and writing the cache even if --cache is given.")
+    parser.add_argument("--workers", type=int, default=_env_int_default("LDE_WORKERS", 1),
+                        metavar="N",
+                        help="Linux CoW fork worker count using Union-Find affinity clustering "
+                             "and LPT scheduling (default 1 = sequential; falls back to sequential "
+                             "when fork is unsafe).")
     return parser
+
+
+_CACHE_BYPASS_KNOBS = (
+    "LDE_WIDTH_DUMP",
+    "LDE_MISS_DUMP",
+    "LDE_FANOUT_DUMP",
+    "LDE_AGG_DIAG",
+    "LDE_WALKER_TRACE",
+    "LDE_SURVEY_DUMP",
+    "LDE_PSIG_BODIES_DUMP",
+    "LDE_PARAMLEAF_DUMP",
+    "LDE_DEEPFIND_TRACE",
+    "LDE_MUX_TRACE",
+    "LDE_W27_AGREE",
+    "LDE_M2_REGION",
+    "LDE_M3_SHADOW",
+    "LDE_PERF2A_CHECK",
+    "LDE_PERF2B_CHECK",
+    "LDE_TRUNC_ROOTS",
+)
+
+
+def _cache_bypass_reason(args, cfg=None):
+    """Return a short reason string if caching must be bypassed, else empty string."""
+    for flag, val in (
+        ("--shard", args.shard),
+        ("--shard-out", args.shard_out),
+        ("--shard-merge", args.shard_merge),
+        ("--workers", getattr(args, "workers", 1) > 1),
+        ("--lint", args.lint),
+        ("--am-trace", args.am_trace),
+        ("--check-leaf", args.check_leaf),
+        ("--dump-genvars", args.dump_genvars),
+        ("--profile", args.profile > 0),
+        ("--hotspot", args.hotspot > 0.0),
+    ):
+        if val:
+            return flag
+    if cfg and cfg.get("debug_signals"):
+        return "debug_signals"
+    for kname in _CACHE_BYPASS_KNOBS:
+        raw = env_raw(kname, "")
+        if raw and raw != "0":
+            return kname
+    return ""
+
+
+_SLANG_EXTRA_VALUE_OPTS = frozenset((
+    "-G", "-U", "-W", "-j",
+    "--undefine-macro", "--std", "--timescale", "--compat", "--timing",
+    "--error-limit", "--threads", "--top", "--diag-hierarchy",
+    "--defaultLibName", "--max-include-depth", "--max-parse-depth",
+    "--max-lexer-errors", "--max-hierarchy-depth", "--max-generate-steps",
+    "--max-constexpr-depth", "--max-constexpr-steps", "--max-instance-array",
+    "--max-udp-coverage-notes", "--ignore-directive", "--suppress-warnings",
+    "--suppress-macro-warnings", "--max-case-analysis-steps",
+    "--max-loop-analysis-steps", "--depfile-target",
+))
+
+
+def _compute_cache_inputs(args, cfg, slang_args, logger):
+    """Pure-Python (zero pyslang) extraction of canonical cache provenance inputs."""
+    filelists = []
+    cli_incdirs, cli_defines, cli_sources = [], [], []
+    extra_flags = []
+    has_ylib = False
+    k = 0
+    n = len(slang_args)
+    while k < n:
+        a = slang_args[k]
+        if a in ("-f", "-F") and k + 1 < n:
+            filelists.append(slang_args[k + 1])
+            k += 2
+            continue
+        if a == "-v" and k + 1 < n:
+            vp = os.path.abspath(slang_args[k + 1])
+            cli_sources.append(vp)
+            extra_flags.append(f"-v={vp}")
+            k += 2
+            continue
+        if a == "-y" and k + 1 < n:
+            yd = os.path.abspath(slang_args[k + 1])
+            cli_incdirs.append(yd)
+            extra_flags.append(f"-y={yd}")
+            has_ylib = True
+            k += 2
+            continue
+        if a.startswith("-y") and len(a) > 2:
+            yd = os.path.abspath(a[2:])
+            cli_incdirs.append(yd)
+            extra_flags.append(f"-y={yd}")
+            has_ylib = True
+            k += 1
+            continue
+        if a in ("--libdir", "--lib-dir") and k + 1 < n:
+            yd = os.path.abspath(slang_args[k + 1])
+            cli_incdirs.append(yd)
+            extra_flags.append(f"{a}={yd}")
+            has_ylib = True
+            k += 2
+            continue
+        if a.startswith(("--libdir=", "--lib-dir=")):
+            yd = os.path.abspath(a.split("=", 1)[1])
+            cli_incdirs.append(yd)
+            extra_flags.append(a)
+            has_ylib = True
+            k += 1
+            continue
+        if a.startswith("+libext+"):
+            extra_flags.append(a)
+            has_ylib = True
+            k += 1
+            continue
+        if a in ("-Y", "--libext", "--libmap") and k + 1 < n:
+            extra_flags.append(f"{a}={slang_args[k + 1]}")
+            has_ylib = True
+            k += 2
+            continue
+        if a.startswith("-Y") and len(a) > 2:
+            extra_flags.append(f"-Y={a[2:]}")
+            has_ylib = True
+            k += 1
+            continue
+        if a.startswith(("--libext=", "--libmap=")):
+            extra_flags.append(a)
+            has_ylib = True
+            k += 1
+            continue
+        if a.startswith("+incdir+"):
+            for d in a[len("+incdir+"):].split("+"):
+                if d:
+                    cli_incdirs.append(os.path.abspath(d))
+        elif a in ("-I", "--include-directory", "-isystem", "--isystem") and k + 1 < n:
+            d = os.path.abspath(slang_args[k + 1])
+            cli_incdirs.append(d)
+            extra_flags.append(f"{a}={d}")
+            k += 2
+            continue
+        elif a.startswith("-I") and len(a) > 2:
+            d = os.path.abspath(a[2:])
+            cli_incdirs.append(d)
+            extra_flags.append(f"-I={d}")
+        elif a.startswith("--include-directory="):
+            d = os.path.abspath(a.split("=", 1)[1])
+            cli_incdirs.append(d)
+            extra_flags.append(f"--include-directory={d}")
+        elif a.startswith(("-isystem=", "--isystem=")):
+            d = os.path.abspath(a.split("=", 1)[1])
+            cli_incdirs.append(d)
+            extra_flags.append(f"{a.split('=', 1)[0]}={d}")
+        elif a.startswith("+define+"):
+            for df in a[len("+define+"):].split("+"):
+                if df:
+                    cli_defines.append(df)
+        elif a in ("-D", "--define-macro") and k + 1 < n:
+            cli_defines.append(slang_args[k + 1])
+            extra_flags.append(f"{a}={slang_args[k + 1]}")
+            k += 2
+            continue
+        elif a.startswith("-D") and len(a) > 2:
+            cli_defines.append(a[2:])
+            extra_flags.append(f"-D={a[2:]}")
+        elif a.startswith("--define-macro="):
+            cli_defines.append(a.split("=", 1)[1])
+            extra_flags.append(a)
+        elif a in _SLANG_EXTRA_VALUE_OPTS and k + 1 < n:
+            extra_flags.append(f"{a}={slang_args[k + 1]}")
+            k += 2
+            continue
+        elif (a.startswith("-G") or a.startswith("-U")) and len(a) > 2:
+            extra_flags.append(f"{a[:2]}={a[2:]}")
+        elif not a.startswith("-") and not a.startswith("+"):
+            cli_sources.append(os.path.abspath(a))
+        else:
+            extra_flags.append(a)
+        k += 1
+
+    filelist_paths = ()
+    if filelists:
+        fl_inc = list(cli_incdirs)
+        fl_def = list(cli_defines)
+        fl_src = list(cli_sources)
+        fl_ylib = []
+        fl_seen = set()
+        for fl in filelists:
+            _flist_collect(fl, fl_inc, fl_def, fl_src, fl_seen, logger, ylib_dirs=fl_ylib)
+        if fl_ylib:
+            has_ylib = True
+        ordered_inputs = tuple(os.path.abspath(p) for p in fl_src)
+        incdirs_all = fl_inc
+        defines_all = fl_def
+        filelist_paths = tuple(os.path.abspath(p) for p in sorted(fl_seen))
+        base_mode = "single-unit-flist"
+    else:
+        ordered_inputs = tuple(cli_sources)
+        incdirs_all = cli_incdirs
+        defines_all = cli_defines
+        base_mode = "single-unit"
+
+    seen_d = set()
+    incdirs = tuple(d for d in incdirs_all if not (d in seen_d or seen_d.add(d)))
+    mode_payload = {
+        "mode": base_mode,
+        "defines": list(defines_all),
+        "incdirs": list(incdirs),
+        "flags": extra_flags,
+    }
+    comp_mode = json.dumps(mode_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    q_payload = {
+        "top": args.top or "",
+        "hier": args.hier or "",
+        "terminal_only": bool(args.terminal_only),
+        "endpoint": list(args.endpoint or ()),
+        "to": args.to or "",
+        "from_key": args.from_key or "",
+    }
+    q_fp = hashlib.sha256(
+        json.dumps(q_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    cfg_fp = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    expected_pk = cache_contract.build_provenance_key(
+        ordered_inputs=ordered_inputs,
+        compilation_mode=comp_mode,
+        pyslang_version=_pyslang_version_str(),
+        query_fingerprint=q_fp,
+        config_sha256=cfg_fp,
+    )
+    return expected_pk, ordered_inputs, incdirs, filelist_paths, has_ylib
 
 
 def _near_miss_candidates(pool, patterns, cap=15):
@@ -1168,7 +1446,7 @@ def _survey_state_dump(path, reachable_defs, logger):
         "_PSIG_MODULE_MAP": _keys(fo4_state._PSIG_MODULE_MAP),
         "_LAZY_SITES": _keys(fo4_state._LAZY_SITES),
         "reachable_defs": sorted(reachable_defs or ()),
-    }, indent=1, sort_keys=True)
+    }, indent=1, sort_keys=True, allow_nan=False)
     with open(path, "w") as _fh:
         _fh.write(blob + "\n")
     logger.info(f"[SURVEY-DUMP] wrote {len(blob)} byte(s) to {path}")
@@ -1221,6 +1499,7 @@ def _walk_tag_seed():
     """Seed the type table from the pyslang classes so the hot designs never
     run the string cascade. getattr-guarded: a build missing one of these
     classes just takes the one-per-type fall-through in _walk_tag."""
+    pyslang = _load_pyslang()
     _ast = getattr(pyslang, 'ast', None)
     for _cls, _tag in (('UninstantiatedDefSymbol', 'uninst'),
                        ('InstanceArraySymbol', 'instarray'),
@@ -1286,6 +1565,265 @@ def _walk_trace_dump():
 # M6: --config macro-defines temp-file handle; cleaned by main()'s finally on
 # every exit path (normal return, sys.exit, exception).
 _MOCK_FILE = [None]
+
+
+def _build_filtered_report(
+    temp_delays, args, top_name, port_map, logger,
+    global_signal_map=None, _timed_out_roots=None,
+    _ep_note=None, _ab_note=None, _capped_taint_by_root=None,
+    emit_xcheck=True,
+):
+    """Build final_delays, filter/rank paths, update diagnostics, and compute cap notes."""
+    _to_roots = _timed_out_roots if _timed_out_roots is not None else set()
+    _ct_by_root = _capped_taint_by_root if _capped_taint_by_root is not None else {}
+    final_delays = {}
+    for signal_name, (comb_delay, stages) in temp_delays.items():
+        is_dpin = signal_name.endswith("_dpin")
+        is_terminal = _is_terminal_signal(signal_name, top_name, port_map)
+        _start_sig = stages[0].get("signal", "") if stages else ""
+        _stop_meta = (stages[0].get("_stop") or {}) if stages else {}
+        _scls = _stop_meta.get("cls")
+        if _scls is None:
+            _op0 = stages[0].get("operator", "") if stages else ""
+            _scls = {"Const/Param": "CONST", "Empty": "CONST",
+                     "LoopBreak": "LOOPBRK"}.get(_op0, "TRUNCATION")
+        _launch = is_terminal and _scls == "QPIN"
+        if is_terminal and emit_xcheck and global_signal_map is not None:
+            if signal_name in _to_roots:
+                fo4_state._DIAG_XCHECK["budget_artefact"] += 1
+                fo4_state._DIAG_XCHECK["budget_samples"].append(
+                    (signal_name, _start_sig, _scls))
+                _old_probe = None
+            else:
+                _old_probe = delay_calc._p1_is_ff_q(_start_sig, global_signal_map)
+            if _old_probe is not None and _old_probe != _launch:
+                fo4_state._DIAG_XCHECK["count"] += 1
+                fo4_state._DIAG_XCHECK["samples"].append(
+                    (signal_name, _start_sig, _scls, _old_probe))
+                if _old_probe and not _launch:
+                    fo4_state._DIAG_XCHECK["under"] += 1
+                    fo4_state._DIAG_XCHECK["under_samples"].append(
+                        (signal_name, _start_sig, _scls, _old_probe))
+                    logger.warning(
+                        "[P1-XCHECK][UNDER] launch DROPPED at %s: the walk"
+                        " stopped with stop_class=%s (no launch billed) but"
+                        " the legacy flop-Q probe resolves startpoint %r as"
+                        " a register Q -- if the probe is right this path"
+                        " is UNDER-billed by %.1f FO4 (walk verdict billed)",
+                        signal_name, _scls, _start_sig, fo4_state.FF_LAUNCH)
+                else:
+                    fo4_state._DIAG_XCHECK["benign"] += 1
+        _capture = is_dpin
+        ff_split = ((fo4_state.FF_LAUNCH if _launch else 0.0)
+                    + (fo4_state.FF_SETUP if _capture else 0.0))
+        total_delay = comb_delay + ff_split
+        final_delays[signal_name] = {
+            "comb_delay": comb_delay,
+            "total_delay": total_delay,
+            "stages": stages,
+            "is_terminal": is_terminal,
+            "ff_split": ff_split,
+            "ff_launch": _launch,
+            "ff_capture": _capture,
+        }
+
+    paths = _build_path_records(final_delays)
+    filtered = []
+    zero_comb_filtered = 0
+    _p3_excluded = []
+    for p in paths:
+        if p["comb_fo4"] <= 0 and p["endpoint"] not in _to_roots:
+            if args.endpoint or args.to:
+                p["zero_comb"] = True
+            else:
+                zero_comb_filtered += 1
+                continue
+        if args.terminal_only and not p["is_terminal"]:
+            continue
+        if args.find and args.find not in _path_text(p):
+            if args.endpoint:
+                _p3_excluded.append((p["endpoint"], f"--find {args.find!r} mismatch"))
+            continue
+        filtered.append(p)
+        if not args.find and len(filtered) >= args.max_paths:
+            if args.endpoint:
+                for _rest in paths[paths.index(p) + 1:]:
+                    _p3_excluded.append((_rest["endpoint"], "below --max-paths cap"))
+            break
+    if _to_roots:
+        _in_report = {p["endpoint"] for p in filtered}
+        for p in paths:
+            if (p["endpoint"] in _to_roots
+                    and p["endpoint"] not in _in_report
+                    and not (args.terminal_only and not p["is_terminal"])):
+                filtered.append(p)
+
+    if args.endpoint and _ep_note is not None and _ep_note[1] > 0 and not filtered:
+        if not _p3_excluded:
+            _p3_excluded = [(r, "not in the computed path set") for r in
+                            sorted({p["endpoint"] for p in paths})[:15]] or \
+                           [("(unknown)", "no path records built")]
+        logger.warning(f"[endpoint] {_ep_note[1]} endpoint(s) matched the "
+                       f"filter but 0 survived to the report:")
+        for _ep, _why in _p3_excluded[:15]:
+            logger.warning(f"[endpoint]   {_ep}: {_why}")
+        logger.error("[endpoint] selected endpoints were all filtered out -- "
+                     "refusing to produce an empty report (exit non-zero)")
+        sys.exit(1)
+
+    fo4_state._DIAG_P1_SPLIT[0] = sum(
+        1 for p in filtered if p["endpoint"] not in _to_roots
+        and final_delays.get(p["endpoint"], {}).get("ff_launch"))
+    fo4_state._DIAG_P1_SPLIT[1] = sum(
+        1 for p in filtered if p["endpoint"] not in _to_roots
+        and final_delays.get(p["endpoint"], {}).get("ff_capture"))
+    fo4_state._DIAG_P1_SPLIT[2] = sum(
+        1 for p in filtered if p["endpoint"] not in _to_roots)
+
+    for p in filtered:
+        _st0 = (p["stages"][0] if p.get("stages") else {}) or {}
+        _sm = _st0.get("_stop") or {}
+        _cls = _sm.get("cls")
+        if _cls is None:
+            _cls = {"Const/Param": "CONST", "Empty": "CONST",
+                    "LoopBreak": "LOOPBRK"}.get(_st0.get("operator", ""),
+                                                "TRUNCATION")
+        if p["endpoint"] in _to_roots:
+            _cls = "budget-aborted"
+        _key = "QPIN-reanchored" if (_cls == "QPIN" and _sm.get("reanchored")) \
+            else _cls
+        fo4_state._DIAG_STOPCLASS["counts"][_key] = \
+            fo4_state._DIAG_STOPCLASS["counts"].get(_key, 0) + 1
+        _samp = fo4_state._DIAG_STOPCLASS["samples"].setdefault(_key, [])
+        if len(_samp) < 5:
+            _entry = (p["endpoint"], _st0.get("signal", ""))
+            if _cls == "TRUNCATION" and _sm.get("ladder_cls") not in (None, "OTHER"):
+                _entry = _entry + ("ladder_cls=" + str(_sm.get("ladder_cls")),)
+            _samp.append(_entry)
+        if _cls == "LOOPBRK":
+            p["_loopbrk"] = True
+            fo4_state._DIAG_LOOPBRK["count"] += 1
+            if len(fo4_state._DIAG_LOOPBRK["samples"]) < 5:
+                fo4_state._DIAG_LOOPBRK["samples"].append(
+                    (p["endpoint"], _sm.get("raw", "?"),
+                     _st0.get("signal", ""), _sm.get("line", "?")))
+        if _cls == "CONST" and p.get("is_terminal"):
+            fo4_state._DIAG_CONST_START["count"] += 1
+            if len(fo4_state._DIAG_CONST_START["samples"]) < 5:
+                fo4_state._DIAG_CONST_START["samples"].append(
+                    (p["endpoint"], _st0.get("signal", "")))
+            logger.warning(
+                "[CONST-START] terminal path (endpoint %s) starts at constant "
+                "%r with no non-const operand to re-anchor to -- billed "
+                "conservatively at setup-only (1.5); check the cone.",
+                p["endpoint"], _st0.get("signal", ""))
+    logger.info("[DIAG] %d endpoints with comb<=0 filtered", zero_comb_filtered)
+
+    for new_rank, p in enumerate(filtered, start=1):
+        p["rank"] = new_rank
+
+    _capped_report_note = None
+    _capped_report_sites = set()
+    _capped_hit_paths = []
+    for p in filtered:
+        _ep = p.get("endpoint", "")
+        _p_sites = set()
+        _stamp_site = None
+        for st in p.get("stages", []):
+            _cs = st.get("_capped")
+            if _cs:
+                _p_sites.add(_cs)
+                if _stamp_site is None:
+                    _stamp_site = _cs
+        if _stamp_site is not None:
+            _capped_report_sites.add(_stamp_site)
+            _capped_hit_paths.append((_ep, _stamp_site, "stamp"))
+        _taint = _ct_by_root.get(_ep)
+        if _taint:
+            for _site in sorted(_taint):
+                _p_sites.add(_site)
+                if _site == _stamp_site:
+                    continue
+                _capped_report_sites.add(_site)
+                _capped_hit_paths.append((_ep, _site, "taint"))
+        if _p_sites:
+            p["capped"] = True
+            p["capped_sites"] = sorted(_p_sites)
+    if _capped_report_sites:
+        _k_capped = len(_capped_hit_paths)
+        fo4_state._RUN_FAILURES.append("unroll-cap-in-report")
+        _mech_detail = ", ".join(
+            f"{ep}:{site}({mech})" for ep, site, mech in _capped_hit_paths)
+        logger.error(
+            "[UNROLL-CAP-IN-REPORT] %d reported path(s) carry a capped-loop "
+            "stage: %s -- %s", _k_capped,
+            ", ".join(sorted(_capped_report_sites)), _mech_detail)
+        _capped_report_note = (
+            f"{_k_capped} reported path(s) carry an [UNROLL-CAP] stage "
+            f"from {', '.join(sorted(_capped_report_sites))}")
+    return final_delays, filtered, _capped_report_sites, _capped_report_note
+
+
+def _write_filtered_report(
+    filtered, args, top_name, logger,
+    _timed_out_roots=None, _ep_note=None, _ab_note=None,
+    _capped_report_note=None, _not_attempted_roots=None,
+):
+    """Emit report via CSV/JSON export or identical stdout + optional timestamped .rpt file."""
+    if args.format in ('csv', 'json'):
+        export_report(filtered, args.format, args.output, top_name, logger, detail=args.detail)
+        return
+
+    def _emit_report():
+        bar = "=" * 80
+        _units_line = ("Units: LDE = pre-synthesis logic-delay estimate "
+                       "(FO4-calibrated). NOT comparable to post-synthesis "
+                       "timing or logic-level reports.")
+        print(f"\n{bar}\nLDE (Logic Delay Estimator) -- Report for: {top_name}\n{bar}")
+        print(_units_line)
+        print(f"FF Launch: {fo4_state.FF_LAUNCH} LDE | FF Setup: {fo4_state.FF_SETUP} LDE | Total Overhead: {fo4_state.FF_TOTAL_OVERHEAD} LDE")
+        print(f"Paths reported: {len(filtered)} (use --max-paths N to change, --terminal-only for FF/output endpoints only)")
+        _n_loopbrk = sum(1 for _p in filtered if _p.get("_loopbrk"))
+        if _n_loopbrk:
+            print(f"!!! WARNING: {_n_loopbrk} path(s) start at broken "
+                  f"combinational loops -- storage/loop semantics suspect. "
+                  f"Their startpoints are 0-cost loop cuts, NOT real launch "
+                  f"points; see [DIAG] [LOOPBRK] for the cut sites.")
+        if _ep_note is not None:
+            print(f"Endpoint filter: {_ep_note[0]} -- {_ep_note[1]}/{_ep_note[2]} endpoint(s) analyzed")
+        if _ab_note is not None:
+            print(f"CONSTRAINED A->B  FROM={_ab_note[0] or '(any launch)'}"
+                  f"  TO={_ab_note[1]}")
+            print("  (worst path INSIDE this sub-cone -- NOT the module "
+                  "worst path; absolute values still governed by the "
+                  "accuracy ledger in README.md)")
+        print(bar + "\n")
+        for p in filtered:
+            _print_path_block(p)
+        if filtered:
+            worst = filtered[0]
+            print(bar)
+            print(f"Summary: {len(filtered)} paths reported | Worst: {worst['total_fo4']} LDE ({worst['endpoint']})")
+            print(_units_line)
+            print(bar)
+        else:
+            print("(no paths matched filters)")
+
+    _emit_report()
+    if not args.no_report:
+        try:
+            import io as _io
+            import contextlib as _ctxlib
+            _rpt_buf = _io.StringIO()
+            with _ctxlib.redirect_stdout(_rpt_buf):
+                _emit_report()
+            _write_report_file(_rpt_buf.getvalue(), args, top_name, logger,
+                               skipped_roots=_timed_out_roots or set(),
+                               capped_note=_capped_report_note,
+                               not_attempted=_not_attempted_roots or [])
+        except Exception as _rpt_e:
+            logger.error(f"[report] could not write report file: {_rpt_e} "
+                         f"(stdout report is authoritative)")
 
 
 def main():
@@ -1420,6 +1958,38 @@ def _main_impl():
             "outside [0.0, 1.0] -- falling back to the default 0.0 (off)",
             args.max_skipped_frac)
         args.max_skipped_frac = 0.0
+    if args.workers < 1:
+        logger.error("[WORKERS] --workers must be >= 1, got %r.", args.workers)
+        sys.exit(1)
+    if args.workers > 1:
+        _w_bad = []
+        if args.shard:
+            _w_bad.append("--shard")
+        if args.shard_out:
+            _w_bad.append("--shard-out")
+        if args.shard_merge:
+            _w_bad.append("--shard-merge")
+        if args.terminal_budget_adapt > 0.0:
+            _w_bad.append("--terminal-budget-adapt")
+        if args.max_skipped > 0:
+            _w_bad.append("--max-skipped")
+        if args.max_skipped_frac > 0.0:
+            _w_bad.append("--max-skipped-frac")
+        if args.to:
+            _w_bad.append("--to")
+        if args.from_key:
+            _w_bad.append("--from")
+        if args.profile > 0:
+            _w_bad.append("--profile")
+        if args.hotspot > 0.0:
+            _w_bad.append("--hotspot")
+        if _w_bad:
+            logger.error(
+                "[WORKERS] refusing to run --workers %d with incompatible flag(s): %s.",
+                args.workers,
+                ", ".join(_w_bad),
+            )
+            sys.exit(1)
 
     # Activate hotspot wrappers if requested. Bare-name calls resolve from the
     # *calling function's own module* globals at call time, so each wrapper must
@@ -1454,13 +2024,113 @@ def _main_impl():
     cfg = {"macro_defines": [], "debug_signals": [], "prune_instance_substrings": [], "debug_module_dump": []}
     if args.config:
         try:
-            with open(args.config) as cf: cfg.update(json.load(cf))
+            def _reject_nf(tok):
+                raise ValueError(f"Non-finite JSON constant: {tok!r}")
+            with open(args.config) as cf:
+                _loaded_cfg = json.load(cf, parse_constant=_reject_nf)
+            if not isinstance(_loaded_cfg, dict):
+                raise ValueError("config JSON root must be an object")
+            cfg.update(_loaded_cfg)
         except Exception as e:
             logger.error(f"Failed to load --config {args.config}: {e}")
             sys.exit(1)
 
     logger.info("Initializing Hybrid LDE (Logic Delay Estimator)...")
 
+    _cache_path = "" if args.no_cache else (args.cache or "")
+    _cache_write_enabled = False
+    _cache_pk = None
+    _cache_ordered_inputs = ()
+    _cache_incdirs = ()
+    _cache_filelist_paths = ()
+    _cache_has_ylib = False
+    if _cache_path:
+        _bypass_why = _cache_bypass_reason(args, cfg)
+        if _bypass_why:
+            logger.info("[CACHE] bypassed due to diagnostic/shard mode (%s)", _bypass_why)
+            _cache_path = ""
+        else:
+            try:
+                _cache_pk, _cache_ordered_inputs, _cache_incdirs, _cache_filelist_paths, _cache_has_ylib = (
+                    _compute_cache_inputs(args, cfg, slang_args, logger)
+                )
+                _cache_write_enabled = not bool(args.cache_readonly)
+            except Exception as _ce:
+                logger.warning("[CACHE] provenance setup failed (%s) -- bypassing cache", _ce)
+                _cache_path = ""
+            if _cache_path:
+                _has_glob_src = any(
+                    (not os.path.isfile(_p) or glob.has_magic(_p))
+                    for _p in (list(_cache_ordered_inputs or ()) + list(_cache_filelist_paths or ()))
+                )
+            else:
+                _has_glob_src = False
+            if _cache_path and _has_glob_src:
+                logger.info(
+                    "[CACHE] bypassed due to glob or non-regular source path"
+                )
+                _cache_write_enabled = False
+                _cache_path = ""
+            elif _cache_path and _cache_has_ylib and os.path.isfile(_cache_path):
+                logger.info(
+                    "[CACHE] Tier-1 bypassed due to -y/libdir library search dirs "
+                    "(verifying via parse/elaborate)"
+                )
+            elif _cache_path and os.path.isfile(_cache_path):
+                _t1_res = incremental.try_tier1_warm_hit(
+                    _cache_path, _cache_pk, _cache_incdirs, logger
+                )
+                if _t1_res is not None:
+                    _t1_top = _t1_res["top_name"]
+                    _t1_pm = _t1_res.get("port_map") or {}
+                    _t1_ab = _t1_res.get("autobind")
+                    if isinstance(_t1_ab, dict):
+                        fo4_state._AUTOBIND.clear()
+                        fo4_state._AUTOBIND.update(_t1_ab)
+                    _t1_hr = _t1_res.get("hier")
+                    if isinstance(_t1_hr, dict):
+                        fo4_state._HIER.clear()
+                        fo4_state._HIER.update(_t1_hr)
+                    _t1_td = {
+                        _k: (_v[0], _v[1])
+                        for _k, _v in _t1_res["temp_delays"].items()
+                    }
+                    _t1_ep_raw = _t1_res.get("ep_note")
+                    _t1_ep_note = (
+                        (list(_t1_ep_raw[0]), _t1_ep_raw[1], _t1_ep_raw[2])
+                        if isinstance(_t1_ep_raw, list) and len(_t1_ep_raw) == 3
+                        else None
+                    )
+                    _t1_ab_raw = _t1_res.get("ab_note")
+                    _t1_ab_note = (
+                        (_t1_ab_raw[0], _t1_ab_raw[1])
+                        if isinstance(_t1_ab_raw, list) and len(_t1_ab_raw) == 2
+                        else None
+                    )
+                    logger.info(
+                        "[CACHE] Tier-1 warm hit: skipping parse/elaborate/walk (%d roots)",
+                        len(_t1_td),
+                    )
+                    _t1_fd, _t1_filt, _t1_csites, _t1_cnote = _build_filtered_report(
+                        _t1_td, args, _t1_top, _t1_pm, logger,
+                        global_signal_map=None,
+                        _timed_out_roots=set(),
+                        _ep_note=_t1_ep_note,
+                        _ab_note=_t1_ab_note,
+                        _capped_taint_by_root=None,
+                        emit_xcheck=False,
+                    )
+                    _write_filtered_report(
+                        _t1_filt, args, _t1_top, logger,
+                        _timed_out_roots=set(),
+                        _ep_note=_t1_ep_note,
+                        _ab_note=_t1_ab_note,
+                        _capped_report_note=_t1_cnote,
+                        _not_attempted_roots=[],
+                    )
+                    return 0
+
+    pyslang = _load_pyslang()
     mock_file = None
     if cfg["macro_defines"]:
         # M6: unique tempfile (no fixed-name collision between concurrent runs
@@ -1490,17 +2160,54 @@ def _main_impl():
             # B2: collect EVERY -f/-F in order -- a scalar here silently
             # dropped all but the last filelist (dropped RTL = under-count).
             _filelists.append(slang_args[_k + 1]); _k += 2; continue
+        if _a == "-v" and _k + 1 < len(slang_args):
+            _cli_sources.append(slang_args[_k + 1]); _k += 2; continue
+        if _a in ("-y", "--libdir", "--lib-dir", "-Y", "--libext", "--libmap") and _k + 1 < len(slang_args):
+            _k += 2; continue
         if _a.startswith("+incdir+"):
             for _d in _a[len("+incdir+"):].split("+"):
                 if _d:
                     _cli_incdirs.append(_d)
+        elif _a in ("-I", "--include-directory", "-isystem", "--isystem") and _k + 1 < len(slang_args):
+            _cli_incdirs.append(slang_args[_k + 1]); _k += 2; continue
+        elif _a.startswith("-I") and len(_a) > 2:
+            _cli_incdirs.append(_a[2:])
+        elif _a.startswith("--include-directory="):
+            _cli_incdirs.append(_a.split("=", 1)[1])
+        elif _a.startswith(("-isystem=", "--isystem=")):
+            _cli_incdirs.append(_a.split("=", 1)[1])
         elif _a.startswith("+define+"):
             for _df in _a[len("+define+"):].split("+"):
                 if _df:
                     _cli_defines.append(_df)
+        elif _a in ("-D", "--define-macro") and _k + 1 < len(slang_args):
+            _cli_defines.append(slang_args[_k + 1]); _k += 2; continue
+        elif _a.startswith("-D") and len(_a) > 2:
+            _cli_defines.append(_a[2:])
+        elif _a.startswith("--define-macro="):
+            _cli_defines.append(_a.split("=", 1)[1])
+        elif _a in _SLANG_EXTRA_VALUE_OPTS and _k + 1 < len(slang_args):
+            _k += 2; continue
         elif not _a.startswith("-") and not _a.startswith("+"):
             _cli_sources.append(_a)
         _k += 1
+
+    _source_raced = False
+    _pre_parse_snaps = {}
+    _post_parse_f_snaps = None
+    _post_parse_i_snaps = None
+    _post_parse_inc_res = None
+    _post_parse_rev_inc = None
+    if _cache_write_enabled:
+        _skip_abs_pre = os.path.abspath(mock_file) if mock_file else ""
+        for _pp in list(_cache_ordered_inputs or ()) + list(_cache_filelist_paths or ()) + ([args.config] if args.config else []):
+            if _pp:
+                _ap = os.path.abspath(_pp)
+                if _ap != _skip_abs_pre and os.path.isfile(_ap):
+                    try:
+                        _pre_parse_snaps[_ap] = cache_contract.snapshot_file(_ap)
+                    except OSError:
+                        _source_raced = True
 
     driver = None
     if _filelists:
@@ -1524,6 +2231,16 @@ def _main_impl():
         if mock_file: slang_args.insert(1, mock_file)
 
         if "--single-unit" not in slang_args: slang_args.append("--single-unit")
+        if args.workers > 1:
+            _has_threads_opt = any(
+                a in ("-j", "--threads")
+                or a.startswith("-j=")
+                or a.startswith("--threads=")
+                or (a.startswith("-j") and len(a) > 2 and a[2:].isdigit())
+                for a in slang_args[1:]
+            )
+            if not _has_threads_opt:
+                slang_args.extend(["-j", "1"])
         if args.top: slang_args.extend(["--top", args.top])
 
         # pyslang packaging differs across hosts: some expose Driver at top level,
@@ -1574,6 +2291,54 @@ def _main_impl():
     _b1_sm = (getattr(comp, "sourceManager", None)
               or (getattr(driver, "sourceManager", None) if driver is not None else None))
 
+    if _cache_write_enabled and not _source_raced:
+        try:
+            _post_parse_f_snaps, _post_parse_i_snaps, _post_parse_inc_res, _post_parse_rev_inc = (
+                incremental.collect_loaded_files(
+                    comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
+                    args.config, mock_file,
+                )
+            )
+            _post_by_path = {_s[0]: _s for _s in (_post_parse_f_snaps + _post_parse_i_snaps)}
+            for _ap, _pre_s in _pre_parse_snaps.items():
+                _post_s = _post_by_path.get(_ap)
+                if _post_s is None or _post_s[2] != _pre_s[2] or _post_s[5] != _pre_s[5]:
+                    _source_raced = True
+                    break
+            if not _source_raced and _b1_sm is not None:
+                _skip_abs_post = os.path.abspath(mock_file) if mock_file else ""
+                for _bid in _b1_sm.getAllBuffers():
+                    _ap = incremental.real_file_buffer_path(_b1_sm, _bid)
+                    if not _ap or _ap == _skip_abs_post:
+                        continue
+                    if not os.path.isfile(_ap):
+                        _source_raced = True
+                        break
+                    _post_s = _post_by_path.get(_ap)
+                    if _post_s is None:
+                        _source_raced = True
+                        break
+                    try:
+                        _stxt = _b1_sm.getSourceText(_bid)
+                    except Exception:
+                        _source_raced = True
+                        break
+                    if isinstance(_stxt, str):
+                        if _stxt.endswith("\x00"):
+                            _stxt = _stxt[:-1]
+                        _bsha = hashlib.sha256(_stxt.encode("utf-8", errors="surrogateescape")).hexdigest()
+                    elif isinstance(_stxt, (bytes, bytearray)):
+                        _braw = bytes(_stxt[:-1] if _stxt.endswith(b"\x00") else _stxt)
+                        _bsha = hashlib.sha256(_braw).hexdigest()
+                    else:
+                        _source_raced = True
+                        break
+                    if _bsha != _post_s[5]:
+                        _source_raced = True
+                        break
+        except Exception:
+            _source_raced = True
+
     # C1b: seed the scope walkers' type table and arm the branch-taken trace
     # before either walker runs.
     _WALK_TAG.clear()
@@ -1581,6 +2346,7 @@ def _main_impl():
     del _WALK_TRACE[:]
     _WALK_TRACE.written = 0
     _walk_tag_seed()
+    hierarchy._deepfind_seed()
     _WALK_TRACE_ON[0] = bool(env_raw("LDE_WALKER_TRACE"))
     if _WALK_TRACE_ON[0]:
         _WALK_TRACE_PATH[0] = env_raw("LDE_WALKER_TRACE", "")
@@ -1875,6 +2641,29 @@ def _main_impl():
     fo4_state._SITE_OCC.clear()
     fo4_state._IFGEN_SELECTION.clear()
     fo4_state._PSIG_MODULE_MAP.clear()
+    fo4_state._MODULE_CONST_MAPS.clear()
+    fo4_state._PSIG_CONST_MAPS.clear()
+    fo4_state._MODULE_WALK_SPEC.clear()
+    fo4_state._PSIG_LAZY_RECIPES.clear()
+    fo4_state._ALL_WIDTH_BODIES_CACHE.clear()
+    fo4_state._INST_ALL_PARAMS_CACHE.clear()
+    fo4_state._PATH_PSIG_BODIES.clear()
+    fo4_state._PARTIAL_PSIG_CACHE.clear()
+    fo4_state._PKG_EXPORT_NAMES.clear()
+    fo4_state._PKG_PARAMS.clear()
+    fo4_state._SIGMAP_PARAM_SYM.clear()
+    fo4_state._PARAM_SYM_OUT[0] = None
+    fo4_state._PARAM_SYM_KEYS.clear()
+    fo4_state._PARAM_SYM_READS.clear()
+    fo4_state._ARRAY_PARAM_SYM_INDEX.clear()
+    fo4_state._FOLDED_READS_OUT[0] = None
+    fo4_state._SIGMAP_FOLDED_READS.clear()
+    fo4_state._FOLDED_SELECT_READS.clear()
+    fo4_state._OPT_WRITE_OUT[0] = None
+    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+    fo4_state._COND_ELSE_DEPTH[0] = 0
+    fo4_state._SIGMAP_OPT_WRITES.clear()
+    fo4_state._OPTIONAL_WRITE_KEYS.clear()
     fo4_state._PSIG_ACTIVE_DEFS.clear()
     # W15-C5 (ruled): param-unresolved is GLOBAL once-per-name -- this phase
     # clear (survey -> extract boundary) was re-arming it, printing every
@@ -1894,6 +2683,11 @@ def _main_impl():
     fo4_state._PSIG_IN_LOOP[0] = 0
     fo4_state._PSIG_WIDTH_BODIES.clear()
     _t_occ_start = time.time()
+    _top_dname = ""
+    _surveyed_defs = set()
+    _surveyed_psigs = {}
+    _surveyed_failed_defs = set()
+    _survey_truncated = [False]
     if target_inst is not None:
         # psig_ctx: [psig_or_None, body_symbol] -- psig computed lazily on the
         # FIRST named bare GenerateBlock under this instance body, so bodies
@@ -1910,9 +2704,61 @@ def _main_impl():
         # false conflicts (the dead Slow==0 arm's gen_or/gen_and/gen_xor
         # collide with gen_bit's identically-named LIVE arms). fo4_state._SITE_OCC
         # counting and recursion are unaffected by in_unsel.
+        def _record_inst_psig(_def_name, _body_obj):
+            if not _def_name or _body_obj is None:
+                return
+            try:
+                _ps = _psig_of_body(_body_obj)
+                _surveyed_defs.add(_def_name)
+                if not _ps:
+                    return
+                _iparams = _int_params_of_body(_body_obj)
+                _surveyed_psigs.setdefault(_def_name, {}).setdefault(_ps, _iparams)
+                rec = fo4_state._IFGEN_SELECTION.setdefault(
+                    _def_name, {}).setdefault(
+                        _ps,
+                        {'sel': set(), 'unsel': set(),
+                         'loop_sel': set(), 'loop_unsel': set(),
+                         'params': None})
+                if rec['params'] is None:
+                    rec['params'] = _iparams
+            except Exception as _se:
+                _surveyed_failed_defs.add(_def_name)
+                fo4_state._IFGEN_FALLBACK_COUNT[0] += 1
+                _psig_warn_once(("survey-inst", _def_name),
+                                f"inst psig record failed: {_se!r}")
+
+        def _survey_instarray(_arr, _mname, _parent_def, _depth):
+            if _depth > 200:
+                _survey_truncated[0] = True
+                return
+            try:
+                _elems = list(_arr)
+            except TypeError:
+                _elems = []
+            for _e in _elems:
+                _ebody = getattr(_e, 'body', None)
+                if _ebody is not None:
+                    fo4_state._SITE_OCC.setdefault((_parent_def, _mname), [0, 0])[0] += 1
+                    _edefn = getattr(_ebody, 'definition', None)
+                    _ecdef = getattr(_edefn, 'name', '') if _edefn is not None else ''
+                    if _ecdef:
+                        fo4_state._SITE_SELTYPE.setdefault(
+                            (_parent_def, _mname), set()).add(_ecdef)
+                        _record_inst_psig(_ecdef, _ebody)
+                    _survey_sites(_ebody, _ecdef, _depth + 1,
+                                  psig_ctx=[None, _ebody], in_array=False)
+                else:
+                    _etag = _walk_tag(_e)
+                    if _etag == 'instarray':
+                        _survey_instarray(_e, _mname, _parent_def, _depth + 1)
+                    elif _etag == 'uninst':
+                        fo4_state._SITE_OCC.setdefault((_parent_def, _mname), [0, 0])[1] += 1
+
         def _survey_sites(scope, parent_def, depth=0, psig_ctx=None,
                           in_array=False, in_unsel=False):
             if depth > 200:
+                _survey_truncated[0] = True
                 return
             try:
                 # C1b: iterate the scope DIRECTLY -- the loop never indexes or
@@ -1938,6 +2784,7 @@ def _main_impl():
                     if _cdef:
                         fo4_state._SITE_SELTYPE.setdefault(
                             (parent_def, mname), set()).add(_cdef)
+                        _record_inst_psig(_cdef, mbody)
                     _survey_sites(mbody, _cdef, depth + 1,
                                   psig_ctx=[None, mbody], in_array=False)
                     continue
@@ -1964,29 +2811,10 @@ def _main_impl():
                 elif _tag == 'instarray':
                     # W24-A-ii: an array-of-instances declaration (`mod
                     # u_x [N-1:0] (...)`, no genvar loop) has no `.body` of
-                    # its own -- mirror the `mbody is not None` branch above
-                    # for each element that resolved, so the array site's
-                    # own bare-ifgen selection (and every def reachable below
-                    # it) is surveyed instead of being silently invisible
-                    # (pre-fix: not even an fb_nobody attempt is counted for
-                    # it -- the def never becomes psig-active at all).
+                    # its own -- recurse into 1-D or multi-dimensional elements
+                    # so every resolved instance and def below it is surveyed.
                     mname = getattr(m, 'name', '') or ''
-                    try:
-                        _elems = list(m)
-                    except TypeError:
-                        _elems = []
-                    for _e in _elems:
-                        _ebody = getattr(_e, 'body', None)
-                        if _ebody is None:
-                            continue
-                        fo4_state._SITE_OCC.setdefault((parent_def, mname), [0, 0])[0] += 1
-                        _edefn = getattr(_ebody, 'definition', None)
-                        _ecdef = getattr(_edefn, 'name', '') if _edefn is not None else ''
-                        if _ecdef:
-                            fo4_state._SITE_SELTYPE.setdefault(
-                                (parent_def, mname), set()).add(_ecdef)
-                        _survey_sites(_ebody, _ecdef, depth + 1,
-                                      psig_ctx=[None, _ebody], in_array=False)
+                    _survey_instarray(m, mname, parent_def, depth)
                 elif _tag == 'genblock' or _tag == 'genarray':
                     _is_arr = _tag == 'genarray'
                     _m_unsel = bool(getattr(m, 'isUninstantiated', False))
@@ -2039,9 +2867,9 @@ def _main_impl():
         # remain individually warn-once'd, which is the intended granularity.
         _top_def = get_safe(target_inst, "body")
         _top_defn = get_safe(_top_def, "definition")
-        _survey_sites(_top_def,
-                      get_safe(_top_defn, "name", "") or top_name,
-                      psig_ctx=[None, _top_def])
+        _top_dname = get_safe(_top_defn, "name", "") or top_name
+        _record_inst_psig(_top_dname, _top_def)
+        _survey_sites(_top_def, _top_dname, psig_ctx=[None, _top_def])
         # Conflict guard: a label both selected AND unselected for the same
         # (def, psig) means the value-psig under-keys the real selection
         # space (e.g. a $bits(T)-dependent condition). Drop that psig ->
@@ -2095,6 +2923,134 @@ def _main_impl():
     port_map = {}
     inst_map = {}
 
+    # Collect elaborated TypeParameter/TypeAlias bitWidths per module definition
+    # (conflicting widths across multiple instances fail closed to None -> omitted).
+    elab_type_bits = {}
+    _seen_inst_ids = set()
+
+    _etb_sym = pyslang.ast.Symbol
+    _etb_tp = pyslang.ast.TypeParameterSymbol
+    _etb_ta = pyslang.ast.TypeAliasType
+    _etb_inst = pyslang.ast.InstanceSymbol
+    _etb_instarr = pyslang.ast.InstanceArraySymbol
+    _etb_gb = pyslang.ast.GenerateBlockSymbol
+    _etb_gba = pyslang.ast.GenerateBlockArraySymbol
+
+    def _walk_elab_scope(scope_sym, bucket, depth):
+        if scope_sym is None or depth > 32:
+            return
+        for mem in scope_sym:
+            tp = type(mem)
+            if tp is _etb_tp:
+                t_obj = getattr(getattr(getattr(mem, "typeAlias", None), "targetType", None), "type", None)
+            elif tp is _etb_ta:
+                t_obj = getattr(getattr(mem, "targetType", None), "type", None)
+            elif tp is _etb_inst:
+                _collect_elab_type_bits(mem, depth + 1)
+                continue
+            elif tp is _etb_instarr:
+                _ia_q = list(reversed(list(getattr(mem, "elements", None) or ())))
+                if not _ia_q:
+                    try:
+                        _ia_q = list(reversed(list(mem)))
+                    except TypeError:
+                        _ia_q = []
+                while _ia_q:
+                    elem = _ia_q.pop()
+                    etp = type(elem)
+                    if etp is _etb_instarr or (not isinstance(elem, _etb_sym) and "InstanceArray" in str(getattr(elem, "kind", ""))):
+                        _sub = list(getattr(elem, "elements", None) or ())
+                        if not _sub:
+                            try:
+                                _sub = list(elem)
+                            except TypeError:
+                                _sub = []
+                        _ia_q.extend(reversed(_sub))
+                    else:
+                        _collect_elab_type_bits(elem, depth + 1)
+                continue
+            elif tp is _etb_gb:
+                if not getattr(mem, "isUninstantiated", False):
+                    _walk_elab_scope(mem, bucket, depth + 1)
+                continue
+            elif tp is _etb_gba:
+                if not getattr(mem, "isUninstantiated", False):
+                    for _ge in mem.entries:
+                        if not getattr(_ge, "isUninstantiated", False):
+                            _walk_elab_scope(_ge, bucket, depth + 1)
+                continue
+            elif isinstance(mem, _etb_sym):
+                continue
+            else:
+                mk = str(getattr(mem, "kind", ""))
+                if "TypeParameter" in mk:
+                    t_obj = getattr(getattr(getattr(mem, "typeAlias", None), "targetType", None), "type", None)
+                elif "TypeAlias" in mk:
+                    t_obj = getattr(getattr(mem, "targetType", None), "type", None)
+                elif "Instance" in mk and "Array" not in mk:
+                    _collect_elab_type_bits(mem, depth + 1)
+                    continue
+                elif "InstanceArray" in mk:
+                    _ia_q = list(reversed(list(getattr(mem, "elements", None) or ())))
+                    if not _ia_q:
+                        try:
+                            _ia_q = list(reversed(list(mem)))
+                        except TypeError:
+                            _ia_q = []
+                    while _ia_q:
+                        elem = _ia_q.pop()
+                        if "InstanceArray" in str(getattr(elem, "kind", "")):
+                            _sub = list(getattr(elem, "elements", None) or ())
+                            if not _sub:
+                                try:
+                                    _sub = list(elem)
+                                except TypeError:
+                                    _sub = []
+                            _ia_q.extend(reversed(_sub))
+                        else:
+                            _collect_elab_type_bits(elem, depth + 1)
+                    continue
+                elif "GenerateBlock" in mk and not getattr(mem, "isUninstantiated", False):
+                    _walk_elab_scope(mem, bucket, depth + 1)
+                    continue
+                else:
+                    continue
+            bw = getattr(t_obj, "bitWidth", None)
+            nm = getattr(mem, "name", "")
+            if nm and isinstance(bw, int) and bw > 0:
+                key = f"__bits__{nm}"
+                if key not in bucket:
+                    bucket[key] = bw
+                elif bucket[key] != bw:
+                    bucket[key] = None
+
+    def _collect_elab_type_bits(inst_sym, depth=0):
+        if inst_sym is None or depth > 32:
+            return
+        try:
+            ipath = getattr(inst_sym, "hierarchicalPath", None) or str(getattr(inst_sym, "name", ""))
+        except Exception:
+            ipath = ""
+        if ipath and ipath in _seen_inst_ids:
+            return
+        if ipath:
+            _seen_inst_ids.add(ipath)
+        try:
+            def_name = str(inst_sym.definition.name)
+            body = inst_sym.body
+        except Exception:
+            return
+        if body is None:
+            return
+        bucket = elab_type_bits.setdefault(def_name, {})
+        _walk_elab_scope(body, bucket, depth)
+
+    try:
+        for _ti in comp.getRoot().topInstances:
+            _collect_elab_type_bits(_ti)
+    except Exception as _etb_err:
+        logger.debug("[BITS-COLLECT] skipped: %s", _etb_err)
+
     # Pre-pass: collect every function declaration from PackageDeclaration
     # subtrees across all syntax trees. Per-module func_map (built below)
     # gets merged on top of this baseline so a module-local function
@@ -2102,64 +3058,149 @@ def _main_impl():
     # calls in user modules can never be inlined -- the function lives
     # in the package and was invisible to extract_function_decls().
     package_func_map: dict = {}
-    for _tree in comp.getSyntaxTrees():
+    fo4_state._PKG_EXPORT_NAMES.clear()
+    fo4_state._PKG_PARAMS.clear()
+    _pkg_direct = {}
+    _pkg_imports = {}
+    _pkg_exports = {}
+    _pkg_export_all = set()
+    _pkg_own_params = {}
+    _pkg_r3_params = {}
+    _pkg_entries = []
+    _pkg_param_decls = {}
+    _pkg_own_names_map = {}
+    _tree_cu_scope = {}
+
+    def _apply_two_pass_pkg_imports(dst, imp_pairs, pkg_r3_params):
+        _wild_vals = {}
+        _wild_conf = set()
+        _wild_exported = set()
+        for _ipkg, _inm in imp_pairs:
+            if _inm == "*":
+                _exp = fo4_state._PKG_EXPORT_NAMES.get(_ipkg)
+                if _exp:
+                    for _en in _exp:
+                        if _en != "*":
+                            _wild_exported.add(_en)
+                for _wk, _wv in (pkg_r3_params.get(_ipkg) or {}).items():
+                    if _wk in _wild_conf:
+                        continue
+                    if _wk in _wild_vals and _wild_vals[_wk] != _wv:
+                        _wild_conf.add(_wk)
+                        _wild_vals.pop(_wk, None)
+                    else:
+                        _wild_vals[_wk] = _wv
+        for _ck in _wild_conf:
+            dst.pop(_ck, None)
+        for _wk in _wild_exported:
+            if _wk not in _wild_vals:
+                dst.pop(_wk, None)
+        dst.update(_wild_vals)
+        _expl_seen = {}
+        _expl_conf = set()
+        for _ipkg, _inm in imp_pairs:
+            if _inm != "*":
+                _ipmap = pkg_r3_params.get(_ipkg) or {}
+                _has = _inm in _ipmap
+                _val = _ipmap[_inm] if _has else None
+                if _inm in _expl_conf:
+                    dst.pop(_inm, None)
+                    continue
+                if _inm in _expl_seen and _expl_seen[_inm] != _val:
+                    _expl_conf.add(_inm)
+                    dst.pop(_inm, None)
+                    continue
+                _expl_seen[_inm] = _val
+                if _has:
+                    dst[_inm] = _val
+                else:
+                    dst.pop(_inm, None)
+
+    _syntax_trees = tuple(comp.getSyntaxTrees())
+    # Pass 1a: collect package JSONs, parameter declarator ASTs, imports, exports, and direct names.
+    for _tree in _syntax_trees:
         def _collect_pkg_funcs(node):
             if node is None: return
             _k = get_safe(node.kind, "name", str(getattr(node, "kind", "")))
             if "PackageDeclaration" in _k:
                 try:
                     pkg_json = json.loads(node.to_json())
-                    package_func_map.update(extract_function_decls(pkg_json))
-                    # W8 R3: packages carry the struct typedefs (member
-                    # widths) and package-scope params. Collected under the
-                    # reserved "<packages>" scope (fo4_state._R3_PARAMS,
-                    # below) so nothing leaks into _GLOBAL_PARAM_VALUES (the
-                    # mux classifier's table).
-                    # W24-C (hygiene C.i): stamp _CUR_MODULE before
-                    # extraction so a param-unresolved census row from a
-                    # package declarator names something real instead of
-                    # falling through to "?" (this runs before the module
-                    # extraction loop below ever sets _CUR_MODULE for the
-                    # first real module).
-                    # W25 fresh-context verification round, item 4(a): the
-                    # OLD stamp here was the shared reserved literal
-                    # "<packages>" for EVERY package, so two different
-                    # packages' same-named unresolvable localparams MERGED
-                    # into one fo4_state._PARAM_UNRESOLVED pair (summed
-                    # events, only the first init/reason -- the second
-                    # package's own defect vanished from the census). Same
-                    # extraction idiom as the module header/name read a few
-                    # lines below (get_safe(get_safe(node, "header"),
-                    # "name")), applied to the PACKAGE'S OWN header node --
-                    # falls back to "<packages>" only if a package somehow
-                    # has no readable name (never observed; defensive
-                    # parity with the module-name read's own "" default).
-                    # This ONLY changes the CENSUS key (_CUR_MODULE[0] is
-                    # read solely by the two _PARAM_UNRESOLVED recording
-                    # sites in ast_extract.py); the VALUE-lookup side just
-                    # below (_R3_PARAMS["<packages>"], extract_decl_widths)
-                    # is untouched and keeps flattening every package's
-                    # resolved values into one shared lookup table exactly
-                    # as before -- out of this fix's scope.
                     _pkg_hdr = get_safe(node, "header")
                     _pkg_name_node = get_safe(_pkg_hdr, "name")
                     _pkg_name = get_safe(_pkg_name_node, "valueText",
                                          get_safe(_pkg_name_node, "text", "")) or "<packages>"
-                    fo4_state._CUR_MODULE[0] = _pkg_name
-                    _pkg_pmap = extract_param_values(pkg_json)
-                    # W25-C (ledger 47.2 part C): census-only sibling --
-                    # package localparams sit under the SAME
-                    # ParameterDeclarationStatement wrapper extract_param_
-                    # values cannot see into; diagnostic-only, does not
-                    # touch _pkg_pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
-                    _census_scan_wrapper_params(pkg_json, "package", _pkg_pmap)
-                    _acc = fo4_state._R3_PARAMS.setdefault("<packages>", {})
-                    extract_decl_widths(pkg_json, "<packages>", _pkg_pmap)
-                    _acc.update(_pkg_pmap)
+                    _pkg_entries.append((_pkg_name, pkg_json))
+                    _p_decls = []
+                    _p_own_names = set()
+                    for _pm_it in (pkg_json.get("members") or ()):
+                        if not isinstance(_pm_it, dict):
+                            continue
+                        _pd_n = _pm_it.get("parameter") if _pm_it.get("kind") == "ParameterDeclarationStatement" else _pm_it
+                        if isinstance(_pd_n, dict) and _pd_n.get("kind") == "ParameterDeclaration":
+                            _pd_ty = _pd_n.get("type")
+                            for _d in (_pd_n.get("declarators") or ()):
+                                if isinstance(_d, dict):
+                                    _dn = ((_d.get("name") or {}).get("text")) or ""
+                                    if _dn:
+                                        _p_own_names.add(_dn)
+                                        _init = _d.get("initializer")
+                                        if isinstance(_init, dict) and _init.get("kind") == "EqualsValueClause":
+                                            _init = _init.get("expr")
+                                        if isinstance(_init, dict):
+                                            _p_decls.append((_dn, _init, _pd_ty))
+                    if _pkg_name != "<packages>":
+                        _pkg_param_decls.setdefault(_pkg_name, []).extend(_p_decls)
+                        _pkg_own_names_map.setdefault(_pkg_name, set()).update(_p_own_names)
+                        _pdir = _pkg_direct.setdefault(_pkg_name, set())
+                        _pimp = _pkg_imports.setdefault(_pkg_name, [])
+                        _pexp = _pkg_exports.setdefault(_pkg_name, [])
+                        for _pm in (pkg_json.get("members") or ()):
+                            if not isinstance(_pm, dict):
+                                continue
+                            _pmk = _pm.get("kind", "")
+                            if _pmk in ("DataDeclaration", "NetDeclaration"):
+                                for _d in (_pm.get("declarators") or ()):
+                                    if isinstance(_d, dict) and _d.get("kind") != "Comma":
+                                        _dn = get_text_safe(_d.get("name"))
+                                        if _dn:
+                                            _pdir.add(_dn)
+                                _pdir.update(ast_extract._collect_enum_member_names(_pm.get("type")))
+                            elif _pmk == "ParameterDeclarationStatement":
+                                _pd = _pm.get("parameter")
+                                if isinstance(_pd, dict) and _pd.get("kind") == "ParameterDeclaration":
+                                    for _d in (_pd.get("declarators") or ()):
+                                        if isinstance(_d, dict) and _d.get("kind") != "Comma":
+                                            _dn = get_text_safe(_d.get("name"))
+                                            if _dn:
+                                                _pdir.add(_dn)
+                                    _pdir.update(ast_extract._collect_enum_member_names(_pd.get("type")))
+                            elif _pmk == "TypedefDeclaration":
+                                _tn = get_text_safe(_pm.get("name"))
+                                if _tn:
+                                    _pdir.add(_tn)
+                                _pdir.update(ast_extract._collect_enum_member_names(_pm.get("type")))
+                            elif _pmk in ("FunctionDeclaration", "TaskDeclaration"):
+                                _fn = get_text_safe((_pm.get("prototype") or {}).get("name")) or get_text_safe(_pm.get("name"))
+                                if _fn:
+                                    _pdir.add(_fn)
+                            elif _pmk == "ClassDeclaration":
+                                _cn = get_text_safe(_pm.get("name"))
+                                if _cn:
+                                    _pdir.add(_cn)
+                            elif _pmk in ("PackageImportDeclaration", "PackageExportDeclaration"):
+                                _dst = _pimp if _pmk == "PackageImportDeclaration" else _pexp
+                                for _it in (_pm.get("items") or ()):
+                                    if not isinstance(_it, dict) or _it.get("kind") != "PackageImportItem":
+                                        continue
+                                    _ipkg = get_text_safe(_it.get("package"))
+                                    _iit = _it.get("item")
+                                    if isinstance(_iit, dict) and _ipkg:
+                                        _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
+                                        if _inm:
+                                            _dst.append((_ipkg, _inm))
+                            elif _pmk == "PackageExportAllDeclaration":
+                                _pkg_export_all.add(_pkg_name)
                 except Exception as _e:
-                    # B8 (fail-loud): this package's functions will NOT inline
-                    # -> callee logic depth silently missing (under-count).
-                    # ERROR banner now; non-zero exit at end of run.
                     logger.error("[PKG-FUNC] extract FAILED for a package: %r -- "
                                  "its functions will not inline (callee logic "
                                  "depth would silently drop)", _e)
@@ -2169,17 +3210,392 @@ def _main_impl():
             if _members:
                 for _m in list(_members): _collect_pkg_funcs(_m)
         _collect_pkg_funcs(_tree.root)
+    for _pkg in fo4_state._PACKAGE_BODIES:
+        _pn = getattr(_pkg, "name", "") or ""
+        if not _pn:
+            continue
+        _pdir = _pkg_direct.setdefault(_pn, set())
+        try:
+            _pmems = list(_pkg)
+        except TypeError:
+            _pmems = ()
+        for _m in _pmems:
+            _mk = str(getattr(_m, "kind", ""))
+            _mn = getattr(_m, "name", "") or ""
+            if _mn and "WildcardImport" not in _mk and "ExplicitImport" not in _mk:
+                _pdir.add(_mn)
+    _all_pkgs = sorted(set(_pkg_direct) | set(_pkg_imports) | set(_pkg_exports) | _pkg_export_all)
+    _resolved_pkgs = {p: set(_pkg_direct.get(p, ())) for p in _all_pkgs}
+    for _ in range(len(_all_pkgs) + 2):
+        _changed = False
+        for _p in _all_pkgs:
+            _cur = _resolved_pkgs[_p]
+            _before = len(_cur)
+            for _ep, _ei in _pkg_exports.get(_p, ()):
+                if _ei != "*":
+                    _cur.add(_ei)
+                elif _ep in _resolved_pkgs:
+                    _cur.update(_resolved_pkgs[_ep])
+                else:
+                    _cur.add("*")
+            if _p in _pkg_export_all:
+                for _ip, _ii in _pkg_imports.get(_p, ()):
+                    if _ii != "*":
+                        _cur.add(_ii)
+                    elif _ip in _resolved_pkgs:
+                        _cur.update(_resolved_pkgs[_ip])
+                    else:
+                        _cur.add("*")
+            if len(_cur) != _before:
+                _changed = True
+        if not _changed:
+            break
+    for _p, _names in _resolved_pkgs.items():
+        fo4_state._PKG_EXPORT_NAMES[_p] = frozenset(_names)
+
+    # Pass 1b: bounded convergence loop resolving cross-package params (incl. pkg::PARAM
+    # regardless of file order) and 3-layer export propagation with zero census warnings.
+    for _ in range(len(_all_pkgs) + 4):
+        _round_changed = False
+        for _p in _all_pkgs:
+            _p_decls = _pkg_param_decls.get(_p) or ()
+            if not _p_decls:
+                continue
+            _p_own = _pkg_own_params.setdefault(_p, {})
+            _p_scope = {}
+            _apply_two_pass_pkg_imports(_p_scope, _pkg_imports.get(_p, ()), _pkg_r3_params)
+            for _onm in _pkg_own_names_map.get(_p, ()):
+                _p_scope.pop(_onm, None)
+            _p_scope.update(_p_own)
+            for _ in range(max(4, len(_p_decls) + 1)):
+                _moved = False
+                for _nm, _init_n, _ty_n in _p_decls:
+                    if _nm in _p_own:
+                        continue
+                    _ev = _eval_const_int(_init_n, _p_scope)
+                    _val = ast_extract._apply_param_decl_type(_ev, _ty_n, _p_scope) if _ev is not None else None
+                    if _val is None:
+                        _rv = _r3_eval(_r3_expr_text(_init_n), _p_scope)
+                        if isinstance(_rv, int) and not isinstance(_rv, bool):
+                            _tv = ast_extract._apply_param_decl_type(_rv, _ty_n, _p_scope)
+                            _val = _tv if _tv is not None else _rv
+                    if isinstance(_val, int) and not isinstance(_val, bool):
+                        _p_own[_nm] = _val
+                        _p_scope[_nm] = _val
+                        _moved = True
+                        _round_changed = True
+                if not _moved:
+                    break
+        for _p in _all_pkgs:
+            _old_pm = _pkg_r3_params.get(_p) or {}
+            _new_pm = {}
+            _p_imps = _pkg_imports.get(_p, ())
+            _exp_wild_pkgs = {_ep for _ep, _ei in _pkg_exports.get(_p, ()) if _ei == "*"}
+            _export_all_p = _p in _pkg_export_all
+            # Layer 1 (lowest): wildcard imports exported via export pkg::* or export *::*
+            _exp_wild_vals = {}
+            _exp_wild_conf = set()
+            for _ip, _ii in _p_imps:
+                if _ii == "*" and (_export_all_p or _ip in _exp_wild_pkgs):
+                    for _ik, _iv in (_pkg_r3_params.get(_ip) or {}).items():
+                        if _ik in _exp_wild_conf:
+                            continue
+                        if _ik in _exp_wild_vals and _exp_wild_vals[_ik] != _iv:
+                            _exp_wild_conf.add(_ik)
+                            _exp_wild_vals.pop(_ik, None)
+                        else:
+                            _exp_wild_vals[_ik] = _iv
+            _new_pm.update(_exp_wild_vals)
+            # Layer 2 (middle): explicit exports and explicit imports exported via export pkg::* or export *::*
+            _expl_pm = {}
+            _expl_seen = {}
+            _expl_conf = set()
+            _expl_shadow = set()
+            for _ep, _ei in _pkg_exports.get(_p, ()):
+                if _ei != "*":
+                    _expl_shadow.add(_ei)
+                    _ep_pm = _pkg_r3_params.get(_ep) or {}
+                    _has = _ei in _ep_pm
+                    _val = _ep_pm[_ei] if _has else None
+                    if _ei in _expl_conf:
+                        _expl_pm.pop(_ei, None)
+                        continue
+                    if _ei in _expl_seen and _expl_seen[_ei] != _val:
+                        _expl_conf.add(_ei)
+                        _expl_pm.pop(_ei, None)
+                        continue
+                    _expl_seen[_ei] = _val
+                    if _has:
+                        _expl_pm[_ei] = _val
+                    else:
+                        _expl_pm.pop(_ei, None)
+            for _ip, _ii in _p_imps:
+                if _ii != "*":
+                    _expl_shadow.add(_ii)
+                    if _export_all_p or _ip in _exp_wild_pkgs:
+                        _ip_pm = _pkg_r3_params.get(_ip) or {}
+                        _has = _ii in _ip_pm
+                        _val = _ip_pm[_ii] if _has else None
+                        if _ii in _expl_conf:
+                            _expl_pm.pop(_ii, None)
+                            continue
+                        if _ii in _expl_seen and _expl_seen[_ii] != _val:
+                            _expl_conf.add(_ii)
+                            _expl_pm.pop(_ii, None)
+                            continue
+                        _expl_seen[_ii] = _val
+                        if _has:
+                            _expl_pm[_ii] = _val
+                        else:
+                            _expl_pm.pop(_ii, None)
+            for _sh_k in _expl_shadow:
+                if _sh_k not in _expl_pm:
+                    _new_pm.pop(_sh_k, None)
+            _new_pm.update(_expl_pm)
+            # Layer 3 (highest): package's own declared parameters override all re-exports
+            for _onm in _pkg_own_names_map.get(_p, ()):
+                _new_pm.pop(_onm, None)
+            _new_pm.update(_pkg_own_params.get(_p) or {})
+            if _new_pm != _old_pm:
+                _pkg_r3_params[_p] = _new_pm
+                _round_changed = True
+        for _p, _pm in _pkg_r3_params.items():
+            fo4_state._PKG_PARAMS[_p] = dict(_pm)
+        if not _round_changed:
+            break
+
+    # Pass 1c: run extract_function_decls, census, and extract_decl_widths ONCE per package.
+    for _pkg_name, pkg_json in _pkg_entries:
+        try:
+            fo4_state._CUR_MODULE[0] = _pkg_name
+            _pkg_imp_scope = {}
+            if _pkg_name != "<packages>":
+                _apply_two_pass_pkg_imports(_pkg_imp_scope, _pkg_imports.get(_pkg_name, ()), _pkg_r3_params)
+                for _onm in _pkg_own_names_map.get(_pkg_name, ()):
+                    _pkg_imp_scope.pop(_onm, None)
+            _pkg_edw_scope = dict(_pkg_imp_scope)
+            if _pkg_name != "<packages>":
+                _pkg_edw_scope.update(_pkg_own_params.get(_pkg_name, {}))
+            _pkg_funcs = extract_function_decls(pkg_json)
+            _pkg_pmap = extract_param_values(pkg_json, scope_defaults=_pkg_imp_scope)
+            _pkg_fn_cm = dict(_pkg_edw_scope)
+            _pkg_fn_cm.update(_pkg_pmap)
+            _pkg_pt = extract_param_types(pkg_json, _pkg_fn_cm)
+            for _fn_rec in _pkg_funcs.values():
+                _fn_rec["scope_cm"] = _pkg_fn_cm
+                _fn_rec["scope_pt"] = _pkg_pt
+            package_func_map.update(_pkg_funcs)
+            _census_scan_wrapper_params(pkg_json, "package", {**_pkg_imp_scope, **_pkg_pmap})
+            _pkg_prev = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+            _pkg_own_names = set(_pkg_own_names_map.get(_pkg_name, ())) | set(_pkg_pmap.keys())
+            if _pkg_name == "<packages>":
+                for _pm_it in (pkg_json.get("members") or ()):
+                    if not isinstance(_pm_it, dict):
+                        continue
+                    _pd_n = _pm_it.get("parameter") if _pm_it.get("kind") == "ParameterDeclarationStatement" else _pm_it
+                    if isinstance(_pd_n, dict) and _pd_n.get("kind") == "ParameterDeclaration":
+                        for _d in (_pd_n.get("declarators") or ()):
+                            if isinstance(_d, dict):
+                                _dn = ((_d.get("name") or {}).get("text")) or ""
+                                if _dn:
+                                    _pkg_own_names.add(_dn)
+            fo4_state._R3_PARAMS["<packages>"] = {}
+            extract_decl_widths(pkg_json, "<packages>", _pkg_edw_scope, use_pkg_params=False)
+            _pkg_after = fo4_state._R3_PARAMS.get("<packages>", {})
+            if _pkg_name != "<packages>":
+                _pkg_own = _pkg_own_params.setdefault(_pkg_name, {})
+                for _kn in _pkg_own_names:
+                    if _kn not in _pkg_own and _kn in _pkg_after:
+                        _pkg_own[_kn] = _pkg_after[_kn]
+                _pkg_r3_params.setdefault(_pkg_name, {}).update(_pkg_own)
+                fo4_state._PKG_PARAMS[_pkg_name] = dict(_pkg_r3_params[_pkg_name])
+            _merged_pkg = dict(_pkg_prev)
+            _merged_pkg.update(_pkg_pmap)
+            if _pkg_name != "<packages>":
+                _merged_pkg.update(_pkg_own_params.get(_pkg_name, {}))
+            for _kn in _pkg_own_names:
+                if _kn in _pkg_after:
+                    _merged_pkg[_kn] = _pkg_after[_kn]
+            fo4_state._R3_PARAMS["<packages>"] = _merged_pkg
+        except Exception as _e:
+            logger.error("[PKG-FUNC] extract FAILED for a package: %r -- "
+                         "its functions will not inline (callee logic "
+                         "depth would silently drop)", _e)
+            fo4_state._RUN_FAILURES.append(f"pkg-func-extract:{_e!r:.60}")
+
+    def _build_cu_scope(wild_pkgs, direct_map, shadow_names=()):
+        _wild_vals = {}
+        _wild_conf = set()
+        for _wp in wild_pkgs:
+            for _wk, _wv in (_pkg_r3_params.get(_wp) or {}).items():
+                if _wk in _wild_conf:
+                    continue
+                if _wk in _wild_vals and _wild_vals[_wk] != _wv:
+                    _wild_conf.add(_wk)
+                    _wild_vals.pop(_wk, None)
+                else:
+                    _wild_vals[_wk] = _wv
+        _sc = dict(_wild_vals)
+        for _sn in shadow_names:
+            _sc.pop(_sn, None)
+        _sc.update(direct_map)
+        return _sc
+
+    for _t_idx, _tree in enumerate(_syntax_trees):
+        _t_cu_wild = []
+        _t_cu_direct = {}
+        _t_cu_shadow = set()
+        _t_cu_expl_seen = {}
+        _t_cu_expl_conf = set()
+        _cu_members = get_safe(_tree.root, "members")
+        if _cu_members:
+            for _cm_node in list(_cu_members):
+                _cmk = get_safe(_cm_node.kind, "name", str(getattr(_cm_node, "kind", "")))
+                if _cmk == "PackageImportDeclaration":
+                    try:
+                        _ci_d = json.loads(_cm_node.to_json())
+                        for _it in (_ci_d.get("items") or ()):
+                            if not isinstance(_it, dict) or _it.get("kind") != "PackageImportItem":
+                                continue
+                            _ipkg = get_text_safe(_it.get("package"))
+                            _iit = _it.get("item")
+                            if isinstance(_iit, dict) and _ipkg:
+                                _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
+                                if _inm == "*":
+                                    _t_cu_wild.append(_ipkg)
+                                elif _inm:
+                                    _t_cu_shadow.add(_inm)
+                                    _ipmap = _pkg_r3_params.get(_ipkg) or {}
+                                    _has = _inm in _ipmap
+                                    _val = _ipmap[_inm] if _has else None
+                                    if _inm in _t_cu_expl_conf:
+                                        _t_cu_direct.pop(_inm, None)
+                                        continue
+                                    if _inm in _t_cu_expl_seen and _t_cu_expl_seen[_inm] != _val:
+                                        _t_cu_expl_conf.add(_inm)
+                                        _t_cu_direct.pop(_inm, None)
+                                        continue
+                                    _t_cu_expl_seen[_inm] = _val
+                                    if _has:
+                                        _t_cu_direct[_inm] = _val
+                                    else:
+                                        _t_cu_direct.pop(_inm, None)
+                    except Exception:
+                        pass
+                elif _cmk in ("ParameterDeclarationStatement", "ParameterDeclaration"):
+                    try:
+                        _cp_d = json.loads(_cm_node.to_json())
+                        if (isinstance(_cp_d, dict)
+                                and _cp_d.get("kind") == "ParameterDeclarationStatement"
+                                and isinstance(_cp_d.get("parameter"), dict)):
+                            _cp_d = _cp_d["parameter"]
+                    except Exception:
+                        _cp_d = None
+                    if isinstance(_cp_d, dict):
+                        _decl_names = []
+                        for _d in (_cp_d.get("declarators") or ()):
+                            if isinstance(_d, dict):
+                                _dn = ((_d.get("name") or {}).get("text")) or ""
+                                if _dn:
+                                    _decl_names.append(_dn)
+                        _eval_scope = _build_cu_scope(_t_cu_wild, _t_cu_direct, _t_cu_shadow)
+                        for _dn in _decl_names:
+                            if _dn not in _t_cu_direct:
+                                _eval_scope.pop(_dn, None)
+                        _t_cu_shadow.update(_decl_names)
+                        _prev_mod = fo4_state._CUR_MODULE[0]
+                        _had_r3_pkg = "<packages>" in fo4_state._R3_PARAMS
+                        _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+                        try:
+                            fo4_state._R3_PARAMS["<packages>"] = {}
+                            extract_decl_widths(
+                                {"kind": "CompilationUnit", "members": [_cp_d]},
+                                "<packages>",
+                                _eval_scope,
+                                use_pkg_params=False,
+                            )
+                            _after_cu = fo4_state._R3_PARAMS.get("<packages>", {})
+                            for _dn in _decl_names:
+                                if _dn not in _t_cu_direct and _dn in _after_cu:
+                                    _t_cu_direct[_dn] = _after_cu[_dn]
+                            if any(_dn not in _t_cu_direct for _dn in _decl_names):
+                                _fb_scope = dict(_eval_scope)
+                                for _dn in _decl_names:
+                                    if _dn in _t_cu_direct:
+                                        _fb_scope[_dn] = _t_cu_direct[_dn]
+                                _fb_pm = extract_param_values(
+                                    {"kind": "CompilationUnit", "members": [_cp_d]},
+                                    overrides=_fb_scope,
+                                )
+                                for _dn in _decl_names:
+                                    if _dn not in _t_cu_direct and _dn in _fb_pm:
+                                        _t_cu_direct[_dn] = _fb_pm[_dn]
+                        finally:
+                            fo4_state._CUR_MODULE[0] = _prev_mod
+                            if _had_r3_pkg:
+                                fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
+                            else:
+                                fo4_state._R3_PARAMS.pop("<packages>", None)
+                elif _cmk == "TypedefDeclaration":
+                    try:
+                        _td_d = json.loads(_cm_node.to_json())
+                    except Exception:
+                        _td_d = None
+                    if isinstance(_td_d, dict):
+                        _prev_mod = fo4_state._CUR_MODULE[0]
+                        _had_r3_pkg = "<packages>" in fo4_state._R3_PARAMS
+                        _prev_r3_pkg = dict(fo4_state._R3_PARAMS.get("<packages>", {}))
+                        try:
+                            fo4_state._R3_PARAMS["<packages>"] = {}
+                            extract_decl_widths(
+                                {"kind": "CompilationUnit", "members": [_td_d]},
+                                "<packages>",
+                                _build_cu_scope(_t_cu_wild, _t_cu_direct, _t_cu_shadow),
+                                use_pkg_params=False,
+                            )
+                        finally:
+                            fo4_state._CUR_MODULE[0] = _prev_mod
+                            if _had_r3_pkg:
+                                fo4_state._R3_PARAMS["<packages>"] = _prev_r3_pkg
+                            else:
+                                fo4_state._R3_PARAMS.pop("<packages>", None)
+        _tree_cu_scope[_t_idx] = _build_cu_scope(_t_cu_wild, _t_cu_direct, _t_cu_shadow)
     if package_func_map:
         logger.debug("[PKG-FUNC] registered %d package function(s): %s",
                      len(package_func_map), sorted(package_func_map.keys())[:8])
 
     # P-2 (ledger 50.36): the module walks locate a dropped generate-for
     # body on these trees (the AST JSON has no source locations).
-    ast_extract._GEN_NOBLOCK_TREES[0] = tuple(comp.getSyntaxTrees())
+    ast_extract._GEN_NOBLOCK_TREES[0] = _syntax_trees
     # Printed by the process that writes the report (unsharded, or the
     # merge), never by a --shard-out worker.
     ast_extract._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
-    for tree in comp.getSyntaxTrees():
+    def _has_any_ifgen(root):
+        if not isinstance(root, (dict, list)):
+            return False
+        stack = [root]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if not isinstance(cur, (dict, list)):
+                continue
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if isinstance(cur, dict):
+                if cur.get("kind") == "IfGenerate":
+                    return True
+                for _v in cur.values():
+                    if isinstance(_v, (dict, list)):
+                        stack.append(_v)
+            else:
+                for _it in cur:
+                    if isinstance(_it, (dict, list)):
+                        stack.append(_it)
+        return False
+
+    for _t_idx, tree in enumerate(_syntax_trees):
         def extract_nodes(node):
             if node is None: return
             kind = get_safe(node.kind, "name", str(getattr(node, "kind", "")))
@@ -2198,7 +3614,7 @@ def _main_impl():
                     mod_json = json.loads(node.to_json())
                     if any(s in mod_name for s in cfg["debug_module_dump"]):
                         with open(f"debug_{mod_name}_ast.json", "w") as dbg_f:
-                            json.dump(mod_json, dbg_f, indent=2)
+                            json.dump(mod_json, dbg_f, indent=2, allow_nan=False)
                     fmap = dict(package_func_map)  # start with package funcs
                     fmap.update(extract_function_decls(mod_json))  # module overrides win
                     # W23-LOOPFORM: UNCONDITIONAL per-module stamp (unlike
@@ -2211,51 +3627,253 @@ def _main_impl():
                     # the old post-extract_param_values placement left it
                     # naming the PREVIOUS module (or None for the first).
                     fo4_state._CUR_MODULE[0] = mod_name
-                    pmap = extract_param_values(mod_json)
+                    _def_ov = {k: v for k, v in (elab_type_bits.get(mod_name) or {}).items()
+                               if v is not None}
+                    _cur_mod_cu_scope = _tree_cu_scope.get(_t_idx) or {}
+                    _mod_scope_base = dict(_cur_mod_cu_scope)
+                    if _pkg_r3_params:
+                        _imp_nodes = list((mod_json.get("header") or {}).get("imports") or ())
+                        _imp_nodes.extend(mod_json.get("members") or ())
+                        _mod_imports = []
+                        for _in in _imp_nodes:
+                            if not isinstance(_in, dict) or _in.get("kind") != "PackageImportDeclaration":
+                                continue
+                            for _it in (_in.get("items") or ()):
+                                if not isinstance(_it, dict) or _it.get("kind") != "PackageImportItem":
+                                    continue
+                                _ipkg = get_text_safe(_it.get("package"))
+                                _iit = _it.get("item")
+                                if not isinstance(_iit, dict) or not _ipkg:
+                                    continue
+                                _inm = "*" if (_iit.get("kind") == "Star" or get_text_safe(_iit) == "*") else get_text_safe(_iit)
+                                if _inm:
+                                    _mod_imports.append((_ipkg, _inm))
+                        _apply_two_pass_pkg_imports(_mod_scope_base, _mod_imports, _pkg_r3_params)
+                    pmap = extract_param_values(mod_json, overrides=_def_ov, scope_defaults=_mod_scope_base)
+                    _mod_unres_pnames = set()
+                    if _pkg_r3_params or _cur_mod_cu_scope:
+                        _hdr_params = (mod_json.get("header") or {}).get("parameters")
+                        _p_sources = []
+                        if isinstance(_hdr_params, dict):
+                            _p_sources.extend(_hdr_params.get("declarations") or ())
+                            _p_sources.extend(_hdr_params.get("parameters") or ())
+                        _p_sources.extend(mod_json.get("members") or ())
+                        for _ps in _p_sources:
+                            if not isinstance(_ps, dict):
+                                continue
+                            _pd = _ps.get("parameter") if _ps.get("kind") == "ParameterDeclarationStatement" else _ps
+                            if isinstance(_pd, dict) and _pd.get("kind") == "ParameterDeclaration":
+                                for _d in (_pd.get("declarators") or ()):
+                                    if isinstance(_d, dict):
+                                        _dn = ((_d.get("name") or {}).get("text")) or ""
+                                        if _dn and _dn not in pmap:
+                                            _mod_unres_pnames.add(_dn)
                     # W25-C (ledger 47.2 part C): census-only sibling --
                     # body localparams sit under the SAME
                     # ParameterDeclarationStatement wrapper extract_param_
                     # values cannot see into; diagnostic-only, does not
                     # touch pmap/_R3_PARAMS/_GLOBAL_PARAM_VALUES.
-                    _census_scan_wrapper_params(mod_json, "body", pmap)
-                    extract_decl_widths(mod_json, mod_name, pmap)  # W8 R3
+                    _census_pmap = {
+                        **{k: v for k, v in _mod_scope_base.items() if k not in _mod_unres_pnames},
+                        **pmap,
+                    } if _mod_scope_base else pmap
+                    _census_scan_wrapper_params(mod_json, "body", _census_pmap)
+                    if not (_pkg_r3_params or _cur_mod_cu_scope):
+                        extract_decl_widths(mod_json, mod_name, pmap)  # W8 R3
+                    else:
+                        _edw_pmap = {k: v for k, v in _mod_scope_base.items() if k not in _mod_unres_pnames}
+                        _edw_pmap.update(pmap)
+                        extract_decl_widths(mod_json, mod_name, _edw_pmap, use_pkg_params=False)  # W8 R3
+                    _mod_shadow = (
+                        set(pmap.keys())
+                        | _mod_unres_pnames
+                        | set(fo4_state._R3_DECL.get(mod_name, {}).keys())
+                        | ast_extract._collect_module_local_nonparam_names(mod_json)
+                    )
+                    _scope_ext = {k: v for k, v in _mod_scope_base.items() if k not in _mod_shadow}
                     if fo4_state._WIDTH_DUMP is not None:   # R2e sidecar
                         fo4_state._WDUMP_PARAMS[mod_name] = dict(pmap)
                     if fo4_state._MUX_TRACE:           # W8 LDE_MUX_TRACE
                         fo4_state._TRACE_CUR_MODULE[0] = mod_name
-                    walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap, const_map=pmap)
-                    parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
-                    # L1: per-psig walks, ONLY for defs whose syntax has a bare
-                    # param-conditional IfGenerate AND whose elaborated psigs
-                    # were surveyed. Real per-psig parameter values overlay the
-                    # declaration defaults so loop bounds unroll with instance
-                    # truth; arm choice comes from fo4_state._IFGEN_SELECTION inside the
-                    # walk (via fo4_state._PSIG_CTX).
-                    # [PSIG-SCAN] observability: the scan-hit check is run
-                    # UNCONDITIONALLY (quick mode) so a silent run still shows
-                    # which defs have the construct and where the pipeline
-                    # stopped (syntax-hit vs survey-recorded vs walked).
                     _by_psig = fo4_state._IFGEN_SELECTION.get(mod_name)
-                    if _scan_bare_ifgen(mod_json, mod_name, quick=True):
+                    _all_psigs = _surveyed_psigs.get(mod_name)
+                    _ov_keys = set()
+                    if target_inst is not None and (
+                        _survey_truncated[0]
+                        or mod_name in _surveyed_failed_defs
+                        or (mod_name != _top_dname and mod_name not in _surveyed_defs)
+                    ):
+                        _ov_keys.update(pmap.keys())
+                    elif _all_psigs:
+                        for _ps, _rp in _all_psigs.items():
+                            for _pk, _pv in (_rp or {}).items():
+                                if _pk in pmap and _pv != pmap[_pk]:
+                                    _ov_keys.add(_pk)
+                            for _pk, _ in _ps:
+                                if _pk in pmap and _pk not in (_rp or {}):
+                                    _ov_keys.add(_pk)
+                    if (_all_psigs and (len(_all_psigs) >= 2 or _ov_keys)) or _survey_truncated[0]:
+                        fo4_state._MODULE_WALK_SPEC[mod_name] = (mod_json, fmap, _def_ov, _mod_scope_base, _scope_ext)
+                    _def_cm = (
+                        extract_param_values(mod_json, overrides=_def_ov, skip_keys=_ov_keys,
+                                             scope_defaults=_mod_scope_base)
+                        if _ov_keys else pmap
+                    )
+                    _def_pt = extract_param_types(mod_json, _def_cm)
+                    fo4_state._MODULE_CONST_MAPS[mod_name] = (_def_cm, _def_pt)
+                    _def_ucm = None
+                    if _ov_keys:
+                        _def_ucm_list = []
+                        for _ps, _rp in sorted((_all_psigs or {}).items()):
+                            _uov = dict(_def_ov)
+                            _uov.update(_rp or {})
+                            _uskip = {_pk for _pk, _ in _ps} - set((_rp or {}).keys())
+                            _def_ucm_list.append(
+                                extract_param_values(mod_json, overrides=_uov, skip_keys=_uskip,
+                                                     scope_defaults=_mod_scope_base)
+                            )
+                        if (not _def_ucm_list or _survey_truncated[0]
+                                or mod_name in _surveyed_failed_defs
+                                or (mod_name != _top_dname and mod_name not in _surveyed_defs)):
+                            _def_ucm_list.append(pmap)
+                            if (_survey_truncated[0] or mod_name in _surveyed_failed_defs
+                                    or (mod_name != _top_dname and mod_name not in _surveyed_defs)):
+                                _def_ucm_list.append(None)
+                        _def_ucm = tuple(_def_ucm_list)
+                    _saved_psym = fo4_state._PARAM_SYM_OUT[0]
+                    _saved_freads = fo4_state._FOLDED_READS_OUT[0]
+                    _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
+                    _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+                    _saved_cedepth = fo4_state._COND_ELSE_DEPTH[0]
+                    _sym_lhs = set()
+                    _sym_reads = set()
+                    _sym_inst = {}
+                    _fold_reads = set()
+                    _opt_writes = set()
+                    fo4_state._PARAM_SYM_OUT[0] = [_sym_lhs, _sym_reads, {}, _sym_inst] if _def_ucm is not None else None
+                    fo4_state._FOLDED_READS_OUT[0] = _fold_reads
+                    fo4_state._OPT_WRITE_OUT[0] = _opt_writes
+                    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+                    fo4_state._COND_ELSE_DEPTH[0] = 0
+                    _walk_cm = {**_scope_ext, **_def_cm} if _scope_ext else _def_cm
+                    _walk_ucm = (
+                        tuple({**_scope_ext, **u} if isinstance(u, dict) else u for u in _def_ucm)
+                        if (_def_ucm is not None and _scope_ext)
+                        else _def_ucm
+                    )
+                    _anon_seq_before = fo4_state._GEN_ANON_SEQ[0]
+                    _gen_bound_before = len(fo4_state._DIAG_GEN_BOUND)
+                    _gen_noblock_before = len(fo4_state._DIAG_GEN_NOBLOCK)
+                    try:
+                        walk_json_for_assignments(mod_json, module_map[mod_name], func_map=fmap,
+                                                  const_map=_walk_cm, param_types=_def_pt,
+                                                  unroll_const_map=_walk_ucm)
+                    finally:
+                        fo4_state._PARAM_SYM_OUT[0] = _saved_psym
+                        fo4_state._FOLDED_READS_OUT[0] = _saved_freads
+                        fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
+                        fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
+                        fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth
+                    if _def_ucm is not None:
+                        _mod_stripped = frozenset(ast_extract._active_stripped_params(_def_cm, _def_ucm))
+                        if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:
+                            fo4_state._SIGMAP_PARAM_SYM[id(module_map[mod_name])] = (
+                                frozenset(_sym_lhs),
+                                frozenset(_sym_reads),
+                                _mod_stripped,
+                                {k: frozenset(v) for k, v in _sym_inst.items()},
+                            )
+                    if _fold_reads:
+                        fo4_state._SIGMAP_FOLDED_READS[id(module_map[mod_name])] = frozenset(_fold_reads)
+                    if _opt_writes:
+                        fo4_state._SIGMAP_OPT_WRITES[id(module_map[mod_name])] = frozenset(_opt_writes)
+                    parse_module_interface(mod_json, port_map[mod_name], inst_map[mod_name])
+                    # L1: per-psig walks, for defs whose syntax has a bare
+                    # param-conditional IfGenerate, a LoopGenerate, a
+                    # param-bounded for loop, OR any surveyed parameter override
+                    # whose elaborated psigs were surveyed. Real per-psig
+                    # parameter values overlay the declaration defaults so loop
+                    # bounds and select indices resolve with instance truth; arm
+                    # choice comes from fo4_state._IFGEN_SELECTION inside the
+                    # walk (via fo4_state._PSIG_CTX).
+                    _has_bare_ig = _scan_bare_ifgen(mod_json, mod_name, quick=True)
+                    if _has_bare_ig:
                         fo4_state._PSIG_SCAN_HITS.append(mod_name)
-                    if _by_psig:
+                    if _by_psig and any(
+                        r.get('sel') or r.get('unsel') or r.get('loop_sel') or r.get('loop_unsel')
+                        for r in _by_psig.values()
+                    ):
                         fo4_state._PSIG_SURVEY_DEFS.append(mod_name)
-                    if _by_psig and _scan_bare_ifgen(mod_json, mod_name):
-                        _t_psig = time.time()
-                        for _ps, _rec in _by_psig.items():
-                            _cm = dict(pmap)
-                            _cm.update(_rec.get('params') or {})
-                            fo4_state._PSIG_CTX[0] = (mod_name, _ps)
-                            try:
-                                _pm = {}
-                                walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_cm)
-                                fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
-                            finally:
-                                fo4_state._PSIG_CTX[0] = None
-                        fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
-                        fo4_state._PSIG_STATS[0] += 1
-                        fo4_state._PSIG_STATS[1] += len(_by_psig)
-                        fo4_state._PSIG_STATS[2] += time.time() - _t_psig
+                    if _by_psig and (_has_bare_ig or _has_loop_generate(mod_json) or _has_param_for_loop(mod_json) or _ov_keys):
+                        if _has_bare_ig:
+                            _scan_bare_ifgen(mod_json, mod_name)
+                        _force_eager_psig = bool(
+                            len(_by_psig) <= 8
+                            or env_raw("LDE_SURVEY_DUMP")
+                            or _WALK_TRACE_ON[0]
+                            or fo4_state._WIDTH_DUMP is not None
+                        )
+                        if not _force_eager_psig:
+                            fo4_state._PSIG_LAZY_RECIPES[mod_name] = (
+                                mod_json, fmap, _def_ov, _mod_scope_base, _scope_ext, _by_psig
+                            )
+                            fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
+                            fo4_state._PSIG_STATS[0] += 1
+                        else:
+                            _t_psig = time.time()
+                            _has_ifgen_any = _has_bare_ig or _has_any_ifgen(mod_json)
+                            for _ps, _rec in _by_psig.items():
+                                _rp = _rec.get('params') or {}
+                                _ov = dict(_def_ov)
+                                _ov.update(_rp)
+                                _skip_p = {_pk for _pk, _ in _ps} - set(_rp.keys())
+                                _cm = extract_param_values(mod_json, overrides=_ov, skip_keys=_skip_p,
+                                                           scope_defaults=_mod_scope_base)
+                                _pt = extract_param_types(mod_json, _cm)
+                                fo4_state._PSIG_CONST_MAPS[(mod_name, _ps)] = (_cm, _pt)
+                                _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
+                                if (not _ov_keys and not _has_ifgen_any
+                                        and not (_rec.get('sel') or _rec.get('unsel')
+                                                 or _rec.get('loop_sel') or _rec.get('loop_unsel'))
+                                        and _psig_walk_cm == _walk_cm and _pt == _def_pt
+                                        and fo4_state._GEN_ANON_SEQ[0] == _anon_seq_before
+                                        and len(fo4_state._DIAG_GEN_BOUND) == _gen_bound_before
+                                        and len(fo4_state._DIAG_GEN_NOBLOCK) == _gen_noblock_before
+                                        and not _WALK_TRACE_ON[0]
+                                        and not env_raw("LDE_SURVEY_DUMP")
+                                        and fo4_state._WIDTH_DUMP is None
+                                        and not fo4_state._MUX_TRACE):
+                                    fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = module_map[mod_name]
+                                    continue
+                                fo4_state._PSIG_CTX[0] = (mod_name, _ps)
+                                _saved_freads_p = fo4_state._FOLDED_READS_OUT[0]
+                                _saved_owrite_p = fo4_state._OPT_WRITE_OUT[0]
+                                _saved_owdepth_p = fo4_state._OPTIONAL_WRITE_DEPTH[0]
+                                _saved_cedepth_p = fo4_state._COND_ELSE_DEPTH[0]
+                                _fold_reads_p = set()
+                                _opt_writes_p = set()
+                                fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
+                                fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
+                                fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
+                                fo4_state._COND_ELSE_DEPTH[0] = 0
+                                try:
+                                    _pm = {}
+                                    walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_psig_walk_cm, param_types=_pt)
+                                    fo4_state._PSIG_MODULE_MAP[(mod_name, _ps)] = _pm
+                                    if _fold_reads_p:
+                                        fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
+                                    if _opt_writes_p:
+                                        fo4_state._SIGMAP_OPT_WRITES[id(_pm)] = frozenset(_opt_writes_p)
+                                finally:
+                                    fo4_state._PSIG_CTX[0] = None
+                                    fo4_state._FOLDED_READS_OUT[0] = _saved_freads_p
+                                    fo4_state._OPT_WRITE_OUT[0] = _saved_owrite_p
+                                    fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth_p
+                                    fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth_p
+                            fo4_state._PSIG_ACTIVE_DEFS.add(mod_name)
+                            fo4_state._PSIG_STATS[0] += 1
+                            fo4_state._PSIG_STATS[1] += len(_by_psig)
+                            fo4_state._PSIG_STATS[2] += time.time() - _t_psig
                 except Exception as e:
                     logger.error(f"AST Error in {mod_name}: {e}")
                     # W7-DCREC C2 (ruled): for depth-class failures, emit the
@@ -2413,6 +4031,344 @@ def _main_impl():
             logger.warning("[DIAG] eager-compose guard tripped (>100k drain rounds); stopping")
             break
     fo4_state._LAZY_FROZEN[0] = True
+    fo4_state._MODULE_WALK_SPEC.clear()
+    fo4_state._SIGMAP_PARAM_SYM.clear()
+    fo4_state._SIGMAP_FOLDED_READS.clear()
+    fo4_state._SIGMAP_OPT_WRITES.clear()
+    # Populate post-eager-compose non-parameter symbol leaves for _safe_param_map()
+    # without altering _SIGNAL_LEAF_NAMES (legacy lazy/eager _is_parameter_name parity).
+    fo4_state._NONPARAM_LEAF_NAMES.clear()
+    for _sk in global_signal_map:
+        _lf = _sk.rsplit('.', 1)[-1]
+        _b = _lf.find('[')
+        if _b >= 0:
+            _lf = _lf[:_b]
+        if _lf:
+            fo4_state._NONPARAM_LEAF_NAMES.add(_lf)
+            if _lf.endswith('_dpin') and len(_lf) > 5:
+                fo4_state._NONPARAM_LEAF_NAMES.add(_lf[:-5])
+    _np_out = fo4_state._NONPARAM_LEAF_NAMES
+    _np_seen = set()
+    _np_keepalive = []
+    _np_prune = tuple(p.lower() for p in (cfg.get("prune_instance_substrings") or ()))
+    _np_has_defparam = []
+
+    # Universal SyntaxTree non-parameter declaration scan across user trees only
+    # (covers GenericClassDef, ClassDeclaration, VariablePattern, ForeachLoopList,
+    # let/assertion ports, etc. without touching built-in std methods). Run
+    # before _np_walk_scope so DefParam presence disables leaf-body dedup.
+    try:
+        _SK = pyslang.syntax.SyntaxKind
+
+        def _np_add_tok(_tok):
+            if _tok is None:
+                return
+            _raw = (getattr(_tok, "rawText", "") or "").strip()
+            _val = (getattr(_tok, "valueText", "") or _raw).strip()
+            if _val and (_val[0].isalpha() or _val[0] in ("_", "$") or _raw.startswith("\\")):
+                _np_out.add(_val)
+                if _raw.startswith("\\") and _raw != _val:
+                    _np_out.add(_raw)
+
+        def _np_syn_decls(_nd):
+            for _d in getattr(_nd, "declarators", ()):
+                _np_add_tok(getattr(_d, "name", None))
+
+        def _np_syn_cprop(_nd):
+            _d = getattr(_nd, "declaration", None)
+            if _d is not None:
+                _np_syn_decls(_d)
+
+        def _np_syn_decl_name(_nd):
+            _np_add_tok(getattr(getattr(_nd, "declarator", None), "name", None))
+
+        def _np_syn_name(_nd):
+            _np_add_tok(getattr(_nd, "name", None))
+
+        def _np_syn_vpat(_nd):
+            _np_add_tok(getattr(_nd, "variableName", None))
+
+        def _np_syn_foreach(_nd):
+            for _lv in getattr(_nd, "loopVariables", ()):
+                _np_add_tok(getattr(_lv, "identifier", _lv))
+
+        def _np_syn_clocking(_nd):
+            for _d in getattr(_nd, "decls", ()):
+                _np_add_tok(getattr(_d, "name", None))
+
+        def _np_syn_array_method(_nd):
+            if getattr(_nd, "constraints", None) is not None:
+                return
+            _m = getattr(_nd, "method", None)
+            _got_explicit = False
+            if _m is not None and getattr(_m, "kind", None) == _SK.InvocationExpression:
+                _al = getattr(_m, "arguments", None)
+                _params = list(getattr(_al, "parameters", ())) if _al is not None else []
+                if len(_params) == 1 and getattr(_params[0], "kind", None) == _SK.OrderedArgument:
+                    _e = getattr(_params[0], "expr", None)
+                    while _e is not None and getattr(_e, "kind", None) in (
+                        _SK.SimplePropertyExpr,
+                        _SK.SimpleSequenceExpr,
+                        _SK.ParenthesizedExpression,
+                    ):
+                        _e = getattr(_e, "expr", getattr(_e, "expression", None))
+                    if _e is not None and getattr(_e, "kind", None) == _SK.IdentifierName:
+                        _np_add_tok(getattr(_e, "identifier", None))
+                        _got_explicit = True
+            if not _got_explicit and getattr(_nd, "args", None) is not None:
+                _np_out.add("item")
+
+        _np_syn_table = {
+            _SK.DataDeclaration: _np_syn_decls,
+            _SK.NetDeclaration: _np_syn_decls,
+            _SK.UserDefinedNetDeclaration: _np_syn_decls,
+            _SK.PortDeclaration: _np_syn_decls,
+            _SK.LocalVariableDeclaration: _np_syn_decls,
+            _SK.ClassPropertyDeclaration: _np_syn_cprop,
+            _SK.ForVariableDeclaration: _np_syn_decl_name,
+            _SK.FunctionPort: _np_syn_decl_name,
+            _SK.ImplicitAnsiPort: _np_syn_decl_name,
+            _SK.ExplicitAnsiPort: _np_syn_name,
+            _SK.AssertionItemPort: _np_syn_name,
+            _SK.VariablePattern: _np_syn_vpat,
+            _SK.ForeachLoopList: _np_syn_foreach,
+            _SK.ClockingItem: _np_syn_clocking,
+            _SK.ArrayOrRandomizeMethodExpression: _np_syn_array_method,
+            _SK.DefParam: lambda _nd: _np_has_defparam.append(True),
+            _SK.BindDirective: lambda _nd: _np_has_defparam.append(True),
+        }
+        for _st in comp.getSyntaxTrees():
+            _st.root.visit(lookup_table=_np_syn_table)
+    except Exception as _np_exc:
+        logger.debug(f"[NONPARAM] syntax scan skipped: {_np_exc}")
+        _np_has_defparam.append(True)
+
+    _pa = pyslang.ast
+    _np_cls_var = _pa.VariableSymbol
+    _np_cls_net = _pa.NetSymbol
+    _np_cls_port = _pa.PortSymbol
+    _np_cls_mport = _pa.MultiPortSymbol
+    _np_cls_ifport = _pa.InterfacePortSymbol
+    _np_cls_modport_p = _pa.ModportPortSymbol
+    _np_cls_iter = _pa.IteratorSymbol
+    _np_cls_clkvar = _pa.ClockVarSymbol
+    _np_cls_patvar = _pa.PatternVarSymbol
+    _np_cls_cprop = _pa.ClassPropertySymbol
+    _np_cls_farg = _pa.FormalArgumentSymbol
+    _np_cls_genblk = _pa.GenerateBlockSymbol
+    _np_cls_genarr = _pa.GenerateBlockArraySymbol
+    _np_cls_proc = _pa.ProceduralBlockSymbol
+    _np_cls_cont = _pa.ContinuousAssignSymbol
+    _np_cls_subr = _pa.SubroutineSymbol
+    _np_cls_sblk = _pa.StatementBlockSymbol
+    _np_cls_modport = _pa.ModportSymbol
+    _np_cls_clkblk = _pa.ClockingBlockSymbol
+    _np_cls_class = _pa.ClassType
+    _np_cls_inst = _pa.InstanceSymbol
+    _np_cls_instarr = _pa.InstanceArraySymbol
+    _np_cls_body = _pa.InstanceBodySymbol
+    _np_cls_param = _pa.ParameterSymbol
+    _np_cls_tparam = _pa.TypeParameterSymbol
+    _np_cls_vdecl = _pa.VariableDeclStatement
+    _np_cls_block = _pa.BlockStatement
+    _np_cls_foreach = _pa.ForeachLoopStatement
+    _np_cls_vpat = _pa.VariablePattern
+    _np_cls_named = _pa.NamedValueExpression
+    _np_cls_call = _pa.CallExpression
+    _np_sym_types = frozenset((
+        _np_cls_var, _np_cls_net, _np_cls_port, _np_cls_mport,
+        _np_cls_ifport, _np_cls_modport_p, _np_cls_iter,
+        _np_cls_clkvar, _np_cls_patvar, _np_cls_cprop,
+    ))
+    _np_init_types = frozenset((_np_cls_var, _np_cls_net, _np_cls_cprop))
+    _np_subr_types = frozenset((_np_cls_var, _np_cls_farg))
+    _np_scope_types = frozenset((_np_cls_sblk, _np_cls_modport, _np_cls_clkblk, _np_cls_class))
+    _np_if_types = frozenset((_np_cls_ifport, _np_cls_modport_p))
+    _np_no_loc = pyslang.SourceLocation.NoLocation
+    _np_leaf_sigs = set()
+    _np_plain_leaf_defs = set()
+    _np_saw_call = [False]
+    _np_dedup_ok = not _np_has_defparam
+
+    def _np_body_sig(body_sym):
+        if not _np_dedup_ok or type(body_sym) is not _np_cls_body:
+            return None
+        _def = getattr(body_sym, "definition", None)
+        _dnm = getattr(_def, "name", "") or ""
+        if not _dnm:
+            return None
+        _ps = []
+        for _m in body_sym:
+            _mtp = type(_m)
+            if _mtp is _np_cls_param:
+                _pv = getattr(_m, "value", None)
+                _pt = getattr(_m, "type", None)
+                _pct = getattr(_pt, "canonicalType", _pt) if _pt is not None else None
+                _ps.append(("P", getattr(_m, "name", ""), str(_pv), str(_pct)))
+            elif _mtp is _np_cls_tparam:
+                _ta = getattr(_m, "typeAlias", None)
+                _tt = getattr(getattr(_ta, "targetType", None), "type", None)
+                _tct = getattr(_tt, "canonicalType", _tt) if _tt is not None else None
+                _ps.append(("T", getattr(_m, "name", ""), str(_tct)))
+        return (_dnm, tuple(_ps))
+
+    def _np_proc_cb(node):
+        _ntp = type(node)
+        if _ntp is _np_cls_vdecl:
+            _vs = getattr(node, "symbol", None)
+            if _vs is not None and _vs.name:
+                _np_out.add(_vs.name)
+        elif _ntp is _np_cls_block:
+            _br = getattr(node, "blockSymbol", None)
+            if _br is not None:
+                for _bm in _br:
+                    if type(_bm) in _np_sym_types and _bm.name:
+                        _np_out.add(_bm.name)
+        elif _ntp is _np_cls_foreach:
+            for _ld in getattr(node, "loopDims", ()):
+                _lv = getattr(_ld, "loopVar", None)
+                if _lv is not None and _lv.name:
+                    _np_out.add(_lv.name)
+        elif _ntp is _np_cls_vpat:
+            _pv = getattr(node, "variable", None)
+            if _pv is not None and _pv.name:
+                _np_out.add(_pv.name)
+        elif _ntp is _np_cls_named:
+            _nsym = getattr(node, "symbol", None)
+            if type(_nsym) is _np_cls_iter and _nsym.name:
+                _np_out.add(_nsym.name)
+        elif _ntp is _np_cls_call:
+            _np_saw_call[0] = True
+            _sub = getattr(node, "subroutine", None)
+            if (
+                type(_sub) is _np_cls_subr
+                and getattr(_sub, "location", None) != _np_no_loc
+                and id(_sub) not in _np_seen
+            ):
+                _np_seen.add(id(_sub))
+                _np_keepalive.append(_sub)
+                _sub.visit(_np_proc_cb)
+                for _sm in _sub:
+                    if type(_sm) in _np_subr_types and _sm.name:
+                        _np_out.add(_sm.name)
+                _ps = getattr(_sub, "parentScope", None)
+                if _ps is not None and id(_ps) not in _np_seen:
+                    _np_seen.add(id(_ps))
+                    _np_keepalive.append(_ps)
+                    for _pm in _ps:
+                        _pmtp = type(_pm)
+                        if _pmtp in _np_sym_types:
+                            if _pm.name:
+                                _np_out.add(_pm.name)
+                            if _pmtp in _np_init_types:
+                                _pini = getattr(_pm, "initializer", None)
+                                if _pini is not None:
+                                    _pini.visit(_np_proc_cb)
+
+    def _np_walk_inst(sym, pruned=False):
+        _nm_l = (getattr(sym, "name", "") or "").lower()
+        _is_pruned = pruned or bool(_np_prune and any(_p in _nm_l for _p in _np_prune))
+        _stp = type(sym)
+        if _stp is _np_cls_inst:
+            for _pc in getattr(sym, "portConnections", ()):
+                _pexpr = getattr(_pc, "expression", None)
+                if _pexpr is not None:
+                    _pexpr.visit(_np_proc_cb)
+            if not _is_pruned:
+                _np_walk_scope(sym.body)
+        elif _stp is _np_cls_instarr:
+            for _el in getattr(sym, "elements", ()):
+                _np_walk_inst(_el, pruned=_is_pruned)
+
+    def _np_walk_scope(scope):
+        if scope is None:
+            return False
+        _key = id(scope)
+        if _key in _np_seen:
+            return False
+        _dnm = ""
+        if _np_dedup_ok and type(scope) is _np_cls_body:
+            _def = getattr(scope, "definition", None)
+            _dnm = getattr(_def, "name", "") or ""
+            if _dnm and _dnm in _np_plain_leaf_defs:
+                _np_seen.add(_key)
+                _np_keepalive.append(scope)
+                return False
+        _bsig = _np_body_sig(scope)
+        if _bsig is not None and _bsig in _np_leaf_sigs:
+            _np_seen.add(_key)
+            _np_keepalive.append(scope)
+            return False
+        _np_seen.add(_key)
+        _np_keepalive.append(scope)
+        _has_sub_or_if = False
+        _plain_ok = bool(_dnm)
+        _call_before = _np_saw_call[0]
+        for _sym in scope:
+            _stp = type(_sym)
+            if _stp in _np_sym_types:
+                if _sym.name:
+                    _np_out.add(_sym.name)
+                if _stp in _np_if_types:
+                    _has_sub_or_if = True
+                    _plain_ok = False
+                if _stp in _np_init_types:
+                    _ini = getattr(_sym, "initializer", None)
+                    if _ini is not None:
+                        _ini.visit(_np_proc_cb)
+            elif _stp is _np_cls_tparam:
+                _plain_ok = False
+            elif _stp is _np_cls_genblk:
+                _plain_ok = False
+                if not getattr(_sym, "isUninstantiated", False):
+                    if _np_walk_scope(_sym):
+                        _has_sub_or_if = True
+            elif _stp is _np_cls_genarr:
+                _plain_ok = False
+                for _ge in _sym.entries:
+                    if not getattr(_ge, "isUninstantiated", False):
+                        if _np_walk_scope(_ge):
+                            _has_sub_or_if = True
+            elif _stp in _np_scope_types:
+                _plain_ok = False
+                if _np_walk_scope(_sym):
+                    _has_sub_or_if = True
+            elif _stp is _np_cls_proc or _stp is _np_cls_cont:
+                _sym.visit(_np_proc_cb)
+            elif _stp is _np_cls_subr:
+                _plain_ok = False
+                if getattr(_sym, "location", None) == _np_no_loc or id(_sym) in _np_seen:
+                    continue
+                _np_seen.add(id(_sym))
+                _np_keepalive.append(_sym)
+                _sym.visit(_np_proc_cb)
+                for _sm in _sym:
+                    if type(_sm) in _np_subr_types and _sm.name:
+                        _np_out.add(_sm.name)
+            elif _stp is _np_cls_inst or _stp is _np_cls_instarr:
+                _has_sub_or_if = True
+                _plain_ok = False
+                _np_walk_inst(_sym)
+        if _bsig is not None and not _has_sub_or_if:
+            _np_leaf_sigs.add(_bsig)
+        if _plain_ok and not _has_sub_or_if and _np_saw_call[0] == _call_before:
+            _np_plain_leaf_defs.add(_dnm)
+        return _has_sub_or_if
+
+    _np_roots = (
+        list(elab_inst_map.values())
+        + list(fo4_state._PSIG_WIDTH_BODIES.values())
+        + list(fo4_state._PACKAGE_BODIES)
+        + list(getattr(comp.getRoot(), "compilationUnits", ()))
+    )
+    for _ebody in _np_roots:
+        if _ebody is None:
+            continue
+        try:
+            _np_walk_scope(_ebody)
+        except Exception as _np_exc:
+            logger.debug(f"[NONPARAM] scope walk skipped: {_np_exc}")
+    _np_keepalive.clear()
     # W22 A2: elab_inst_map / _PSIG_WIDTH_BODIES stop growing exactly
     # here (see hierarchy.py:126/:132/:993 for the only three writers, all
     # pre-freeze); the W1/W2 width-body caches are belt-and-braces cleared at
@@ -2422,6 +4378,8 @@ def _main_impl():
     # rather than assumed.
     fo4_state._W1_NEGATIVE_CACHE.clear()
     fo4_state._W2_DEEPFIND_CACHE.clear()
+    fo4_state._ALL_WIDTH_BODIES_CACHE.clear()
+    fo4_state._INST_ALL_PARAMS_CACHE.clear()
     fo4_state._W1_GENERATION[0] += 1
     logger.info(f"[DIAG] eager-compose (P1.4 Option B): {_eager_sites} armed sites composed, "
                 f"+{len(global_signal_map) - _eager_before} keys, "
@@ -2432,18 +4390,25 @@ def _main_impl():
     # `base[` prefix. After this, the enum-entry fallback in calculate_tree_delay
     # is a dict lookup instead of a full map scan.
     fo4_state._ARRAY_BASE_INDEX.clear()
+    fo4_state._ARRAY_SYM_INDEX.clear()
+    fo4_state._ARRAY_PARAM_SYM_INDEX.clear()
+    fo4_state._DOT_CHILD_BASES.clear()
     fo4_state._DPIN_ARRAY_BASES.clear()
     for _k in global_signal_map.keys():
         _br = _k.find('[')
-        if _br < 0: continue
         if _k.endswith("_dpin"):
             # EPSILON: bracketed flop-site keys (arr_q[g_x]_dpin), indexed by
             # pre-'[' base for the bracket-aware QPIN *classing* (log-only;
             # the delay-path enum fallback still excludes _dpin by design).
-            fo4_state._DPIN_ARRAY_BASES.add(_k[:_br])
+            if _br >= 0:
+                fo4_state._DPIN_ARRAY_BASES.add(_k[:_br])
             continue
-        _pfx = _k[:_br + 1]  # includes the '['
-        fo4_state._ARRAY_BASE_INDEX.setdefault(_pfx, []).append(_k)
+        if _br >= 0:
+            _pfx = _k[:_br + 1]  # includes the '['
+            fo4_state._ARRAY_BASE_INDEX.setdefault(_pfx, []).append(_k)
+            fo4_state.index_array_sym_key(_k)
+            fo4_state.index_array_param_sym_key(_k)
+        fo4_state.index_partial_override_key(_k)
     # M4-P1b whole-struct-from-children: index the member-array prefixes so a
     # whole-struct read can find its `X.member[i]` children in O(1). Keyed by
     # the struct base X (the prefix before the last '.member' that carries the
@@ -2595,12 +4560,20 @@ def _main_impl():
                      "filters the endpoint set). Use one or the other.")
         sys.exit(1)
     if args.to:
-        _ab_pool = list(global_signal_map.keys())
-        _ab_to = _resolve_featab_key(args.to, _ab_pool, "--to", logger)
+        _ab_to_pool = list(global_signal_map.keys())
+        _ab_to = _resolve_featab_key(args.to, _ab_to_pool, "--to", logger)
         roots = [_ab_to]
         _ab_from = ""
         if args.from_key:
-            _ab_from = _resolve_featab_key(args.from_key, _ab_pool, "--from",
+            _ab_from_set = set(_ab_to_pool)
+            for _gk in _ab_to_pool:
+                if _gk.endswith("_dpin"):
+                    _ab_from_set.add(_gk[:-5])
+            for _p, _d in port_map.get(top_name, {}).items():
+                if _d in ("input", "inout"):
+                    _ab_from_set.add(f"{top_name}.{_p}")
+            _ab_from_pool = sorted(_ab_from_set)
+            _ab_from = _resolve_featab_key(args.from_key, _ab_from_pool, "--from",
                                            logger)
             if _ab_from == _ab_to:
                 logger.error("[featab] --from and --to resolve to the same "
@@ -2747,7 +4720,8 @@ def _main_impl():
     delay_calc.set_elab_services(hierarchy._is_parameter_name,
                                  hierarchy.get_bit_width_from_elaborator,
                                  hierarchy._lazy_splice_for,
-                                 hierarchy._inst_params)          # W23-C
+                                 hierarchy._inst_params,          # W23-C
+                                 hierarchy._inst_all_params)
     delay_calc._w31_reset(global_signal_map, elab_inst_map)       # W31-UNDER
     if not delay_calc._W31_OFF:
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "
@@ -2767,11 +4741,64 @@ def _main_impl():
                     "with a W30 chain or a W31 candidate, and on every run "
                     "the DEPTHMEMO census reads", bool(_w31_book),
                     ", ".join(_w31_book) or "no W30 chain, no W31 candidate")
-    _ctx = delay_calc.RunCtx(global_signal_map, memo, None, rhs_dependencies, elab_inst_map)
+    _all_roots_canon = list(roots)
+    _walk_roots = _all_roots_canon
+    _gctx_info = None
+    _new_sig_digests = None
+    _new_csr = None
+    _inc_plan = None
+    _walk_signal_map = global_signal_map
+    _new_root_dyn_edges = {}
+    if _cache_path:
+        _gctx_info = incremental.compute_global_ctx_digest(
+            top_name, port_map, inst_map, elab_inst_map, comp,
+            _w31_book, delay_calc._W31_R2_WD, delay_calc._W31B_KEYS,
+        )
+        _new_sig_digests = incremental.compute_signal_digests(global_signal_map)
+        _new_csr = incremental.build_reverse_csr(
+            global_signal_map, elab_inst_map=elab_inst_map
+        )
+        if _cache_write_enabled:
+            _walk_signal_map = incremental._TrackingSignalMap(global_signal_map)
+        if os.path.isfile(_cache_path):
+            _inc_plan = incremental.plan_tier3_incremental(
+                _cache_path,
+                _cache_pk,
+                _gctx_info["global_ctx_sha256"],
+                _new_sig_digests,
+                _gctx_info["array_bases"],
+                _gctx_info["struct_children"],
+                _gctx_info["dpin_array_bases"],
+                _new_csr,
+                _all_roots_canon,
+                bool(fo4_state._CAPPED_LOOPS),
+                bool(_w31_book),
+                logger,
+            )
+            if _inc_plan is not None:
+                _walk_roots = [r for r in _all_roots_canon if r in _inc_plan.dirty_roots]
+                logger.info(
+                    "[CACHE] Tier-3 incremental: recomputing %d/%d roots (reusing %d clean roots)",
+                    len(_walk_roots),
+                    len(_all_roots_canon),
+                    len(_all_roots_canon) - len(_walk_roots),
+                )
+                if _inc_plan.allow_lazy_memo and not fo4_state._FEATAB_FROM[0]:
+                    memo = incremental.LazyMemoOverlay(
+                        _inc_plan.reader,
+                        _inc_plan.impacted_nodes,
+                        old_memo_dyn_edges=_inc_plan.old_memo_dyn_edges,
+                        dyn_tracker=_walk_signal_map if _cache_write_enabled else None,
+                    )
+                    memo["@hits"] = 0
+                    memo["@misses"] = 0
+    _ctx = delay_calc.RunCtx(_walk_signal_map, memo, None, rhs_dependencies, elab_inst_map)
+
+    _gc_froze = False
 
     _t_calc_start = time.time()
     _global_timer = None
-    if args.timeout > 0:
+    if args.timeout > 0 and args.workers <= 1:
         # threading.Timer flips a flag from a background thread; calculate_tree_delay
         # polls it every fo4_state._ABORT_CHECK_PERIOD recursive entries. This works around
         # SIGALRM's inability to interrupt code executing inside C extensions.
@@ -2781,7 +4808,7 @@ def _main_impl():
         _global_timer.daemon = True
         _global_timer.start()
 
-    n_roots = len(roots)
+    n_roots = len(_walk_roots)
     progress_every = max(1, args.progress_every) if args.progress_every > 0 else 0
     _timed_out_roots = set()   # M7: endpoints aborted by --signal-timeout
 
@@ -2912,12 +4939,312 @@ def _main_impl():
                            _k, _fresh, _rej, _verdict, _fn, _rn)
         sys.stdout.flush()
 
+    _lazy_corrupt_fallback = False
     try:
+        if env_raw("LDE_GC_FREEZE", "1") != "0":
+            gc.collect()
+            gc.freeze()
+            _gc_froze = True
+        if _cache_write_enabled:
+            fo4_state._DYN_TRACKER[0] = _walk_signal_map
         fo4_state._R3_TOP[0] = top_name                      # W8 R3
         fo4_state._R3_ELABMAP[0] = elab_inst_map              # W23-C
         fo4_state._R3_INSTMAP.clear()
         fo4_state._R3_INSTMAP.update(inst_map)
-        for idx, signal_name in enumerate(roots):
+        _run_sequential = True
+        if args.workers > 1:
+            _fork_ok, _fork_why = parallel_fork.is_fork_safe()
+            if not _fork_ok:
+                logger.warning(
+                    "[WORKERS] fork unsafe (%s) -- falling back to sequential execution",
+                    _fork_why,
+                )
+            elif len(_walk_roots) <= 1:
+                logger.info(
+                    "[WORKERS] %d terminal(s) <= 1 -- running sequentially",
+                    len(_walk_roots),
+                )
+            else:
+                _run_sequential = False
+
+                def _on_steal_reset():
+                    memo.clear()
+                    memo["@hits"] = 0
+                    memo["@misses"] = 0
+                    _wm = getattr(_ctx, "wmemo", None)
+                    if isinstance(_wm, dict):
+                        _wm.clear()
+
+                _worker_prev_snap = [fo4_state._shard_snapshot()]
+
+                def _walk_chunk(chunk_roots):
+                    _csnap0 = _worker_prev_snap[0]
+                    _rf0 = len(fo4_state._RUN_FAILURES)
+                    c_delays = {}
+                    c_to = []
+                    c_taint = {}
+                    for signal_name in chunk_roots:
+                        t_start = time.time()
+                        if _budget_eff != float('inf'):
+                            fo4_state._SIGNAL_DEADLINE[0] = t_start + _budget_eff
+                        else:
+                            fo4_state._SIGNAL_DEADLINE[0] = 0.0
+                        fo4_state._ABORT_COUNTER[0] = 0
+                        for _k22 in fo4_state._W22:
+                            fo4_state._W22[_k22] = 0
+                        _cw27 = None
+                        _cm23 = None
+                        _cp2b = None
+                        if delay_calc._W27_AGREE_ON:
+                            for _k27 in fo4_state._W27:
+                                fo4_state._W27[_k27] = 0
+                            del fo4_state._W27_DIFF_SAMPLES[:]
+                            del delay_calc._W27_EVAL[:]
+                            delay_calc._W27_LIVE[0] = 0
+                            delay_calc._W27_UNWOUND[0] = 0
+                            for _k27 in delay_calc._W27_COST:
+                                delay_calc._W27_COST[_k27] = 0
+                            delay_calc._W27_DIFF_KEYS.clear()
+                            fo4_state._W27_REROUTE[0] = 0
+                            _cw27 = signal_name
+                        if delay_calc._M23_ON:
+                            if delay_calc._M2_ON:
+                                delay_calc._m2_reset()
+                            if delay_calc._M3_ON:
+                                delay_calc._m3_reset()
+                            _cm23 = signal_name
+                        if delay_calc._PERF2B_CHECK:
+                            delay_calc._perf2b_reset()
+                            _cp2b = signal_name
+                        fo4_state._TERMINAL_T0[0] = t_start
+                        fo4_state._NEXT_HEARTBEAT[0] = t_start + fo4_state._HEARTBEAT_PERIOD[0]
+                        rhs_node = global_signal_map[signal_name]
+                        _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
+                        fo4_state._W30_GUARD[0] = False
+                        fo4_state._W30_HW[0] = 0
+                        delay_calc._W30_IN[0] = 0
+                        _aborted = False
+                        try:
+                            try:
+                                seed = {signal_name}
+                                if '[' in signal_name:
+                                    _pfx = signal_name[:signal_name.find('[') + 1]
+                                    seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
+                                    if (delay_calc._W31B_KEYS
+                                            and signal_name in delay_calc._W31B_KEYS):
+                                        seed.add(delay_calc._W31B_ANC + signal_name)
+                                _ctx.current_path = (
+                                    delay_calc.M3DepSet if delay_calc._M3_ON
+                                    else delay_calc.DepSet
+                                )(seed)
+                                fo4_state._R3_SCOPE[0] = ".".join(
+                                    signal_name.split("[", 1)[0].split(".")[:-1])
+                                fo4_state._W4_LHS[0] = signal_name
+                                fo4_state._CUR_ROOT[0] = signal_name
+                                fo4_state._W4_RHS_ROOT[0] = rhs_node
+                                if fo4_state._WIDTH_DUMP is not None:
+                                    fo4_state._WDUMP_ENDPOINT[0] = signal_name
+                                fo4_state._CAPPED_TAINT.clear()
+                                del fo4_state._TAINT_STACK[:]
+                                comb_delay, stages = calculate_tree_delay(rhs_node, _ctx)
+                            except fo4_state._SignalTimeout:
+                                _aborted = True
+                                comb_delay = 0.0
+                                stages = [_make_stage(
+                                    0.0, "TIMEOUT",
+                                    signal=f"{signal_name} (aborted: --signal-timeout "
+                                           f"{_budget_eff:.1f}s)")]
+                                c_to.append(signal_name)
+                                fo4_state._RUN_FAILURES.append("signal-timeout")
+                                logger.error(
+                                    f"[SKIPPED-BUDGET] {signal_name}: aborted at "
+                                    f"{time.time() - t_start:.1f}s (budget "
+                                    f"{_budget_eff:.1f}s; override with "
+                                    f"--signal-timeout or LDE_TERMINAL_BUDGET_S) "
+                                    f"{fo4_state._w22_counters_str()}")
+                                sys.stdout.flush()
+                            _st_txt = "aborted" if _aborted else "complete"
+                            if _cw27 is not None:
+                                _cw27 = None
+                                _w27_emit(signal_name, _st_txt)
+                            if _cm23 is not None:
+                                _cm23 = None
+                                _m23_emit(signal_name, _st_txt)
+                            if _cp2b is not None:
+                                _cp2b = None
+                                logger.info(delay_calc._perf2b_line(signal_name))
+                                sys.stdout.flush()
+                            _materialize_stages(stages)
+                            c_delays[signal_name] = [comb_delay, stages]
+                            _w30_tr = fo4_state._DEPTH_LIMIT_HITS[0] - _w30_t0
+                            if _TRUNC_ROOTS_ON:
+                                if _w30_tr:
+                                    fo4_state._TRUNC_ROOTS[signal_name] = _w30_tr
+                                if fo4_state._W30_GUARD[0]:
+                                    fo4_state._GUARD_ROOTS.add(signal_name)
+                            _w30_mk = True
+                            if delay_calc._W31_E_ON:
+                                _w30_mk = delay_calc._W30_MARK in fo4_state._CAPPED_TAINT
+                                fo4_state._CAPPED_TAINT.discard(delay_calc._W30_MARK)
+                            if delay_calc._W31_DM_ON and (_w30_tr or fo4_state._W30_GUARD[0]):
+                                _dmd = fo4_state._DIAG_DEPTHMEMO
+                                _dmd["eps"].add(signal_name)
+                                if _w30_tr:
+                                    _dmd["trunc"].add(signal_name)
+                                if fo4_state._W30_GUARD[0]:
+                                    _dmd["cross"].add(signal_name)
+                            if (fo4_state._W30_ACTIVE[0] and _w30_mk
+                                    and (_w30_tr or fo4_state._W30_GUARD[0])):
+                                _w30d = fo4_state._DIAG_W30
+                                _w30d["healed_eps"].add(signal_name)
+                                if len(_w30d["healed_first"]) < 5:
+                                    _w30d["healed_first"].append(signal_name)
+                            if (delay_calc._W31_DSM_ON
+                                    and delay_calc._W31_DSM_TAG in fo4_state._CAPPED_TAINT):
+                                fo4_state._CAPPED_TAINT.discard(delay_calc._W31_DSM_TAG)
+                                fo4_state._DIAG_DYNSELMEMO["eps"].add(signal_name)
+                            if delay_calc._W31_ANY:
+                                delay_calc._w31_close_terminal(signal_name, _w30_tr)
+                            if fo4_state._CAPPED_TAINT:
+                                c_taint[signal_name] = sorted(fo4_state._CAPPED_TAINT)
+                        finally:
+                            if _cw27 is not None:
+                                _w27_emit(_cw27, "aborted")
+                            if _cm23 is not None:
+                                _m23_emit(_cm23, "aborted")
+                            if _cp2b is not None:
+                                logger.info(delay_calc._perf2b_line(_cp2b))
+                                sys.stdout.flush()
+                    _c_fails = list(fo4_state._RUN_FAILURES[_rf0:])
+                    _csnap1 = fo4_state._shard_snapshot()
+                    _cd, _cbad = fo4_state._shard_delta(_csnap0, _csnap1)
+                    _worker_prev_snap[0] = _csnap1
+                    _c_cross = bool(
+                        fo4_state._DIAG_DEPTHMEMO["eps"]
+                        or fo4_state._DIAG_DYNSELMEMO["eps"]
+                        or fo4_state._DIAG_W30["healed_eps"]
+                    )
+                    return {
+                        "temp_delays": c_delays,
+                        "timed_out_roots": sorted(set(c_to)),
+                        "capped_taint": c_taint,
+                        "run_failures": _c_fails,
+                        "census_delta": fo4_state._shard_enc(_cd),
+                        "census_unmergeable": [list(x) for x in _cbad],
+                        "cross_tainted": _c_cross,
+                    }
+
+                logger.info(
+                    "[WORKERS] launching up to %d Linux CoW fork workers over %d terminal(s)",
+                    args.workers,
+                    len(_walk_roots),
+                )
+                sys.stdout.flush()
+                try:
+                    _fork_results = parallel_fork.run_fork_workers(
+                        _walk_roots,
+                        args.workers,
+                        _walk_chunk,
+                        signal_map=_walk_signal_map,
+                        timeout_s=args.timeout,
+                        on_steal_reset_fn=_on_steal_reset,
+                    )
+                except parallel_fork.ParallelTimeoutError as _pte:
+                    fo4_state._RUN_FAILURES.append("global-timeout")
+                    logger.warning("[WORKERS] %s", _pte)
+                    _fork_results = None
+                except parallel_fork.ParallelWorkerError as _pwe:
+                    logger.error("[WORKERS] %s", _pwe)
+                    sys.exit(1)
+                if _fork_results is not None and any(
+                    _pl.get("cross_tainted") for _ch_roots, _pl in _fork_results
+                ):
+                    logger.warning(
+                        "[WORKERS] depth-guard/memo-order-tainted endpoint(s) detected in "
+                        "parallel chunks -- discarding parallel results and re-running "
+                        "sequentially for 1==N determinism"
+                    )
+                    _fork_results = None
+                    _run_sequential = True
+                if _fork_results is not None:
+                    _f_union = {}
+                    _f_to = set()
+                    _f_taint = {}
+                    _f_bad = []
+                    for _cid, (_ch_roots, _pl) in enumerate(_fork_results):
+                        _td_chunk = _pl["temp_delays"]
+                        if set(_td_chunk.keys()) != set(_ch_roots):
+                            logger.error(
+                                "[WORKERS] chunk %d returned mismatched roots (%d vs %d)",
+                                _cid, len(_td_chunk), len(_ch_roots),
+                            )
+                            sys.exit(1)
+                        for _k, _v in _td_chunk.items():
+                            if _k in _f_union:
+                                logger.error(
+                                    "[WORKERS] endpoint %r returned by multiple chunks", _k
+                                )
+                                sys.exit(1)
+                            _f_union[_k] = (_v[0], _v[1])
+                        _f_to.update(_pl["timed_out_roots"])
+                        for _k, _tvals in _pl["capped_taint"].items():
+                            _f_taint[_k] = _tvals
+                        for _f in _pl["run_failures"]:
+                            _base, _sep, _num = _f.rpartition(":")
+                            if _sep and _num.isdigit():
+                                _hit = next(
+                                    (_j for _j, _e in enumerate(fo4_state._RUN_FAILURES)
+                                     if _e.rpartition(":")[1] == ":"
+                                     and _e.rpartition(":")[0] == _base
+                                     and _e.rpartition(":")[2].isdigit()),
+                                    None,
+                                )
+                                if _hit is not None:
+                                    _old = int(fo4_state._RUN_FAILURES[_hit].rpartition(":")[2])
+                                    fo4_state._RUN_FAILURES[_hit] = "%s:%d" % (_base, _old + int(_num))
+                                    continue
+                            if _f not in fo4_state._RUN_FAILURES:
+                                fo4_state._RUN_FAILURES.append(_f)
+                        _f_bad.extend(
+                            ("chunk%d:%s" % (_cid, _n_), _w)
+                            for _n_, _w in fo4_state._shard_apply(
+                                fo4_state._shard_dec(_pl["census_delta"])
+                            )
+                        )
+                        _f_bad.extend(
+                            ("chunk%d:%s" % (_cid, _n_), _w)
+                            for _n_, _w in _pl["census_unmergeable"]
+                        )
+                    for _k in _walk_roots:
+                        if _k not in _f_union:
+                            logger.error("[WORKERS] missing endpoint %r after merge", _k)
+                            sys.exit(1)
+                        temp_delays[_k] = _f_union.pop(_k)
+                        if _k in _f_taint:
+                            _capped_taint_by_root[_k] = set(_f_taint[_k])
+                    if _f_union:
+                        logger.error(
+                            "[WORKERS] unexpected extra endpoint(s) after merge: %s",
+                            sorted(_f_union)[:10],
+                        )
+                        sys.exit(1)
+                    _timed_out_roots.update(_f_to)
+                    if _f_bad:
+                        logger.error(
+                            "[WORKERS] %d unmergeable census container(s): %s",
+                            len(_f_bad), _f_bad[:20],
+                        )
+                    logger.info(
+                        "[WORKERS] merged %d chunk(s): %d endpoint(s), %d skipped-budget",
+                        len(_fork_results), len(temp_delays), len(_timed_out_roots),
+                    )
+            if _run_sequential and args.timeout > 0 and _global_timer is None:
+                def _set_global_timeout_fb():
+                    fo4_state._GLOBAL_TIMED_OUT[0] = True
+                _global_timer = threading.Timer(args.timeout, _set_global_timeout_fb)
+                _global_timer.daemon = True
+                _global_timer.start()
+        for idx, signal_name in enumerate(_walk_roots if _run_sequential else ()):
             if fo4_state._GLOBAL_TIMED_OUT[0]:
                 fo4_state._RUN_FAILURES.append("global-timeout")
                 logger.warning(f"[TIMEOUT] Global deadline reached after {args.timeout}s; "
@@ -3005,8 +5332,10 @@ def _main_impl():
                 _p2b_open = signal_name
             fo4_state._TERMINAL_T0[0] = t_start
             fo4_state._NEXT_HEARTBEAT[0] = t_start + fo4_state._HEARTBEAT_PERIOD[0]
-            logger.info(f"[TERMINAL-START] {idx+1}/{n_roots} {signal_name}")
-            sys.stdout.flush()
+            if (n_roots <= 256 or logger.isEnabledFor(logging.DEBUG)
+                    or idx == 0 or (idx + 1) % (progress_every or 256) == 0 or idx + 1 == n_roots):
+                logger.info(f"[TERMINAL-START] {idx+1}/{n_roots} {signal_name}")
+                sys.stdout.flush()
             rhs_node = global_signal_map[signal_name]
             _profile_this = _profiler is not None and _profile_n_remaining > 0
             if _profile_this: _profiler.enable()
@@ -3027,7 +5356,7 @@ def _main_impl():
                 # 50.57): every sibling is seeded, as before W31; the arrays
                 # R2 would narrow are named by [W31-SEED] r2_withdrawn=.
                 seed = {signal_name}
-                if '[' in signal_name:
+                if '[' in signal_name and not signal_name.endswith("_dpin"):
                     _pfx = signal_name[:signal_name.find('[') + 1]
                     seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
                     # W31(c): the root's own key is an ANCESTOR of its walk.
@@ -3059,7 +5388,19 @@ def _main_impl():
                 # round-5 spec so a stray frame from a prior terminal can
                 # never leak into this one.
                 del fo4_state._TAINT_STACK[:]
+                if _cache_write_enabled:
+                    _walk_signal_map.begin_root()
                 comb_delay, stages = calculate_tree_delay(rhs_node, _ctx)
+                if _cache_write_enabled:
+                    _dh, _dm = _walk_signal_map.end_root()
+                    _new_root_dyn_edges[signal_name] = [sorted(_dh), sorted(_dm)]
+            except cache_store.CacheCorruptError as _lce:
+                logger.warning(
+                    "[CACHE] corrupt lazy memo frame (%s) -- falling back to clean cold recompute",
+                    _lce,
+                )
+                _lazy_corrupt_fallback = True
+                break
             except fo4_state._SignalTimeout:
                 # M7: keep the endpoint IN the report with an explicit TIMEOUT
                 # stage (exempt from the comb<=0 filter below) -- the endpoint
@@ -3273,7 +5614,7 @@ def _main_impl():
             # written, so the terminal that tripped the threshold is not
             # erased from the report.
             if _skip_stop_pending:
-                _not_attempted_roots = list(roots[idx + 1:])
+                _not_attempted_roots = list(_walk_roots[idx + 1:])
                 fo4_state._RUN_FAILURES.append("skip-threshold")   # DISTINCT from 'global-timeout'
                 _thresh_bits = []
                 if args.max_skipped > 0:
@@ -3291,6 +5632,13 @@ def _main_impl():
                 sys.stdout.flush()
                 break
     finally:
+        fo4_state._DYN_TRACKER[0] = None
+        if _gc_froze:
+            gc.unfreeze()
+            _gc_froze = False
+        if _inc_plan is not None and sys.exc_info()[0] is not None:
+            _inc_plan.reader.close()
+            _inc_plan = None
         if _global_timer is not None:
             _global_timer.cancel()
         fo4_state._SIGNAL_DEADLINE[0] = 0.0
@@ -3411,6 +5759,164 @@ def _main_impl():
             logger.warning("[LOOPFORM-CENSUS] declined=%d: %s%s",
                            len(_lf_decl), _lf_names or "-", _lf_tail)
             sys.stdout.flush()
+    _carried_memo_entries = {}
+    _carried_memo_dyn_edges = {}
+    if (
+        not _lazy_corrupt_fallback
+        and _inc_plan is not None
+        and (
+            fo4_state._DIAG_DEPTHMEMO["eps"]
+            or fo4_state._DIAG_DYNSELMEMO["eps"]
+            or fo4_state._DIAG_W30["healed_eps"]
+        )
+    ):
+        logger.warning(
+            "[CACHE] Tier-3 re-walk hit depth-guard/memo-order taint -- "
+            "discarding partial merge and running full cold walk"
+        )
+        _lazy_corrupt_fallback = True
+    if _lazy_corrupt_fallback:
+        if _inc_plan is not None:
+            _inc_plan.reader.close()
+            _inc_plan = None
+        memo = {"@hits": 0, "@misses": 0}
+        _ctx.memo = memo
+        _ctx.wmemo.clear()
+        temp_delays.clear()
+        _capped_taint_by_root.clear()
+        _timed_out_roots.clear()
+        _new_root_dyn_edges.clear()
+        _not_attempted_roots.clear()
+        _carried_memo_dyn_edges.clear()
+        if _cache_write_enabled:
+            _walk_signal_map.reset_tracking()
+        fo4_state._RUN_FAILURES[:] = [
+            _rf for _rf in fo4_state._RUN_FAILURES if _rf != "signal-timeout"
+        ]
+        fo4_state._DIAG_DEPTHMEMO["eps"].clear()
+        fo4_state._DIAG_DEPTHMEMO["trunc"].clear()
+        fo4_state._DIAG_DEPTHMEMO["cross"].clear()
+        fo4_state._DIAG_DYNSELMEMO["eps"].clear()
+        fo4_state._DIAG_W30["healed_eps"].clear()
+        del fo4_state._DIAG_W30["healed_first"][:]
+        _walk_roots = _all_roots_canon
+        n_roots = len(_walk_roots)
+        _fb_timer = None
+        if args.timeout > 0 and not fo4_state._GLOBAL_TIMED_OUT[0]:
+            _rem = max(0.0, args.timeout - (time.time() - _t_calc_start))
+            def _set_fb_timeout():
+                fo4_state._GLOBAL_TIMED_OUT[0] = True
+            _fb_timer = threading.Timer(_rem, _set_fb_timeout)
+            _fb_timer.daemon = True
+            _fb_timer.start()
+        try:
+            if _cache_write_enabled:
+                fo4_state._DYN_TRACKER[0] = _walk_signal_map
+            for idx, signal_name in enumerate(_walk_roots):
+                if fo4_state._GLOBAL_TIMED_OUT[0]:
+                    fo4_state._RUN_FAILURES.append("global-timeout")
+                    break
+                t_start = time.time()
+                fo4_state._SIGNAL_DEADLINE[0] = (t_start + _budget_eff) if _budget_eff != float('inf') else 0.0
+                fo4_state._ABORT_COUNTER[0] = 0
+                rhs_node = global_signal_map[signal_name]
+                _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
+                fo4_state._W30_GUARD[0] = False
+                fo4_state._W30_HW[0] = 0
+                delay_calc._W30_IN[0] = 0
+                try:
+                    seed = {signal_name}
+                    if '[' in signal_name:
+                        _pfx = signal_name[:signal_name.find('[') + 1]
+                        seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
+                        if delay_calc._W31B_KEYS and signal_name in delay_calc._W31B_KEYS:
+                            seed.add(delay_calc._W31B_ANC + signal_name)
+                    _ctx.current_path = delay_calc.DepSet(seed)
+                    fo4_state._R3_SCOPE[0] = ".".join(signal_name.split("[", 1)[0].split(".")[:-1])
+                    fo4_state._W4_LHS[0] = signal_name
+                    fo4_state._CUR_ROOT[0] = signal_name
+                    fo4_state._W4_RHS_ROOT[0] = rhs_node
+                    fo4_state._CAPPED_TAINT.clear()
+                    del fo4_state._TAINT_STACK[:]
+                    if _cache_write_enabled:
+                        _walk_signal_map.begin_root()
+                    comb_delay, stages = calculate_tree_delay(rhs_node, _ctx)
+                    if _cache_write_enabled:
+                        _dh, _dm = _walk_signal_map.end_root()
+                        _new_root_dyn_edges[signal_name] = [sorted(_dh), sorted(_dm)]
+                except fo4_state._SignalTimeout:
+                    comb_delay = 0.0
+                    stages = [_make_stage(0.0, "TIMEOUT",
+                                           signal=f"{signal_name} (aborted: --signal-timeout "
+                                                  f"{_budget_eff:.1f}s)")]
+                    _timed_out_roots.add(signal_name)
+                    fo4_state._RUN_FAILURES.append("signal-timeout")
+                except fo4_state._GlobalTimeout:
+                    fo4_state._RUN_FAILURES.append("global-timeout")
+                    break
+                _materialize_stages(stages)
+                temp_delays[signal_name] = (comb_delay, stages)
+                _w30_tr = fo4_state._DEPTH_LIMIT_HITS[0] - _w30_t0
+                if delay_calc._W31_E_ON:
+                    _w30_mk = delay_calc._W30_MARK in fo4_state._CAPPED_TAINT
+                    fo4_state._CAPPED_TAINT.discard(delay_calc._W30_MARK)
+                else:
+                    _w30_mk = True
+                if delay_calc._W31_DM_ON and (_w30_tr or fo4_state._W30_GUARD[0]):
+                    _dmd = fo4_state._DIAG_DEPTHMEMO
+                    _dmd["eps"].add(signal_name)
+                    if _w30_tr:
+                        _dmd["trunc"].add(signal_name)
+                    if fo4_state._W30_GUARD[0]:
+                        _dmd["cross"].add(signal_name)
+                if fo4_state._W30_ACTIVE[0] and _w30_mk and (_w30_tr or fo4_state._W30_GUARD[0]):
+                    fo4_state._DIAG_W30["healed_eps"].add(signal_name)
+                if delay_calc._W31_DSM_ON and delay_calc._W31_DSM_TAG in fo4_state._CAPPED_TAINT:
+                    fo4_state._CAPPED_TAINT.discard(delay_calc._W31_DSM_TAG)
+                    fo4_state._DIAG_DYNSELMEMO["eps"].add(signal_name)
+                if delay_calc._W31_ANY:
+                    delay_calc._w31_close_terminal(signal_name, _w30_tr)
+                if fo4_state._CAPPED_TAINT:
+                    _capped_taint_by_root[signal_name] = set(fo4_state._CAPPED_TAINT)
+        finally:
+            fo4_state._DYN_TRACKER[0] = None
+            if _fb_timer is not None:
+                _fb_timer.cancel()
+            fo4_state._SIGNAL_DEADLINE[0] = 0.0
+    elif _inc_plan is not None:
+        try:
+            _merged_td = {}
+            for _r in _all_roots_canon:
+                if _r in temp_delays:
+                    _merged_td[_r] = temp_delays[_r]
+                elif _r not in _inc_plan.dirty_roots and _r in _inc_plan.old_td:
+                    _ov = _inc_plan.old_td[_r]
+                    _merged_td[_r] = (_ov[0], _ov[1])
+            temp_delays = _merged_td
+            for _r in _all_roots_canon:
+                if _r not in _inc_plan.dirty_roots and _r in _inc_plan.old_root_dyn_edges:
+                    _new_root_dyn_edges.setdefault(_r, _inc_plan.old_root_dyn_edges[_r])
+            if _cache_write_enabled and not fo4_state._RUN_FAILURES and not _timed_out_roots:
+                try:
+                    _old_mi = _inc_plan.reader.load_memo_index()
+                    for _mk in sorted(_old_mi.keys()):
+                        if len(_carried_memo_entries) >= 20000:
+                            break
+                        if _mk in memo or incremental.is_dirty_memo_key(_mk, _inc_plan.impacted_nodes):
+                            continue
+                        _old_dep = _inc_plan.old_memo_dyn_edges.get(_mk)
+                        if _old_dep is None or incremental._dyn_pair_is_dirty(_old_dep, _inc_plan.impacted_nodes):
+                            continue
+                        _mv = _inc_plan.reader.read_memo_key(_mk)
+                        if incremental.memo_entries_are_clean(_mv, _inc_plan.impacted_nodes):
+                            _carried_memo_entries[_mk] = _mv
+                            _carried_memo_dyn_edges[_mk] = _old_dep
+                except cache_store.CacheCorruptError:
+                    _carried_memo_entries.clear()
+                    _carried_memo_dyn_edges.clear()
+        finally:
+            _inc_plan.reader.close()
+            _inc_plan = None
     # ------------------------------------------------------------------
     # W26-A: SHARD WRITE. Everything downstream of this point is report
     # assembly, and a shard must not do any of it -- one report is
@@ -3440,7 +5946,7 @@ def _main_impl():
         # bytes in --format json, and sorting them here made the merged
         # report differ from the unsharded one on key order alone (caught
         # by the byte-identity gate on the first 4-shard run).
-        _txt = json.dumps(_payload)
+        _txt = json.dumps(_payload, allow_nan=False)
         if json.loads(_txt) != _payload:
             logger.error("[SHARD-OUT] payload does not survive a JSON round "
                          "trip -- a stage value is a type JSON cannot "
@@ -3704,287 +6210,16 @@ def _main_impl():
         if any(s in dbg_sig for s in cfg["debug_signals"]):
             print(f"DEBUG NODE: {dbg_sig} = {dbg_val[0]} LD | stages={len(dbg_val[1])}")
 
-    for signal_name, (comb_delay, stages) in temp_delays.items():
-        is_dpin = signal_name.endswith("_dpin")
-        is_terminal = _is_terminal_signal(signal_name, top_name, port_map)
-
-        # W2-C1 P1 (ruled): FF billing split -- launch 2.0 belongs to a path
-        # that STARTS at a flop Q, setup 1.5 to a path CAPTURED at a dpin.
-        # reg2reg = 2.0 + comb + 1.5 = comb + 3.5 (hard gate: unchanged vs
-        # the old flat overhead); in2reg drops the launch (-2.0), reg2out
-        # gains it (+2.0), in2out untouched. Launch bills TERMINAL paths
-        # only -- internal-signal rows stay comb-only views, exactly as
-        # before (a launch there would double-bill the fragment against the
-        # full path that contains it). Zero-comb paths now carry their FF
-        # split too (P2 reports them only under an explicit --endpoint).
-        _start_sig = stages[0].get("signal", "") if stages else ""
-        # W6a-C1 (ruled): launch keys off the WALK's stop_class recorded at
-        # stage creation (alias-retag immune) -- never off a display-name
-        # reprobe. Missing _stop (older stage constructors) derives CONST /
-        # LOOPBRK from the operator string and defaults to TRUNCATION.
-        _stop_meta = (stages[0].get("_stop") or {}) if stages else {}
-        _scls = _stop_meta.get("cls")
-        if _scls is None:
-            _op0 = stages[0].get("operator", "") if stages else ""
-            _scls = {"Const/Param": "CONST", "Empty": "CONST",
-                     "LoopBreak": "LOOPBRK"}.get(_op0, "TRUNCATION")
-        _launch = is_terminal and _scls == "QPIN"
-        if is_terminal:
-            # [P1-XCHECK]: the old detector demoted to a zero-numeric
-            # cross-check. ITEM-2 (ruled 2026-08-11): SPLIT BY DIRECTION.
-            # Per-site WARNINGs on the benign direction were decoration at
-            # 155 lines -- the walk verdict is authoritative BY DESIGN
-            # (W6a) and the legacy reprobe is the known-buggy side, so
-            # warning on every disagreement only trains readers to ignore
-            # warnings. It is the OPPOSITE direction that can be wrong:
-            # walk=no vs legacy=QPIN DROPS a 2.0 FF launch (UNDER-bill).
-            # That one stays LOUD, per site.
-            if signal_name in _timed_out_roots:
-                # W24-C (hygiene C.ii): a budget-aborted terminal has NO
-                # walk verdict to cross-check against -- its synthetic
-                # TIMEOUT stage's startpoint string carries a literal '.'
-                # (the "(aborted: --signal-timeout N.Ns)" suffix) that can
-                # spoof _qpin_probe_candidates' struct-field strip into a
-                # false QPIN match for a BRACKETED root (base[i] is already
-                # its OWN registered _dpin key). Never probed, never
-                # compared -- counted in its own bucket instead.
-                fo4_state._DIAG_XCHECK["budget_artefact"] += 1
-                fo4_state._DIAG_XCHECK["budget_samples"].append(
-                    (signal_name, _start_sig, _scls))
-                _old_probe = None
-            else:
-                _old_probe = delay_calc._p1_is_ff_q(_start_sig, global_signal_map)
-            if _old_probe is not None and _old_probe != _launch:
-                fo4_state._DIAG_XCHECK["count"] += 1
-                fo4_state._DIAG_XCHECK["samples"].append(
-                    (signal_name, _start_sig, _scls, _old_probe))
-                if _old_probe and not _launch:
-                    fo4_state._DIAG_XCHECK["under"] += 1
-                    fo4_state._DIAG_XCHECK["under_samples"].append(
-                        (signal_name, _start_sig, _scls, _old_probe))
-                    logger.warning(
-                        "[P1-XCHECK][UNDER] launch DROPPED at %s: the walk"
-                        " stopped with stop_class=%s (no launch billed) but"
-                        " the legacy flop-Q probe resolves startpoint %r as"
-                        " a register Q -- if the probe is right this path"
-                        " is UNDER-billed by %.1f FO4 (walk verdict billed)",
-                        signal_name, _scls, _start_sig, fo4_state.FF_LAUNCH)
-                else:
-                    fo4_state._DIAG_XCHECK["benign"] += 1
-        _capture = is_dpin
-        ff_split = ((fo4_state.FF_LAUNCH if _launch else 0.0)
-                    + (fo4_state.FF_SETUP if _capture else 0.0))
-        total_delay = comb_delay + ff_split
-
-        final_delays[signal_name] = {
-            "comb_delay": comb_delay,
-            "total_delay": total_delay,
-            "stages": stages,
-            "is_terminal": is_terminal,
-            "ff_split": ff_split,
-            "ff_launch": _launch,
-            "ff_capture": _capture,
-        }
-
     _t_post = time.time()
-    paths = _build_path_records(final_delays)
-
-    # Apply filters: --terminal-only, --find, --max-paths (_path_text is a module fn)
-    filtered = []
-    zero_comb_filtered = 0
-    _p3_excluded = []      # (endpoint, reason) -- only tracked under --endpoint
-    for p in paths:
-        if p["comb_fo4"] <= 0 and p["endpoint"] not in _timed_out_roots:
-            # M7: timed-out endpoints are EXEMPT -- they carry an explicit
-            # TIMEOUT stage and must stay visible in the report.
-            if args.endpoint or args.to:
-                # W2-C1 P2 (ruled): an endpoint the user EXPLICITLY selected
-                # is reported even at comb<=0, tagged [ZERO-COMB]. Global
-                # behavior (no --endpoint) is unchanged. FEAT-AB's --to is
-                # the same kind of explicit selection.
-                p["zero_comb"] = True
-            else:
-                zero_comb_filtered += 1
-                continue
-        if args.terminal_only and not p["is_terminal"]: continue
-        if args.find and args.find not in _path_text(p):
-            if args.endpoint:
-                _p3_excluded.append((p["endpoint"], f"--find {args.find!r} mismatch"))
-            continue
-        filtered.append(p)
-        if not args.find and len(filtered) >= args.max_paths:
-            if args.endpoint:
-                for _rest in paths[paths.index(p) + 1:]:
-                    _p3_excluded.append((_rest["endpoint"], "below --max-paths cap"))
-            break
-    # M7: a timed-out endpoint must stay VISIBLE -- its zeroed delay sorts it
-    # to the bottom, where the --max-paths cap would silently hide exactly the
-    # endpoint that was too expensive to finish. Force-append any missing ones
-    # (timeout runs only; never active in the gate).
-    if _timed_out_roots:
-        _in_report = {p["endpoint"] for p in filtered}
-        for p in paths:
-            if (p["endpoint"] in _timed_out_roots
-                    and p["endpoint"] not in _in_report
-                    and not (args.terminal_only and not p["is_terminal"])):
-                filtered.append(p)
-
-    # W2-C1 P3 (ruled): the user explicitly selected endpoints, the filter
-    # KEPT some, yet nothing survived to the report -- refusing to exit 0 on
-    # an empty report; list each endpoint with the reason it vanished.
-    if args.endpoint and _ep_note is not None and _ep_note[1] > 0 and not filtered:
-        if not _p3_excluded:
-            _p3_excluded = [(r, "not in the computed path set") for r in
-                            sorted({p["endpoint"] for p in paths})[:15]] or \
-                           [("(unknown)", "no path records built")]
-        logger.warning(f"[endpoint] {_ep_note[1]} endpoint(s) matched the "
-                       f"filter but 0 survived to the report:")
-        for _ep, _why in _p3_excluded[:15]:
-            logger.warning(f"[endpoint]   {_ep}: {_why}")
-        logger.error("[endpoint] selected endpoints were all filtered out -- "
-                     "refusing to produce an empty report (exit non-zero)")
-        sys.exit(1)
-
-    # W2-C1 P1 DIAG: per-run ff-split attribution counters (billed flags).
-    # W24-C (hygiene C.ii): budget-aborted terminals carry no real ff_launch/
-    # ff_capture verdict (their walk never finished) -- excluded from all
-    # three counters, including the "of N reported paths" denominator, so
-    # they cannot masquerade as a real zero-launch/zero-capture path here.
-    fo4_state._DIAG_P1_SPLIT[0] = sum(
-        1 for p in filtered if p["endpoint"] not in _timed_out_roots
-        and final_delays.get(p["endpoint"], {}).get("ff_launch"))
-    fo4_state._DIAG_P1_SPLIT[1] = sum(
-        1 for p in filtered if p["endpoint"] not in _timed_out_roots
-        and final_delays.get(p["endpoint"], {}).get("ff_capture"))
-    fo4_state._DIAG_P1_SPLIT[2] = sum(
-        1 for p in filtered if p["endpoint"] not in _timed_out_roots)
-
-    # W6a-C1 [STOPCLASS] + [CONST-START] and W6a-C2 [LOOPBRK] accounting over
-    # the REPORTED paths (post-filter view, matching the ranked report).
-    for p in filtered:
-        _st0 = (p["stages"][0] if p.get("stages") else {}) or {}
-        _sm = _st0.get("_stop") or {}
-        _cls = _sm.get("cls")
-        if _cls is None:
-            _cls = {"Const/Param": "CONST", "Empty": "CONST",
-                    "LoopBreak": "LOOPBRK"}.get(_st0.get("operator", ""),
-                                                "TRUNCATION")
-        # W24-C (hygiene C.ii): a budget-aborted terminal's synthetic
-        # TIMEOUT stage has no real stop_class -- the operator-string
-        # fallback above lands it on TRUNCATION by accident (operator
-        # "TIMEOUT" is not in that dict), but no walk verdict was ever
-        # reached, so it is not a genuine cone truncation. Reclassed to
-        # its own bucket before the QPIN-reanchored check below.
-        if p["endpoint"] in _timed_out_roots:
-            _cls = "budget-aborted"
-        _key = "QPIN-reanchored" if (_cls == "QPIN" and _sm.get("reanchored")) \
-            else _cls
-        fo4_state._DIAG_STOPCLASS["counts"][_key] = \
-            fo4_state._DIAG_STOPCLASS["counts"].get(_key, 0) + 1
-        _samp = fo4_state._DIAG_STOPCLASS["samples"].setdefault(_key, [])
-        if len(_samp) < 5:
-            _entry = (p["endpoint"], _st0.get("signal", ""))
-            if _cls == "TRUNCATION" and _sm.get("ladder_cls") not in (None, "OTHER"):
-                _entry = _entry + ("ladder_cls=" + str(_sm.get("ladder_cls")),)
-            _samp.append(_entry)
-        if _cls == "LOOPBRK":
-            p["_loopbrk"] = True
-            fo4_state._DIAG_LOOPBRK["count"] += 1
-            if len(fo4_state._DIAG_LOOPBRK["samples"]) < 5:
-                # dual-name record (ruled): creation-time raw signal + the
-                # possibly alias-retagged display name + the creating cut.
-                fo4_state._DIAG_LOOPBRK["samples"].append(
-                    (p["endpoint"], _sm.get("raw", "?"),
-                     _st0.get("signal", ""), _sm.get("line", "?")))
-        if _cls == "CONST" and p.get("is_terminal"):
-            fo4_state._DIAG_CONST_START["count"] += 1
-            if len(fo4_state._DIAG_CONST_START["samples"]) < 5:
-                fo4_state._DIAG_CONST_START["samples"].append(
-                    (p["endpoint"], _st0.get("signal", "")))
-            logger.warning(
-                "[CONST-START] terminal path (endpoint %s) starts at constant "
-                "%r with no non-const operand to re-anchor to -- billed "
-                "conservatively at setup-only (1.5); check the cone.",
-                p["endpoint"], _st0.get("signal", ""))
-    # ETA C3 (adjudicated 2026-07-05, log-only): zero-comb endpoints are
-    # dropped unconditionally above, so they are report-invisible; this line
-    # sizes the hidden set (compounds the P1.2 floor question -- a floor fix
-    # also changes report row-count).
-    logger.info("[DIAG] %d endpoints with comb<=0 filtered", zero_comb_filtered)
-
-    # Renumber ranks 1..N AFTER filtering so --terminal-only / --find don't
-    # leave gaps (1, 2, 7, 8, ...). Stdout / CSV / JSON all read p['rank'].
-    for new_rank, p in enumerate(filtered, start=1):
-        p["rank"] = new_rank
-
-    # W23-LOOPFORM section B: a capped loop is only a RUN FAILURE when it
-    # lands on a REPORTED path (post-filter, post-rank -- exactly the set
-    # the W6a-C1/C2 STOPCLASS/LOOPBRK census loop above already walks).
-    # Two mechanisms, tried in order per path:
-    #   stamp -- `_capped` is the delay_calc "module:var" site id stamped
-    #            directly on a priority/decoded/case/popcount stage
-    #            (utils._make_stage), including the identical-branch-
-    #            collapse chain (V2a) and the ArtificialPopcount "Popcount
-    #            Tree" row (round-3 fix).
-    #   taint -- round-3 REPLACEMENT for the refuted substring name-based
-    #            fallback (V2b): it false-positived (a capped `y` matched
-    #            an unrelated reported endpoint `qy_dpin`) and missed
-    #            function-local lhs / direct-to-flop popcounts whose stage
-    #            is endpoint-renamed. Structural instead of textual:
-    #            calculate_tree_delay's entry (delay_calc.py) adds a
-    #            node's `__capped` tag to the per-terminal fo4_state.
-    #            _CAPPED_TAINT set as it walks -- every synthetic cap-hit
-    #            node (ArtificialMux, ArtificialPopcount, and the
-    #            fn-inline unroller's returned expr tree) is tagged at the
-    #            SOURCE, so anything that later reads through that node
-    #            (regardless of shape/renaming) taints the terminal it is
-    #            computed under. Snapshotted per-root into
-    #            _capped_taint_by_root right after calculate_tree_delay
-    #            returns (see the terminal loop above); looked up here by
-    #            p["endpoint"], the SAME key (utils._build_path_records:
-    #            `"endpoint": sig`).
-    # Confirmed that no fixture in run_tests/refactor_gate/report_tests/
-    # bench caps (see the report), so this never fires there.
-    _capped_report_note = None
-    _capped_report_sites = set()
-    _capped_hit_paths = []   # (endpoint, site_id, mechanism)
-    for p in filtered:
-        _ep = p.get("endpoint", "")
-        _stamp_site = None
-        for st in p.get("stages", []):
-            _cs = st.get("_capped")
-            if _cs:
-                _stamp_site = _cs
-                break
-        if _stamp_site is not None:
-            _capped_report_sites.add(_stamp_site)
-            _capped_hit_paths.append((_ep, _stamp_site, "stamp"))
-        # W23-LOOPFORM round-4 fix 4 (minor): a path can carry BOTH a
-        # stamped stage (one capped subtree) AND taint from a DIFFERENT
-        # capped subtree touched while computing the same terminal --
-        # the old `continue` here after a stamp hit silently dropped the
-        # taint sites for that path. Always also check taint and merge
-        # (deduped against the stamp site) so the in-report line names
-        # every site, not just the first one found.
-        _taint = _capped_taint_by_root.get(_ep)
-        if _taint:
-            for _site in sorted(_taint):
-                if _site == _stamp_site:
-                    continue
-                _capped_report_sites.add(_site)
-                _capped_hit_paths.append((_ep, _site, "taint"))
-    if _capped_report_sites:
-        _k_capped = len(_capped_hit_paths)
-        fo4_state._RUN_FAILURES.append("unroll-cap-in-report")
-        _mech_detail = ", ".join(
-            f"{ep}:{site}({mech})" for ep, site, mech in _capped_hit_paths)
-        logger.error(
-            "[UNROLL-CAP-IN-REPORT] %d reported path(s) carry a capped-loop "
-            "stage: %s -- %s", _k_capped,
-            ", ".join(sorted(_capped_report_sites)), _mech_detail)
-        _capped_report_note = (
-            f"{_k_capped} reported path(s) carry an [UNROLL-CAP] stage "
-            f"from {', '.join(sorted(_capped_report_sites))}")
+    final_delays, filtered, _capped_report_sites, _capped_report_note = _build_filtered_report(
+        temp_delays, args, top_name, port_map, logger,
+        global_signal_map=global_signal_map,
+        _timed_out_roots=_timed_out_roots,
+        _ep_note=_ep_note,
+        _ab_note=_ab_note,
+        _capped_taint_by_root=_capped_taint_by_root,
+        emit_xcheck=True,
+    )
 
     _psig_warn_summary(logger)   # W15-C5: capped-family totals (log only)
 
@@ -4206,7 +6441,7 @@ def _main_impl():
                                       r["op"], r["via"]))
         with open(fo4_state._WIDTH_DUMP, "w") as _wf:
             for _r in _recs:
-                _wf.write(json.dumps(_r, sort_keys=True) + "\n")
+                _wf.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
         logger.warning("[WIDTH-DUMP] wrote %d records -> %s",
                        len(_recs), fo4_state._WIDTH_DUMP)
         # R2e sidecar: elaborated per-module parameter tables (module
@@ -4219,13 +6454,13 @@ def _main_impl():
                     {"module": _m,
                      "params": {str(k): str(v) for k, v in
                                 sorted(fo4_state._WDUMP_PARAMS[_m].items())}},
-                    sort_keys=True) + "\n")
+                    sort_keys=True, allow_nan=False) + "\n")
             for (_d, _ps) in sorted(fo4_state._PSIG_MODULE_MAP,
                                     key=lambda t: (t[0], str(t[1]))):
                 _pf.write(json.dumps(
                     {"module": _d,
                      "psig": [[str(a), str(b)] for a, b in (_ps or ())]},
-                    sort_keys=True) + "\n")
+                    sort_keys=True, allow_nan=False) + "\n")
         logger.warning("[WIDTH-DUMP-PARAM] wrote %d module scope(s) -> %s",
                        len(fo4_state._WDUMP_PARAMS)
                        + len(fo4_state._PSIG_MODULE_MAP), _prm_path)
@@ -4252,7 +6487,7 @@ def _main_impl():
                                        r["endpoint_cut"], r["request"]))
         with open(fo4_state._AGG_DIAG, "w") as _af:
             for _r in _arecs:
-                _af.write(json.dumps(_r, sort_keys=True) + "\n")
+                _af.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
         logger.warning("[AGG-REACH] wrote %d provably-OUTSIDE record(s) -> %s",
                        len(_arecs), fo4_state._AGG_DIAG)
     if fo4_state._MISS_DUMP is not None:
@@ -4261,7 +6496,7 @@ def _main_impl():
                                        r["name"], r["ladder"], r["reason"]))
         with open(fo4_state._MISS_DUMP, "w") as _mf:
             for _r in _mrecs:
-                _mf.write(json.dumps(_r, sort_keys=True) + "\n")
+                _mf.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
         _nres = sum(1 for _r in _mrecs if _r["outcome"] == "rescued")
         logger.warning("[MISS-DUMP] wrote %d record(s) -> %s "
                        "(%d truncation + %d rescued, both deduped per site; "
@@ -4362,77 +6597,20 @@ def _main_impl():
         try:
             with open(fo4_state._FANOUT_DUMP, "w") as _ff:
                 for _r in _fanrecs:
-                    _ff.write(json.dumps(_r, sort_keys=True) + "\n")
+                    _ff.write(json.dumps(_r, sort_keys=True, allow_nan=False) + "\n")
             logger.warning("[FANOUT-DUMP] wrote %d net record(s) -> %s",
                            len(_fanrecs), fo4_state._FANOUT_DUMP)
         except OSError as _fe:
             logger.error("[FANOUT-DUMP] WRITE FAILED (%s) -- run "
                          "continues, dump lost", _fe)
-    if args.format in ('csv', 'json'):
-        export_report(filtered, args.format, args.output, top_name, logger, detail=args.detail)
-    else:
-        def _emit_report():
-            # ONE emitter, called twice (stdout, then redirected into the
-            # W3-C1 report-file capture) -- identical output by construction,
-            # zero wording-drift risk.
-            bar = "=" * 80
-            _units_line = ("Units: LDE = pre-synthesis logic-delay estimate "
-                           "(FO4-calibrated). NOT comparable to post-synthesis "
-                           "timing or logic-level reports.")
-            print(f"\n{bar}\nLDE (Logic Delay Estimator) -- Report for: {top_name}\n{bar}")
-            print(_units_line)
-            print(f"FF Launch: {fo4_state.FF_LAUNCH} LDE | FF Setup: {fo4_state.FF_SETUP} LDE | Total Overhead: {fo4_state.FF_TOTAL_OVERHEAD} LDE")
-            print(f"Paths reported: {len(filtered)} (use --max-paths N to change, --terminal-only for FF/output endpoints only)")
-            # W6a-C2 (ruled fail-loud): a broken combinational loop must never
-            # be silently cut into a free startpoint.
-            _n_loopbrk = sum(1 for _p in filtered if _p.get("_loopbrk"))
-            if _n_loopbrk:
-                print(f"!!! WARNING: {_n_loopbrk} path(s) start at broken "
-                      f"combinational loops -- storage/loop semantics suspect. "
-                      f"Their startpoints are 0-cost loop cuts, NOT real launch "
-                      f"points; see [DIAG] [LOOPBRK] for the cut sites.")
-            if _ep_note is not None:
-                print(f"Endpoint filter: {_ep_note[0]} -- {_ep_note[1]}/{_ep_note[2]} endpoint(s) analyzed")
-            # FEAT-AB: a constrained report must never be mistakable for a
-            # module-worst report. Conditional, exactly like the endpoint
-            # line above, so ordinary runs stay byte-identical.
-            if _ab_note is not None:
-                print(f"CONSTRAINED A->B  FROM={_ab_note[0] or '(any launch)'}"
-                      f"  TO={_ab_note[1]}")
-                print("  (worst path INSIDE this sub-cone -- NOT the module "
-                      "worst path; absolute values still governed by the "
-                      "accuracy ledger in README.md)")
-            print(bar + "\n")
-            for p in filtered:
-                _print_path_block(p)
-            if filtered:
-                worst = filtered[0]
-                print(bar)
-                print(f"Summary: {len(filtered)} paths reported | Worst: {worst['total_fo4']} LDE ({worst['endpoint']})")
-                print(_units_line)
-                print(bar)
-            else:
-                print("(no paths matched filters)")
-
-        _emit_report()          # stdout: byte-identical to the pre-C1 report
-        # W3-C1 (ruled): timestamped report file (default on; --no-report
-        # opts out). The file body is the SAME emitter captured verbatim, so
-        # it cannot drift from stdout. Capture/write failure is NON-fatal --
-        # logger ERROR, run continues, exit status untouched.
-        if not args.no_report:
-            try:
-                import io as _io
-                import contextlib as _ctxlib
-                _rpt_buf = _io.StringIO()
-                with _ctxlib.redirect_stdout(_rpt_buf):
-                    _emit_report()
-                _write_report_file(_rpt_buf.getvalue(), args, top_name, logger,
-                                   skipped_roots=_timed_out_roots,
-                                   capped_note=_capped_report_note,
-                                   not_attempted=_not_attempted_roots)
-            except Exception as _rpt_e:
-                logger.error(f"[report] could not write report file: {_rpt_e} "
-                             f"(stdout report is authoritative)")
+    _write_filtered_report(
+        filtered, args, top_name, logger,
+        _timed_out_roots=_timed_out_roots,
+        _ep_note=_ep_note,
+        _ab_note=_ab_note,
+        _capped_report_note=_capped_report_note,
+        _not_attempted_roots=_not_attempted_roots,
+    )
 
     _t_done = time.time()
     logger.info(f"[PROFILE] Report generation: {_t_done - _t_post:.2f}s | "
@@ -5262,6 +7440,131 @@ def _main_impl():
     #      LDE_M3_SHADOW=1 without LDE_W27_AGREE=1 (top of _main_impl, before
     #      the RTL is read; stderr "[M2-REGION] FATAL: ..." / "[M3-SHADOW]
     #      FATAL: ..."). Nothing produced.
+    _cross_tainted = sorted(
+        set(fo4_state._DIAG_DEPTHMEMO["eps"])
+        | set(fo4_state._DIAG_DYNSELMEMO["eps"])
+        | set(fo4_state._DIAG_W30["healed_eps"])
+    )
+    if (
+        _cache_write_enabled
+        and _source_raced
+    ):
+        logger.warning("[CACHE] source/include file modified during parse -- skipping cache write")
+    elif (
+        _cache_write_enabled
+        and _cross_tainted
+    ):
+        logger.warning(
+            "[CACHE] skipping cache write: %d depth-guard/memo-order-tainted endpoint(s) present",
+            len(_cross_tainted),
+        )
+    elif (
+        _cache_write_enabled
+        and not fo4_state._RUN_FAILURES
+        and not _timed_out_roots
+        and not _not_attempted_roots
+        and not _capped_report_sites
+        and not fo4_state._CAPPED_LOOPS
+        and len(temp_delays) == len(_all_roots_canon)
+        and _gctx_info is not None
+        and _new_sig_digests is not None
+    ):
+        try:
+            try:
+                _f_snaps, _i_snaps, _inc_res, _rev_inc = incremental.collect_loaded_files(
+                    comp, _b1_sm, _cache_ordered_inputs, _cache_filelist_paths,
+                    args.config, mock_file,
+                )
+                _post_walk_ok = (_post_parse_f_snaps is not None and _post_parse_i_snaps is not None)
+            except FileNotFoundError:
+                _f_snaps = _i_snaps = _inc_res = _rev_inc = None
+                _post_walk_ok = False
+            if _post_walk_ok:
+                _pp_by_path = {_s[0]: _s for _s in (_post_parse_f_snaps + _post_parse_i_snaps)}
+                _pw_by_path = {_s[0]: _s for _s in (_f_snaps + _i_snaps)}
+                if set(_pp_by_path) != set(_pw_by_path) or _inc_res != _post_parse_inc_res:
+                    _post_walk_ok = False
+                else:
+                    for _path_k, _ps in _pp_by_path.items():
+                        _ws = _pw_by_path[_path_k]
+                        if _ws[2] != _ps[2] or _ws[5] != _ps[5]:
+                            _post_walk_ok = False
+                            break
+            if not _post_walk_ok:
+                logger.warning("[CACHE] source/include file modified during run -- skipping cache write")
+            else:
+                _results_payload = {
+                    "top_name": top_name,
+                    "port_map": {top_name: dict(port_map.get(top_name, {}))} if top_name in port_map else {},
+                    "autobind": dict(fo4_state._AUTOBIND),
+                    "hier": dict(fo4_state._HIER),
+                    "ep_note": [list(_ep_note[0]), _ep_note[1], _ep_note[2]] if _ep_note is not None else None,
+                    "ab_note": list(_ab_note) if _ab_note is not None else None,
+                    "temp_delays": {_k: [_v[0], _v[1]] for _k, _v in temp_delays.items()},
+                    "cross_root_tainted": _cross_tainted,
+                }
+                _res_txt = json.dumps(_results_payload, allow_nan=False, separators=(",", ":"))
+                if json.loads(_res_txt) != _results_payload:
+                    raise cache_store.CacheCorruptError("results payload failed JSON round-trip")
+                _prov_payload = {
+                    "complete": True,
+                    "cache_written_ns": time.time_ns(),
+                    "provenance_key": cache_contract.provenance_to_dict(_cache_pk),
+                    "file_snapshots": _f_snaps,
+                    "include_snapshots": _i_snaps,
+                    "include_resolutions": _inc_res,
+                    "reverse_includes": _rev_inc,
+                }
+                _fresh_memo = incremental.serialize_clean_memo(memo, _materialize_stages, max_keys=20000)
+                _fresh_memo_dyn = _walk_signal_map.export_memo_dyn_edges(memo, _fresh_memo.keys())
+                _memo_out = {}
+                _memo_dyn_out = {}
+                for _mk in sorted(_fresh_memo.keys()):
+                    if _mk in _fresh_memo_dyn:
+                        _memo_out[_mk] = _fresh_memo[_mk]
+                        _memo_dyn_out[_mk] = _fresh_memo_dyn[_mk]
+                        if len(_memo_out) >= 20000:
+                            break
+                if len(_memo_out) < 20000:
+                    for _mk in sorted(_carried_memo_entries.keys()):
+                        if _mk not in _memo_out and _mk in _carried_memo_dyn_edges:
+                            _memo_out[_mk] = _carried_memo_entries[_mk]
+                            _memo_dyn_out[_mk] = _carried_memo_dyn_edges[_mk]
+                            if len(_memo_out) >= 20000:
+                                break
+                _gctx_payload = {
+                    "global_ctx_sha256": _gctx_info["global_ctx_sha256"],
+                    "signal_digests": _new_sig_digests,
+                    "array_bases": _gctx_info["array_bases"],
+                    "struct_children": _gctx_info["struct_children"],
+                    "dpin_array_bases": _gctx_info["dpin_array_bases"],
+                    "root_dyn_edges": _new_root_dyn_edges,
+                    "memo_dyn_edges": _memo_dyn_out,
+                }
+                _write_csr = incremental.build_reverse_csr(
+                    global_signal_map,
+                    root_dyn_edges=_new_root_dyn_edges,
+                    elab_inst_map=elab_inst_map,
+                    memo_dyn_edges=_memo_dyn_out,
+                )
+                cache_store.write_cache_file(
+                    _cache_path,
+                    _prov_payload,
+                    _results_payload,
+                    _gctx_payload,
+                    _write_csr,
+                    memo_entries=_memo_out,
+                )
+                logger.info(
+                    "[CACHE] wrote cache %s (%d roots, %d memo keys)",
+                    _cache_path, len(temp_delays), len(_memo_out),
+                )
+        except Exception as _cw_exc:
+            logger.error(
+                "[CACHE] failed to write cache %s (%s) -- stdout/report is authoritative",
+                _cache_path, _cw_exc,
+            )
+
     if fo4_state._RUN_FAILURES:
         _uniq = sorted(set(fo4_state._RUN_FAILURES))
         logger.error("[RUN-FAIL] %d failure condition(s) during this run: %s "

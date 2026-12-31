@@ -20,14 +20,23 @@ if SRC not in sys.path:
 LAYER_MAP = {
     "knobs": (0, 0),
     "compare_outputs": (0, 0),
+    "sta_parser": (0, 0),
+    "sta_align": (0, 1),
     "fo4_state": (0, 1),
     "utils": (0, 2),
     "const_eval": (1, 0),
-    "ast_extract": (1, 1),
-    "delay_calc": (2, 0),
+    "type_algebra": (1, 1),
+    "ast_extract": (1, 2),
+    "bool_opt": (2, 0),
+    "comb_models": (2, 0),
+    "delay_calc": (2, 1),
     "cache_contract": (3, 0),
+    "parallel_fork": (3, 0),
+    "cache_store": (3, 1),
+    "incremental": (3, 2),
     "hierarchy": (4, 0),
     "reporting": (4, 0),
+    "ux_cli": (4, 0),
     "cli": (4, 1),
     "lde": (4, 2),
 }
@@ -66,7 +75,8 @@ class ArchitectureGatesTest(unittest.TestCase):
         adj = {m: set() for m in all_mods}
         for mod in sorted(all_mods):
             src_path = os.path.join(SRC, f"{mod}.py")
-            tree = ast.parse(open(src_path, "r", encoding="utf-8").read(), filename=src_path)
+            with open(src_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=src_path)
             src_rank = LAYER_MAP[mod]
             for lineno, target, is_top in _iter_internal_imports(tree, all_mods):
                 if not is_top:
@@ -153,7 +163,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_extract", "cli", "delay_calc", "hierarchy", "utils", "compare_outputs"):
+        for modname in ("ast_extract", "bool_opt", "cache_contract", "cache_store", "cli", "comb_models", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -171,7 +181,8 @@ class ArchitectureGatesTest(unittest.TestCase):
         unreg_writes = []
         for modname in sorted(internal_mods):
             src_path = os.path.join(SRC, f"{modname}.py")
-            tree = ast.parse(open(src_path, "r", encoding="utf-8").read(), filename=src_path)
+            with open(src_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=src_path)
             for node in ast.walk(tree):
                 targets = []
                 if isinstance(node, ast.Assign):
@@ -209,7 +220,8 @@ class ArchitectureGatesTest(unittest.TestCase):
             if modname == "knobs":
                 continue
             src_path = os.path.join(SRC, f"{modname}.py")
-            text = open(src_path, "r", encoding="utf-8").read()
+            with open(src_path, "r", encoding="utf-8") as fh:
+                text = fh.read()
             tree = ast.parse(text, filename=src_path)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == "environ":
@@ -229,7 +241,9 @@ class ArchitectureGatesTest(unittest.TestCase):
             "LDE_HEARTBEAT_S": "5",
             "LDE_TERMINAL_BUDGET_S": "120",
             "LDE_O1_MEMO": "0",
+            "LDE_GC_FREEZE": "0",
             "LDE_WALKER_TRACE": "/tmp/trace.log",
+            "LDE_WORKERS": "4",
         }
         self.assertEqual(fp_base, knobs.semantic_fingerprint(env=runtime_env))
 
@@ -263,9 +277,10 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 12)
+        self.assertEqual(len(py_files), 21)
         for fn in py_files:
-            raw = open(os.path.join(SRC, fn), "rb").read()
+            with open(os.path.join(SRC, fn), "rb") as fh:
+                raw = fh.read()
             self.assertNotIn(b"\r", raw, f"{fn}: contains CR")
             self.assertNotIn(b"\t", raw, f"{fn}: contains TAB")
             self.assertTrue(raw.endswith(b"\n"), f"{fn}: missing trailing LF")
@@ -276,7 +291,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 12)
+        self.assertEqual(len(rows), 21)
 
     def test_06_pyslang_api_probes(self):
         import pyslang

@@ -3,6 +3,7 @@ import json
 import logging
 import itertools
 import atexit
+import functools
 import fo4_state
 
 _CURLY_BRACKET_SPACE_RE = re.compile(r'[{}\[\]\s]')
@@ -14,13 +15,22 @@ _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 # text, so a failed slice can retry against the instance parameter overlay.
 _TRAIL_RANGE_RE = re.compile(r'\[([^\[\]]*:[^\[\]]*)\]$')
 from utils import (_psig_warn_once, extract_signals, get_safe,
-                   prefix_identifiers)
-from const_eval import _eval_const_int
+                   prefix_identifiers, strip_top_level_brackets)
+from const_eval import (
+    _eval_const_int,
+    eval_safe_unsigned_leaf_int,
+    is_safe_zero_leaf,
+    is_unsized_fill_one,
+)
 from knobs import env_flag01 as _env_flag01, env_raw
-from ast_extract import (_psig_of_body_memo, _resolve_module_signals, register_assignment,
-                         _int_params_of_body, _r3_eval)
+from ast_extract import (_collect_folded_select_signals,
+                         _collect_select_ident_signals, _fold_const_selects,
+                         _psig_of_body_memo, _reachable_visit_key,
+                         _resolve_module_const_map, _resolve_module_for_bodies,
+                         _resolve_module_signals, _strip_shadow,
+                         register_assignment, _int_params_of_body, _r3_eval)
 
-__all__ = ['build_hybrid_hierarchy', 'get_elab_child', '_find_elab_inst_deep', '_find_elab_inst_in_array', '_is_parameter_name', '_find_elab_symbol_deep', 'get_bit_width_from_elaborator', '_find_in_elab_recursive', '_param_leaf_lookup_table', '_build_global_param_leaves', '_lazy_splice_for', '_inst_params', 'RecursiveInstantiationError']
+__all__ = ['build_hybrid_hierarchy', 'get_elab_child', '_find_elab_inst_deep', '_find_elab_inst_in_array', '_is_parameter_name', '_find_elab_symbol_deep', 'get_bit_width_from_elaborator', '_find_in_elab_recursive', '_param_leaf_lookup_table', '_build_global_param_leaves', '_lazy_splice_for', '_inst_params', '_inst_all_params', 'RecursiveInstantiationError']
 
 
 class RecursiveInstantiationError(RuntimeError):
@@ -31,6 +41,460 @@ class RecursiveInstantiationError(RuntimeError):
     recursion: the AST inst_map is parameter-agnostic (it lists both arms of a
     terminating generate-if), so composition of a recursive type can never
     terminate. Parameter-aware recursion support is deliberately DEFERRED."""
+
+
+def _first_inst_in_array(arr, _depth=0):
+    """Recursively flatten 1-D or N-D InstanceArray to find a resolved instance."""
+    if arr is None or _depth > 16:
+        return None
+    try:
+        elems = list(arr)
+    except TypeError:
+        return None
+    for e in elems:
+        if getattr(e, 'body', None) is not None:
+            return e
+        if "InstanceArray" in str(getattr(e, "kind", "")):
+            sub = _first_inst_in_array(e, _depth + 1)
+            if sub is not None:
+                return sub
+    return None
+
+
+def _collect_child_bodies_by_name(parent_bodies):
+    """Collect deduplicated elaborated child bodies per child instance name across parent bodies."""
+    by_name = {}
+    dedup_seen = {}
+
+    def _add(cname, body):
+        if not cname or body is None:
+            return
+        lst = by_name.get(cname)
+        if lst is None:
+            by_name[cname] = [body]
+            return
+        defn = getattr(body, 'definition', None)
+        dname = getattr(defn, 'name', '') if defn is not None else ''
+        seen = dedup_seen.get(cname)
+        if seen is None:
+            seen = set()
+            for prev in lst:
+                pdef = getattr(prev, 'definition', None)
+                pdname = getattr(pdef, 'name', '') if pdef is not None else ''
+                pk = _reachable_visit_key(prev, pdname)
+                seen.add((pdname, pk if pk is not None else id(prev)))
+            dedup_seen[cname] = seen
+        key = _reachable_visit_key(body, dname)
+        sig = (dname, key if key is not None else id(body))
+        if sig not in seen:
+            seen.add(sig)
+            lst.append(body)
+
+    def _scan(scope, _depth=0):
+        if scope is None or _depth > 16:
+            return
+        try:
+            members = list(scope)
+        except TypeError:
+            return
+        for m in members:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch == _DF_INSTANCE_ARRAY:
+                e = _first_inst_in_array(m)
+                if e is not None:
+                    _add(getattr(m, 'name', ''), getattr(e, 'body', None))
+            elif branch == _DF_GENERATE_BLOCK_ARRAY:
+                if getattr(m, 'isUninstantiated', False):
+                    continue
+                try:
+                    slots = list(m)
+                except TypeError:
+                    continue
+                for s in slots:
+                    scell = _DEEPFIND_BRANCH.get(type(s))
+                    if scell is None:
+                        scell = _deepfind_classify(s)
+                    if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, 'isUninstantiated', False):
+                        _scan(s, _depth + 1)
+            elif branch == _DF_GENERATE_BLOCK:
+                if getattr(m, 'isUninstantiated', False):
+                    continue
+                _scan(m, _depth + 1)
+            elif branch == _DF_INSTANCE:
+                mbody = getattr(m, 'body', None)
+                if mbody is not None:
+                    _add(getattr(m, 'name', ''), mbody)
+
+    for pbody in parent_bodies:
+        _scan(pbody)
+    return by_name
+
+
+def _bodies_same_sel_arms(bodies):
+    """True iff all elaborated bodies share identical selected/unselected generate-scope trees."""
+    if not bodies or len(bodies) <= 1:
+        return True
+
+    def _fp(scope, _depth=0):
+        if _depth > 16:
+            return None
+        out = []
+        try:
+            members = list(scope)
+        except TypeError:
+            return None
+        for m in members:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch != _DF_GENERATE_BLOCK and branch != _DF_GENERATE_BLOCK_ARRAY:
+                continue
+            nm = getattr(m, "name", "") or "?"
+            if getattr(m, "isUninstantiated", False):
+                out.append((_depth, nm, "UNSEL"))
+                continue
+            sub = _fp(m, _depth + 1)
+            if sub is None:
+                return None
+            out.append((_depth, nm, "SEL", sub))
+        return tuple(out)
+
+    try:
+        ref = _fp(bodies[0])
+        if ref is None:
+            return False
+        for b in bodies[1:]:
+            if _fp(b) != ref:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _find_elab_insts_at_gen_path(scope, gen_path, child_name, child_type=None, _out=None, _cur_segs=(), _segs_out=None):
+    """Collect all elaborated Instances matching (gen_path, child_name, child_type) across all loop slots."""
+    if _out is None:
+        _out = []
+    if scope is None:
+        return _out
+    if not gen_path:
+        try:
+            members = list(scope)
+        except TypeError:
+            return _out
+        for m in members:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch == _DF_INSTANCE:
+                if getattr(m, "name", "") != child_name:
+                    continue
+                mbody = getattr(m, "body", None)
+                if mbody is None:
+                    continue
+                if child_type:
+                    mdn = getattr(getattr(mbody, "definition", None), "name", "")
+                    if mdn and mdn != child_type:
+                        continue
+                _out.append(m)
+                if _segs_out is not None and not _segs_out:
+                    _segs_out.extend(_cur_segs)
+            elif branch == _DF_INSTANCE_ARRAY:
+                if getattr(m, "name", "") != child_name:
+                    continue
+                elem = _first_inst_in_array(m)
+                if elem is None:
+                    continue
+                ebody = getattr(elem, "body", None)
+                if ebody is None:
+                    continue
+                if child_type:
+                    edn = getattr(getattr(ebody, "definition", None), "name", "")
+                    if edn and edn != child_type:
+                        continue
+                _out.append(elem)
+                if _segs_out is not None and not _segs_out:
+                    _segs_out.extend(_cur_segs)
+        return _out
+    kind_tag, lbl, ord_val, arm_idx = gen_path[0]
+    rest = gen_path[1:]
+    try:
+        members = list(scope)
+    except TypeError:
+        return _out
+
+    def _descend_block(blk_sym):
+        if getattr(blk_sym, "isUninstantiated", False):
+            return
+        m_name = getattr(blk_sym, "name", "") or lbl or f"genblk{ord_val}"
+        _find_elab_insts_at_gen_path(
+            blk_sym, rest, child_name, child_type, _out, _cur_segs + (m_name,), _segs_out,
+        )
+
+    def _descend_arr(arr_sym):
+        if getattr(arr_sym, "isUninstantiated", False):
+            return
+        m_name = getattr(arr_sym, "name", "") or lbl or f"genblk{ord_val}"
+        try:
+            slots = list(arr_sym)
+        except TypeError:
+            return
+        for s in slots:
+            scell = _DEEPFIND_BRANCH.get(type(s))
+            if scell is None:
+                scell = _deepfind_classify(s)
+            if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, "isUninstantiated", False):
+                _find_elab_insts_at_gen_path(
+                    s, rest, child_name, child_type, _out, _cur_segs + (m_name,), _segs_out,
+                )
+
+    _want_branch = _DF_GENERATE_BLOCK_ARRAY if kind_tag == "arr" else _DF_GENERATE_BLOCK
+    ci_matches = []
+    for m in members:
+        cell = _DEEPFIND_BRANCH.get(type(m))
+        if cell is None:
+            cell = _deepfind_classify(m)
+        if cell[0] == _want_branch and getattr(m, "constructIndex", None) == ord_val:
+            ci_matches.append(m)
+
+    if ci_matches:
+        if kind_tag == "arr":
+            m = ci_matches[0]
+            if not lbl or getattr(m, "name", "") == lbl:
+                _descend_arr(m)
+        else:
+            if arm_idx < len(ci_matches):
+                m = ci_matches[arm_idx]
+                if not lbl or getattr(m, "name", "") == lbl:
+                    _descend_block(m)
+    elif lbl:
+        for m in members:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            if cell[0] != _want_branch or getattr(m, "isUninstantiated", False):
+                continue
+            if getattr(m, "name", "") != lbl:
+                continue
+            if kind_tag == "arr":
+                _descend_arr(m)
+            else:
+                _descend_block(m)
+    return _out
+
+
+def _body_visit_sig(body):
+    """Canonical (definition_name, visit_key_or_id) deduplication signature."""
+    defn = getattr(body, "definition", None)
+    dname = getattr(defn, "name", "") if defn is not None else ""
+    key = _reachable_visit_key(body, dname)
+    return (dname, key if key is not None else id(body))
+
+
+def _merge_sitefold_alt_bodies(path, new_bodies, primary_body=None):
+    """Merge unique alternate elaborated bodies into _SITEFOLD_ALT_BODIES[path]."""
+    if not path or not new_bodies:
+        return False
+    existing = fo4_state._SITEFOLD_ALT_BODIES.get(path)
+    alts = list(existing) if existing else []
+    seen_sigs = {_body_visit_sig(b) for b in alts if b is not None}
+    if primary_body is not None:
+        seen_sigs.add(_body_visit_sig(primary_body))
+    added = False
+    for b in new_bodies:
+        if b is None:
+            continue
+        bsig = _body_visit_sig(b)
+        if bsig in seen_sigs:
+            continue
+        seen_sigs.add(bsig)
+        alts.append(b)
+        added = True
+    if added:
+        fo4_state._SITEFOLD_ALT_BODIES[path] = alts
+        fo4_state._W1_GENERATION[0] += 1
+    return added
+
+
+def _find_all_elab_insts_deep(scope, child_name, _depth=0, _out=None, _owner_path=None):
+    """Collect all live elaborated instances named `child_name` under `scope`."""
+    if _out is None:
+        _out = []
+    if scope is None:
+        return _out
+    if _depth > 16:
+        fo4_state._DIAG_DEEPFIND_DEPTHCAP[0] += 1
+        if len(fo4_state._DIAG_DEEPFIND_DEPTHCAP_SAMPLES) < 8:
+            fo4_state._DIAG_DEEPFIND_DEPTHCAP_SAMPLES.append(
+                (_owner_path, child_name))
+        _psig_warn_once(
+            ("deepfind-depthcap", _owner_path, child_name),
+            f"_find_all_elab_insts_deep depth cap (>16) reached searching for "
+            f"{child_name!r} under "
+            f"{_owner_path if _owner_path else '<no owner path>'}")
+        return _out
+    try:
+        members = list(scope)
+    except TypeError:
+        return _out
+    for m in members:
+        cell = _DEEPFIND_BRANCH.get(type(m))
+        if cell is None:
+            cell = _deepfind_classify(m)
+        branch = cell[0]
+        if branch == _DF_GENERATE_BLOCK_ARRAY:
+            if getattr(m, "isUninstantiated", False):
+                continue
+            try:
+                for s in m:
+                    scell = _DEEPFIND_BRANCH.get(type(s))
+                    if scell is None:
+                        scell = _deepfind_classify(s)
+                    if scell[0] == _DF_GENERATE_BLOCK and not getattr(s, "isUninstantiated", False):
+                        _find_all_elab_insts_deep(s, child_name, _depth + 1, _out, _owner_path=_owner_path)
+            except TypeError:
+                continue
+        elif branch == _DF_GENERATE_BLOCK:
+            if getattr(m, "isUninstantiated", False):
+                continue
+            _find_all_elab_insts_deep(m, child_name, _depth + 1, _out, _owner_path=_owner_path)
+        elif branch == _DF_INSTANCE:
+            if getattr(m, "name", "") == child_name and getattr(m, "body", None) is not None:
+                _out.append(m)
+        elif branch == _DF_INSTANCE_ARRAY:
+            if getattr(m, "name", "") == child_name:
+                elem = _first_inst_in_array(m)
+                if elem is not None and getattr(elem, "body", None) is not None:
+                    _out.append(elem)
+    return _out
+
+
+def _recover_all_elab_bodies(inst_path, elaborator_inst_map, ast_mod_type=""):
+    """Recover all live elaborated bodies matching `inst_path`, ranked worst-first."""
+    ip = inst_path.split(".")
+    for a in range(len(ip) - 1, 0, -1):
+        anc = ".".join(ip[:a])
+        anc_bodies = []
+        seen_anc = set()
+
+        def _add_anc(b):
+            if b is None:
+                return
+            sig = _body_visit_sig(b)
+            if sig not in seen_anc:
+                seen_anc.add(sig)
+                anc_bodies.append(b)
+
+        _add_anc(elaborator_inst_map.get(anc))
+        _add_anc(fo4_state._PSIG_WIDTH_BODIES.get(anc))
+        for _ab in fo4_state._SITEFOLD_ALT_BODIES.get(anc, ()):
+            _add_anc(_ab)
+        for (_pk_p, _pk_t), _pbs in fo4_state._PATH_PSIG_BODIES.items():
+            if _pk_p == anc:
+                for _pb in _pbs:
+                    _add_anc(_pb)
+        if not anc_bodies:
+            continue
+        cur_bodies = anc_bodies
+        final_insts = []
+        ok = True
+        for s_idx in range(a, len(ip)):
+            seg = ip[s_idx]
+            next_insts = []
+            _seg_owner = ".".join(ip[:s_idx + 1])
+            for cb in cur_bodies:
+                _find_all_elab_insts_deep(cb, seg, _out=next_insts, _owner_path=_seg_owner)
+            if not next_insts:
+                ok = False
+                break
+            if s_idx == len(ip) - 1:
+                if ast_mod_type:
+                    next_insts = [
+                        inst for inst in next_insts
+                        if (
+                            not getattr(getattr(getattr(inst, "body", None), "definition", None), "name", "")
+                            or getattr(getattr(getattr(inst, "body", None), "definition", None), "name", "") == ast_mod_type
+                        )
+                    ]
+                    if not next_insts:
+                        ok = False
+                        break
+                final_insts = next_insts
+            else:
+                next_bodies = []
+                seen_nb = set()
+                for inst in next_insts:
+                    ib = getattr(inst, "body", None)
+                    if ib is None:
+                        continue
+                    sig = _body_visit_sig(ib)
+                    if sig not in seen_nb:
+                        seen_nb.add(sig)
+                        next_bodies.append(ib)
+                if not next_bodies:
+                    ok = False
+                    break
+                cur_bodies = next_bodies
+        if ok and final_insts:
+            return _rank_and_dedup_inst_bodies(final_insts)
+    return []
+
+
+def _rank_and_dedup_inst_bodies(insts):
+    """Deduplicate elaborated instances by body key and rank group bodies worst/widest first."""
+    dedup = []
+    seen = set()
+    for inst in insts:
+        body = getattr(inst, "body", None)
+        if body is None:
+            continue
+        sig = _body_visit_sig(body)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        dedup.append((inst, body))
+    if len(dedup) <= 1:
+        return [b for _, b in dedup]
+    try:
+        psigs = [_psig_of_body_memo(b) for _, b in dedup]
+    except Exception:
+        return [b for _, b in dedup]
+    _groups = {}
+    for (_h, _b), _p in zip(dedup, psigs):
+        _groups.setdefault(_p, (_h, _b))
+    if len(_groups) <= 1:
+        return [b for _, b in dedup]
+    try:
+        _fps = {_p: _sitefold_sel_fingerprint(_hb[0]) for _p, _hb in _groups.items()}
+    except Exception:
+        _fps = None
+    if _fps is not None and len(set(_fps.values())) == 1:
+        _ranked_items = sorted(
+            _groups.items(), key=lambda kv: _psig_int_sum(kv[0]), reverse=True,
+        )
+        _ranked_bodies = [hb[1] for _, hb in _ranked_items]
+        _ranked_insts = {id(hb[0]) for _, hb in _ranked_items}
+    else:
+        _scored = []
+        for _p, (_h, _b) in _groups.items():
+            try:
+                _sc = _sitefold_arm_score(_h)
+            except Exception:
+                _sc = -1.0
+            _scored.append((_sc, _psig_int_sum(_p), _p, _h, _b))
+        _scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        _ranked_bodies = [t[4] for t in _scored]
+        _ranked_insts = {id(t[3]) for t in _scored}
+    ordered = list(_ranked_bodies)
+    for _h, _b in dedup:
+        if id(_h) not in _ranked_insts:
+            ordered.append(_b)
+    return ordered
 
 
 def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, inst_map, global_map, elab_inst_map, elaborator_body, visited, logger, prune_substrings=None, psig_body=None, _type_chain=frozenset()):
@@ -75,11 +539,45 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
     # deep-found body still provides the parameter signature -- and ONLY
     # that. Connection mapping and elab_inst_map below keep using the
     # regular elaborator_body exclusively.
-    _sig_map = _resolve_module_signals(
-        ast_mod_type, module_map,
-        elaborator_body if elaborator_body is not None else psig_body)
+    _eff_sig_body = elaborator_body if elaborator_body is not None else psig_body
+    if _eff_sig_body is not None:
+        _eff_dn = getattr(getattr(_eff_sig_body, "definition", None), "name", "")
+        if _eff_dn and _eff_dn != ast_mod_type:
+            _eff_sig_body = None
+    _all_parent_bodies = fo4_state._PATH_PSIG_BODIES.get((current_path, ast_mod_type))
+    if _all_parent_bodies is None:
+        _all_parent_bodies = [_eff_sig_body] if _eff_sig_body is not None else []
+    if len(_all_parent_bodies) > 1:
+        _sig_map, (_mod_cm, _mod_pt) = _resolve_module_for_bodies(
+            ast_mod_type, module_map, _eff_sig_body, _all_parent_bodies,
+            same_sel_arms=_bodies_same_sel_arms(_all_parent_bodies),
+        )
+    else:
+        _sig_map = _resolve_module_signals(ast_mod_type, module_map, _eff_sig_body)
+        _mod_cm, _mod_pt = _resolve_module_const_map(ast_mod_type, _eff_sig_body)
+    _psym = fo4_state._SIGMAP_PARAM_SYM.get(id(_sig_map)) if _sig_map is not None else None
+    if _psym is not None:
+        _ps_lhs, _ps_reads, _mod_stripped, _inst_stripped = _psym
+        for _pk in _ps_lhs:
+            fo4_state._PARAM_SYM_KEYS.add(f"{current_path}.{_pk}")
+        for _rk in _ps_reads:
+            fo4_state._PARAM_SYM_READS.add(f"{current_path}.{_rk}")
+    else:
+        _mod_stripped = frozenset()
+        _inst_stripped = {}
+    if _sig_map is not None:
+        _freads = fo4_state._SIGMAP_FOLDED_READS.get(id(_sig_map))
+        if _freads:
+            for _fk in _freads:
+                fo4_state._FOLDED_SELECT_READS.add(f"{current_path}.{_fk}")
+        _owrites = fo4_state._SIGMAP_OPT_WRITES.get(id(_sig_map))
+        if _owrites:
+            for _ok in _owrites:
+                fo4_state._OPTIONAL_WRITE_KEYS.add(f"{current_path}.{_ok}")
     _field_written = {}   # M4-P1: port base -> [field lhs...] written per-field
     if _sig_map is not None:
+        _inst_prefix_memo = {}
+        _inst_depth_memo = {}
         for lhs, rhs in _sig_map.items():
             prefixed_lhs = f"{current_path}.{lhs}"
             prefixed_rhs = prefix_identifiers(
@@ -92,7 +590,9 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 # 3/3). Fields carry the counts; the whole key never does.
                 count_reads=(not (isinstance(rhs, dict)
                                   and rhs.get("kind")
-                                  == "InlinedStructReturn")))
+                                  == "InlinedStructReturn")),
+                _shared_cloned=_inst_prefix_memo,
+                _shared_depth_memo=_inst_depth_memo)
             # module_map already contains both bus and indexed names; don't re-strip.
             register_assignment(prefixed_lhs, prefixed_rhs, global_map, skip_base_strip=True)
             if "." in lhs:
@@ -143,15 +643,154 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
         fo4_state._W1_GENERATION[0] += 1
 
     if ast_mod_type in inst_map:
-        for inst in inst_map[ast_mod_type]:
+        _inst_rows = inst_map[ast_mod_type]
+        _name_counts = {}
+        for _ri in _inst_rows:
+            _rn = _ri['name']
+            _name_counts[_rn] = _name_counts.get(_rn, 0) + 1
+        _evid_parent = elaborator_body if elaborator_body is not None else psig_body
+        _probe_bodies = _all_parent_bodies if _all_parent_bodies else ([_evid_parent] if _evid_parent is not None else [])
+        if any(_cnt >= 2 for _cnt in _name_counts.values()) and not _probe_bodies:
+            _rec_bodies = _recover_all_elab_bodies(current_path, elab_inst_map, ast_mod_type=ast_mod_type)
+            if _rec_bodies:
+                _probe_bodies = _rec_bodies
+                if current_path not in elab_inst_map and current_path not in fo4_state._PSIG_WIDTH_BODIES:
+                    fo4_state._PSIG_WIDTH_BODIES[current_path] = _rec_bodies[0]
+                    fo4_state._W1_GENERATION[0] += 1
+                if len(_rec_bodies) > 1:
+                    _merge_sitefold_alt_bodies(current_path, _rec_bodies[1:], primary_body=_rec_bodies[0])
+        _sibling_inst_names = set(_name_counts.keys())
+        _coll_info = {}
+        _global_used_paths = set()
+        for _cname, _cnt in _name_counts.items():
+            if _cnt < 2:
+                continue
+            _idxs = [_idx for _idx, _ri in enumerate(_inst_rows) if _ri['name'] == _cname]
+            _found_by_idx = {}
+            _elab_segs_by_idx = {}
+            for _idx in _idxs:
+                _ri = _inst_rows[_idx]
+                _gp = _ri.get("gen_path") or ()
+                _ctype = _ri["type"]
+                _inst_hits = []
+                _segs = []
+                for _pb in _probe_bodies:
+                    if _gp:
+                        _inst_hits.extend(
+                            _find_elab_insts_at_gen_path(
+                                _pb, _gp, _cname, child_type=_ctype, _segs_out=_segs,
+                            )
+                        )
+                    else:
+                        _fi = get_elab_child(_pb, _cname)
+                        if _fi is not None:
+                            _fcell = _DEEPFIND_BRANCH.get(type(_fi))
+                            if _fcell is None:
+                                _fcell = _deepfind_classify(_fi)
+                            if _fcell[0] == _DF_INSTANCE_ARRAY:
+                                _fi = _first_inst_in_array(_fi)
+                            if _fi is not None:
+                                _fb = getattr(_fi, "body", None)
+                                if _fb is not None:
+                                    _fdn = getattr(getattr(_fb, "definition", None), "name", "")
+                                    if not _fdn or _fdn == _ctype:
+                                        _inst_hits.append(_fi)
+                _found_by_idx[_idx] = _rank_and_dedup_inst_bodies(_inst_hits)
+                if _segs:
+                    _elab_segs_by_idx[_idx] = tuple(_segs)
+            if _probe_bodies:
+                _live_idxs = [_idx for _idx in _idxs if _found_by_idx[_idx]]
+            else:
+                _distinct_gps = {
+                    tuple((_t[0], _t[1], _t[2]) for _t in (_inst_rows[_idx].get("gen_path") or ()))
+                    for _idx in _idxs
+                }
+                _live_idxs = list(_idxs) if len(_distinct_gps) >= 2 else []
+            if len(_live_idxs) >= 2:
+                _sib_paths = {f"{current_path}.{_rn}" for _rn in _sibling_inst_names}
+                _used_paths_all = _global_used_paths | _sib_paths
+                _used_paths = _global_used_paths | (_sib_paths - {f"{current_path}.{_cname}"})
+
+                def _cand_conflicts(_p):
+                    if _p in _used_paths:
+                        return True
+                    _p_dot = _p + "."
+                    return any(_u.startswith(_p_dot) for _u in _global_used_paths)
+
+                for _idx in _idxs:
+                    if _idx not in _live_idxs:
+                        _coll_info[_idx] = (False, False, None, [])
+                        continue
+                    _gp = _inst_rows[_idx].get("gen_path") or ()
+                    _raw_segs = _elab_segs_by_idx.get(_idx) or tuple(
+                        (lbl or f"genblk{ov}") for _, lbl, ov, _ in _gp
+                    )
+                    _gp_segs = [re.sub(r'[^A-Za-z0-9_]', '_', _s) for _s in _raw_segs if _s]
+                    for _k in range(len(_gp_segs)):
+                        _pfx_base = current_path if _k == 0 else f"{current_path}.{'.'.join(_gp_segs[:_k])}"
+                        _seg_k = _gp_segs[_k]
+                        if f"{_pfx_base}.{_seg_k}" in _used_paths_all:
+                            _sfx_k = _idx
+                            _cand_k = f"{_seg_k}__g{_sfx_k}"
+                            while f"{_pfx_base}.{_cand_k}" in _used_paths_all:
+                                _sfx_k += 1
+                                _cand_k = f"{_seg_k}__g{_sfx_k}"
+                            _gp_segs[_k] = _cand_k
+                    _cand_p = (
+                        f"{current_path}.{'.'.join(_gp_segs)}.{_cname}"
+                        if _gp_segs else f"{current_path}.{_cname}"
+                    )
+                    if _cand_conflicts(_cand_p):
+                        _base_p = _cand_p
+                        _sfx_p = _idx
+                        _cand_p = f"{_base_p}__g{_sfx_p}"
+                        while _cand_conflicts(_cand_p):
+                            _sfx_p += 1
+                            _cand_p = f"{_base_p}__g{_sfx_p}"
+                    _used_paths.add(_cand_p)
+                    _used_paths_all.add(_cand_p)
+                    _global_used_paths.add(_cand_p)
+                    _coll_info[_idx] = (True, True, _cand_p, _found_by_idx[_idx])
+            elif len(_live_idxs) == 1:
+                _li = _live_idxs[0]
+                for _idx in _idxs:
+                    if _idx == _li:
+                        _coll_info[_idx] = (True, False, None, _found_by_idx[_idx])
+                    else:
+                        _coll_info[_idx] = (False, False, None, [])
+        _child_bodies_by_name = (
+            _collect_child_bodies_by_name(_all_parent_bodies)
+            if (fo4_state._PSIG_ACTIVE_DEFS and _all_parent_bodies and _inst_rows)
+            else {}
+        )
+        for _inst_idx, inst in enumerate(_inst_rows):
             child_name = inst['name']
             child_type = inst['type']
+            _c_entry = _coll_info.get(_inst_idx)
+            _c_is_disambig = False
+            _c_gen_bodies = []
+            if _c_entry is not None:
+                _c_live, _c_is_disambig, _c_path_ov, _c_gen_bodies = _c_entry
+                if not _c_live:
+                    _dead_path = f"{current_path}.{child_name}"
+                    if fo4_state._LAZY_SITES.get(_dead_path) is None:
+                        fo4_state._LAZY_SITES[_dead_path] = None
+                    fo4_state._DIAG_LAZY_STUB[0] += 1
+                    continue
+            _raw_cands = _child_bodies_by_name.get(child_name)
+            _cands = [
+                _cb for _cb in _raw_cands
+                if getattr(getattr(_cb, 'definition', None), 'name', '') == child_type
+            ] if _raw_cands else []
 
             child_lower = child_name.lower()
             if any(s in child_lower for s in prune_substrings):
                 continue
 
-            child_path = f"{current_path}.{child_name}"
+            child_path = _c_path_ov if (_c_entry is not None and _c_path_ov) else f"{current_path}.{child_name}"
+            if _c_gen_bodies:
+                fo4_state._PSIG_WIDTH_BODIES[child_path] = _c_gen_bodies[0]
+                fo4_state._W1_GENERATION[0] += 1
 
             # Lazy-splice selection check, BEFORE connection mapping: a
             # generate-nested site whose every elaborated occurrence is an
@@ -172,7 +811,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                    # [SITEFOLD]).
             _in_gen = (bool(inst.get('in_generate'))
                        and child_type not in fo4_state._PLAIN_REACHABLE)
-            if _in_gen:
+            if _in_gen and _c_entry is None:
                 _c, _u = fo4_state._SITE_OCC.get((ast_mod_type, child_name), (0, 0))
                 if _u and not _c:
                     fo4_state._LAZY_SITES[child_path] = None
@@ -203,6 +842,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                     _evid = elaborator_body if elaborator_body is not None else psig_body
                     _park = False
                     if (_evid is not None
+                            and len(_all_parent_bodies) <= 1
                             and current_path not in fo4_state._SITEFOLD_ALT_BODIES):
                         _ec = get_elab_child(_evid, child_name)
                         _depthcap_before = fo4_state._DIAG_DEEPFIND_DEPTHCAP[0]
@@ -332,7 +972,22 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                     fo4_state._DIAG_PORTPARK["c_selmatch"] += 1
                 fo4_state._PORT_DROP_INSTANCE[child_path] = "TYPE_UNMAPPED"
 
-            elab_child_inst = get_elab_child(elaborator_body, child_name)
+            _inst_gsh = inst.get("gen_shadow")
+            _conn_cm = _strip_shadow(_mod_cm, _inst_gsh) if _inst_gsh else _mod_cm
+            _conn_pt = _strip_shadow(_mod_pt, _inst_gsh) if _inst_gsh else _mod_pt
+            _site_st = _inst_stripped.get((child_name, child_type))
+            if _site_st is not None:
+                _conn_stripped = _site_st
+            else:
+                _conn_stripped = (
+                    (frozenset() if "*" in _inst_gsh else (_mod_stripped - _inst_gsh))
+                    if (_mod_stripped and _inst_gsh)
+                    else _mod_stripped
+                )
+            elab_child_inst = (
+                None if (_c_entry is not None and bool(inst.get("gen_path")))
+                else get_elab_child(elaborator_body, child_name)
+            )
             elab_connections_mapped = False
 
             _elab_seen_ports = set()   # [DIAG] F2 ledger: ports the elab loop touched
@@ -357,10 +1012,19 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                             is_input = "In" in direction
 
                             rhs_signals = []
+                            expr_json = None
+                            _conn_ast_psym = set()
                             syntax = getattr(expr, "syntax", None)
                             if syntax:
                                 try:
                                     expr_json = json.loads(syntax.to_json())
+                                    expr_json = _fold_const_selects(expr_json, _conn_cm, _conn_pt)
+                                    if _conn_stripped:
+                                        _conn_ast_psym = set(_collect_select_ident_signals(expr_json, _conn_stripped))
+                                    if is_input:
+                                        for _fsn in _collect_folded_select_signals(expr_json):
+                                            if '[' in _fsn:
+                                                fo4_state._FOLDED_SELECT_READS.add(f"{current_path}.{_fsn}")
                                     rhs_signals = extract_signals(expr_json)
                                 except Exception: pass
 
@@ -405,6 +1069,13 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                     continue
                                 internal_path = f"{child_path}.{port_name}"
                                 ext_path = f"{current_path}.{ext_name}"
+                                if (_conn_stripped and '[' in ext_name
+                                        and (ext_name in _conn_ast_psym
+                                             or fo4_state.bracket_uses_any_ident(ext_name, _conn_stripped))):
+                                    if is_input:
+                                        fo4_state._PARAM_SYM_READS.add(ext_path)
+                                    else:
+                                        fo4_state._PARAM_SYM_KEYS.add(ext_path)
 
                                 if is_input:
                                     global_map[internal_path] = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": ext_path}}}
@@ -456,7 +1127,11 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                 (child_path, f"<pos#{_pi}>"), "POS_OVERFLOW")
                             continue
                     explicit_ports.add(port_name)
-                    expr_ast = conn['expr']
+                    expr_ast = _fold_const_selects(conn['expr'], _conn_cm, _conn_pt)
+                    _conn_ast_psym = (
+                        set(_collect_select_ident_signals(expr_ast, _conn_stripped))
+                        if _conn_stripped else set()
+                    )
                     child_port_path = f"{child_path}.{port_name}"
                     direction = child_ports.get(port_name, "input")
                     # W21-FSPROBE: an OUTPUT connection's expr names sinks,
@@ -471,10 +1146,23 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
 
                     crossing_node = {"kind": "PortCrossing", "port_name": port_name, "expr": prefixed_expr}
                     if direction == "input":
+                        for _fsn in _collect_folded_select_signals(expr_ast):
+                            if '[' in _fsn:
+                                fo4_state._FOLDED_SELECT_READS.add(f"{current_path}.{_fsn}")
+                        if _conn_stripped:
+                            for _sn in extract_signals(expr_ast):
+                                if ('[' in _sn
+                                        and (_sn in _conn_ast_psym
+                                             or fo4_state.bracket_uses_any_ident(_sn, _conn_stripped))):
+                                    fo4_state._PARAM_SYM_READS.add(f"{current_path}.{_sn}")
                         global_map[child_port_path] = crossing_node
                     else:
                         for parent_wire in extract_signals(expr_ast):
                             parent_wire_path = f"{current_path}.{parent_wire}"
+                            if (_conn_stripped and '[' in parent_wire
+                                    and (parent_wire in _conn_ast_psym
+                                         or fo4_state.bracket_uses_any_ident(parent_wire, _conn_stripped))):
+                                fo4_state._PARAM_SYM_KEYS.add(parent_wire_path)
                             rhs_json = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": child_port_path}}}
                             register_assignment(parent_wire_path, rhs_json, global_map)
                             # W21-FSPROBE: inline node -> cold note.
@@ -563,38 +1251,57 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
             # sitewalk_y1 2.6 -> 20.6, memoshare 9.1 -> 35.8 -- measured,
             # rejected). Gated on fo4_state._PSIG_ACTIVE_DEFS: runs without per-psig
             # state are byte-identical.
-            child_psig_body = elab_child_body
-            if child_psig_body is None and fo4_state._PSIG_ACTIVE_DEFS:
-                _eff_body = elaborator_body if elaborator_body is not None else psig_body
-                if _eff_body is not None:
-                    # W24-A-ii: pass child_path as the owner -- if resolving
-                    # child_name itself requires a worst-slot fold (child_name
-                    # sits in a slot-divergent GenerateBlockArray), the OTHER
-                    # selected slot bodies get stashed under child_path for
-                    # the retry below, one level down, when child_name is
-                    # itself acting as the current instance.
-                    if _deep_pre != "NOTRUN":
-                        _deep = _deep_pre   # W25-B: reuse the park probe's find
-                    else:
-                        _deep = _find_elab_inst_deep(_eff_body, child_name, _owner_path=child_path)
-                    if _deep is None:
-                        # Fold-contagion retry: `_eff_body` may itself be a
-                        # worst-slot-folded body picked FOR THIS instance
-                        # (current_path) by an ancestor's array-divergence
-                        # fold; if that one slot's arm never selects
-                        # child_name, every level below is silently
-                        # body-less. Retry against the OTHER SELECTED slot
-                        # bodies the fold already collected for current_path
-                        # -- never an unselected/dead arm (_SITEFOLD_ALT_
-                        # BODIES only ever holds hits, which are themselves
-                        # selected slots per _find_elab_inst_in_array).
-                        for _alt_body in fo4_state._SITEFOLD_ALT_BODIES.get(current_path, ()):
-                            _deep = _find_elab_inst_deep(_alt_body, child_name)
-                            if _deep is not None:
-                                break
-                    if _deep is not None:
-                        try: child_psig_body = getattr(_deep, "body")
-                        except Exception: pass
+            if _c_entry is not None:
+                child_psig_body = _c_gen_bodies[0] if _c_gen_bodies else elab_child_body
+                if len(_c_gen_bodies) > 1:
+                    fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _c_gen_bodies
+                    fo4_state._W1_GENERATION[0] += 1
+                    _merge_sitefold_alt_bodies(child_path, _c_gen_bodies[1:], primary_body=_c_gen_bodies[0])
+            else:
+                child_psig_body = elab_child_body
+                if child_psig_body is None and fo4_state._PSIG_ACTIVE_DEFS:
+                    _eff_body = elaborator_body if elaborator_body is not None else psig_body
+                    if _eff_body is not None:
+                        # W24-A-ii: pass child_path as the owner -- if resolving
+                        # child_name itself requires a worst-slot fold (child_name
+                        # sits in a slot-divergent GenerateBlockArray), the OTHER
+                        # selected slot bodies get stashed under child_path for
+                        # the retry below, one level down, when child_name is
+                        # itself acting as the current instance.
+                        if _deep_pre != "NOTRUN":
+                            _deep = _deep_pre   # W25-B: reuse the park probe's find
+                        else:
+                            _deep = _find_elab_inst_deep(_eff_body, child_name, _owner_path=child_path)
+                        if _deep is None:
+                            # Fold-contagion retry: `_eff_body` may itself be a
+                            # worst-slot-folded body picked FOR THIS instance
+                            # (current_path) by an ancestor's array-divergence
+                            # fold; if that one slot's arm never selects
+                            # child_name, every level below is silently
+                            # body-less. Retry against the OTHER SELECTED slot
+                            # bodies the fold already collected for current_path
+                            # -- never an unselected/dead arm (_SITEFOLD_ALT_
+                            # BODIES only ever holds hits, which are themselves
+                            # selected slots per _find_elab_inst_in_array).
+                            for _alt_body in fo4_state._SITEFOLD_ALT_BODIES.get(current_path, ()):
+                                _deep = _find_elab_inst_deep(_alt_body, child_name)
+                                if _deep is not None:
+                                    break
+                        if _deep is not None:
+                            try:
+                                _db = getattr(_deep, "body")
+                                _ddn = getattr(getattr(_db, "definition", None), "name", "")
+                                if not _ddn or _ddn == child_type:
+                                    child_psig_body = _db
+                            except Exception:
+                                pass
+                if _cands:
+                    _cp_dn = getattr(getattr(child_psig_body, "definition", None), "name", "") if child_psig_body is not None else ""
+                    if child_psig_body is None or (_cp_dn and _cp_dn != child_type):
+                        child_psig_body = _cands[0]
+                if len(_cands) > 1:
+                    fo4_state._PATH_PSIG_BODIES[(child_path, child_type)] = _cands
+                    fo4_state._W1_GENERATION[0] += 1
 
             if _in_gen:
                 # Generate-nested site, selected somewhere: PortCrossings are
@@ -686,6 +1393,11 @@ _DEEPFIND_NODISPATCH = bool(env_raw("LDE_DEEPFIND_NODISPATCH"))
 def _deepfind_classify(m):
     """Memo miss: run the frozen cascade on this member's LIVE kind string and
     return its census cell (branch first). Called once per type per run."""
+    if not _DEEPFIND_BRANCH and not _DEEPFIND_NODISPATCH:
+        _deepfind_seed()
+        _cell = _DEEPFIND_BRANCH.get(type(m))
+        if _cell is not None:
+            return _cell
     t = type(m)
     branch = _deepfind_branch_from_kind(str(getattr(m, 'kind', '')))
     cell = _DEEPFIND_CENSUS.get(t)
@@ -706,7 +1418,7 @@ def _deepfind_seed():
     Instance-branch classes. getattr-guarded: a missing class simply takes the
     one-per-type miss. Nothing is ASSUMED by seeding: the branch-taken trace
     compares every member against the live cascade (NODISPATCH=1)."""
-    if _DEEPFIND_NODISPATCH:
+    if _DEEPFIND_NODISPATCH or _DEEPFIND_BRANCH:
         return
     try:
         import pyslang.ast as _pa
@@ -726,9 +1438,6 @@ def _deepfind_seed():
         _cell = [_branch, 0, 0]
         _DEEPFIND_CENSUS[_cls] = _cell
         _DEEPFIND_BRANCH[_cls] = _cell
-
-
-_deepfind_seed()
 
 
 def deepfind_census_reset():
@@ -868,9 +1577,9 @@ def _find_elab_inst_deep(elaborator_body, child_name, _depth=0, _owner_path=None
                 _DEEPFIND_TRACE_FH.write(
                     f"{_depth}\t{type(m).__name__}\tInstanceArray\t{m_name}\n")
             if m_name == child_name:
-                for e in list(m):
-                    if getattr(e, 'body', None) is not None:
-                        return e
+                _e = _first_inst_in_array(m)
+                if _e is not None:
+                    return _e
             continue
         if branch == _DF_GENERATE_BLOCK_ARRAY:
             if _DEEPFIND_TRACE_FH is not None:
@@ -932,8 +1641,11 @@ def _sitefold_sel_fingerprint(inst):
         except TypeError:
             return
         for m in members:
-            k = str(getattr(m, "kind", ""))
-            if "Generate" not in k:
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch != _DF_GENERATE_BLOCK and branch != _DF_GENERATE_BLOCK_ARRAY:
                 continue
             if getattr(m, "isUninstantiated", False):
                 out.append((depth, getattr(m, "name", "") or "?", "UNSEL"))
@@ -970,7 +1682,11 @@ def _sitefold_arm_score(inst):
                 continue
             if getattr(m, "body", None) is not None:
                 continue          # never cross a child instance boundary
-            if "Generate" in str(getattr(m, "kind", "")):
+            cell = _DEEPFIND_BRANCH.get(type(m))
+            if cell is None:
+                cell = _deepfind_classify(m)
+            branch = cell[0]
+            if branch == _DF_GENERATE_BLOCK or branch == _DF_GENERATE_BLOCK_ARRAY:
                 _visit(m, depth + 1)
                 continue
             syn = getattr(m, "syntax", None)
@@ -1051,10 +1767,11 @@ def _find_elab_inst_in_array(arr, child_name, _depth, _owner_path=None):
     def _stash_alts(chosen):
         if _owner_path is None:
             return
-        alts = [getattr(h, 'body') for h in hits
-                if h is not chosen and getattr(h, 'body', None) is not None]
-        if alts:
-            fo4_state._SITEFOLD_ALT_BODIES[_owner_path] = alts
+        _merge_sitefold_alt_bodies(
+            _owner_path,
+            [getattr(h, 'body', None) for h in hits if h is not chosen],
+            primary_body=getattr(chosen, 'body', None),
+        )
     arr_name = str(getattr(arr, 'name', '')) or '<anon>'
     try:
         psigs = [_psig_of_body_memo(getattr(h, 'body')) for h in hits]
@@ -1143,6 +1860,7 @@ def _find_elab_inst_in_array(arr, child_name, _depth, _owner_path=None):
                 ", UNRANKED tie -> first" if _unranked else "")
         _stash_alts(_best[3])
         return _best[3]
+    _stash_alts(hits[0])
     return hits[0]
 
 
@@ -1312,6 +2030,342 @@ def _is_parameter_name(name, elaborator_inst_map):
     return False
 
 
+_PROC_CONFLICT = object()
+
+
+def _sym_type_sig(t, _depth=0):
+    """Canonical structural signature for merging procedural-block local declarations."""
+    if t is None or _depth > 8:
+        return None
+    ct = getattr(t, "canonicalType", t)
+    ck = str(getattr(ct, "kind", ""))
+    try:
+        bw = int(getattr(ct, "bitWidth", 0))
+    except Exception:
+        return None
+    if bw <= 0:
+        return None
+    if "StructType" in ck or "UnionType" in ck:
+        kind_tag = "struct" if "StructType" in ck else "union"
+        mems = []
+        try:
+            for fm in ct:
+                fnm = str(getattr(fm, "name", "") or "")
+                fsig = _sym_type_sig(getattr(fm, "type", None), _depth + 1)
+                if fsig is None:
+                    return None
+                mems.append((fnm, fsig))
+        except Exception:
+            return None
+        return (kind_tag, bw, tuple(mems))
+    if getattr(ct, "isUnpackedArray", False):
+        elem = getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
+        esig = _sym_type_sig(elem, _depth + 1)
+        return ("unpacked", bw, esig) if esig is not None else None
+    if getattr(ct, "isPackedArray", False):
+        elem = getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
+        if elem is not None:
+            ect = getattr(elem, "canonicalType", elem)
+            eck = str(getattr(ect, "kind", ""))
+            if "StructType" in eck or "UnionType" in eck:
+                esig = _sym_type_sig(elem, _depth + 1)
+                return ("packed_arr", bw, esig) if esig is not None else None
+    if getattr(ct, "isIntegral", False):
+        return ("packed_vec", bw, None)
+    return None
+
+
+def _proc_sym_compat_pick(existing_sym, new_sym):
+    """Merge two same-named procedural-block locals: widest for packed vectors, exact match else conflict."""
+    if existing_sym is _PROC_CONFLICT:
+        return _PROC_CONFLICT
+    s_old = _sym_type_sig(getattr(existing_sym, "type", None))
+    s_new = _sym_type_sig(getattr(new_sym, "type", None))
+    if s_old is None or s_new is None:
+        return _PROC_CONFLICT
+    if s_old[0] == "packed_vec" and s_new[0] == "packed_vec":
+        return new_sym if s_new[1] > s_old[1] else existing_sym
+    if s_old == s_new:
+        return existing_sym
+    return _PROC_CONFLICT
+
+
+@functools.lru_cache(maxsize=1)
+def _get_pa_ast_types():
+    """Lazily resolve pyslang.ast symbol classes on first elaborated-tree probe."""
+    try:
+        import pyslang.ast as _pa_ast
+        return (
+            getattr(_pa_ast, "Symbol", None),
+            getattr(_pa_ast, "GenerateBlockArraySymbol", None),
+            getattr(_pa_ast, "GenerateBlockSymbol", None),
+            getattr(_pa_ast, "VariableSymbol", None),
+            getattr(_pa_ast, "NetSymbol", None),
+            getattr(_pa_ast, "ProceduralBlockSymbol", None),
+            getattr(_pa_ast, "StatementBlockSymbol", None),
+            frozenset(
+                c for c in (
+                    getattr(_pa_ast, "ContinuousAssignSymbol", None),
+                    getattr(_pa_ast, "ParameterSymbol", None),
+                    getattr(_pa_ast, "TypeParameterSymbol", None),
+                    getattr(_pa_ast, "TypeAliasType", None),
+                    getattr(_pa_ast, "PortSymbol", None),
+                    getattr(_pa_ast, "MultiPortSymbol", None),
+                    getattr(_pa_ast, "InstanceSymbol", None),
+                    getattr(_pa_ast, "InstanceArraySymbol", None),
+                    getattr(_pa_ast, "SubroutineSymbol", None),
+                    getattr(_pa_ast, "GenvarSymbol", None),
+                ) if c is not None
+            ),
+        )
+    except Exception:
+        return (None, None, None, None, None, None, None, frozenset())
+
+
+def _walk_stmt_block_vars(blk, proc_map, target_name=None, _depth=0, _seen_blks=None):
+    if blk is None or _depth > 16:
+        return
+    if _seen_blks is not None:
+        _bid = id(blk)
+        if _bid in _seen_blks:
+            return
+        _seen_blks[_bid] = blk
+    try:
+        members = list(blk)
+    except TypeError:
+        return
+    _pa_sym, _, _, _pa_var, _, _, _pa_sblk, _ = _get_pa_ast_types()
+    for bm in members:
+        btp = type(bm)
+        if btp is _pa_sblk:
+            _walk_stmt_block_vars(bm, proc_map, target_name, _depth + 1, _seen_blks)
+        elif btp is _pa_var:
+            bnm = getattr(bm, "name", "") or ""
+            if not bnm or (target_name is not None and bnm != target_name):
+                continue
+            prev = proc_map.get(bnm)
+            if prev is None:
+                proc_map[bnm] = bm
+            else:
+                proc_map[bnm] = _proc_sym_compat_pick(prev, bm)
+        elif _pa_sym is None or not isinstance(bm, _pa_sym):
+            bmk = str(getattr(bm, "kind", ""))
+            if "StatementBlock" in bmk:
+                _walk_stmt_block_vars(bm, proc_map, target_name, _depth + 1, _seen_blks)
+            elif "Variable" in bmk:
+                bnm = getattr(bm, "name", "") or ""
+                if not bnm or (target_name is not None and bnm != target_name):
+                    continue
+                prev = proc_map.get(bnm)
+                if prev is None:
+                    proc_map[bnm] = bm
+                else:
+                    proc_map[bnm] = _proc_sym_compat_pick(prev, bm)
+    sub_blocks = getattr(blk, "blocks", None)
+    if sub_blocks:
+        for sb in sub_blocks:
+            _walk_stmt_block_vars(sb, proc_map, target_name, _depth + 1, _seen_blks)
+
+
+def _iter_gen_array_slots(m):
+    """Return instantiated GenerateBlock entries of a GenerateBlockArray."""
+    entries = getattr(m, "entries", None)
+    if entries is not None:
+        return [s for s in entries if not getattr(s, "isUninstantiated", False)]
+    _pa_sym, _, _pa_gb, _, _, _, _, _ = _get_pa_ast_types()
+    out = []
+    for s in m:
+        if getattr(s, "isUninstantiated", False):
+            continue
+        stp = type(s)
+        if stp is _pa_gb:
+            out.append(s)
+        elif _pa_sym is None or not isinstance(s, _pa_sym):
+            sk = str(getattr(s, "kind", ""))
+            if "GenerateBlock" in sk and "GenerateBlockArray" not in sk:
+                out.append(s)
+    return out
+
+
+def _collect_proc_locals_into(scope, proc_map, target_name=None, _depth=0, _seen_blks=None):
+    if scope is None or _depth > 16:
+        return
+    if _seen_blks is None:
+        _seen_blks = {}
+    try:
+        members = list(scope)
+    except TypeError:
+        return
+    _pa_sym, _pa_gba, _pa_gb, _, _, _pa_proc, _, _pa_skip = _get_pa_ast_types()
+    for m in members:
+        tp = type(m)
+        if tp in _pa_skip:
+            continue
+        if tp is _pa_proc:
+            for blk in (getattr(m, "blocks", None) or ()):
+                _walk_stmt_block_vars(blk, proc_map, target_name, _depth + 1, _seen_blks)
+        elif tp is _pa_gba:
+            if getattr(m, "isUninstantiated", False):
+                continue
+            try:
+                slots = _iter_gen_array_slots(m)
+            except TypeError:
+                continue
+            for s in slots:
+                _collect_proc_locals_into(s, proc_map, target_name, _depth + 1, _seen_blks)
+        elif tp is _pa_gb:
+            if getattr(m, "isUninstantiated", False):
+                continue
+            _collect_proc_locals_into(m, proc_map, target_name, _depth + 1, _seen_blks)
+        elif _pa_sym is None or not isinstance(m, _pa_sym):
+            mkind = str(getattr(m, "kind", ""))
+            if "ProceduralBlock" in mkind:
+                for blk in (getattr(m, "blocks", None) or ()):
+                    _walk_stmt_block_vars(blk, proc_map, target_name, _depth + 1, _seen_blks)
+            elif "GenerateBlockArray" in mkind:
+                if getattr(m, "isUninstantiated", False):
+                    continue
+                try:
+                    slots = _iter_gen_array_slots(m)
+                except TypeError:
+                    continue
+                for s in slots:
+                    _collect_proc_locals_into(s, proc_map, target_name, _depth + 1, _seen_blks)
+            elif "GenerateBlock" in mkind:
+                if getattr(m, "isUninstantiated", False):
+                    continue
+                _collect_proc_locals_into(m, proc_map, target_name, _depth + 1, _seen_blks)
+
+
+def _find_elab_proc_local_deep(scope, name):
+    proc_map = {}
+    _collect_proc_locals_into(scope, proc_map, target_name=name)
+    sym = proc_map.get(name)
+    return None if (sym is None or sym is _PROC_CONFLICT) else sym
+
+
+def _build_elab_symbol_index(body):
+    """Single linear O(S) pass building (direct_map, arr_warn_map, proc_map) for `body`."""
+    raw_proc = {}
+    seen_blks = {}
+    _pa_sym, _pa_gba, _pa_gb, _pa_var, _pa_net, _pa_proc, _, _pa_skip = _get_pa_ast_types()
+
+    def _scan_all(scope, _depth=0):
+        syms = {}
+        warns = {}
+        if scope is None or _depth > 16:
+            return syms, warns
+        try:
+            members = list(scope)
+        except TypeError:
+            return syms, warns
+        for m in members:
+            tp = type(m)
+            if tp in _pa_skip:
+                continue
+            if tp is _pa_var or tp is _pa_net:
+                nm = getattr(m, "name", "")
+                if nm and nm not in syms:
+                    syms[nm] = m
+            elif tp is _pa_proc:
+                for blk in (getattr(m, "blocks", None) or ()):
+                    _walk_stmt_block_vars(blk, raw_proc, None, _depth + 1, seen_blks)
+            elif tp is _pa_gba:
+                if getattr(m, "isUninstantiated", False):
+                    continue
+                try:
+                    slots = _iter_gen_array_slots(m)
+                except TypeError:
+                    continue
+                arr_name = str(getattr(m, "name", "")) or "<anon>"
+                slot_hits = {}
+                for s in slots:
+                    csyms, cwarns = _scan_all(s, _depth + 1)
+                    for nm, wlist in cwarns.items():
+                        if nm not in syms:
+                            warns.setdefault(nm, []).extend(wlist)
+                    for nm, sym in csyms.items():
+                        if nm not in syms:
+                            slot_hits.setdefault(nm, []).append(sym)
+                for nm, hits in slot_hits.items():
+                    if nm in syms:
+                        continue
+                    widths = set()
+                    for h in hits:
+                        try:
+                            widths.add(int(getattr(getattr(h, "type", None), "bitWidth", 0)))
+                        except Exception:
+                            widths.add(-1)
+                    if len(widths) != 1 or -1 in widths:
+                        warns.setdefault(nm, []).append((arr_name, sorted(widths)))
+                        continue
+                    syms[nm] = hits[0]
+            elif tp is _pa_gb:
+                if getattr(m, "isUninstantiated", False):
+                    continue
+                csyms, cwarns = _scan_all(m, _depth + 1)
+                for nm, wlist in cwarns.items():
+                    if nm not in syms:
+                        warns.setdefault(nm, []).extend(wlist)
+                for nm, sym in csyms.items():
+                    if nm not in syms:
+                        syms[nm] = sym
+            elif _pa_sym is None or not isinstance(m, _pa_sym):
+                mkind = str(getattr(m, "kind", ""))
+                if "GenerateBlockArray" in mkind:
+                    if getattr(m, "isUninstantiated", False):
+                        continue
+                    try:
+                        slots = _iter_gen_array_slots(m)
+                    except TypeError:
+                        continue
+                    arr_name = str(getattr(m, "name", "")) or "<anon>"
+                    slot_hits = {}
+                    for s in slots:
+                        csyms, cwarns = _scan_all(s, _depth + 1)
+                        for nm, wlist in cwarns.items():
+                            if nm not in syms:
+                                warns.setdefault(nm, []).extend(wlist)
+                        for nm, sym in csyms.items():
+                            if nm not in syms:
+                                slot_hits.setdefault(nm, []).append(sym)
+                    for nm, hits in slot_hits.items():
+                        if nm in syms:
+                            continue
+                        widths = set()
+                        for h in hits:
+                            try:
+                                widths.add(int(getattr(getattr(h, "type", None), "bitWidth", 0)))
+                            except Exception:
+                                widths.add(-1)
+                        if len(widths) != 1 or -1 in widths:
+                            warns.setdefault(nm, []).append((arr_name, sorted(widths)))
+                            continue
+                        syms[nm] = hits[0]
+                elif "GenerateBlock" in mkind:
+                    if getattr(m, "isUninstantiated", False):
+                        continue
+                    csyms, cwarns = _scan_all(m, _depth + 1)
+                    for nm, wlist in cwarns.items():
+                        if nm not in syms:
+                            warns.setdefault(nm, []).extend(wlist)
+                    for nm, sym in csyms.items():
+                        if nm not in syms:
+                            syms[nm] = sym
+                elif "ProceduralBlock" in mkind:
+                    for blk in (getattr(m, "blocks", None) or ()):
+                        _walk_stmt_block_vars(blk, raw_proc, None, _depth + 1, seen_blks)
+                elif "Variable" in mkind or "Net" in mkind:
+                    nm = getattr(m, "name", "")
+                    if nm and nm not in syms:
+                        syms[nm] = m
+        return syms, warns
+
+    direct_map, arr_warn_map = _scan_all(body, 0)
+    proc_map = {nm: sym for nm, sym in raw_proc.items() if sym is not _PROC_CONFLICT}
+    return (direct_map, arr_warn_map, proc_map)
+
+
 def _find_elab_symbol_deep(scope, name, _depth=0):
     """beta2: find a named Variable/Net symbol by descending through
     SELECTED generate blocks (`.find()` only sees direct members, so a
@@ -1328,16 +2382,16 @@ def _find_elab_symbol_deep(scope, name, _depth=0):
         members = list(scope)
     except TypeError:
         members = []
+    _pa_sym, _pa_gba, _pa_gb, _pa_var, _pa_net, _, _, _pa_skip = _get_pa_ast_types()
     for m in members:
-        mkind = str(getattr(m, 'kind', ''))
-        if 'GenerateBlockArray' in mkind:
+        tp = type(m)
+        if tp in _pa_skip:
+            continue
+        if tp is _pa_gba:
             if getattr(m, 'isUninstantiated', False):
                 continue
             try:
-                slots = [s for s in m
-                         if 'GenerateBlock' in str(getattr(s, 'kind', ''))
-                         and 'GenerateBlockArray' not in str(getattr(s, 'kind', ''))
-                         and not getattr(s, 'isUninstantiated', False)]
+                slots = _iter_gen_array_slots(m)
             except TypeError:
                 continue
             hits = [f for f in (_find_elab_symbol_deep(s, name, _depth + 1)
@@ -1359,17 +2413,58 @@ def _find_elab_symbol_deep(scope, name, _depth=0):
                 continue
             result = hits[0]
             break
-        if 'GenerateBlock' in mkind:
+        elif tp is _pa_gb:
             if getattr(m, 'isUninstantiated', False):
                 continue
             found = _find_elab_symbol_deep(m, name, _depth + 1)
             if found is not None:
                 result = found
                 break
-        elif (getattr(m, 'name', '') == name
-              and ('Variable' in mkind or 'Net' in mkind)):
-            result = m
-            break
+        elif tp is _pa_var or tp is _pa_net:
+            if getattr(m, 'name', '') == name:
+                result = m
+                break
+        elif _pa_sym is None or not isinstance(m, _pa_sym):
+            mkind = str(getattr(m, 'kind', ''))
+            if 'GenerateBlockArray' in mkind:
+                if getattr(m, 'isUninstantiated', False):
+                    continue
+                try:
+                    slots = _iter_gen_array_slots(m)
+                except TypeError:
+                    continue
+                hits = [f for f in (_find_elab_symbol_deep(s, name, _depth + 1)
+                                    for s in slots) if f is not None]
+                if not hits:
+                    continue
+                widths = set()
+                for h in hits:
+                    try:
+                        widths.add(int(getattr(getattr(h, 'type', None),
+                                               'bitWidth', 0)))
+                    except Exception:
+                        widths.add(-1)
+                if len(widths) != 1 or -1 in widths:
+                    _psig_warn_once(
+                        ("arrwidth", str(getattr(m, 'name', '')) or '<anon>', name),
+                        f"array-generate slots disagree on width of {name!r} "
+                        f"({sorted(widths)}) -> width probe keeps pre-fix path")
+                    continue
+                result = hits[0]
+                break
+            if 'GenerateBlock' in mkind:
+                if getattr(m, 'isUninstantiated', False):
+                    continue
+                found = _find_elab_symbol_deep(m, name, _depth + 1)
+                if found is not None:
+                    result = found
+                    break
+            elif (getattr(m, 'name', '') == name
+                  and ('Variable' in mkind or 'Net' in mkind)):
+                result = m
+                break
+    if result is None and _depth == 0:
+        result = _find_elab_proc_local_deep(scope, name)
     return result
 
 
@@ -1386,27 +2481,10 @@ def _find_elab_symbol_cached(body, name):
     path, so every new index of one generate-local array (accum_or[k])
     missed it and re-scanned the whole elaborated tree for the same name
     (find4_w64: 252 scans of 4 distinct inputs, ~80 % of the W31-off run's
-    instructions). NEUTRAL, because:
-      * the scan is a pure function of (body, name): it reads only the
-        elaborated tree under `body` (member lists, kind, isUninstantiated,
-        name, type.bitWidth), which is frozen once elaborated, and every
-        top-level call starts at _depth 0 -- a repeat returns the same
-        symbol, so the hit hands back exactly what the scan would;
-      * the key is the (body, name) tuple: pyslang symbols hash and compare
-        by IDENTITY and the key keeps `body` alive (no id() reuse), so a
-        different body is never served; a fresh wrapper for the same body
-        only misses and re-scans (conservative, still exact);
-      * the scan's only side effect is _psig_warn_once(("arrwidth", ...)),
-        deduplicated by key in _PSIG_WARNED: a repeat scan re-issues keys
-        the first scan already recorded, a no-op, and "arrwidth" is not a
-        capped family (no per-call counter). The one mid-run
-        _PSIG_WARNED.clear() (cli.py, the survey -> extract boundary) comes
-        before the delay loop, the only place width probes run, so every
-        scan, cached or not, comes after it;
-      * a scan unwound by an exception (a budget timeout) stores nothing,
-        so the next request re-scans exactly as the uncached code does;
-      * cleared with _BIT_WIDTH_CACHE (fo4_state.reset_global_state), so
-        nothing crosses runs.
+    instructions). On cache miss, a single O(S) per-body symbol index
+    (fo4_state._SCAN_BODY_INDEX) avoids O(N^2) rescans across many
+    distinct generate-local names (KEEP-61-a) while resolving
+    ProceduralBlock.blocks locals (KEEP-57).
     The census counts every call either way ([SCANCACHE] in cli.py; off:
     hits=0, misses=calls)."""
     stat = fo4_state._SCAN_CACHE_STAT
@@ -1418,7 +2496,20 @@ def _find_elab_symbol_cached(body, name):
     if key in cache:
         stat[1] += 1
         return cache[key]
-    sym = cache[key] = _find_elab_symbol_deep(body, name)
+    body_idx = fo4_state._SCAN_BODY_INDEX.get(body)
+    if body_idx is None:
+        body_idx = _build_elab_symbol_index(body)
+        fo4_state._SCAN_BODY_INDEX[body] = body_idx
+    direct_map, arr_warn_map, proc_map = body_idx
+    for arr_name, widths in (arr_warn_map.get(name) or ()):
+        _psig_warn_once(
+            ("arrwidth", arr_name, name),
+            f"array-generate slots disagree on width of {name!r} "
+            f"({widths}) -> width probe keeps pre-fix path")
+    sym = direct_map.get(name)
+    if sym is None:
+        sym = proc_map.get(name)
+    cache[key] = sym
     return sym
 
 
@@ -1479,12 +2570,39 @@ def _w1_recover_width_body(inst_path, elaborator_inst_map):
         ok = True
         cur_path = anc
         for seg in ip[a:]:
+            next_path = f"{cur_path}.{seg}"
             _dfk = (cur_path, seg)
             _cached = fo4_state._W2_DEEPFIND_CACHE.get(_dfk)
             if _cached is not None and _cached[0] == _gen:
                 found = _cached[1]
             else:
-                found = _find_elab_inst_deep(body, seg)
+                found = _find_elab_inst_deep(body, seg, _owner_path=next_path)
+                _cur_alts = fo4_state._SITEFOLD_ALT_BODIES.get(cur_path)
+                if _cur_alts:
+                    _extra_insts = []
+                    for _ab in _cur_alts:
+                        _find_all_elab_insts_deep(_ab, seg, _out=_extra_insts, _owner_path=next_path)
+                    if _extra_insts:
+                        if found is None:
+                            _ranked_extra = _rank_and_dedup_inst_bodies(_extra_insts)
+                            if _ranked_extra:
+                                _r0_sig = _body_visit_sig(_ranked_extra[0])
+                                for _ei in _extra_insts:
+                                    _eb = getattr(_ei, "body", None)
+                                    if _eb is not None and _body_visit_sig(_eb) == _r0_sig:
+                                        found = _ei
+                                        break
+                                if len(_ranked_extra) > 1:
+                                    _merge_sitefold_alt_bodies(
+                                        next_path, _ranked_extra[1:], primary_body=_ranked_extra[0],
+                                    )
+                        else:
+                            _merge_sitefold_alt_bodies(
+                                next_path,
+                                [getattr(_ei, "body", None) for _ei in _extra_insts],
+                                primary_body=getattr(found, "body", None),
+                            )
+                _gen = fo4_state._W1_GENERATION[0]
                 fo4_state._W2_DEEPFIND_CACHE[_dfk] = (_gen, found)
             if found is None:
                 ok = False; break
@@ -1494,13 +2612,53 @@ def _w1_recover_width_body(inst_path, elaborator_inst_map):
                 ok = False; break
             if body is None:
                 ok = False; break
-            cur_path = f"{cur_path}.{seg}"
+            cur_path = next_path
         if ok and body is not None:
             fo4_state._PSIG_WIDTH_BODIES[inst_path] = body
             fo4_state._W1_GENERATION[0] += 1
             return body
     fo4_state._W1_NEGATIVE_CACHE[inst_path] = _gen
     return None
+
+
+def _all_width_bodies(inst_path, elaborator_inst_map, primary_body=None):
+    """Return deduplicated (primary_body, ...) tuple of all live bodies for `inst_path`."""
+    if primary_body is None:
+        primary_body = elaborator_inst_map.get(inst_path)
+        if primary_body is None:
+            primary_body = fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+        if primary_body is None:
+            primary_body = _w1_recover_width_body(inst_path, elaborator_inst_map)
+    if primary_body is None:
+        return ()
+    _pdefn = getattr(primary_body, "definition", None)
+    _pdname = getattr(_pdefn, "name", "") if _pdefn is not None else ""
+    _alts = fo4_state._SITEFOLD_ALT_BODIES.get(inst_path)
+    _path_bodies = fo4_state._PATH_PSIG_BODIES.get((inst_path, _pdname)) if _pdname else None
+    if not _alts and (not _path_bodies or len(_path_bodies) <= 1):
+        return (primary_body,)
+    _gen = fo4_state._W1_GENERATION[0]
+    _ckey = (inst_path, _pdname)
+    _cached = fo4_state._ALL_WIDTH_BODIES_CACHE.get(_ckey)
+    if _cached is not None and _cached[0] == _gen:
+        return _cached[1]
+    out = [primary_body]
+    seen = {_body_visit_sig(primary_body)}
+    for _src in (_alts or (), _path_bodies or ()):
+        for _b in _src:
+            if _b is None:
+                continue
+            if _pdname:
+                _bdn = getattr(getattr(_b, "definition", None), "name", "")
+                if _bdn and _bdn != _pdname:
+                    continue
+            _sig = _body_visit_sig(_b)
+            if _sig not in seen:
+                seen.add(_sig)
+                out.append(_b)
+    res = tuple(out)
+    fo4_state._ALL_WIDTH_BODIES_CACHE[_ckey] = (_gen, res)
+    return res
 
 
 def _inst_params(inst_path, elaborator_inst_map):
@@ -1555,6 +2713,27 @@ def _inst_params(inst_path, elaborator_inst_map):
         if _mod:
             fo4_state._INST_PARAMS_MOD[inst_path] = _mod
     return vals
+
+
+def _inst_all_params(inst_path, elaborator_inst_map):
+    """Return tuple of non-empty elaborated param dicts across all live slot bodies at `inst_path`."""
+    _gen = fo4_state._W1_GENERATION[0]
+    _cached = fo4_state._INST_ALL_PARAMS_CACHE.get(inst_path)
+    if _cached is not None and _cached[0] == _gen:
+        return _cached[1]
+    ov0 = _inst_params(inst_path, elaborator_inst_map)
+    primary_body = elaborator_inst_map.get(inst_path) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
+    if primary_body is None:
+        res = (ov0,) if ov0 else ()
+        fo4_state._INST_ALL_PARAMS_CACHE[inst_path] = (fo4_state._W1_GENERATION[0], res)
+        return res
+    bodies = _all_width_bodies(inst_path, elaborator_inst_map, primary_body)
+    if len(bodies) <= 1:
+        res = (ov0,) if ov0 else ()
+    else:
+        res = tuple(v for v in (ov0, *(_int_params_of_body(b) for b in bodies[1:])) if v)
+    fo4_state._INST_ALL_PARAMS_CACHE[inst_path] = (fo4_state._W1_GENERATION[0], res)
+    return res
 
 
 def _b4_record(path, site, exc=None):
@@ -1622,24 +2801,10 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
     _m_trail = _TRAIL_RANGE_RE.search(absolute_path)
     _trail_range_text = _m_trail.group(1) if _m_trail else None
 
-    # Strip [...] groups innermost-first so dots inside indices don't break the split.
-    cleaned = absolute_path
-    nesting = 0
-    # W18 review fix: remember whether ANY stripped group is a RANGE
-    # ([a:b] / [a+:n] / [a-:n]). The integral-leaf exit below may treat a
-    # remaining group as a BIT-select (width 1) ONLY when no range group
-    # exists anywhere in the path -- a range on an integral leaf is a
-    # slice, and 1 would be an invented UNDER (the first cut of this exit
-    # billed !s.inr[9:0] at 1 where 10 is the truth; adversarial-review
-    # BLOCKING repro, 2026-08-22).
-    saw_range_group = False
-    while True:
-        _m = _BRACKET_RE.search(cleaned)
-        if _m is None: break
-        if ':' in _m.group(0):
-            saw_range_group = True
-        cleaned = cleaned[:_m.start()] + cleaned[_m.end():]
-        nesting += 1
+    # Strip balanced top-level [...] selector groups so inner brackets inside
+    # index expressions (e.g. m[s[0]]) do not over-count array nesting or
+    # falsely set saw_range_group (KEEP-58).
+    cleaned, nesting, saw_range_group = strip_top_level_brackets(absolute_path)
     parts = cleaned.split(".")
     if len(parts) < 2:
         # bare (un-prefixed) name: a name-form miss, not a probe failure --
@@ -1669,6 +2834,203 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
             # width body on demand (see _w1_recover_width_body).
             body = _w1_recover_width_body(inst_path, elaborator_inst_map)
         if body is None: continue
+        _bodies = _all_width_bodies(inst_path, elaborator_inst_map, body)
+        if len(_bodies) > 1:
+            _exact_hits = []
+            _def_hits = []
+            _minted_hit = False
+            _drill_hit = False
+            _mb_exc = None
+            _mb_slice_a_t = _mb_slice_b_t = None
+            _mb_slice_any_a = _mb_slice_any_b = False
+            _mb_slice_hit = False
+            if len(member_path) == 1 and nesting == 0:
+                _m0 = member_path[0]
+                for _mb in _bodies:
+                    try:
+                        sym = _mb.find(_m0)
+                        if sym is None:
+                            sym = _find_elab_symbol_cached(_mb, _m0)
+                        if sym is None:
+                            continue
+                        t = getattr(sym, "type", None)
+                        if t is None:
+                            continue
+                        bw = getattr(t, "bitWidth", None)
+                        if bw is not None:
+                            _exact_hits.append((int(bw), None))
+                        else:
+                            _def_hits.append((1, "no_bitwidth_attr"))
+                    except Exception as _b4e:
+                        _mb_exc = _b4e
+                        continue
+            else:
+                for _mb in _bodies:
+                    try:
+                        sym = _mb.find(member_path[0])
+                        if sym is None:
+                            sym = _find_elab_symbol_cached(_mb, member_path[0])
+                        if sym is None:
+                            continue
+                        t = getattr(sym, "type", None)
+                        if t is None:
+                            continue
+                        remaining_nesting = nesting
+                        _mb_fail = None
+                        for nm in member_path[1:]:
+                            ct = getattr(t, "canonicalType", t)
+                            while True:
+                                is_array = (getattr(ct, "isPackedArray", False)
+                                            or getattr(ct, "isUnpackedArray", False))
+                                if not is_array: break
+                                elem = (getattr(ct, "arrayElementType", None)
+                                        or getattr(ct, "elementType", None))
+                                if elem is None: break
+                                if remaining_nesting > 0:
+                                    remaining_nesting -= 1
+                                t = elem
+                                ct = getattr(t, "canonicalType", t)
+                            found = False
+                            try:
+                                for m in ct:
+                                    if getattr(m, "name", "") == nm:
+                                        t = getattr(m, "type", t)
+                                        found = True
+                                        break
+                            except Exception:
+                                pass
+                            if not found:
+                                _mb_fail = "minted_dotted" if nm.isdigit() else "member_drill"
+                                break
+                        if _mb_fail == "minted_dotted":
+                            _minted_hit = True
+                            continue
+                        if _mb_fail == "member_drill":
+                            _drill_hit = True
+                            continue
+                        _nest_break = False
+                        for _ in range(remaining_nesting):
+                            ct = getattr(t, "canonicalType", t)
+                            elem = (getattr(ct, "arrayElementType", None) or getattr(ct, "elementType", None)
+                                    or getattr(t, "arrayElementType", None) or getattr(t, "elementType", None))
+                            if elem is None:
+                                _bw = getattr(ct, "bitWidth", None)
+                                if _bw is None:
+                                    _bw = getattr(t, "bitWidth", None)
+                                if (not saw_range_group
+                                        and _bw is not None and int(_bw) >= 1 and (
+                                        getattr(ct, "isIntegral", False)
+                                        or getattr(t, "isIntegral", False))):
+                                    t = None
+                                    break
+                                _nest_break = True
+                                break
+                            t = elem
+                        if _nest_break:
+                            _ov_w = None
+                            _ov_meta = None
+                            if _trail_range_text is not None:
+                                _ov = _int_params_of_body(_mb)
+                                if _ov:
+                                    _coll = fo4_state._PARAM_COLLISION_DEFAULTED
+                                    _pm = ({k: v for k, v in (fo4_state._GLOBAL_PARAM_VALUES or {}).items()
+                                            if k not in _coll and k.rsplit(".", 1)[-1] not in _coll}
+                                           if _coll else dict(fo4_state._GLOBAL_PARAM_VALUES or {}))
+                                    _pm.update(_ov)
+                                    _range_text = _trail_range_text
+                                    if inst_path:
+                                        _range_text = _range_text.replace(inst_path + ".", "")
+                                    _a_t, _, _b_t = _range_text.partition(":")
+                                    _a = _r3_eval(_a_t, _pm)
+                                    _b = _r3_eval(_b_t, _pm)
+                                    _mb_slice_a_t, _mb_slice_b_t = _a_t, _b_t
+                                    if _a is not None:
+                                        _mb_slice_any_a = True
+                                    if _b is not None:
+                                        _mb_slice_any_b = True
+                                    if _a is not None and _b is not None:
+                                        _mb_slice_hit = True
+                                        _ov_w = abs(_a - _b) + 1
+                                        _ov_meta = (_ov, _a_t, _b_t)
+                            if _ov_w is not None:
+                                _exact_hits.append((_ov_w, _ov_meta))
+                                continue
+                            _def_w = int(getattr(t, "bitWidth", 1)) if t is not None else 1
+                            _def_hits.append((_def_w, "nesting_break"))
+                            continue
+                        if t is None:
+                            _exact_hits.append((1, None))
+                            continue
+                        if not hasattr(t, "bitWidth"):
+                            _def_hits.append((1, "no_bitwidth_attr"))
+                            continue
+                        _exact_hits.append((int(getattr(t, "bitWidth", 1)), None))
+                    except Exception as _b4e:
+                        _mb_exc = _b4e
+                        continue
+            if _mb_slice_a_t is not None:
+                _w25_mod = fo4_state._INST_PARAMS_MOD.get(inst_path)
+                if _w25_mod:
+                    _mb_pair_unres = (not _mb_slice_hit and _mb_slice_any_a and _mb_slice_any_b)
+                    fo4_state._census_record_ref(
+                        fo4_state._PARAM_REF_WIDTH, "elab-slice",
+                        _w25_mod, _mb_slice_a_t, not _mb_slice_any_a or _mb_pair_unres)
+                    fo4_state._census_record_ref(
+                        fo4_state._PARAM_REF_WIDTH, "elab-slice",
+                        _w25_mod, _mb_slice_b_t, not _mb_slice_any_b or _mb_pair_unres)
+            if _exact_hits:
+                _best_w, _best_meta = max(_exact_hits, key=lambda pair: (pair[0], pair[1] is not None))
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = _best_w
+                if _best_meta is not None:
+                    _b_ov, _b_at, _b_bt = _best_meta
+                    fo4_state._census_mark_overlay(
+                        _b_ov, inst_path,
+                        fo4_state._IDENT_RE.findall(_b_at) + fo4_state._IDENT_RE.findall(_b_bt))
+                    if fo4_state._WIDTH_DUMP is not None:
+                        fo4_state._WDUMP_RECORDS.append({
+                            "class": "slice-from-instance-params",
+                            "op": "",
+                            "operand": absolute_path,
+                            "operand_base": inst_path,
+                            "select": _trail_range_text,
+                            "scope": inst_path,
+                            "leaf": member_path[-1] if member_path else "",
+                            "lhs": fo4_state._WDUMP_ENDPOINT[0],
+                            "endpoint": fo4_state._WDUMP_ENDPOINT[0],
+                            "billed_width": int(_best_w),
+                            "billed_cost": 0.0,
+                            "via": "inst-param-overlay",
+                        })
+                return _best_w
+            if _def_hits:
+                _best_w, _best_tag = max(_def_hits, key=lambda pair: pair[0])
+                fo4_state._DIAG_WIDTH_UNRES[_best_tag] += 1
+                fo4_state._WIDTH_DEFAULTED_NAMES.add(absolute_path)
+                fo4_state._LAST_WIDTH_DEFAULTED[0] = True
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = _best_w
+                return _best_w
+            if _minted_hit and not _drill_hit:
+                _rec = fo4_state._DIAG_B4
+                _rec["minted_dotted"][0] += 1
+                _rec["minted_dotted_paths"].add(absolute_path)
+                if len(_rec["minted_dotted_samples"]) < 8:
+                    _rec["minted_dotted_samples"].append(absolute_path)
+                fo4_state._WIDTH_DEFAULTED_NAMES.add(absolute_path)
+                fo4_state._LAST_WIDTH_DEFAULTED[0] = True
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = 1
+                fo4_state._WIDTH_CACHE_REPLAY[absolute_path] = "minted_dotted"
+                return 1
+            if _drill_hit:
+                _b4_record(absolute_path, "member-drill")
+                fo4_state._DIAG_WIDTH_UNRES["crash"] += 1
+                fo4_state._WIDTH_DEFAULTED_NAMES.add(absolute_path)
+                fo4_state._LAST_WIDTH_DEFAULTED[0] = True
+                fo4_state._BIT_WIDTH_CACHE[absolute_path] = 1
+                fo4_state._WIDTH_CACHE_REPLAY[absolute_path] = "crash"
+                return 1
+            if _mb_exc is not None:
+                _b4_last_exc = _mb_exc
+            continue
         try:
             sym = body.find(member_path[0])
             if sym is None:
@@ -1824,7 +3186,10 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
                 if _trail_range_text is not None:
                     _ov = _inst_params(inst_path, elaborator_inst_map)
                     if _ov:
-                        _pm = dict(fo4_state._GLOBAL_PARAM_VALUES or {})
+                        _coll = fo4_state._PARAM_COLLISION_DEFAULTED
+                        _pm = ({k: v for k, v in (fo4_state._GLOBAL_PARAM_VALUES or {}).items()
+                                if k not in _coll and k.rsplit(".", 1)[-1] not in _coll}
+                               if _coll else dict(fo4_state._GLOBAL_PARAM_VALUES or {}))
                         _pm.update(_ov)
                         # prefix_identifiers prepends inst_path onto EVERY
                         # identifier in the RHS subtree, including ones
@@ -2039,6 +3404,7 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
     Token text is read as `rawText`, which is exactly what the JSON writer put
     in a token's "text" field (an escaped identifier keeps its backslash).
     """
+    from pyslang.parsing import TokenKind
     from pyslang.syntax import SyntaxKind
 
     # The JSON walk RETURNED at these kinds, so a matched node NESTED under one
@@ -2052,21 +3418,95 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
     pruned_under = frozenset(
         [getattr(SyntaxKind, k) for k in fo4_state._PARAM_DECL_KINDS]
         + [SyntaxKind.GenvarDeclaration, SyntaxKind.EnumType])
+    _unresolved_param_names = set()
 
-    def _init_value(decl):
-        """The declarator initializer's int value, or None. The ONE initializer
-        EXPRESSION is re-serialised (a few hundred bytes) because
-        _eval_const_int is a JSON-dict evaluator -- so the value map stays
-        exactly what the full-tree walk produced, at a cost bounded by the
-        number of parameters instead of by the size of the tree."""
+    def _has_unsized_fill_one(expr_json):
+        stack = [expr_json]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                if is_unsized_fill_one(cur):
+                    return True
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+        return False
+
+    def _refs_any_ident(expr_json, names):
+        if expr_json is None or not names:
+            return False
+        stack = [expr_json]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                tok = cur.get("identifier")
+                if isinstance(tok, dict):
+                    txt = (tok.get("text") or "").strip()
+                    if txt and txt in names:
+                        return True
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                for it in cur:
+                    if isinstance(it, (dict, list)):
+                        stack.append(it)
+        return False
+
+    def _init_value_ex(decl):
+        """Return (int_value_or_None, expr_json_or_None), failing closed on '1 (K3)."""
         init = getattr(decl, "initializer", None)   # TypeAssignment has none
         if init is None:
-            return None
+            return (None, None)
         expr = getattr(init, "expr", init)          # EqualsValueClause -> expr
-        return _eval_const_int(json.loads(expr.to_json()),
-                               fo4_state._GLOBAL_PARAM_VALUES)
+        expr_json = json.loads(expr.to_json())
+        if _has_unsized_fill_one(expr_json):
+            return (None, expr_json)
+        return (_eval_const_int(expr_json, fo4_state._GLOBAL_PARAM_VALUES), expr_json)
+
+    def _record_param_value(nm, val, expr_json, is_overridable=False):
+        if is_overridable or _refs_any_ident(expr_json, fo4_state._OVERRIDABLE_PARAM_NAMES):
+            fo4_state._OVERRIDABLE_PARAM_NAMES.add(nm)
+        if (_refs_any_ident(expr_json, fo4_state._PARAM_COLLISION_DEFAULTED)
+                or _refs_any_ident(expr_json, _unresolved_param_names)):
+            fo4_state._PARAM_COLLISION_DEFAULTED.add(nm)
+            val = None
+        if nm in fo4_state._GLOBAL_PARAM_VALUES:
+            if val is None or fo4_state._GLOBAL_PARAM_VALUES[nm] != val:
+                fo4_state._PARAM_COLLISION_DEFAULTED.add(nm)
+        elif nm in _unresolved_param_names:
+            fo4_state._PARAM_COLLISION_DEFAULTED.add(nm)
+        elif val is not None:
+            fo4_state._GLOBAL_PARAM_VALUES[nm] = val
+        else:
+            _unresolved_param_names.add(nm)
+
+    def _is_signed_token(dt_node):
+        tok = getattr(dt_node, "signing", None)
+        if tok is None:
+            return False
+        if getattr(tok, "kind", None) == TokenKind.SignedKeyword:
+            return True
+        return (getattr(tok, "rawText", "") or "").strip().lower() == "signed"
 
     def _on_param_decl(node):
+        kw_kind = getattr(getattr(node, "keyword", None), "kind", None)
+        is_param_kw = (
+            kw_kind == TokenKind.ParameterKeyword
+            or (
+                kw_kind == TokenKind.Unknown
+                and getattr(getattr(node, "parent", None), "kind", None)
+                == SyntaxKind.ParameterPortList
+            )
+        )
+        dt = getattr(node, "type", None)
+        dt_kind = getattr(dt, "kind", None)
+        dt_dims = getattr(dt, "dimensions", None)
+        has_dt_dims = bool(dt_dims is not None and len(dt_dims) > 0)
         for d in node.declarators:
             # A SEPARATED list: its Comma tokens come through as items and have
             # no `.name` (the JSON walk skipped them on the missing "name" field).
@@ -2079,10 +3519,21 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
             out.add(nm)
             # Also try to record the int value when statically resolvable, so
             # part-select width sizing works on bounds like `arr[NEnt:NEnt-G_RDY]`.
-            if nm not in fo4_state._GLOBAL_PARAM_VALUES:
-                val = _init_value(d)
-                if val is not None:
-                    fo4_state._GLOBAL_PARAM_VALUES[nm] = val
+            val, expr_json = _init_value_ex(d)
+            d_dims = getattr(d, "dimensions", None)
+            has_d_dims = bool(d_dims is not None and len(d_dims) > 0)
+            v_lit = eval_safe_unsigned_leaf_int(expr_json, None) if expr_json is not None else None
+            lit_ok = (
+                (v_lit is not None and 0 <= v_lit < (1 << 31))
+                or (expr_json is not None and is_safe_zero_leaf(expr_json, None))
+            )
+            type_ok = (
+                dt_kind in (SyntaxKind.ImplicitType, SyntaxKind.IntType, SyntaxKind.IntegerType)
+                and not _is_signed_token(dt)
+                and not has_dt_dims
+                and not has_d_dims
+            )
+            _record_param_value(nm, val, expr_json, is_overridable=(is_param_kw or not (type_ok and lit_ok)))
 
     def _on_genvar_decl(node):
         for ident in node.identifiers:
@@ -2136,7 +3587,40 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
         # and the resolved VALUE (param-values map) so `sig == kMember`
         # comparisons can be const-folded (e.g. the 1-bit complementary-==
         # tautology fold).
-        _auto = 0
+        bt = getattr(node, "baseType", None)
+        bt_kind = getattr(bt, "kind", None)
+        bt_is_signed = _is_signed_token(bt)
+        if bt is None:
+            enum_untrusted_base = False
+            enum_max_val = (1 << 31) - 1
+        elif bt_kind in (SyntaxKind.IntType, SyntaxKind.IntegerType):
+            bt_dims = getattr(bt, "dimensions", None)
+            if not bt_is_signed and not (bt_dims is not None and len(bt_dims) > 0):
+                enum_untrusted_base = False
+                enum_max_val = (1 << 31) - 1
+            else:
+                enum_untrusted_base = True
+                enum_max_val = -1
+        elif bt_kind in (SyntaxKind.LogicType, SyntaxKind.BitType) and not bt_is_signed:
+            bt_dims = getattr(bt, "dimensions", None)
+            if bt_dims is None or len(bt_dims) == 0:
+                bt_w = 1
+            elif len(bt_dims) == 1:
+                _em = re.fullmatch(r"\[\s*(\d+)\s*:\s*(\d+)\s*\]", str(bt_dims[0]).strip())
+                bt_w = (abs(int(_em.group(1)) - int(_em.group(2))) + 1) if _em else None
+            else:
+                bt_w = None
+            if bt_w is not None and 1 <= bt_w <= 31:
+                enum_untrusted_base = False
+                enum_max_val = (1 << bt_w) - 1
+            else:
+                enum_untrusted_base = True
+                enum_max_val = -1
+        else:
+            enum_untrusted_base = True
+            enum_max_val = -1
+        _auto = 0  # None once an explicit initializer fails to resolve (K6b)
+        _auto_overridable = enum_untrusted_base
         for mem in node.members:
             if mem.kind != SyntaxKind.Declarator:
                 continue  # skip Comma / punctuation tokens
@@ -2144,12 +3628,48 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
             if not nm:
                 continue
             out.add(nm)
-            val = _init_value(mem)
+            has_init = getattr(mem, "initializer", None) is not None
+            val, expr_json = _init_value_ex(mem)
+            m_dims = getattr(mem, "dimensions", None)
+            if m_dims is not None and len(m_dims) > 0:
+                _auto = None
+                _auto_overridable = True
+                _record_param_value(nm, None, expr_json, is_overridable=True)
+                continue
+            mem_over = enum_untrusted_base or _auto_overridable if not has_init else enum_untrusted_base
             if val is None:
-                val = _auto  # auto-increment fallback
-            if nm not in fo4_state._GLOBAL_PARAM_VALUES:
-                fo4_state._GLOBAL_PARAM_VALUES[nm] = val
+                if has_init or _auto is None:
+                    _auto = None
+                    _auto_overridable = False
+                    _record_param_value(nm, None, expr_json, is_overridable=mem_over)
+                    continue
+                val = _auto  # auto-increment fallback only when predecessor resolved
+            elif (_refs_any_ident(expr_json, fo4_state._PARAM_COLLISION_DEFAULTED)
+                  or _refs_any_ident(expr_json, _unresolved_param_names)):
+                _auto = None
+                _auto_overridable = False
+                _record_param_value(nm, None, expr_json, is_overridable=mem_over)
+                continue
+            if has_init:
+                v_lit = eval_safe_unsigned_leaf_int(expr_json, None) if expr_json is not None else None
+                init_ok = (
+                    (v_lit is not None and 0 <= v_lit <= enum_max_val)
+                    or (expr_json is not None and is_safe_zero_leaf(expr_json, None) and enum_max_val >= 0)
+                )
+                mem_over = (
+                    enum_untrusted_base
+                    or not init_ok
+                    or _refs_any_ident(expr_json, fo4_state._OVERRIDABLE_PARAM_NAMES)
+                )
+            else:
+                mem_over = (
+                    enum_untrusted_base
+                    or _auto_overridable
+                    or not (isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= enum_max_val)
+                )
+            _record_param_value(nm, val, expr_json, is_overridable=mem_over)
             _auto = val + 1
+            _auto_overridable = mem_over
 
     table = {getattr(SyntaxKind, k): _on_param_decl
              for k in fo4_state._PARAM_DECL_KINDS}
@@ -2267,9 +3787,13 @@ def _lazy_splice_for(name):
         # preserve insertion order, so the new keys are exactly the tail.
         if len(gm) > n_before:
             for _k in itertools.islice(iter(gm.keys()), n_before, None):
-                _br = _k.find('[')
-                if _br < 0 or _k.endswith("_dpin"):
+                if _k.endswith("_dpin"):
                     continue
-                fo4_state._ARRAY_BASE_INDEX.setdefault(_k[:_br + 1], []).append(_k)
+                _br = _k.find('[')
+                if _br >= 0:
+                    fo4_state._ARRAY_BASE_INDEX.setdefault(_k[:_br + 1], []).append(_k)
+                    fo4_state.index_array_sym_key(_k)
+                    fo4_state.index_array_param_sym_key(_k)
+                fo4_state.index_partial_override_key(_k)
         return True
     return False

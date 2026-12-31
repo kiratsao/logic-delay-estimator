@@ -40,7 +40,7 @@
         },
         {
           "delay": 1.7,
-          "operator": "Mux 2:1 (priority)",
+          "operator": "Mux 2:1 (decoded)",
           "signal": "t05_packed_struct.flat_data",
           "cumulative": 13.1
         },
@@ -98,7 +98,7 @@
         },
         {
           "delay": 1.7,
-          "operator": "Mux 2:1 (priority)",
+          "operator": "Mux 2:1 (decoded)",
           "signal": "t05_packed_struct.flat_data",
           "cumulative": 13.1
         },

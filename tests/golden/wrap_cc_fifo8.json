@@ -1,0 +1,447 @@
+{
+  "metadata": {
+    "top_module": "wrap_cc_fifo8",
+    "total_paths": 8,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "wrap_cc_fifo8.u_dut.status_cnt_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 20.8,
+      "comb_fo4": 17.3,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.status_cnt_q",
+      "worst_operator": "Mux 5:1 (priority)",
+      "worst_op_delay": 6.8,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.6,
+          "operator": "Eq",
+          "signal": "(u_dut.status_cnt_q == 0)",
+          "bit_width": 4,
+          "cumulative": 3.6
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "wrap_cc_fifo8.u_dut.empty_o",
+          "bit_width": 4,
+          "cumulative": 4.6
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_dut.empty_o)",
+          "cumulative": 5.1
+        },
+        {
+          "delay": 2.0,
+          "operator": "Tree And 4-op",
+          "signal": "(u_dut.push_i && u_dut.pop_i && u_dut.full_o && u_dut.empty_o)",
+          "bit_width": 1,
+          "cumulative": 7.1
+        },
+        {
+          "delay": 6.8,
+          "operator": "Mux 5:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_n",
+          "cumulative": 13.9
+        },
+        {
+          "delay": 3.4,
+          "operator": "Mux 3:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q_dpin",
+          "cumulative": 17.3
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.u_dut.status_cnt_q_dpin",
+          "cumulative": 20.8
+        }
+      ]
+    },
+    {
+      "rank": 2,
+      "endpoint": "wrap_cc_fifo8.u_dut.read_pointer_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 18.1,
+      "comb_fo4": 14.6,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.status_cnt_q",
+      "worst_operator": "Mux 4:1 (priority)",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.6,
+          "operator": "Eq",
+          "signal": "(u_dut.status_cnt_q == 0)",
+          "bit_width": 4,
+          "cumulative": 3.6
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "wrap_cc_fifo8.u_dut.empty_o",
+          "bit_width": 4,
+          "cumulative": 4.6
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_dut.empty_o)",
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(u_dut.pop_i && u_dut.empty_o)",
+          "bit_width": 1,
+          "cumulative": 6.1
+        },
+        {
+          "delay": 5.1,
+          "operator": "Mux 4:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.read_pointer_n",
+          "cumulative": 11.2
+        },
+        {
+          "delay": 3.4,
+          "operator": "Mux 3:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.read_pointer_q_dpin",
+          "cumulative": 14.6
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.u_dut.read_pointer_q_dpin",
+          "cumulative": 18.1
+        }
+      ]
+    },
+    {
+      "rank": 3,
+      "endpoint": "wrap_cc_fifo8.u_dut.write_pointer_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 17.1,
+      "comb_fo4": 13.6,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.status_cnt_q",
+      "worst_operator": "Mux 4:1 (priority)",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.6,
+          "operator": "Eq",
+          "signal": "wrap_cc_fifo8.u_dut.full_o",
+          "bit_width": 4,
+          "cumulative": 3.6
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_dut.full_o)",
+          "cumulative": 4.1
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(u_dut.push_i && u_dut.full_o)",
+          "bit_width": 1,
+          "cumulative": 5.1
+        },
+        {
+          "delay": 5.1,
+          "operator": "Mux 4:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.write_pointer_n",
+          "cumulative": 10.2
+        },
+        {
+          "delay": 3.4,
+          "operator": "Mux 3:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.write_pointer_q_dpin",
+          "cumulative": 13.6
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.u_dut.write_pointer_q_dpin",
+          "cumulative": 17.1
+        }
+      ]
+    },
+    {
+      "rank": 4,
+      "endpoint": "wrap_cc_fifo8.u_dut.mem_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 14.7,
+      "comb_fo4": 11.2,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.status_cnt_q",
+      "worst_operator": "Eq",
+      "worst_op_delay": 3.6,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.6,
+          "operator": "Eq",
+          "signal": "wrap_cc_fifo8.u_dut.full_o",
+          "bit_width": 4,
+          "cumulative": 3.6
+        },
+        {
+          "delay": 0.5,
+          "operator": "Unary Not",
+          "signal": "(~u_dut.full_o)",
+          "cumulative": 4.1
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "(u_dut.push_i && u_dut.full_o)",
+          "bit_width": 1,
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.gate_clock",
+          "cumulative": 6.8
+        },
+        {
+          "delay": 1.0,
+          "operator": "Unary LogNot",
+          "signal": "(!u_dut.gate_clock)",
+          "cumulative": 7.8
+        },
+        {
+          "delay": 3.4,
+          "operator": "Mux 3:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.mem_q_dpin",
+          "cumulative": 11.2
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.u_dut.mem_q_dpin",
+          "cumulative": 14.7
+        }
+      ]
+    },
+    {
+      "rank": 5,
+      "endpoint": "wrap_cc_fifo8.data_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 13.7,
+      "comb_fo4": 10.2,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.mem_q",
+      "worst_operator": "DynSel 8:1",
+      "worst_op_delay": 5.1,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.mem_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 5.1,
+          "operator": "DynSel 8:1",
+          "signal": "wrap_cc_fifo8.u_dut.mem_q[read_pointer_q]",
+          "bit_width": 8,
+          "cumulative": 5.1
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux2:1",
+          "signal": "((u_dut.Depth == 0) ? u_dut.data_i : u_dut.mem_q[read_pointer_q])",
+          "cumulative": 6.8
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_fifo8.u_dut.data_o",
+          "cumulative": 8.5
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_fifo8.data_d",
+          "cumulative": 8.5
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_fifo8.data_q_dpin",
+          "cumulative": 10.2
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.data_q_dpin",
+          "cumulative": 13.7
+        }
+      ]
+    },
+    {
+      "rank": 6,
+      "endpoint": "wrap_cc_fifo8.empty_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 9.8,
+      "comb_fo4": 6.3,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.status_cnt_q",
+      "worst_operator": "Eq",
+      "worst_op_delay": 3.6,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.6,
+          "operator": "Eq",
+          "signal": "(u_dut.status_cnt_q == 0)",
+          "bit_width": 4,
+          "cumulative": 3.6
+        },
+        {
+          "delay": 1.0,
+          "operator": "And",
+          "signal": "wrap_cc_fifo8.u_dut.empty_o",
+          "bit_width": 4,
+          "cumulative": 4.6
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_fifo8.empty_d",
+          "cumulative": 4.6
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_fifo8.empty_q_dpin",
+          "cumulative": 6.3
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.empty_q_dpin",
+          "cumulative": 9.8
+        }
+      ]
+    },
+    {
+      "rank": 7,
+      "endpoint": "wrap_cc_fifo8.full_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 8.8,
+      "comb_fo4": 5.3,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_fifo8.u_dut.status_cnt_q",
+      "worst_operator": "Eq",
+      "worst_op_delay": 3.6,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.u_dut.status_cnt_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 3.6,
+          "operator": "Eq",
+          "signal": "wrap_cc_fifo8.u_dut.full_o",
+          "bit_width": 4,
+          "cumulative": 3.6
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_fifo8.full_d",
+          "cumulative": 3.6
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_fifo8.full_q_dpin",
+          "cumulative": 5.3
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.full_q_dpin",
+          "cumulative": 8.8
+        }
+      ]
+    },
+    {
+      "rank": 8,
+      "endpoint": "wrap_cc_fifo8.usage_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 4.2,
+      "comb_fo4": 2.7,
+      "ff_overhead": 1.5,
+      "startpoint": "wrap_cc_fifo8.rst_n",
+      "worst_operator": "Mux 2:1 (priority)",
+      "worst_op_delay": 1.7,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_fifo8.rst_n",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 1.0,
+          "operator": "Unary LogNot",
+          "signal": "(!rst_n)",
+          "cumulative": 1.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_fifo8.usage_q_dpin",
+          "cumulative": 2.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_fifo8.usage_q_dpin",
+          "cumulative": 4.2
+        }
+      ]
+    }
+  ]
+}

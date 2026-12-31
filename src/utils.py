@@ -7,11 +7,12 @@ import logging
 import copy
 import csv
 import functools
+import hashlib
 import fo4_state
 
 _EMPTY_BRACKETS_RE = re.compile(r'\[\]')
 
-__all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages']
+__all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', 'strip_top_level_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages', 'ChunkedDepSet']
 
 
 @functools.lru_cache(maxsize=None)
@@ -26,6 +27,10 @@ def setup_logger(verbose):
     # under `... > file 2>&1` they interleave mid-line (real-design log line
     # 75399 glued a path row into a log record). One stream = one buffer =
     # stable ordering.
+    logging._srcfile = None
+    logging.logThreads = False
+    logging.logProcesses = False
+    logging.logMultiprocessing = False
     logging.basicConfig(level=level, stream=sys.stdout,
                         format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
     return logging.getLogger(__name__)
@@ -67,7 +72,7 @@ def get_base_name(n):
 fo4_state._NAME_MAX_DEPTH = 50
 
 
-def _selector_idx_text(expr, _depth=0, _visited=None):
+def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
     """Render a selector index expression as a short string for display + name
     matching. Tries get_node_name first; on miss, handles range-selects /
     function calls / generic binary so `arr[i+1]`, `arr[NEnt-1]`, `arr[w<<2]`,
@@ -75,34 +80,38 @@ def _selector_idx_text(expr, _depth=0, _visited=None):
     non-empty bracket content (the report renderer needs that to keep
     distinct indexed signals from collapsing into the bare base)."""
     if not isinstance(expr, dict): return get_text_safe(expr) or "?"
+    if use_orig and isinstance(expr.get("__orig_src"), str) and expr["__orig_src"]:
+        return expr["__orig_src"]
     kind = expr.get("kind", "")
+    if kind == "ArtificialExprSelect" and not expr.get("selectors") and isinstance(expr.get("expr"), dict):
+        return _selector_idx_text(expr["expr"], _depth + 1, _visited, use_orig=use_orig)
 
     # Range-select wrappers (when called directly on these as the top expr).
     if kind in ("SimpleRangeSelect", "RangeSelect"):
-        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited)
-        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited)
+        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
         return f"{l}:{r}"
     if kind == "AscendingRangeSelect":
-        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited)
-        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited)
+        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
         return f"{l}+:{r}"
     if kind == "DescendingRangeSelect":
-        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited)
-        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited)
+        l = _selector_idx_text(expr.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(expr.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
         return f"{l}-:{r}"
 
     # System / user function call: $bits(x), $clog2(N), my_func(a,b)
     if kind == "InvocationExpression":
         left = expr.get("left", {})
         if isinstance(left, dict):
-            func_name = get_node_name(left, _depth + 1, _visited)
+            func_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig)
             if not func_name:
                 func_name = get_text_safe(left.get("identifier", {})) or get_text_safe(left)
         else:
             func_name = get_text_safe(left)
         return f"{func_name or 'func'}(...)"
 
-    name = get_node_name(expr, _depth, _visited)
+    name = get_node_name(expr, _depth, _visited, use_orig=use_orig)
     if name: return name
 
     # Generic binary fallback: SubtractExpression / AddExpression / shifts /
@@ -111,8 +120,8 @@ def _selector_idx_text(expr, _depth=0, _visited=None):
     op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
     left = expr.get("left"); right = expr.get("right")
     if op and isinstance(left, dict) and isinstance(right, dict):
-        l = _selector_idx_text(left, _depth + 1, _visited)
-        r = _selector_idx_text(right, _depth + 1, _visited)
+        l = _selector_idx_text(left, _depth + 1, _visited, use_orig=use_orig)
+        r = _selector_idx_text(right, _depth + 1, _visited, use_orig=use_orig)
         return f"{l}{op}{r}"
 
     fallback = get_text_safe(expr) or "?"
@@ -126,14 +135,41 @@ def _selector_idx_text(expr, _depth=0, _visited=None):
     return fallback
 
 
-def get_node_name(node, _depth=0, _visited=None):
+def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     if _depth > fo4_state._NAME_MAX_DEPTH: return ""
     if not isinstance(node, dict): return ""
+    kind = node.get("kind", "")
+    if _visited is None and _depth == 0:
+        if kind == "IdentifierName":
+            ident = node.get("identifier")
+            if isinstance(ident, dict):
+                t = ident.get("text")
+                if isinstance(t, str):
+                    return t.strip()
+        elif kind == "IdentifierSelectName" and not use_orig:
+            sels = node.get("selectors")
+            if (isinstance(sels, list) and len(sels) == 1
+                    and isinstance(sels[0], dict) and sels[0].get("kind") == "ElementSelect"):
+                sel = sels[0].get("selector")
+                if isinstance(sel, dict) and sel.get("kind") == "BitSelect":
+                    expr = sel.get("expr")
+                    if isinstance(expr, dict) and expr.get("kind") == "IntegerLiteralExpression":
+                        ident = node.get("identifier")
+                        lit = expr.get("literal")
+                        if isinstance(ident, dict) and isinstance(lit, dict):
+                            base = ident.get("text")
+                            idx = lit.get("text")
+                            if isinstance(base, str) and isinstance(idx, str):
+                                base_s = base.strip()
+                                idx_s = idx.strip()
+                                if base_s and idx_s:
+                                    return f"{base_s}[{idx_s}]"
     if _visited is None: _visited = set()
     nid = id(node)
     if nid in _visited: return ""
     _visited.add(nid)
-    kind = node.get("kind", "")
+    if kind == "ArtificialExprSelect" and not node.get("selectors") and isinstance(node.get("expr"), dict):
+        return get_node_name(node["expr"], _depth + 1, _visited, use_orig=use_orig)
 
     if kind == "IdentifierName":
         return get_text_safe(node.get("identifier", node))
@@ -167,30 +203,30 @@ def get_node_name(node, _depth=0, _visited=None):
             elif sel_kind in ["ElementSelect", "BitSelect"]:
                 idx_node = sel.get("selector", sel)
                 expr = idx_node.get("expr") or idx_node.get("value") or idx_node
-                idx = _selector_idx_text(expr, _depth + 1, _visited)
+                idx = _selector_idx_text(expr, _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{idx}]"
             elif sel_kind in ("RangeSelect", "SimpleRangeSelect"):
                 # Standard part-select [MSB:LSB].
                 left_sel = sel.get("left", {})
                 right_sel = sel.get("right", {})
-                l_text = _selector_idx_text(left_sel, _depth + 1, _visited)
-                r_text = _selector_idx_text(right_sel, _depth + 1, _visited)
+                l_text = _selector_idx_text(left_sel, _depth + 1, _visited, use_orig=use_orig)
+                r_text = _selector_idx_text(right_sel, _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{l_text}:{r_text}]"
             elif sel_kind == "AscendingRangeSelect":
                 # data[start +: width]
-                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited)
-                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited)
+                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{l_text}+:{r_text}]"
             elif sel_kind == "DescendingRangeSelect":
                 # data[end -: width]
-                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited)
-                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited)
+                l_text = _selector_idx_text(sel.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+                r_text = _selector_idx_text(sel.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
                 base = f"{base}[{l_text}-:{r_text}]"
         return base
 
     elif kind == "MemberAccessExpression":
         base_expr = node.get("value") or node.get("expression") or node.get("expr") or node.get("left") or {}
-        base = get_node_name(base_expr, _depth + 1, _visited)
+        base = get_node_name(base_expr, _depth + 1, _visited, use_orig=use_orig)
         member = get_text_safe(node.get("name"))
         if base and member: return f"{base}.{member}"
         return base
@@ -198,31 +234,31 @@ def get_node_name(node, _depth=0, _visited=None):
     elif kind == "ScopedName":
         left = node.get("left", {})
         right = node.get("right", {})
-        l_name = get_node_name(left, _depth + 1, _visited) if isinstance(left, dict) else get_text_safe(left)
-        r_name = get_node_name(right, _depth + 1, _visited) if isinstance(right, dict) else get_text_safe(right)
+        l_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig) if isinstance(left, dict) else get_text_safe(left)
+        r_name = get_node_name(right, _depth + 1, _visited, use_orig=use_orig) if isinstance(right, dict) else get_text_safe(right)
         if l_name and r_name: return f"{l_name}.{r_name}"
         return l_name or r_name
 
     elif kind in ["ElementSelectExpression", "ElementSelect"]:
         left_expr = node.get("left") or node.get("value") or node.get("expr") or {}
-        base = get_node_name(left_expr, _depth + 1, _visited)
+        base = get_node_name(left_expr, _depth + 1, _visited, use_orig=use_orig)
         selector = node.get("selector", {})
         sel_kind = selector.get("kind", "")
         if sel_kind in ("RangeSelect", "SimpleRangeSelect"):
-            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited)
-            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited)
+            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
             return f"{base}[{l_text}:{r_text}]"
         if sel_kind == "AscendingRangeSelect":
-            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited)
-            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited)
+            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
             return f"{base}[{l_text}+:{r_text}]"
         if sel_kind == "DescendingRangeSelect":
-            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited)
-            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited)
+            l_text = _selector_idx_text(selector.get("left", {}), _depth + 1, _visited, use_orig=use_orig)
+            r_text = _selector_idx_text(selector.get("right", {}), _depth + 1, _visited, use_orig=use_orig)
             return f"{base}[{l_text}-:{r_text}]"
 
         sel_expr = selector.get("expr") or selector.get("value") or selector
-        sel_text = _selector_idx_text(sel_expr, _depth + 1, _visited) if isinstance(sel_expr, dict) else (get_text_safe(sel_expr) or "?")
+        sel_text = _selector_idx_text(sel_expr, _depth + 1, _visited, use_orig=use_orig) if isinstance(sel_expr, dict) else (get_text_safe(sel_expr) or "?")
         if base: return f"{base}[{sel_text}]"
         return ""
 
@@ -262,9 +298,42 @@ def extract_signals(node, _depth=0, _visited=None):
     return [x for x in idents if not (x in seen or seen.add(x))]
 
 
+def _first_signal_name(node, _depth=0, _visited=None):
+    """Return the first signal name extract_signals(node) would emit, exiting early."""
+    if _depth > fo4_state._NAME_MAX_DEPTH:
+        return ""
+    if not isinstance(node, dict):
+        return ""
+    if _visited is None:
+        _visited = set()
+    nid = id(node)
+    if nid in _visited:
+        return ""
+    _visited.add(nid)
+    kind = node.get("kind", "")
+    if kind in ("IdentifierName", "IdentifierSelectName", "MemberAccessExpression", "ElementSelectExpression", "ElementSelect", "ScopedName"):
+        return get_node_name(node) or ""
+    for k, v in node.items():
+        if k in ("kind", "operator", "operatorToken", "attributes", "type", "selector", "name", "key", "port", "port_name"):
+            continue
+        if isinstance(v, dict):
+            res = _first_signal_name(v, _depth + 1, _visited)
+            if res:
+                return res
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, dict):
+                    res = _first_signal_name(item, _depth + 1, _visited)
+                    if res:
+                        return res
+    return ""
+
+
 def extract_single_name(node):
-    names = extract_signals(node)
-    return names[0] if names else ""
+    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+        ident = node.get("identifier")
+        return ident.get("text", "") if isinstance(ident, dict) else ""
+    return _first_signal_name(node)
 
 
 def mux_trace_idents(node, cap=4000):
@@ -311,26 +380,99 @@ ASTDEPTH_FAIL = 65536
 _ASTDEPTH_VISIT_CAP = 5_000_000
 
 
-def _astdepth_measure(node):
-    """Iterative (max_depth, total_visits) over a dict/list AST-JSON tree."""
-    mx, visits = 0, 0
-    stack = [(node, 1)]
-    while stack:
-        n, d = stack.pop()
-        visits += 1
-        if visits > _ASTDEPTH_VISIT_CAP:
-            return mx, visits
-        if d > mx: mx = d
-        if isinstance(n, dict):
-            for v in n.values():
-                if isinstance(v, (dict, list)): stack.append((v, d + 1))
-        elif isinstance(n, list):
-            for v in n:
-                if isinstance(v, (dict, list)): stack.append((v, d + 1))
-    return mx, visits
+def _astdepth_measure(node, _shared_memo=None):
+    """Iterative post-order DAG (max_depth, unique_visits) over a dict/list AST-JSON graph."""
+    if not isinstance(node, (dict, list)):
+        return 1, 1
+    memo = _shared_memo if _shared_memo is not None else {}
+    in_progress = set()
+    visits = 0
+    frames = [(0, node)]
+    val_stack = []
+    while frames:
+        state, cur = frames.pop()
+        if state == 0:
+            if not isinstance(cur, (dict, list)):
+                val_stack.append(0)
+                continue
+            cid = id(cur)
+            if cid in memo:
+                val_stack.append(memo[cid])
+                continue
+            if cid in in_progress:
+                return ASTDEPTH_FAIL, _ASTDEPTH_VISIT_CAP + 1
+            visits += 1
+            if visits > _ASTDEPTH_VISIT_CAP:
+                return max(memo.values(), default=0), visits
+            if isinstance(cur, dict) and "text" in cur:
+                _tr = cur.get("trivia")
+                if _tr is None:
+                    if len(cur) <= 2:
+                        memo[cid] = 1
+                        val_stack.append(1)
+                        continue
+                elif isinstance(_tr, list) and len(cur) <= 3:
+                    if not _tr:
+                        memo[cid] = 2
+                        val_stack.append(2)
+                        continue
+                    if all(isinstance(_ti, dict) and "text" in _ti and len(_ti) <= 2 for _ti in _tr):
+                        memo[cid] = 3
+                        val_stack.append(3)
+                        continue
+            if isinstance(cur, dict):
+                n_ch = 0
+                marker_idx = -1
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        if n_ch == 0:
+                            in_progress.add(cid)
+                            marker_idx = len(frames)
+                            frames.append(None)
+                        frames.append((0, v))
+                        n_ch += 1
+                if n_ch == 0:
+                    memo[cid] = 1
+                    val_stack.append(1)
+                    continue
+                frames[marker_idx] = (1, (cid, n_ch))
+            else:
+                n_ch = 0
+                marker_idx = -1
+                for v in cur:
+                    if isinstance(v, (dict, list)):
+                        if n_ch == 0:
+                            in_progress.add(cid)
+                            marker_idx = len(frames)
+                            frames.append(None)
+                        frames.append((0, v))
+                        n_ch += 1
+                if n_ch == 0:
+                    memo[cid] = 1
+                    val_stack.append(1)
+                    continue
+                frames[marker_idx] = (1, (cid, n_ch))
+        else:
+            cid, n_ch = cur
+            in_progress.discard(cid)
+            if n_ch == 1:
+                h = 1 + val_stack.pop()
+            elif n_ch == 2:
+                _hb = val_stack.pop()
+                _ha = val_stack.pop()
+                h = 1 + (_ha if _ha >= _hb else _hb)
+            elif n_ch:
+                heights = val_stack[len(val_stack) - n_ch:]
+                del val_stack[len(val_stack) - n_ch:]
+                h = 1 + max(heights)
+            else:
+                h = 1
+            memo[cid] = h
+            val_stack.append(h)
+    return (val_stack[-1] if val_stack else 0), visits
 
 
-def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
+def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_cloned=None, _shared_depth_memo=None):
     """Return a DEEP COPY of an expression AST-JSON subtree with every leaf
     identifier rewritten to '<prefix>.<name>' -- how a child instance's port
     expression is re-scoped into the parent during hierarchy composition.
@@ -365,7 +507,7 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
         _site = (prefix, (diag_ident or ("?", prefix, "?"))[2])
 
     # ---- depth guard + [ASTDEPTH] DIAG (always-on, numeric-neutral) ----
-    _depth, _visits = _astdepth_measure(node)
+    _depth, _visits = _astdepth_measure(node, _shared_memo=_shared_depth_memo)
     _mod, _hier, _lhs = (diag_ident or ("?", prefix, "?"))
     _ad = fo4_state._DIAG_ASTDEPTH
     if _depth > _ad["max"]: _ad["max"] = _depth
@@ -388,7 +530,19 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
             _mod, _hier, _lhs, node.get("kind", ""), _depth, ASTDEPTH_WARN)
 
     # ---- single-pass iterative copy + selective prefixing ----
-    root = {}
+    if _fan is None:
+        cloned = _shared_cloned if _shared_cloned is not None else {}
+        if node.get("kind") != "ArtificialMux":
+            _root_ck = (id(node), True, False)
+            if _root_ck in cloned:
+                return cloned[_root_ck]
+            root = {}
+            cloned[_root_ck] = root
+        else:
+            root = {}
+    else:
+        cloned = None
+        root = {}
     # stack entries: (src_container, dst_container, prefix_active, is_ident_slot)
     stack = [(node, root, True, False)]
     while stack:
@@ -398,19 +552,64 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
             _is_identifier_node = active and kind in ("IdentifierName",
                                                       "IdentifierSelectName")
             for k, v in src.items():
-                if isinstance(v, dict):
-                    nd = {}
+                if k == "trivia":
+                    dst[k] = v
+                elif active and k in ("__opt_hold_parent", "__opt_is_hold_parent") and isinstance(v, str) and v:
+                    dst[k] = v if v.startswith(_pref) else (_pref + v)
+                elif isinstance(v, dict):
+                    a = (active and k == "left") if kind == "ScopedName" else active
+                    ci = _is_identifier_node and k == "identifier"
+                    if not ci and "text" in v:
+                        _tr = v.get("trivia")
+                        _fast_tok = False
+                        if _tr is None and len(v) <= 2:
+                            _fast_tok = True
+                        elif (isinstance(_tr, list) and len(v) <= 3
+                              and all(isinstance(_ti, dict) and "text" in _ti and len(_ti) <= 2 for _ti in _tr)):
+                            _fast_tok = True
+                        if _fast_tok:
+                            if cloned is not None:
+                                ck = (id(v), a, False)
+                                if ck in cloned:
+                                    dst[k] = cloned[ck]
+                                    continue
+                                nd = dict(v)
+                                cloned[ck] = nd
+                                dst[k] = nd
+                                continue
+                            dst[k] = dict(v)
+                            continue
+                    if cloned is not None:
+                        ck = (id(v), a, ci)
+                        if ck in cloned:
+                            dst[k] = cloned[ck]
+                            continue
+                        nd = {}
+                        cloned[ck] = nd
+                    else:
+                        nd = {}
                     dst[k] = nd
-                    a = (active and k == "left") if kind == "ScopedName" else active
-                    stack.append((v, nd, a,
-                                  _is_identifier_node and k == "identifier"))
+                    stack.append((v, nd, a, ci))
                 elif isinstance(v, list):
-                    nl = []
-                    dst[k] = nl
                     a = (active and k == "left") if kind == "ScopedName" else active
+                    if cloned is not None:
+                        ck = (id(v), a)
+                        if ck in cloned:
+                            dst[k] = cloned[ck]
+                            continue
+                        nl = []
+                        cloned[ck] = nl
+                    else:
+                        nl = []
+                    dst[k] = nl
                     stack.append((v, nl, a, False))
                 else:
-                    dst[k] = v
+                    if (active and kind == "ArtificialDynWriteSel"
+                            and k == "target_base" and isinstance(v, str) and v
+                            and not v.startswith(_pref)):
+                        dst[k] = _pref + v
+                    else:
+                        dst[k] = v
             if is_ident and "text" in dst and isinstance(dst["text"], str):
                 if not dst["text"].startswith(_pref):
                     dst["text"] = _pref + dst["text"]
@@ -428,11 +627,27 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True):
         else:  # list
             for v in src:
                 if isinstance(v, dict):
-                    nd = {}
+                    if cloned is not None:
+                        ck = (id(v), active, False)
+                        if ck in cloned:
+                            dst.append(cloned[ck])
+                            continue
+                        nd = {}
+                        cloned[ck] = nd
+                    else:
+                        nd = {}
                     dst.append(nd)
                     stack.append((v, nd, active, False))
                 elif isinstance(v, list):
-                    nl = []
+                    if cloned is not None:
+                        ck = (id(v), active)
+                        if ck in cloned:
+                            dst.append(cloned[ck])
+                            continue
+                        nl = []
+                        cloned[ck] = nl
+                    else:
+                        nl = []
                     dst.append(nl)
                     stack.append((v, nl, active, False))
                 else:
@@ -513,7 +728,14 @@ def _normalize_brackets(name):
 
     Example: `mod.arr[mod.g_id]` -> `mod.arr[g_id]`.
     Comma-separated bracket items are each leaf-stripped individually."""
-    if not name or '[' not in name: return name
+    if not name:
+        return name
+    bpos = name.find('[')
+    if bpos < 0:
+        return name
+    tail_b = name[bpos:]
+    if '.' not in tail_b and ' ' not in tail_b and '\t' not in tail_b and '\n' not in tail_b:
+        return name
     def _repl(m):
         items = []
         for p in m.group(1).split(','):
@@ -528,6 +750,58 @@ def _normalize_brackets(name):
     out = fo4_state._BRACKET_RE.sub(_repl, name)
     # Repeat once in case of nested-style content; idempotent for non-nested.
     return fo4_state._BRACKET_RE.sub(_repl, out)
+
+
+def strip_top_level_brackets(path):
+    """Strip balanced top-level `[...]` selector groups from `path`.
+
+    Returns `(cleaned, top_count, saw_range)` where `top_count` counts only
+    depth 0->1 bracket groups (never inner brackets inside an index like
+    `m[s[0]]`) and `saw_range` is True iff a top-level group contains `:`
+    at bracket depth 1 (never inside nested `m[s[1:0]]`). Falls back to
+    innermost-first `_BRACKET_RE` stripping on unbalanced brackets.
+    """
+    if not path or '[' not in path:
+        return path, 0, False
+    out = []
+    depth = 0
+    top_count = 0
+    saw_range = False
+    cur_has_colon = False
+    unbalanced = False
+    for ch in path:
+        if ch == '[':
+            if depth == 0:
+                cur_has_colon = False
+            depth += 1
+        elif ch == ']':
+            if depth == 0:
+                unbalanced = True
+                break
+            depth -= 1
+            if depth == 0:
+                top_count += 1
+                if cur_has_colon:
+                    saw_range = True
+        elif ch == ':' and depth == 1:
+            cur_has_colon = True
+        elif depth == 0:
+            out.append(ch)
+    if not unbalanced and depth == 0:
+        return "".join(out), top_count, saw_range
+    # Unbalanced fallback: strip innermost-first to preserve malformed-path safety.
+    cleaned = path
+    nesting = 0
+    saw_rng = False
+    while True:
+        m = fo4_state._BRACKET_RE.search(cleaned)
+        if m is None:
+            break
+        if ':' in m.group(0):
+            saw_rng = True
+        cleaned = cleaned[:m.start()] + cleaned[m.end():]
+        nesting += 1
+    return cleaned, nesting, saw_rng
 
 
 
@@ -580,6 +854,7 @@ def _build_path_records(final_delays):
     """Sort by total_delay desc and build path dicts with normalized stages + summary fields."""
     sorted_items = sorted(final_delays.items(), key=lambda x: x[1]["total_delay"], reverse=True)
     paths = []
+    _san_cache = {}
     for rank, (sig, d) in enumerate(sorted_items, start=1):
         stages = _stages_with_endpoint(d.get("stages") or [], sig,
                                        d["is_terminal"], d.get("ff_split"))
@@ -588,7 +863,11 @@ def _build_path_records(final_delays):
         for st in stages:
             sname = st.get("signal", "")
             if sname:
-                st["signal"] = _sanitize_signal(sname)
+                cached = _san_cache.get(sname)
+                if cached is None:
+                    cached = _sanitize_signal(sname)
+                    _san_cache[sname] = cached
+                st["signal"] = cached
             cum += float(st.get("delay", 0.0))
             st["cumulative"] = round(cum, 2)
             st["delay"] = round(float(st["delay"]), 2)
@@ -683,7 +962,7 @@ def export_report(paths, output_format, output_file, top_name, logger, detail=Fa
             "paths": paths,
         }
         with open(output_file, 'w') as f:
-            json.dump(report, f, indent=2)
+            json.dump(report, f, indent=2, allow_nan=False)
     elif output_format == 'csv':
         with open(output_file, 'w', newline='') as f:
             writer = csv.writer(f)
@@ -711,7 +990,7 @@ def export_report(paths, output_format, output_file, top_name, logger, detail=Fa
 
 
 
-def _canonical_ast(node):
+def _canonical_ast(node, _memo=None):
     """Deterministic STRUCTURAL serialization of an AST subtree, used as a
     branch-dedup key for the ArtificialMux identical-branch collapse. Replaces
     the old first-leaf `extract_single_name` key, which collapsed N distinct
@@ -727,24 +1006,95 @@ def _canonical_ast(node):
                selectors / call args).
       other -> ""  (bare scalars carry no structural identity).
 
+    Subtrees serialized past 256 bytes are deterministically compressed with
+    a 128-bit blake2b digest (#H:/#L:) so shared DAGs stay O(|V|+|E|) time and
+    O(1) output size per node while preserving equal-subtree equality.
+
     Determinism: sorted keys + trivia skipped + text-only scalars => the same
     AST serializes byte-identically on every call and across re-parses. NOT for
     display."""
-    if isinstance(node, dict):
-        kind = node.get("kind", "")
-        parts = []
-        for key in sorted(node.keys()):
-            if key == "trivia":
+    if not isinstance(node, (dict, list)):
+        return ""
+    memo = _memo if _memo is not None else {}
+    in_progress = set()
+    frames = [(0, node)]
+    val_stack = []
+    cycle_flags = []
+    while frames:
+        state, cur = frames.pop()
+        if state == 0:
+            if not isinstance(cur, (dict, list)):
+                val_stack.append("")
                 continue
-            v = node[key]
-            if isinstance(v, (dict, list)):
-                parts.append(f"{key}:{_canonical_ast(v)}")
-            elif key == "text":
-                parts.append(f"text:{v}")
-        return kind + "{" + ",".join(parts) + "}"
-    if isinstance(node, list):
-        return "[" + ",".join(_canonical_ast(x) for x in node) + "]"
-    return ""
+            oid = id(cur)
+            cached = memo.get(oid)
+            if cached is not None and cached[0] is cur:
+                val_stack.append(cached[1])
+                continue
+            if oid in in_progress:
+                val_stack.append("<CYCLE>")
+                if cycle_flags:
+                    cycle_flags[-1] = True
+                continue
+            in_progress.add(oid)
+            cycle_flags.append(False)
+            if isinstance(cur, dict):
+                kind = cur.get("kind", "")
+                plan = []
+                children = []
+                for key in sorted(cur.keys()):
+                    if key == "trivia":
+                        continue
+                    v = cur[key]
+                    if isinstance(v, (dict, list)):
+                        plan.append((True, key))
+                        children.append(v)
+                    elif key == "text":
+                        plan.append((False, f"text:{v}"))
+                    elif key in ("__mux_width", "__array_dims") and isinstance(v, int) and not isinstance(v, bool):
+                        plan.append((False, f"{key}:{v}"))
+                frames.append((1, (oid, cur, True, kind, plan, len(children))))
+                for ch in reversed(children):
+                    frames.append((0, ch))
+            else:
+                frames.append((1, (oid, cur, False, "", None, len(cur))))
+                for ch in reversed(cur):
+                    frames.append((0, ch))
+        else:
+            oid, cur, is_dict, kind, plan, n_ch = cur
+            in_progress.discard(oid)
+            hit_cycle = cycle_flags.pop()
+            if hit_cycle and cycle_flags:
+                cycle_flags[-1] = True
+            if n_ch:
+                child_vals = val_stack[len(val_stack) - n_ch:]
+                del val_stack[len(val_stack) - n_ch:]
+            else:
+                child_vals = ()
+            if is_dict:
+                parts = []
+                ci = 0
+                for is_child, payload in plan:
+                    if is_child:
+                        parts.append(f"{payload}:{child_vals[ci]}")
+                        ci += 1
+                    else:
+                        parts.append(payload)
+                s = kind + "{" + ",".join(parts) + "}"
+                if len(s) > 256:
+                    s = "#H:" + hashlib.blake2b(
+                        s.encode("utf-8", errors="surrogateescape"), digest_size=16
+                    ).hexdigest()
+            else:
+                s = "[" + ",".join(child_vals) + "]"
+                if len(s) > 256:
+                    s = "#L:" + hashlib.blake2b(
+                        s.encode("utf-8", errors="surrogateescape"), digest_size=16
+                    ).hexdigest()
+            if not hit_cycle:
+                memo[oid] = (cur, s)
+            val_stack.append(s)
+    return val_stack[-1] if val_stack else ""
 
 
 class LazySignalError(RuntimeError):
@@ -862,3 +1212,118 @@ def _strip_bracket_prefixes(name):
             out.append(c)
             i += 1
     return ''.join(out)
+
+
+class ChunkedDepSet:
+    """Pairwise-disjoint chunked set container for large dependency sets.
+
+    Keeps a single active set chunk while small (fast path) and spills newly
+    inserted items into additional chunks once the tail chunk reaches
+    chunk_size, avoiding repeated large-table reallocations. Membership,
+    disjointness, and subset checks use C-level set operations per chunk.
+    """
+    __slots__ = ("_chunks", "_len", "_chunk_size")
+
+    def __init__(self, iterable=None, chunk_size=64):
+        if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
+        self._chunk_size = chunk_size
+        self._chunks = []
+        self._len = 0
+        if iterable is not None:
+            self.update(iterable)
+
+    def __contains__(self, item):
+        for ch in self._chunks:
+            if item in ch:
+                return True
+        return False
+
+    def __len__(self):
+        return self._len
+
+    def __bool__(self):
+        return self._len > 0
+
+    def __iter__(self):
+        for ch in self._chunks:
+            yield from ch
+
+    def add(self, item):
+        chunks = self._chunks
+        for ch in chunks:
+            if item in ch:
+                return
+        if not chunks or len(chunks[-1]) >= self._chunk_size:
+            chunks.append({item})
+        else:
+            chunks[-1].add(item)
+        self._len += 1
+
+    def update(self, iterable):
+        if isinstance(iterable, ChunkedDepSet):
+            for ch in iterable._chunks:
+                for item in ch:
+                    self.add(item)
+            return
+        for item in iterable:
+            self.add(item)
+
+    def discard(self, item):
+        chunks = self._chunks
+        for idx, ch in enumerate(chunks):
+            if item in ch:
+                ch.remove(item)
+                self._len -= 1
+                if not ch:
+                    del chunks[idx]
+                return
+
+    def isdisjoint(self, other):
+        if isinstance(other, ChunkedDepSet):
+            if not self._chunks or not other._chunks:
+                return True
+            for c1 in self._chunks:
+                for c2 in other._chunks:
+                    if not c1.isdisjoint(c2):
+                        return False
+            return True
+        other_s = other if isinstance(other, (set, frozenset)) else set(other)
+        if not self._chunks or not other_s:
+            return True
+        for ch in self._chunks:
+            if not ch.isdisjoint(other_s):
+                return False
+        return True
+
+    def issubset(self, other):
+        if isinstance(other, ChunkedDepSet):
+            if not self._chunks:
+                return True
+            if len(self) > len(other):
+                return False
+            if len(other._chunks) == 1:
+                tgt = other._chunks[0]
+                return all(ch <= tgt for ch in self._chunks)
+            tgt = other.to_frozenset()
+            return all(ch <= tgt for ch in self._chunks)
+        other_s = other if isinstance(other, (set, frozenset)) else set(other)
+        if not self._chunks:
+            return True
+        return all(ch <= other_s for ch in self._chunks)
+
+    def copy(self):
+        dup = ChunkedDepSet(chunk_size=self._chunk_size)
+        dup._chunks = [set(ch) for ch in self._chunks]
+        dup._len = self._len
+        return dup
+
+    def to_frozenset(self):
+        if not self._chunks:
+            return frozenset()
+        if len(self._chunks) == 1:
+            return frozenset(self._chunks[0])
+        merged = set()
+        for ch in self._chunks:
+            merged.update(ch)
+        return frozenset(merged)

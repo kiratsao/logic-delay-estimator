@@ -15,4 +15,8 @@
   - `src/cc_rr_arb_tree.sv`
   - `src/cc_ecc_encode.sv`
   - `src/cc_onehot_to_bin.sv`
+  - `src/cc_counter.sv`
+  - `src/cc_delta_counter.sv`
+  - `src/cc_fifo.sv`
+  - `src/cc_gray_to_binary.sv`
 - **Local Wrapper**: `cc_wrappers.sv` (fixed-width top wrappers for regression testing; not part of upstream).

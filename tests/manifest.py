@@ -104,16 +104,35 @@ GOLDEN_CASES = [
         "files": [f"{CC_ROOT}/src/cc_onehot_to_bin.sv", CC_WRAP],
         "terminal_only": True,
     },
-]
-
-# Pre-existing real open-source gaps tracked for Phase 2 (Blueprint §2.2 / §3.4).
-KNOWN_PHASE2_XFAILS = [
     {
         "case_id": "wrap_cc_ecc_enc32",
         "top": "wrap_cc_ecc_enc32",
         "args": ["-DSYNTHESIS", CC_INC],
         "files": [CC_PKG, f"{CC_ROOT}/src/cc_ecc_encode.sv", CC_WRAP],
         "terminal_only": True,
-        "expected_error": "[B3] unmodeled operator '**'",
+    },
+    {
+        "case_id": "wrap_cc_counter16",
+        "top": "wrap_cc_counter16",
+        "args": ["-DSYNTHESIS", CC_INC],
+        "files": [f"{CC_ROOT}/src/cc_delta_counter.sv", f"{CC_ROOT}/src/cc_counter.sv", CC_WRAP],
+        "terminal_only": True,
+    },
+    {
+        "case_id": "wrap_cc_fifo8",
+        "top": "wrap_cc_fifo8",
+        "args": ["-DSYNTHESIS", CC_INC],
+        "files": [CC_PKG, f"{CC_ROOT}/src/cc_fifo.sv", CC_WRAP],
+        "terminal_only": True,
+    },
+    {
+        "case_id": "wrap_cc_gray2bin16",
+        "top": "wrap_cc_gray2bin16",
+        "args": ["-DSYNTHESIS", CC_INC],
+        "files": [f"{CC_ROOT}/src/cc_gray_to_binary.sv", CC_WRAP],
+        "terminal_only": True,
     },
 ]
+
+# Pre-existing real open-source gaps tracked for future Phase 2 waves.
+KNOWN_PHASE2_XFAILS = []

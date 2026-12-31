@@ -14,20 +14,20 @@
       "total_fo4": 10.2,
       "comb_fo4": 8.7,
       "ff_overhead": 1.5,
-      "startpoint": "wrap_cc_onehot_to_bin16.u_dut.tmp_mask",
+      "startpoint": "wrap_cc_onehot_to_bin16.u_dut.S1_N6_gen_jl_0_tmp_mask",
       "worst_operator": "Reduction Or",
       "worst_op_delay": 6.0,
       "stages": [
         {
           "delay": 0.0,
           "operator": "Const/Param",
-          "signal": "wrap_cc_onehot_to_bin16.u_dut.tmp_mask",
+          "signal": "wrap_cc_onehot_to_bin16.u_dut.S1_N6_gen_jl_0_tmp_mask",
           "cumulative": 0.0
         },
         {
           "delay": 1.0,
           "operator": "And",
-          "signal": "(u_dut.tmp_mask & u_dut.onehot_i)",
+          "signal": "(u_dut.S1_N6_gen_jl_0_tmp_mask & u_dut.onehot_i)",
           "bit_width": 16,
           "cumulative": 1.0
         },

@@ -1,0 +1,61 @@
+{
+  "metadata": {
+    "top_module": "wrap_cc_gray2bin16",
+    "total_paths": 1,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "wrap_cc_gray2bin16.z_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 9.2,
+      "comb_fo4": 7.7,
+      "ff_overhead": 1.5,
+      "startpoint": "wrap_cc_gray2bin16.a_i",
+      "worst_operator": "Reduction Xor",
+      "worst_op_delay": 6.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_gray2bin16.a_i",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_gray2bin16.u_dut.a_i[15:0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 6.0,
+          "operator": "Reduction Xor",
+          "signal": "wrap_cc_gray2bin16.u_dut.z_o",
+          "bit_width": 16,
+          "cumulative": 6.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "wrap_cc_gray2bin16.z_d",
+          "cumulative": 6.0
+        },
+        {
+          "delay": 1.7,
+          "operator": "Mux 2:1 (priority)",
+          "signal": "wrap_cc_gray2bin16.z_q_dpin",
+          "cumulative": 7.7
+        },
+        {
+          "delay": 1.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_gray2bin16.z_q_dpin",
+          "cumulative": 9.2
+        }
+      ]
+    }
+  ]
+}

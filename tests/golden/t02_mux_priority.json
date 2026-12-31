@@ -64,49 +64,19 @@
       "total_fo4": 13.4,
       "comb_fo4": 11.9,
       "ff_overhead": 1.5,
-      "startpoint": "t02_mux_priority.req[5]",
-      "worst_operator": "Mux2:1",
-      "worst_op_delay": 1.7,
+      "startpoint": "t02_mux_priority.d5",
+      "worst_operator": "Mux 7:1 (priority)",
+      "worst_op_delay": 10.2,
       "stages": [
         {
           "delay": 0.0,
           "operator": "Startpoint",
-          "signal": "t02_mux_priority.req[5]",
+          "signal": "t02_mux_priority.d5",
           "cumulative": 0.0
         },
         {
-          "delay": 1.7,
-          "operator": "Mux2:1",
-          "signal": "(req[5] ? d5 : 8'h00)",
-          "cumulative": 1.7
-        },
-        {
-          "delay": 1.7,
-          "operator": "Mux2:1",
-          "signal": "(req[4] ? d4 : (req[5] ? d5 : 8'h00))",
-          "cumulative": 3.4
-        },
-        {
-          "delay": 1.7,
-          "operator": "Mux2:1",
-          "signal": "(req[3] ? d3 : (req[4] ? d4 : (req[5] ? d5 : 8'h00)))",
-          "cumulative": 5.1
-        },
-        {
-          "delay": 1.7,
-          "operator": "Mux2:1",
-          "signal": "(req[2] ? d2 : (req[3] ? d3 : (req[4] ? d4 : (... ? ... : ...))))",
-          "cumulative": 6.8
-        },
-        {
-          "delay": 1.7,
-          "operator": "Mux2:1",
-          "signal": "(req[1] ? d1 : (req[2] ? d2 : (req[3] ? d3 : (... ? ... : ...))))",
-          "cumulative": 8.5
-        },
-        {
-          "delay": 1.7,
-          "operator": "Mux2:1",
+          "delay": 10.2,
+          "operator": "Mux 7:1 (priority)",
           "signal": "t02_mux_priority.prio_d",
           "cumulative": 10.2
         },
@@ -168,20 +138,26 @@
       "total_fo4": 7.2,
       "comb_fo4": 5.7,
       "ff_overhead": 1.5,
-      "startpoint": "8",
+      "startpoint": "t02_mux_priority.req[0]",
       "worst_operator": "Tree Or 6-op",
       "worst_op_delay": 3.0,
       "stages": [
         {
           "delay": 0.0,
-          "operator": "Const/Param",
-          "signal": "8",
+          "operator": "Startpoint",
+          "signal": "t02_mux_priority.req[0]",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 0.0,
+          "operator": "Wire",
+          "signal": "{req[0]}",
           "cumulative": 0.0
         },
         {
           "delay": 1.0,
           "operator": "And",
-          "signal": "(req[0] & d0)",
+          "signal": "({req[0]} & d0)",
           "bit_width": 8,
           "cumulative": 1.0
         },

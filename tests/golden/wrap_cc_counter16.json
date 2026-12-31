@@ -1,0 +1,55 @@
+{
+  "metadata": {
+    "top_module": "wrap_cc_counter16",
+    "total_paths": 1,
+    "ff_launch": 2.0,
+    "ff_setup": 1.5,
+    "ff_overhead": 3.5
+  },
+  "paths": [
+    {
+      "rank": 1,
+      "endpoint": "wrap_cc_counter16.u_dut.i_counter.counter_q_dpin",
+      "is_terminal": true,
+      "total_fo4": 22.0,
+      "comb_fo4": 18.5,
+      "ff_overhead": 3.5,
+      "startpoint": "wrap_cc_counter16.u_dut.i_counter.counter_q",
+      "worst_operator": "Compound +/- 2-op",
+      "worst_op_delay": 10.0,
+      "stages": [
+        {
+          "delay": 0.0,
+          "operator": "Startpoint",
+          "signal": "wrap_cc_counter16.u_dut.i_counter.counter_q",
+          "cumulative": 0.0
+        },
+        {
+          "delay": 10.0,
+          "operator": "Compound +/- 2-op",
+          "signal": "(i_counter.counter_q - i_counter.delta_i)",
+          "bit_width": 17,
+          "cumulative": 10.0
+        },
+        {
+          "delay": 5.1,
+          "operator": "Mux 4:1 (priority)",
+          "signal": "wrap_cc_counter16.u_dut.i_counter.counter_d",
+          "cumulative": 15.1
+        },
+        {
+          "delay": 3.4,
+          "operator": "Mux 3:1 (priority)",
+          "signal": "wrap_cc_counter16.u_dut.i_counter.counter_q_dpin",
+          "cumulative": 18.5
+        },
+        {
+          "delay": 3.5,
+          "operator": "FF Overhead",
+          "signal": "-> wrap_cc_counter16.u_dut.i_counter.counter_q_dpin",
+          "cumulative": 22.0
+        }
+      ]
+    }
+  ]
+}

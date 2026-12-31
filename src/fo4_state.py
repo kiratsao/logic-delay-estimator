@@ -13,6 +13,7 @@ containers, and exception classes.
 from dataclasses import dataclass
 from types import MappingProxyType
 from knobs import env_present, env_raw
+import bisect
 import re
 import sys
 import time
@@ -181,6 +182,9 @@ _O1_MEMO_ON = [True]
 
 _FOR_LOOP_DEPTH = [0]
 _LOOP_LOCAL_FRAMES = []
+_LOOP_JUMP_STACK = []
+_LOOP_ACC_FLAGS_STACK = []
+_PROC_DIRTY_KEYS_STACK = []
 # W21b (ledger 43.4): every successfully-parsed loop-induction name --
 # procedural for and genvar alike -- collected at the two bounds-extractor
 # chokepoints. Consumed ONLY by the fanout dump flush (is_loopvar marking,
@@ -189,6 +193,12 @@ _LOOPVAR_LEAVES = set()
 
 _IFGEN_SELECTION = {}
 _PSIG_MODULE_MAP = {}
+_MODULE_CONST_MAPS = {}
+_PSIG_CONST_MAPS = {}
+_MODULE_WALK_SPEC = {}
+_PSIG_LAZY_RECIPES = {}
+_PATH_PSIG_BODIES = {}
+_PARTIAL_PSIG_CACHE = {}
 _PSIG_ACTIVE_DEFS = set()
 _PSIG_CTX = [None]
 _PSIG_WARNED = set()
@@ -203,6 +213,10 @@ _PSIG_RESOLVE_STATS = {}
 _PSIG_WALK_LOOKUPS = [0, 0]
 _PSIG_CONFLICT_DROPPED = []
 _PSIG_IN_LOOP = [0]
+_GEN_SCOPE_STACK = []
+_GEN_ANON_SEQ = [0]
+_GEN_SLOT_INDEX_CACHE = {}
+_GEN_MANGLED_WIDTH_CACHE = {}
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
@@ -217,6 +231,7 @@ _BIT_WIDTH_CACHE = {}
 # hits] for the per-process [SCANCACHE] census. Both names carry "_CACHE",
 # so the shard capture skips them: every process prints its own census.
 _SCAN_CACHE = {}           # (body, name) -> symbol | None
+_SCAN_BODY_INDEX = {}       # body -> (direct_map, arr_warn_map, proc_map)
 _SCAN_CACHE_STAT = [0, 0]  # [calls, hits]
 _PSIG_WIDTH_BODIES = {}
 # W22 A2 (W1/W2): generation-stamped negative memo for
@@ -234,6 +249,8 @@ _PSIG_WIDTH_BODIES = {}
 _W1_GENERATION = [0]
 _W1_NEGATIVE_CACHE = {}          # inst_path -> generation stamp at miss
 _W2_DEEPFIND_CACHE = {}          # (ancestor_path, child_name) -> (gen, found|None)
+_ALL_WIDTH_BODIES_CACHE = {}      # (inst_path, def_name) -> (gen, bodies_tuple)
+_INST_ALL_PARAMS_CACHE = {}       # inst_path -> (gen, params_tuple)
 # W22 A2 (W3): replay tag for the two _BIT_WIDTH_CACHE exits that
 # used to return uncached (minted dot-digit member / B4 member-drill /
 # split-exception -- the first shares no counter with the other two, which
@@ -579,6 +596,26 @@ def _census_record_ref_node(bucket, site, module, node, failed):
 
 _BRACKET_RE = re.compile(r'\[([^\[\]]*)\]')
 _NODE_WIDTH_CACHE = {}
+_NODE_NAME_WIDTH_CACHE = {}
+_MISS_LEAF_FIRST_CACHE = {}
+_NODE_MUX_CACHE = {}
+_NODE_PROBE_CACHE = {}
+_NODE_WIDE_SIG_CACHE = {}
+_NODE_SNIPPET_CACHE = {}
+_NODE_CANON_CACHE = {}
+_LSB0_VEC_CACHE = {}
+_FILL1_CACHE = {}
+_CAST_CACHE = {}
+_SIGNED_SYNTAX_CACHE = {}
+_SSA_VAL_STACK = []
+_SSA_WIDTH_STACK = []
+_SSA_WIDTH_SIG = []
+_SSA_WIDTH_SEQ = [0]
+_SSA_WIDTH_CANON = {}
+_SSA_EXPR_STACK = []
+_SSA_NEXT_ID = [0]
+_FN_INLINE_CALL_COUNTS = {}
+_FN_INLINE_TEMPLATE_CACHE = {}
 
 _MUX_DIAG   = {"hits": 0, "samples": []}
 _WIDTH_DIAG = {"hits": 0, "samples": []}
@@ -1067,6 +1104,19 @@ _DIAG_NOSEL_MUX = {"accumulate": 0, "last_write": 0, "multi_driver": 0,
 # DEFAULT (not a real resolution) -- an arm condition touching one of these
 # can never be "confidently" evaluated.
 _PARAM_COLLISION_DEFAULTED = set()
+# Names declared with `parameter` (not `localparam`) anywhere in the design,
+# or derived from them; excluded from _safe_param_map() so instance overrides
+# cannot silently prune or fold against a default value.
+_OVERRIDABLE_PARAM_NAMES = set()
+# Post-eager-compose non-parameter symbol leaves (driven/FF/generate/undriven/
+# block-local variables, nets, and ports) excluded from delay_calc._safe_param_map().
+_NONPARAM_LEAF_NAMES = set()
+# Version-keyed cache for delay_calc._safe_param_map().
+_SAFE_PARAM_MAP_CACHE = {}
+# Bounded small-frozenset interning pool for dependency memo entries.
+_FS_INTERN_CACHE = {}
+# Optional walk-time memo-aware dynamic dependency tracker (set by cli.py).
+_DYN_TRACKER = [None]
 # [ARMRES]: can a priority-mux site's arm conditions be resolved at
 # ELABORATION? Classifies every loop-origin priority mux by what its selects
 # are made of, so the real designs answer "how many sites could (a) actually
@@ -1310,8 +1360,503 @@ _PARAM_SCOPE_CACHE = {}
 _GLOBAL_PARAM_VALUES = {}
 
 _PACKAGE_BODIES = []
+_PKG_EXPORT_NAMES = {}
+_PKG_PARAMS = {}
 _KNOWN_PORTS = set()
 _ARRAY_BASE_INDEX = {}
+_ARRAY_SYM_INDEX = {}
+_SIGMAP_PARAM_SYM = {}
+_PARAM_SYM_OUT = [None]
+_PARAM_SYM_KEYS = set()
+_PARAM_SYM_READS = set()
+_ARRAY_PARAM_SYM_INDEX = {}
+_FOLDED_READS_OUT = [None]
+_SIGMAP_FOLDED_READS = {}
+_FOLDED_SELECT_READS = set()
+_OPT_WRITE_OUT = [None]
+_OPTIONAL_WRITE_DEPTH = [0]
+_COND_ELSE_DEPTH = [0]
+_WHILE_FB_DEPTH = [0]
+_ENCL_TYPEDEF_STACK = []
+_SIGMAP_OPT_WRITES = {}
+_OPTIONAL_WRITE_KEYS = set()
+_PENDING_2D_RANGE_MERGES = {}
+_DOT_CHILD_BASES = set()
+
+_LIT_BRACKET_RE = re.compile(r'^-?\d+(?:\s*:\s*-?\d+)?$')
+_SV_LIT_STRIP_RE = re.compile(r"(?:\d+\s*)?'(?:[sS]?[bBoOdDhH][0-9a-fA-F_xXzZ?]+|[01xXzZ])")
+_BRACKET_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def has_symbolic_bracket(k):
+    """True iff any top-level balanced [...] group in k is unclosed or non-literal."""
+    if not k or '[' not in k:
+        return False
+    pos = k.find('[')
+    n = len(k)
+    while pos < n:
+        br = k.find('[', pos)
+        if br < 0:
+            break
+        depth = 0
+        end = -1
+        for i in range(br, n):
+            if k[i] == '[':
+                depth += 1
+            elif k[i] == ']':
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            return True
+        if not _LIT_BRACKET_RE.match(k[br + 1:end].strip()):
+            return True
+        pos = end + 1
+    return False
+
+
+def bracket_uses_any_ident(k, names):
+    """True iff any top-level balanced [...] group in k references an ident in names."""
+    if not k or not names or '[' not in k:
+        return False
+    pos = k.find('[')
+    n = len(k)
+    while pos < n:
+        br = k.find('[', pos)
+        if br < 0:
+            break
+        depth = 0
+        end = -1
+        for i in range(br, n):
+            if k[i] == '[':
+                depth += 1
+            elif k[i] == ']':
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            inner = k[br + 1:]
+            pos = n
+        else:
+            inner = k[br + 1:end]
+            pos = end + 1
+        cleaned = _SV_LIT_STRIP_RE.sub(' ', inner)
+        for m in _BRACKET_IDENT_RE.finditer(cleaned):
+            st = m.start()
+            if st > 0 and cleaned[st - 1] == '.':
+                continue
+            if st >= 2 and cleaned[st - 2:st] == '::':
+                continue
+            if m.group(0) in names:
+                return True
+    return False
+
+
+def index_array_sym_key(k):
+    """Record non-_dpin key k in _ARRAY_SYM_INDEX when it carries a symbolic bracket."""
+    if not k or k.endswith("_dpin") or '[' not in k:
+        return
+    if has_symbolic_bracket(k):
+        _ARRAY_SYM_INDEX.setdefault(k[:k.find('[') + 1], []).append(k)
+
+
+def index_array_param_sym_key(k):
+    """Record non-_dpin stripped-param symbolic key k in _ARRAY_PARAM_SYM_INDEX."""
+    if not k or k.endswith("_dpin") or '[' not in k:
+        return
+    if k in _PARAM_SYM_KEYS and has_symbolic_bracket(k):
+        _ARRAY_PARAM_SYM_INDEX.setdefault(k[:k.find('[') + 1], []).append(k)
+
+
+def _parse_select_tokens(tail):
+    """Parse select suffix starting at '[' into [('idx', text) | ('fld', name)]."""
+    toks = []
+    pos = 0
+    n = len(tail)
+    while pos < n:
+        ch = tail[pos]
+        if ch == '[':
+            depth = 0
+            end = -1
+            for i in range(pos, n):
+                if tail[i] == '[':
+                    depth += 1
+                elif tail[i] == ']':
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            if end < 0:
+                toks.append(("idx", tail[pos + 1:]))
+                break
+            toks.append(("idx", tail[pos + 1:end]))
+            pos = end + 1
+        elif ch == '.':
+            pos += 1
+            start = pos
+            while pos < n and tail[pos] not in '.[':
+                pos += 1
+            if pos > start:
+                toks.append(("fld", tail[start:pos]))
+        else:
+            break
+    return toks
+
+
+def _lit_bracket_range(tok):
+    """Return inclusive (lo, hi) for a literal int or int:int bracket, else None."""
+    s = tok.strip()
+    if not _LIT_BRACKET_RE.match(s):
+        return None
+    if ':' in s:
+        a, b = s.split(':', 1)
+        ia, ib = int(a.strip()), int(b.strip())
+        return (ia, ib) if ia <= ib else (ib, ia)
+    iv = int(s)
+    return (iv, iv)
+
+
+def sym_key_may_alias(read_key, cand_key, ext_part_sel=True):
+    """True iff two indexed keys sharing a base may overlap at runtime."""
+    if read_key == cand_key:
+        return False
+    br_r = read_key.find('[')
+    br_s = cand_key.find('[')
+    if br_r < 0 or br_s < 0 or read_key[:br_r] != cand_key[:br_s]:
+        return False
+    toks_r = _parse_select_tokens(read_key[br_r:])
+    toks_s = _parse_select_tokens(cand_key[br_s:])
+    _range_fn = _lit_bracket_range_ext if ext_part_sel else _lit_bracket_range
+    for (kr, vr), (ks, vs) in zip(toks_r, toks_s):
+        if kr != ks:
+            return True
+        if kr == "fld":
+            if vr != vs:
+                return False
+        else:
+            rr = _range_fn(vr)
+            rs = _range_fn(vs)
+            if rr is not None and rs is not None and (rr[1] < rs[0] or rs[1] < rr[0]):
+                return False
+    return True
+
+
+_LIT_PART_SELECT_RE = re.compile(r"^\s*(-?\d+)\s*([+-]):\s*(-?\d+)\s*$")
+
+
+def _lit_bracket_range_ext(tok):
+    """Return inclusive (lo, hi) for literal int, int:int, or int[+-]:int bracket, else None."""
+    r = _lit_bracket_range(tok)
+    if r is not None:
+        return r
+    m = _LIT_PART_SELECT_RE.match(tok)
+    if not m:
+        return None
+    a = int(m.group(1))
+    op = m.group(2)
+    w = int(m.group(3))
+    if w < 1:
+        return None
+    return (a, a + w - 1) if op == "+" else (a - w + 1, a)
+
+
+def opt_overlapping_siblings(opt_key, candidates):
+    """Return sibling keys in `candidates` sharing base with `opt_key` that overlap via range or prefix."""
+    if not opt_key or '[' not in opt_key or not candidates:
+        return []
+    br = opt_key.find('[')
+    prefix = opt_key[:br] + "["
+    toks_o = _parse_select_tokens(opt_key[br:])
+    if not toks_o:
+        return []
+    parsed_o = [(k, _lit_bracket_range_ext(v) if k == "idx" else v) for k, v in toks_o]
+    is_point = all(k != "idx" or (':' not in raw_v and v is not None and v[0] == v[1]) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    has_opt_range = any(k == "idx" and (':' in raw_v or (v is not None and v[1] > v[0])) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    n_o = len(parsed_o)
+    out = []
+    for cand in candidates:
+        if cand == opt_key or not cand.startswith(prefix):
+            continue
+        tail_c = cand[br:]
+        if is_point and n_o == 1 and ':' not in tail_c:
+            continue
+        toks_c = _parse_select_tokens(tail_c)
+        if not toks_c:
+            continue
+        ok = True
+        any_range = False
+        for (ko, vo), (kc, vc) in zip(parsed_o, toks_c):
+            if ko != kc:
+                # Packed struct field (`.f`) vs bit/range select (`[31:16]`/`[31]`)
+                # at the same post-index position can overlap the same packed bits.
+                any_range = True
+                break
+            if ko == "fld":
+                if vo != vc:
+                    ok = False
+                    break
+            else:
+                rc = _lit_bracket_range_ext(vc)
+                if vo is None or rc is None or vo[1] < rc[0] or rc[1] < vo[0]:
+                    ok = False
+                    break
+                if rc[1] > rc[0] or ':' in vc:
+                    any_range = True
+        if ok and (any_range or has_opt_range or len(toks_c) != n_o):
+            out.append(cand)
+    return out
+
+
+def build_opt_bucket_info(prefix, candidates):
+    """Pre-parse and interval-index one _ARRAY_BASE_INDEX bucket for fast overlap queries."""
+    if not prefix or not candidates:
+        return ((), False, {})
+    br = len(prefix) - 1
+    pt_raw = []
+    rng_raw = []
+    other = []
+    other_by_pt0_mut = {}
+    other_pt0_pure_dim = {}
+    other_wild = []
+    has_nested_brk = False
+    dot_map = {}
+    has_range_or_multi = False
+    orig_i = 0
+    for cand in candidates:
+        if not cand.startswith(prefix):
+            continue
+        tail_c = cand[br:]
+        if tail_c.find('[', 1) >= 0:
+            has_nested_brk = True
+        if '.' in tail_c:
+            pos = br
+            while True:
+                di = cand.find('.', pos)
+                if di < 0:
+                    break
+                dot_map.setdefault(cand[:di], []).append(cand)
+                pos = di + 1
+        toks_c = _parse_select_tokens(tail_c)
+        if not toks_c:
+            continue
+        parsed_c = tuple(
+            (k, _lit_bracket_range_ext(v) if k == "idx" else v,
+             (':' in v) if k == "idx" else False)
+            for k, v in toks_c
+        )
+        if len(parsed_c) == 1 and parsed_c[0][0] == "idx" and parsed_c[0][1] is not None:
+            lo, hi = parsed_c[0][1]
+            vc_colon = parsed_c[0][2]
+            if vc_colon or hi > lo:
+                has_range_or_multi = True
+                rng_raw.append((lo, hi, orig_i, cand, vc_colon))
+            else:
+                pt_raw.append((lo, orig_i, cand))
+        else:
+            has_range_or_multi = True
+            ent = (orig_i, cand, ':' in tail_c, parsed_c)
+            other.append(ent)
+            kc0, rc0, cc0 = parsed_c[0]
+            if kc0 == "idx" and rc0 is not None and not cc0 and rc0[0] == rc0[1]:
+                k0 = rc0[0]
+                other_by_pt0_mut.setdefault(k0, []).append(ent)
+                is_pure_pt = all(
+                    tk == "idx" and tr is not None and not tc and tr[0] == tr[1]
+                    for tk, tr, tc in parsed_c
+                )
+                if is_pure_pt:
+                    dim_len = len(parsed_c)
+                    prev_dim = other_pt0_pure_dim.get(k0)
+                    if prev_dim is None:
+                        other_pt0_pure_dim[k0] = dim_len
+                    elif prev_dim != dim_len:
+                        other_pt0_pure_dim[k0] = -1
+                else:
+                    other_pt0_pure_dim[k0] = -1
+            else:
+                other_wild.append(ent)
+        orig_i += 1
+    if not pt_raw and not rng_raw and not other:
+        return ((), has_nested_brk, dot_map)
+    pt_raw.sort(key=lambda t: (t[0], t[1]))
+    pt_pos = tuple(t[0] for t in pt_raw)
+    rng_raw.sort(key=lambda t: (t[0], t[1], t[2]))
+    rng_los = tuple(t[0] for t in rng_raw)
+    rng_max_hi = []
+    cur_m = None
+    for t in rng_raw:
+        hi = t[1]
+        if cur_m is None or hi > cur_m:
+            cur_m = hi
+        rng_max_hi.append(cur_m)
+    other_pt0_keys = tuple(sorted(other_by_pt0_mut))
+    other_by_pt0 = {k0: tuple(v0) for k0, v0 in other_by_pt0_mut.items()}
+    pbucket = (
+        prefix,
+        tuple(pt_raw), pt_pos,
+        tuple(rng_raw), rng_los, tuple(rng_max_hi),
+        tuple(other), other_by_pt0, other_pt0_keys, other_pt0_pure_dim, tuple(other_wild),
+        has_range_or_multi,
+    )
+    return (pbucket, has_nested_brk, dot_map)
+
+
+def build_deeper_brk_map(prefix, candidates):
+    """Map every nested top-level bracket prefix under `prefix` to its matching candidates in O(M)."""
+    if not prefix or not candidates:
+        return {}
+    br = len(prefix) - 1
+    deeper_map = {}
+    for cand in candidates:
+        if not cand.startswith(prefix):
+            continue
+        depth = 0
+        n_c = len(cand)
+        for i in range(br, n_c):
+            ch = cand[i]
+            if ch == '[':
+                if depth == 0 and i > br:
+                    deeper_map.setdefault(cand[:i + 1], []).append(cand)
+                depth += 1
+            elif ch == ']' and depth > 0:
+                depth -= 1
+    return deeper_map
+
+
+def opt_overlapping_siblings_bucket(opt_key, pbucket):
+    """Return overlapping sibling keys for `opt_key` using an interval-indexed bucket tuple."""
+    if not opt_key or '[' not in opt_key or not pbucket:
+        return ()
+    (
+        b_prefix, pt_raw, pt_pos, rng_raw, rng_los, rng_max_hi,
+        other, other_by_pt0, other_pt0_keys, other_pt0_pure_dim, other_wild,
+        has_range_or_multi,
+    ) = pbucket
+    br = opt_key.find('[')
+    prefix = opt_key[:br] + "["
+    if prefix != b_prefix:
+        return ()
+    if not has_range_or_multi and opt_key[-1] == ']':
+        _inner = opt_key[br + 1:-1]
+        if _inner and _inner.isascii() and _inner.isdigit():
+            return ()
+    toks_o = _parse_select_tokens(opt_key[br:])
+    if not toks_o:
+        return ()
+    parsed_o = [(k, _lit_bracket_range_ext(v) if k == "idx" else v) for k, v in toks_o]
+    is_point = all(k != "idx" or (':' not in raw_v and v is not None and v[0] == v[1]) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    has_opt_range = any(k == "idx" and (':' in raw_v or (v is not None and v[1] > v[0])) for (k, raw_v), (_, v) in zip(toks_o, parsed_o))
+    is_pure_pt_o = all(
+        k == "idx" and ':' not in raw_v and v is not None and v[0] == v[1]
+        for (k, raw_v), (_, v) in zip(toks_o, parsed_o)
+    )
+    n_o = len(parsed_o)
+    if not has_range_or_multi and is_point and n_o == 1:
+        return ()
+    ko0, vo0 = parsed_o[0]
+    if (is_pure_pt_o and not pt_raw and not rng_raw and not other_wild
+            and other_pt0_pure_dim.get(vo0[0]) == n_o):
+        return ()
+    hits = []
+    if pt_raw and not (is_point and n_o == 1):
+        if ko0 != "idx":
+            for _, oi, cand in pt_raw:
+                if cand != opt_key:
+                    hits.append((oi, cand))
+        elif vo0 is not None and (has_opt_range or n_o != 1):
+            q_lo, q_hi = vo0
+            start = bisect.bisect_left(pt_pos, q_lo)
+            end = bisect.bisect_right(pt_pos, q_hi)
+            for j in range(start, end):
+                _, oi, cand = pt_raw[j]
+                if cand != opt_key:
+                    hits.append((oi, cand))
+    if rng_raw:
+        if ko0 != "idx":
+            for _, _, oi, cand, _ in rng_raw:
+                if cand != opt_key:
+                    hits.append((oi, cand))
+        elif vo0 is not None:
+            q_lo, q_hi = vo0
+            start = bisect.bisect_left(rng_max_hi, q_lo)
+            end = bisect.bisect_right(rng_los, q_hi)
+            for j in range(start, end):
+                lo, hi, oi, cand, hc = rng_raw[j]
+                if hi < q_lo or cand == opt_key:
+                    continue
+                if is_point and n_o == 1 and not hc:
+                    continue
+                hits.append((oi, cand))
+    if other:
+        if ko0 == "idx" and vo0 is not None:
+            q_lo, q_hi = vo0
+            if q_lo == q_hi:
+                if is_pure_pt_o and other_pt0_pure_dim.get(q_lo) == n_o:
+                    other_groups = (other_wild,) if other_wild else ()
+                else:
+                    grp = other_by_pt0.get(q_lo)
+                    other_groups = (grp, other_wild) if (grp and other_wild) else ((grp,) if grp else ((other_wild,) if other_wild else ()))
+            else:
+                other_groups = []
+                start_o = bisect.bisect_left(other_pt0_keys, q_lo)
+                end_o = bisect.bisect_right(other_pt0_keys, q_hi)
+                for j in range(start_o, end_o):
+                    other_groups.append(other_by_pt0[other_pt0_keys[j]])
+                if other_wild:
+                    other_groups.append(other_wild)
+        else:
+            other_groups = (other,)
+        for grp in other_groups:
+            for oi, cand, has_colon_tail, parsed_c in grp:
+                if cand == opt_key:
+                    continue
+                if is_point and n_o == 1 and not has_colon_tail:
+                    continue
+                ok = True
+                any_range = False
+                for (ko, vo), (kc, rc, vc_colon) in zip(parsed_o, parsed_c):
+                    if ko != kc:
+                        any_range = True
+                        break
+                    if ko == "fld":
+                        if vo != rc:
+                            ok = False
+                            break
+                    else:
+                        if vo is None or rc is None or vo[1] < rc[0] or rc[1] < vo[0]:
+                            ok = False
+                            break
+                        if rc[1] > rc[0] or vc_colon:
+                            any_range = True
+                if ok and (any_range or has_opt_range or len(parsed_c) != n_o):
+                    hits.append((oi, cand))
+    if len(hits) > 1:
+        hits.sort(key=lambda t: t[0])
+    return tuple(c for _, c in hits)
+
+
+def index_partial_override_key(k):
+    """Record all dot-member and nested-bracket ancestors of non-_dpin key `k`."""
+    if not k or k.endswith("_dpin"):
+        return
+    depth = 0
+    seen_bracket = False
+    for i, ch in enumerate(k):
+        if ch == '[':
+            if depth == 0:
+                if seen_bracket:
+                    _DOT_CHILD_BASES.add(k[:i])
+                seen_bracket = True
+            depth += 1
+        elif ch == ']':
+            if depth > 0:
+                depth -= 1
+        elif ch == '.' and depth == 0:
+            _DOT_CHILD_BASES.add(k[:i])
+
+
 _LAZY_SITES = {}
 _SITE_OCC = {}
 # W25-B (ledger 47.2 part B): root cause of parameterized submodule/
@@ -1513,6 +2058,11 @@ def reset_global_state():
     _FEATAB_FROM[0] = ""
     _DIAG_FEATAB["launch_hits"] = 0
     _PARAM_COLLISION_DEFAULTED.clear()
+    _OVERRIDABLE_PARAM_NAMES.clear()
+    _NONPARAM_LEAF_NAMES.clear()
+    _SAFE_PARAM_MAP_CACHE.clear()
+    _FS_INTERN_CACHE.clear()
+    _DYN_TRACKER[0] = None
     _DIAG_ARMRES["evaluable"] = 0
     _DIAG_ARMRES["const_unevaluable"] = 0
     _DIAG_ARMRES["runtime"] = 0
@@ -1578,13 +2128,57 @@ def reset_global_state():
     _PSIG_FAMILY_COUNTS.clear()
 
     _PACKAGE_BODIES.clear()
+    _PKG_EXPORT_NAMES.clear()
+    _PKG_PARAMS.clear()
     _KNOWN_PORTS.clear()
     _ARRAY_BASE_INDEX.clear()
+    _ARRAY_SYM_INDEX.clear()
+    _SIGMAP_PARAM_SYM.clear()
+    _PARAM_SYM_OUT[0] = None
+    _PARAM_SYM_KEYS.clear()
+    _PARAM_SYM_READS.clear()
+    _ARRAY_PARAM_SYM_INDEX.clear()
+    _FOLDED_READS_OUT[0] = None
+    _SIGMAP_FOLDED_READS.clear()
+    _FOLDED_SELECT_READS.clear()
+    _OPT_WRITE_OUT[0] = None
+    _OPTIONAL_WRITE_DEPTH[0] = 0
+    _COND_ELSE_DEPTH[0] = 0
+    _WHILE_FB_DEPTH[0] = 0
+    _ENCL_TYPEDEF_STACK.clear()
+    _SIGMAP_OPT_WRITES.clear()
+    _OPTIONAL_WRITE_KEYS.clear()
+    _PENDING_2D_RANGE_MERGES.clear()
+    _DOT_CHILD_BASES.clear()
     _NODE_CONST_CACHE.clear()
     _BIT_WIDTH_CACHE.clear()
     _SCAN_CACHE.clear()                   # SCANCACHE (ledger 50.54)
+    _SCAN_BODY_INDEX.clear()
     _SCAN_CACHE_STAT[0] = _SCAN_CACHE_STAT[1] = 0
     _NODE_WIDTH_CACHE.clear()
+    _NODE_NAME_WIDTH_CACHE.clear()
+    _MISS_LEAF_FIRST_CACHE.clear()
+    _NODE_MUX_CACHE.clear()
+    _NODE_PROBE_CACHE.clear()
+    _NODE_WIDE_SIG_CACHE.clear()
+    _NODE_SNIPPET_CACHE.clear()
+    _NODE_CANON_CACHE.clear()
+    _LSB0_VEC_CACHE.clear()
+    _FILL1_CACHE.clear()
+    _CAST_CACHE.clear()
+    _SIGNED_SYNTAX_CACHE.clear()
+    del _SSA_VAL_STACK[:]
+    del _SSA_WIDTH_STACK[:]
+    del _SSA_WIDTH_SIG[:]
+    _SSA_WIDTH_SEQ[0] = 0
+    _SSA_WIDTH_CANON.clear()
+    del _SSA_EXPR_STACK[:]
+    _SSA_NEXT_ID[0] = 0
+    _FN_INLINE_CALL_COUNTS.clear()
+    _FN_INLINE_TEMPLATE_CACHE.clear()
+    del _LOOP_JUMP_STACK[:]
+    del _LOOP_ACC_FLAGS_STACK[:]
+    del _PROC_DIRTY_KEYS_STACK[:]
 
     # W22 A1/A2/A3
     for _k22 in _W22:
@@ -1592,6 +2186,8 @@ def reset_global_state():
     _W1_GENERATION[0] = 0
     _W1_NEGATIVE_CACHE.clear()
     _W2_DEEPFIND_CACHE.clear()
+    _ALL_WIDTH_BODIES_CACHE.clear()
+    _INST_ALL_PARAMS_CACHE.clear()
     _WIDTH_CACHE_REPLAY.clear()
     _INST_PARAMS.clear()                  # W23-C
     _INST_PARAMS_NEG.clear()              # W23-C
@@ -1700,6 +2296,12 @@ def reset_global_state():
     _WIDTH_REF_UNATTRIBUTABLE_SAMPLES.clear()
     _IFGEN_SELECTION.clear()
     _PSIG_MODULE_MAP.clear()
+    _MODULE_CONST_MAPS.clear()
+    _PSIG_CONST_MAPS.clear()
+    _MODULE_WALK_SPEC.clear()
+    _PSIG_LAZY_RECIPES.clear()
+    _PATH_PSIG_BODIES.clear()
+    _PARTIAL_PSIG_CACHE.clear()
     _PSIG_ACTIVE_DEFS.clear()
     _PSIG_WARNED.clear()
 
@@ -1713,6 +2315,10 @@ def reset_global_state():
     _PSIG_WALK_LOOKUPS[1] = 0
     _PSIG_CONFLICT_DROPPED.clear()
     _PSIG_IN_LOOP[0] = 0
+    _GEN_SCOPE_STACK.clear()
+    _GEN_ANON_SEQ[0] = 0
+    _GEN_SLOT_INDEX_CACHE.clear()
+    _GEN_MANGLED_WIDTH_CACHE.clear()
 
     _PSIG_WIDTH_BODIES.clear()
 
@@ -1960,7 +2566,22 @@ _SHARD_SCAFFOLD = frozenset((
     "_MAP_LEAF_INDEX",
     # W30's per-frame / per-terminal guard bookkeeping (ledger 50.36).
     "_W30_HW", "_W30_GUARD", "_W30_ACTIVE",
-    "_W27_LIVE", "_W27_UNWOUND", "_W27_COST",
+    "_W27_LIVE", "_W27_UNWOUND", "_W27_COST", "_DYN_TRACKER",
+    "_PARAM_SYM_OUT", "_SIGMAP_PARAM_SYM",
+    "_FOLDED_READS_OUT", "_SIGMAP_FOLDED_READS",
+    "_OPT_WRITE_OUT", "_OPTIONAL_WRITE_DEPTH", "_COND_ELSE_DEPTH", "_SIGMAP_OPT_WRITES",
+    # Non-census pre-walk index/metadata tables and lazily populated per-walk
+    # caches/indices excluded from shard census merging.
+    "_ARRAY_BASE_INDEX", "_ARRAY_PARAM_SYM_INDEX", "_ARRAY_SYM_INDEX",
+    "_DOT_CHILD_BASES", "_DPIN_ARRAY_BASES", "_MAP_ROW_PARENTS",
+    "_R3_DECL", "_R3_TYPES",
+    "_OPTIONAL_WRITE_KEYS", "_FOLDED_SELECT_READS",
+    "_PARAM_SYM_KEYS", "_PARAM_SYM_READS",
+    "_SIGNAL_LEAF_NAMES", "_NONPARAM_LEAF_NAMES",
+    "_PSIG_MODULE_MAP", "_PSIG_LAZY_RECIPES", "_PSIG_CONST_MAPS",
+    "_PSIG_WIDTH_BODIES", "_PATH_PSIG_BODIES",
+    "_MODULE_CONST_MAPS", "_MODULE_WALK_SPEC", "_PACKAGE_BODIES",
+    "_SITEFOLD_ALT_BODIES", "_SCAN_BODY_INDEX", "_PARAM_REF_NODE_KEEPALIVE",
     "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY",
 ))
 
@@ -2013,21 +2634,29 @@ def _shard_capturable():
 # and marked them opaque, which quietly dropped nine censuses on a 2-shard
 # run and seventeen on a 4-shard run. They are TAGGED instead, so the
 # round trip is exact and the shard file stays plain readable JSON.
-def _shard_enc(v):
+class _ShardTooBigError(Exception):
+    pass
+
+
+def _shard_enc(v, _budget=None):
+    if _budget is not None:
+        _budget[0] += 1
+        if _budget[0] > 150000:
+            raise _ShardTooBigError("node-budget")
     if isinstance(v, dict):
         if all(isinstance(_k, str) for _k in v):
-            return {_k: _shard_enc(_x) for _k, _x in v.items()}
-        return {"__tk__": [[_shard_enc(_k), _shard_enc(_x)]
+            return {_k: _shard_enc(_x, _budget) for _k, _x in v.items()}
+        return {"__tk__": [[_shard_enc(_k, _budget), _shard_enc(_x, _budget)]
                            for _k, _x in v.items()]}
     if isinstance(v, tuple):
-        return {"__t__": [_shard_enc(_x) for _x in v]}
+        return {"__t__": [_shard_enc(_x, _budget) for _x in v]}
     if isinstance(v, (set, frozenset)):
         # sorted by repr so the encoding is deterministic run to run; the
         # decoded value is a set again, so order carries no meaning.
-        return {"__s__": sorted((_shard_enc(_x) for _x in v), key=repr),
+        return {"__s__": sorted((_shard_enc(_x, _budget) for _x in v), key=repr),
                 "__frozen__": isinstance(v, frozenset)}
     if isinstance(v, list):
-        return [_shard_enc(_x) for _x in v]
+        return [_shard_enc(_x, _budget) for _x in v]
     if v is None or isinstance(v, (str, bool, int, float)):
         return v
     raise TypeError(type(v).__name__)
@@ -2060,7 +2689,10 @@ def _shard_snapshot():
     for _n in _shard_capturable():
         _v = getattr(_self, _n)
         try:
-            _txt = _json.dumps(_shard_enc(_v))
+            _txt = _json.dumps(_shard_enc(_v, [0]))
+        except _ShardTooBigError:
+            snap[_n] = "_SHARD_TOOBIG"
+            continue
         except (TypeError, ValueError, RecursionError):
             snap[_n] = "_SHARD_OPAQUE"
             continue
@@ -2262,13 +2894,18 @@ STATE_REGISTRY = MappingProxyType({
     '_AGG_RECORDS': StateSpec('_AGG_RECORDS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_AGG_SELFTEST_DONE': StateSpec('_AGG_SELFTEST_DONE', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_AGG_SIG_CACHE': StateSpec('_AGG_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_ALL_WIDTH_BODIES_CACHE': StateSpec('_ALL_WIDTH_BODIES_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_ARRAY_BASE_INDEX': StateSpec('_ARRAY_BASE_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_ARRAY_PARAM_SYM_INDEX': StateSpec('_ARRAY_PARAM_SYM_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_ARRAY_SYM_INDEX': StateSpec('_ARRAY_SYM_INDEX', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_AUTOBIND': StateSpec('_AUTOBIND', 'clear_per_run', 'shard_merged', 'frontend'),
     '_BIG_MUX_LOGGED': StateSpec('_BIG_MUX_LOGGED', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_BIT_WIDTH_CACHE': StateSpec('_BIT_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_CAPPED_LOOPS': StateSpec('_CAPPED_LOOPS', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_CAPPED_TAINT': StateSpec('_CAPPED_TAINT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
+    '_CAST_CACHE': StateSpec('_CAST_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_CENSUS_REF_SCOPE_CACHE': StateSpec('_CENSUS_REF_SCOPE_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_COND_ELSE_DEPTH': StateSpec('_COND_ELSE_DEPTH', 'reset_per_run', 'transient_scaffold', 'frontend'),
     '_CUR_MODULE': StateSpec('_CUR_MODULE', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_CUR_ROOT': StateSpec('_CUR_ROOT', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_DEPTH_LIMIT_HITS': StateSpec('_DEPTH_LIMIT_HITS', 'clear_per_run', 'shard_merged', 'delay_walk'),
@@ -2276,6 +2913,7 @@ STATE_REGISTRY = MappingProxyType({
     '_DIAG_ASTDEPTH': StateSpec('_DIAG_ASTDEPTH', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_B3_OPS': StateSpec('_DIAG_B3_OPS', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_B4': StateSpec('_DIAG_B4', 'reset_per_run', 'shard_merged', 'cross_phase'),
+    '_DOT_CHILD_BASES': StateSpec('_DOT_CHILD_BASES', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_BODYNONE': StateSpec('_DIAG_BODYNONE', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_BODYNONE_PATHS': StateSpec('_DIAG_BODYNONE_PATHS', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DIAG_CONST_REANCH': StateSpec('_DIAG_CONST_REANCH', 'reset_per_run', 'shard_merged', 'delay_walk'),
@@ -2340,13 +2978,25 @@ STATE_REGISTRY = MappingProxyType({
     '_DIAG_XORTREE': StateSpec('_DIAG_XORTREE', 'reset_per_run', 'shard_merged', 'cross_phase'),
     '_DPIN_ARRAY_BASES': StateSpec('_DPIN_ARRAY_BASES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_DYNSEL_PROBE_EXC': StateSpec('_DYNSEL_PROBE_EXC', 'clear_per_run', 'shard_merged', 'delay_walk'),
+    '_DYN_TRACKER': StateSpec('_DYN_TRACKER', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
+    '_ENCL_TYPEDEF_STACK': StateSpec('_ENCL_TYPEDEF_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_ENPIN_EVENT': StateSpec('_ENPIN_EVENT', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_ENUM_MEMBER_W': StateSpec('_ENUM_MEMBER_W', 'clear_per_run', 'shard_merged', 'frontend'),
     '_FANOUT_READS': StateSpec('_FANOUT_READS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_FEATAB_FROM': StateSpec('_FEATAB_FROM', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
+    '_FILL1_CACHE': StateSpec('_FILL1_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_FN_INLINE_CALL_COUNTS': StateSpec('_FN_INLINE_CALL_COUNTS', 'clear_per_run', 'worker_private', 'frontend'),
+    '_FN_INLINE_TEMPLATE_CACHE': StateSpec('_FN_INLINE_TEMPLATE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),
+    '_FOLDED_READS_OUT': StateSpec('_FOLDED_READS_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_FOLDED_SELECT_READS': StateSpec('_FOLDED_SELECT_READS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_FOR_LOOP_DEPTH': StateSpec('_FOR_LOOP_DEPTH', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_FS_INTERN_CACHE': StateSpec('_FS_INTERN_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GENERIC_EXPR_KINDS_SEEN': StateSpec('_GENERIC_EXPR_KINDS_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_GEN_ANON_SEQ': StateSpec('_GEN_ANON_SEQ', 'clear_per_run', 'worker_private', 'frontend'),
+    '_GEN_MANGLED_WIDTH_CACHE': StateSpec('_GEN_MANGLED_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GEN_NOBLOCK_SEEN': StateSpec('_GEN_NOBLOCK_SEEN', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_GEN_SCOPE_STACK': StateSpec('_GEN_SCOPE_STACK', 'clear_per_run', 'worker_private', 'frontend'),
+    '_GEN_SLOT_INDEX_CACHE': StateSpec('_GEN_SLOT_INDEX_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_GLOBAL_PARAM_LEAVES': StateSpec('_GLOBAL_PARAM_LEAVES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GLOBAL_PARAM_LEAVES_BUILT': StateSpec('_GLOBAL_PARAM_LEAVES_BUILT', 'clear_per_run', 'shard_merged', 'frontend'),
     '_GLOBAL_PARAM_VALUES': StateSpec('_GLOBAL_PARAM_VALUES', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -2359,6 +3009,7 @@ STATE_REGISTRY = MappingProxyType({
     '_IFGEN_SELECTION': StateSpec('_IFGEN_SELECTION', 'clear_per_run', 'shard_merged', 'frontend'),
     '_INLINE_DIAG': StateSpec('_INLINE_DIAG', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_INPUT_PORT_LEAVES': StateSpec('_INPUT_PORT_LEAVES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_INST_ALL_PARAMS_CACHE': StateSpec('_INST_ALL_PARAMS_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_INST_OVERLAY_RESOLVED_NAMES': StateSpec('_INST_OVERLAY_RESOLVED_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_INST_OVERLAY_RESOLVED_SCOPED': StateSpec('_INST_OVERLAY_RESOLVED_SCOPED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_INST_PARAMS': StateSpec('_INST_PARAMS', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -2369,17 +3020,34 @@ STATE_REGISTRY = MappingProxyType({
     '_LAST_WIDTH_DEFAULTED': StateSpec('_LAST_WIDTH_DEFAULTED', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_LAZY_FROZEN': StateSpec('_LAZY_FROZEN', 'clear_per_run', 'shard_merged', 'frontend'),
     '_LAZY_SITES': StateSpec('_LAZY_SITES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_LSB0_VEC_CACHE': StateSpec('_LSB0_VEC_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_LOOPFORM_DECLINED': StateSpec('_LOOPFORM_DECLINED', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_LOOPVAR_LEAVES': StateSpec('_LOOPVAR_LEAVES', 'clear_per_run', 'shard_merged', 'delay_walk'),
+    '_LOOP_ACC_FLAGS_STACK': StateSpec('_LOOP_ACC_FLAGS_STACK', 'clear_per_run', 'worker_private', 'frontend'),
+    '_LOOP_JUMP_STACK': StateSpec('_LOOP_JUMP_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_LOOP_LOCAL_FRAMES': StateSpec('_LOOP_LOCAL_FRAMES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_MAP_LEAF_INDEX': StateSpec('_MAP_LEAF_INDEX', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     '_MAP_ROW_PARENTS': StateSpec('_MAP_ROW_PARENTS', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_MISS_LEAF_FIRST_CACHE': StateSpec('_MISS_LEAF_FIRST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_MISS_RECORDS': StateSpec('_MISS_RECORDS', 'clear_per_run', 'shard_merged', 'delay_walk'),
+    '_MODULE_CONST_MAPS': StateSpec('_MODULE_CONST_MAPS', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_MODULE_WALK_SPEC': StateSpec('_MODULE_WALK_SPEC', 'clear_per_run', 'shard_merged', 'frontend'),
     '_MUX_DIAG': StateSpec('_MUX_DIAG', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_NEXT_HEARTBEAT': StateSpec('_NEXT_HEARTBEAT', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
+    '_NODE_CANON_CACHE': StateSpec('_NODE_CANON_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_CONST_CACHE': StateSpec('_NODE_CONST_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_MUX_CACHE': StateSpec('_NODE_MUX_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_PROBE_CACHE': StateSpec('_NODE_PROBE_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_SNIPPET_CACHE': StateSpec('_NODE_SNIPPET_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_WIDE_SIG_CACHE': StateSpec('_NODE_WIDE_SIG_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NODE_NAME_WIDTH_CACHE': StateSpec('_NODE_NAME_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_NODE_WIDTH_CACHE': StateSpec('_NODE_WIDTH_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_NONPARAM_LEAF_NAMES': StateSpec('_NONPARAM_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_O1_MEMO_ON': StateSpec('_O1_MEMO_ON', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_OPTIONAL_WRITE_DEPTH': StateSpec('_OPTIONAL_WRITE_DEPTH', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_OPTIONAL_WRITE_KEYS': StateSpec('_OPTIONAL_WRITE_KEYS', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_OPT_WRITE_OUT': StateSpec('_OPT_WRITE_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_OVERRIDABLE_PARAM_NAMES': StateSpec('_OVERRIDABLE_PARAM_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PACKAGE_BODIES': StateSpec('_PACKAGE_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_COLLISION_DEFAULTED': StateSpec('_PARAM_COLLISION_DEFAULTED', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_LEAF_NEGATIVE_CACHE': StateSpec('_PARAM_LEAF_NEGATIVE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),
@@ -2389,16 +3057,27 @@ STATE_REGISTRY = MappingProxyType({
     '_PARAM_REF_SEEN': StateSpec('_PARAM_REF_SEEN', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_REF_WIDTH': StateSpec('_PARAM_REF_WIDTH', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PARAM_SCOPE_CACHE': StateSpec('_PARAM_SCOPE_CACHE', 'clear_per_run', 'worker_private', 'frontend'),
+    '_PARAM_SYM_KEYS': StateSpec('_PARAM_SYM_KEYS', 'clear_per_run', 'shard_merged', 'cross_phase'),
+    '_PARAM_SYM_OUT': StateSpec('_PARAM_SYM_OUT', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    '_PARAM_SYM_READS': StateSpec('_PARAM_SYM_READS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PARAM_UNRESOLVED': StateSpec('_PARAM_UNRESOLVED', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PARTIAL_PSIG_CACHE': StateSpec('_PARTIAL_PSIG_CACHE', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PATH_PSIG_BODIES': StateSpec('_PATH_PSIG_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PENDING_2D_RANGE_MERGES': StateSpec('_PENDING_2D_RANGE_MERGES', 'clear_per_run', 'worker_private', 'frontend'),
+    '_PKG_EXPORT_NAMES': StateSpec('_PKG_EXPORT_NAMES', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PKG_PARAMS': StateSpec('_PKG_PARAMS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PLAIN_REACHABLE': StateSpec('_PLAIN_REACHABLE', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PORT_DROP_INSTANCE': StateSpec('_PORT_DROP_INSTANCE', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_DROP_TAGS': StateSpec('_PORT_DROP_TAGS', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_PORT_LEDGER_EXPECTED': StateSpec('_PORT_LEDGER_EXPECTED', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PROC_DIRTY_KEYS_STACK': StateSpec('_PROC_DIRTY_KEYS_STACK', 'clear_per_run', 'worker_private', 'frontend'),
     '_PSIG_ACTIVE_DEFS': StateSpec('_PSIG_ACTIVE_DEFS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_CONFLICT_DROPPED': StateSpec('_PSIG_CONFLICT_DROPPED', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PSIG_CONST_MAPS': StateSpec('_PSIG_CONST_MAPS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_CTX': StateSpec('_PSIG_CTX', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_FAMILY_COUNTS': StateSpec('_PSIG_FAMILY_COUNTS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_IN_LOOP': StateSpec('_PSIG_IN_LOOP', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_PSIG_LAZY_RECIPES': StateSpec('_PSIG_LAZY_RECIPES', 'clear_per_run', 'transient_scaffold', 'frontend'),
     '_PSIG_MODULE_MAP': StateSpec('_PSIG_MODULE_MAP', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_RESOLVE_STATS': StateSpec('_PSIG_RESOLVE_STATS', 'clear_per_run', 'shard_merged', 'frontend'),
     '_PSIG_SCAN_HITS': StateSpec('_PSIG_SCAN_HITS', 'clear_per_run', 'shard_merged', 'frontend'),
@@ -2420,13 +3099,26 @@ STATE_REGISTRY = MappingProxyType({
     '_R3_TYPES': StateSpec('_R3_TYPES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_RESCUED_SEEN': StateSpec('_RESCUED_SEEN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_RUN_FAILURES': StateSpec('_RUN_FAILURES', 'reset_per_run', 'transient_scaffold', 'postprocess'),
+    '_SAFE_PARAM_MAP_CACHE': StateSpec('_SAFE_PARAM_MAP_CACHE', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SCAN_BODY_INDEX': StateSpec('_SCAN_BODY_INDEX', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE': StateSpec('_SCAN_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SCAN_CACHE_STAT': StateSpec('_SCAN_CACHE_STAT', 'clear_per_run', 'worker_private', 'cross_phase'),
+    '_SIGMAP_FOLDED_READS': StateSpec('_SIGMAP_FOLDED_READS', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    '_SIGMAP_OPT_WRITES': StateSpec('_SIGMAP_OPT_WRITES', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    '_SIGMAP_PARAM_SYM': StateSpec('_SIGMAP_PARAM_SYM', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    '_SIGNED_SYNTAX_CACHE': StateSpec('_SIGNED_SYNTAX_CACHE', 'clear_per_run', 'worker_private', 'cross_phase'),
     '_SIGNAL_DEADLINE': StateSpec('_SIGNAL_DEADLINE', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_SIGNAL_LEAF_NAMES': StateSpec('_SIGNAL_LEAF_NAMES', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_SITEFOLD_ALT_BODIES': StateSpec('_SITEFOLD_ALT_BODIES', 'clear_per_run', 'shard_merged', 'frontend'),
     '_SITE_OCC': StateSpec('_SITE_OCC', 'clear_per_run', 'shard_merged', 'frontend'),
     '_SITE_SELTYPE': StateSpec('_SITE_SELTYPE', 'clear_per_run', 'shard_merged', 'frontend'),
+    '_SSA_EXPR_STACK': StateSpec('_SSA_EXPR_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_NEXT_ID': StateSpec('_SSA_NEXT_ID', 'reset_per_run', 'worker_private', 'frontend'),
+    '_SSA_VAL_STACK': StateSpec('_SSA_VAL_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_CANON': StateSpec('_SSA_WIDTH_CANON', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_SEQ': StateSpec('_SSA_WIDTH_SEQ', 'reset_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_SIG': StateSpec('_SSA_WIDTH_SIG', 'clear_per_run', 'worker_private', 'delay_walk'),
+    '_SSA_WIDTH_STACK': StateSpec('_SSA_WIDTH_STACK', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_STRUCT_MEMBER_CHILDREN': StateSpec('_STRUCT_MEMBER_CHILDREN', 'clear_per_run', 'shard_merged', 'cross_phase'),
     '_TAINT_STACK': StateSpec('_TAINT_STACK', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     '_TERMINAL_T0': StateSpec('_TERMINAL_T0', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
@@ -2461,6 +3153,7 @@ STATE_REGISTRY = MappingProxyType({
     '_WDUMP_ENDPOINT': StateSpec('_WDUMP_ENDPOINT', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_WDUMP_PARAMS': StateSpec('_WDUMP_PARAMS', 'clear_per_run', 'shard_merged', 'postprocess'),
     '_WDUMP_RECORDS': StateSpec('_WDUMP_RECORDS', 'clear_per_run', 'shard_merged', 'postprocess'),
+    '_WHILE_FB_DEPTH': StateSpec('_WHILE_FB_DEPTH', 'reset_per_run', 'worker_private', 'frontend'),
     '_WIDTH_CACHE_REPLAY': StateSpec('_WIDTH_CACHE_REPLAY', 'clear_per_run', 'worker_private', 'delay_walk'),
     '_WIDTH_DEFAULTED_NAMES': StateSpec('_WIDTH_DEFAULTED_NAMES', 'clear_per_run', 'shard_merged', 'delay_walk'),
     '_WIDTH_DIAG': StateSpec('_WIDTH_DIAG', 'clear_per_run', 'shard_merged', 'delay_walk'),
