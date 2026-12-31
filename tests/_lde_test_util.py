@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import select
 import shutil
 import signal
 import socket
@@ -109,8 +110,25 @@ def base_python_env(extra_env=None, pycache_prefix=None):
     return env
 
 
+def _base_fresh_bytecode_env(extra_env=None):
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    env.pop(ZYGOTE_SOCK_ENV, None)
+    env.pop(ZYGOTE_ENV_SIG_ENV, None)
+    env[NO_ZYGOTE_ENV] = "1"
+    _merge_resource_warning_env(env)
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
 def python_cmd(*args):
     return [sys.executable, "-W", RESOURCE_WARNING_FILTER, *args]
+
+
+def python_cmd_fresh(*args):
+    return [sys.executable, "-B", "-W", RESOURCE_WARNING_FILTER, *args]
 
 
 def write_file(path, text):
@@ -172,8 +190,6 @@ def _can_use_zygote(extra_env=None, cwd=None):
     expected_sig = os.environ.get(ZYGOTE_ENV_SIG_ENV)
     if not sock_path or not expected_sig:
         return False
-    if not os.path.exists(sock_path):
-        return False
     return env_signature(os.environ) == expected_sig
 
 
@@ -196,59 +212,62 @@ def _run_via_zygote(args, *, target="lde", timeout_s=None):
         "env_sig": os.environ[ZYGOTE_ENV_SIG_ENV],
         "timeout_s": timeout_s,
     }
-    t0 = time.monotonic()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        if timeout_s is not None:
-            sock.settimeout(float(timeout_s))
-        else:
-            sock.settimeout(600.0)
-        try:
+    effective_timeout = float(timeout_s) if timeout_s is not None else 600.0
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(effective_timeout)
             sock.connect(sock_path)
             _send_frame(sock, req)
             resp = _recv_frame(sock)
-        except socket.timeout as exc:
-            if timeout_s is not None:
-                raise subprocess.TimeoutExpired(cmd, timeout_s) from exc
-            return None
-        except EOFError:
-            if timeout_s is not None and (time.monotonic() - t0) >= float(timeout_s) * 0.9:
-                raise subprocess.TimeoutExpired(cmd, timeout_s)
-            return None
-        except OSError:
-            return None
-    if resp.get("fallback"):
-        return None
-    proc = subprocess.CompletedProcess(
+        if (
+            not isinstance(resp, dict)
+            or not isinstance(resp.get("rc"), int)
+            or isinstance(resp.get("rc"), bool)
+        ):
+            raise ValueError(f"missing integer rc in zygote response: {resp!r}")
+    except socket.timeout as exc:
+        raise subprocess.TimeoutExpired(
+            cmd, timeout_s if timeout_s is not None else effective_timeout
+        ) from exc
+    except (EOFError, OSError, ValueError) as exc:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=-1,
+            stdout="",
+            stderr=f"[zygote] child or server failed without result: {exc}\n",
+        )
+    return subprocess.CompletedProcess(
         args=cmd,
         returncode=int(resp["rc"]),
         stdout=resp.get("stdout", ""),
         stderr=resp.get("stderr", ""),
     )
-    return proc, float(resp.get("cpu_s", 0.0))
 
 
-def run_lde(args, *, extra_env=None, cwd=None, timeout_s=None, target="lde"):
-    """Run src/lde.py (or src/cli.py) via fork-zygote when safe, else fresh subprocess."""
-    proc, _cpu_s = run_lde_timed(
-        args,
-        extra_env=extra_env,
-        cwd=cwd,
-        timeout_s=timeout_s,
-        target=target,
-    )
-    return proc
-
-
-def run_lde_timed(args, *, extra_env=None, cwd=None, timeout_s=None, target="lde"):
-    """Like run_lde, returning (CompletedProcess, cpu_seconds)."""
+def run_lde(args, *, extra_env=None, cwd=None, timeout_s=None, target="lde", allow_zygote=True):
+    """Run src/lde.py (or src/cli.py) via opt-in fork-zygote when allowed, else fresh subprocess."""
     arg_list = [str(a) for a in args]
-    if _can_use_zygote(extra_env=extra_env, cwd=cwd):
-        res = _run_via_zygote(arg_list, target=target, timeout_s=timeout_s)
-        if res is not None:
-            return res
+    if allow_zygote and _can_use_zygote(extra_env=extra_env, cwd=cwd):
+        return _run_via_zygote(arg_list, target=target, timeout_s=timeout_s)
     script_path = CLI_PY if target == "cli" else LDE_PY
     cmd = python_cmd(script_path, *arg_list)
     env = base_python_env(extra_env=extra_env)
+    return subprocess.run(
+        cmd,
+        cwd=cwd or ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+
+
+def run_lde_timed(args, *, extra_env=None, cwd=None, timeout_s=None, target="lde", script_path=None):
+    """Run in a fresh python -B subprocess (never zygote), returning (CompletedProcess, cpu_seconds)."""
+    arg_list = [str(a) for a in args]
+    resolved = script_path or (CLI_PY if target == "cli" else LDE_PY)
+    cmd = python_cmd_fresh(resolved, *arg_list)
+    env = _base_fresh_bytecode_env(extra_env=extra_env)
     t0 = time.monotonic() if resource is None else None
     c0 = _children_cpu_s() if resource is not None else None
     proc = subprocess.run(
@@ -297,11 +316,11 @@ def run_lde_json(
         cmd.extend(sv_files)
         if measure == "monotonic":
             t0 = time.monotonic()
-            proc = run_lde(cmd, extra_env=extra_env, timeout_s=timeout_s)
+            proc = run_lde(cmd, extra_env=extra_env, timeout_s=timeout_s, allow_zygote=False)
             elapsed = time.monotonic() - t0
         elif measure == "perf_counter":
             t0 = time.perf_counter()
-            proc = run_lde(cmd, extra_env=extra_env, timeout_s=timeout_s)
+            proc = run_lde(cmd, extra_env=extra_env, timeout_s=timeout_s, allow_zygote=False)
             elapsed = time.perf_counter() - t0
         elif measure == "cpu":
             proc, elapsed = run_lde_timed(cmd, extra_env=extra_env, timeout_s=timeout_s)
@@ -474,21 +493,165 @@ def run_verilator_cached(
         shutil.rmtree(tmp_build, ignore_errors=True)
 
 
-def _reap_children(active_pids):
+def _close_quietly(obj):
+    if obj is None:
+        return
+    try:
+        if isinstance(obj, int):
+            os.close(obj)
+        else:
+            obj.close()
+    except OSError:
+        pass
+
+
+def _drain_pipe(fd):
     while True:
         try:
-            pid, _status = os.waitpid(-1, os.WNOHANG)
+            buf = os.read(fd, 4096)
+        except BlockingIOError:
+            return
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if not buf:
+            return
+
+
+def _read_all_fd(fd):
+    chunks = []
+    while True:
+        try:
+            buf = os.read(fd, 4096)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if not buf:
+            break
+        chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _write_all_fd(fd, data):
+    view = memoryview(data)
+    sent = 0
+    while sent < len(view):
+        try:
+            n = os.write(fd, view[sent:])
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if n <= 0:
+            return
+        sent += n
+
+
+def _read_temp_text(fh):
+    fh.seek(0)
+    return fh.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def _reap_pending(pending):
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            active_pids.clear()
             return
         if pid == 0:
             return
-        active_pids.discard(pid)
+        entry = pending.pop(pid, None)
+        if entry is None:
+            continue
+        conn, out_f, err_f, r_fd = entry
+        try:
+            meta_bytes = _read_all_fd(r_fd)
+        finally:
+            _close_quietly(r_fd)
+        try:
+            stdout_s = _read_temp_text(out_f)
+            stderr_s = _read_temp_text(err_f)
+        finally:
+            _close_quietly(out_f)
+            _close_quietly(err_f)
+
+        if os.WIFSIGNALED(status):
+            rc = -os.WTERMSIG(status)
+            cpu_s = 0.0
+        elif os.WIFEXITED(status):
+            exit_code = os.WEXITSTATUS(status)
+            rc = exit_code if exit_code != 0 else -1
+            cpu_s = 0.0
+            if exit_code == 0 and meta_bytes:
+                try:
+                    meta = json.loads(meta_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    meta = None
+                if (
+                    isinstance(meta, dict)
+                    and isinstance(meta.get("rc"), int)
+                    and not isinstance(meta.get("rc"), bool)
+                ):
+                    rc = int(meta["rc"])
+                    cpu_s = float(meta.get("cpu_s", 0.0))
+        else:
+            rc = -1
+            cpu_s = 0.0
+
+        try:
+            _send_frame(conn, {"rc": rc, "stdout": stdout_s, "stderr": stderr_s, "cpu_s": cpu_s})
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            _close_quietly(conn)
 
 
-def _zygote_child_exec(conn, server_sock, req, lde_mod, cli_mod):
-    server_sock.close()
+def _zygote_child_exec(
+    conn,
+    server_sock,
+    sig_r,
+    sig_w,
+    pending,
+    out_f,
+    err_f,
+    r_fd,
+    w_fd,
+    req,
+    lde_mod,
+    cli_mod,
+    lde_path,
+    cli_path,
+):
+    wrote_meta = False
     try:
+        signal.set_wakeup_fd(-1)
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        _close_quietly(server_sock)
+        _close_quietly(conn)
+        _close_quietly(r_fd)
+        _close_quietly(sig_r)
+        _close_quietly(sig_w)
+        for p_conn, p_out_f, p_err_f, p_r_fd in pending.values():
+            _close_quietly(p_conn)
+            _close_quietly(p_out_f)
+            _close_quietly(p_err_f)
+            _close_quietly(p_r_fd)
+        pending.clear()
+
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull_fd, 0)
+        os.close(devnull_fd)
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(out_f.fileno(), 1)
+        os.dup2(err_f.fileno(), 2)
+        _close_quietly(out_f)
+        _close_quietly(err_f)
+
         timeout_s = req.get("timeout_s")
         if timeout_s is not None:
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
@@ -496,26 +659,15 @@ def _zygote_child_exec(conn, server_sock, req, lde_mod, cli_mod):
 
         target = req.get("target", "lde")
         args = [str(a) for a in req.get("args", ())]
-        script_path = CLI_PY if target == "cli" else LDE_PY
-
-        devnull_fd = os.open(os.devnull, os.O_RDONLY)
-        os.dup2(devnull_fd, 0)
-        os.close(devnull_fd)
-
-        out_f = tempfile.TemporaryFile(mode="w+b")
-        err_f = tempfile.TemporaryFile(mode="w+b")
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os.dup2(out_f.fileno(), 1)
-        os.dup2(err_f.fileno(), 2)
+        script_path = cli_path if target == "cli" else lde_path
 
         orig_stdout = sys.stdout
         orig_stderr = sys.stderr
         sys.argv = [script_path, *args]
         warnings.simplefilter("error", ResourceWarning)
 
-        r0_s = resource.getrusage(resource.RUSAGE_SELF)
-        r0_c = resource.getrusage(resource.RUSAGE_CHILDREN)
+        r0_s = resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
+        r0_c = resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None
         rc = 0
         try:
             if target == "cli":
@@ -534,71 +686,53 @@ def _zygote_child_exec(conn, server_sock, req, lde_mod, cli_mod):
             traceback.print_exc(file=sys.stderr)
             rc = 1
 
-        try:
-            sys.stdout.flush()
-        except Exception:
-            pass
-        try:
-            sys.stderr.flush()
-        except Exception:
-            pass
-        if orig_stdout is not sys.stdout:
+        for stream in (sys.stdout, sys.stderr, orig_stdout, orig_stderr):
             try:
-                orig_stdout.flush()
+                stream.flush()
             except Exception:
                 pass
-        if orig_stderr is not sys.stderr:
-            try:
-                orig_stderr.flush()
-            except Exception:
-                pass
-
         gc.collect()
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except Exception:
-            pass
+        for stream in (sys.stdout, sys.stderr, orig_stdout, orig_stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
 
-        r1_s = resource.getrusage(resource.RUSAGE_SELF)
-        r1_c = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_s = max(
-            0.0,
-            (r1_s.ru_utime - r0_s.ru_utime)
-            + (r1_s.ru_stime - r0_s.ru_stime)
-            + (r1_c.ru_utime - r0_c.ru_utime)
-            + (r1_c.ru_stime - r0_c.ru_stime),
-        )
-
-        out_f.seek(0)
-        err_f.seek(0)
-        stdout_s = out_f.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
-        stderr_s = err_f.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
-        out_f.close()
-        err_f.close()
+        if resource is not None:
+            r1_s = resource.getrusage(resource.RUSAGE_SELF)
+            r1_c = resource.getrusage(resource.RUSAGE_CHILDREN)
+            cpu_s = max(
+                0.0,
+                (r1_s.ru_utime - r0_s.ru_utime)
+                + (r1_s.ru_stime - r0_s.ru_stime)
+                + (r1_c.ru_utime - r0_c.ru_utime)
+                + (r1_c.ru_stime - r0_c.ru_stime),
+            )
+        else:
+            cpu_s = 0.0
 
         if timeout_s is not None:
             signal.alarm(0)
-        _send_frame(conn, {"rc": rc, "stdout": stdout_s, "stderr": stderr_s, "cpu_s": cpu_s})
-    except Exception:
-        try:
-            _send_frame(conn, {"fallback": True})
-        except Exception:
-            pass
+
+        payload = json.dumps({"rc": int(rc), "cpu_s": cpu_s}).encode("utf-8")
+        _write_all_fd(w_fd, payload)
+        wrote_meta = True
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-        os._exit(0)
+        _close_quietly(w_fd)
+        os._exit(0 if wrote_meta else 1)
 
 
-def _serve_zygote(sock_path, expected_sig):
+def _serve_zygote(sock_path, expected_sig, src_dir=None):
     warnings.simplefilter("error", ResourceWarning)
     os.chdir(ROOT)
-    if SRC not in sys.path:
-        sys.path.insert(0, SRC)
-    import pyslang  # noqa: F401
+    eff_src = os.path.abspath(src_dir) if src_dir is not None else SRC
+    if eff_src in sys.path:
+        sys.path.remove(eff_src)
+    sys.path.insert(0, eff_src)
+    lde_path = os.path.join(eff_src, "lde.py")
+    cli_path = os.path.join(eff_src, "cli.py")
+    if src_dir is None:
+        import pyslang  # noqa: F401
     import cli as cli_mod
     import lde as lde_mod
     import ux_cli  # noqa: F401
@@ -609,72 +743,142 @@ def _serve_zygote(sock_path, expected_sig):
     srv.bind(sock_path)
     os.chmod(sock_path, 0o600)
     srv.listen(32)
-    srv.settimeout(0.5)
+    srv.setblocking(False)
+
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+    os.set_inheritable(sig_r, False)
+    os.set_inheritable(sig_w, False)
+    prev_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
 
     stopping = [False]
 
     def _on_term(_signum, _frame):
         stopping[0] = True
 
+    def _on_chld(_signum, _frame):
+        pass
+
     signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGCHLD, _on_chld)
 
-    sys.stdout.write("READY\n")
-    sys.stdout.flush()
-
-    active_pids = set()
+    pending = {}
     try:
+        sys.stdout.write("READY\n")
+        sys.stdout.flush()
+
         while not stopping[0]:
-            _reap_children(active_pids)
+            _reap_pending(pending)
+            try:
+                readable, _w, _x = select.select([srv, sig_r], [], [], 0.2)
+            except InterruptedError:
+                continue
+            if sig_r in readable:
+                _drain_pipe(sig_r)
+                _reap_pending(pending)
+                if stopping[0]:
+                    break
+            if srv not in readable:
+                continue
             try:
                 conn, _addr = srv.accept()
-            except (socket.timeout, InterruptedError):
+            except (BlockingIOError, InterruptedError):
                 continue
             except OSError:
                 break
             try:
+                conn.setblocking(True)
                 conn.settimeout(5.0)
                 req = _recv_frame(conn)
             except Exception:
-                conn.close()
+                _close_quietly(conn)
                 continue
             if req.get("cmd") == "shutdown":
                 try:
                     _send_frame(conn, {"ok": True})
-                except Exception:
+                except OSError:
                     pass
-                conn.close()
+                _close_quietly(conn)
                 break
             if req.get("env_sig") != expected_sig or req.get("cwd") != ROOT:
                 try:
-                    _send_frame(conn, {"fallback": True})
-                except Exception:
+                    _send_frame(conn, {
+                        "rc": -1,
+                        "stdout": "",
+                        "stderr": "[zygote] request env_sig or cwd mismatch\n",
+                        "cpu_s": 0.0,
+                    })
+                except OSError:
                     pass
-                conn.close()
+                _close_quietly(conn)
                 continue
+
             conn.settimeout(None)
-            pid = os.fork()
+            out_f = None
+            err_f = None
+            r_fd = None
+            w_fd = None
+            try:
+                out_f = tempfile.TemporaryFile(mode="w+b")
+                err_f = tempfile.TemporaryFile(mode="w+b")
+                r_fd, w_fd = os.pipe()
+                os.set_inheritable(w_fd, True)
+                pid = os.fork()
+            except OSError as exc:
+                _close_quietly(out_f)
+                _close_quietly(err_f)
+                _close_quietly(r_fd)
+                _close_quietly(w_fd)
+                try:
+                    _send_frame(conn, {
+                        "rc": -1,
+                        "stdout": "",
+                        "stderr": f"[zygote] fork failed: {exc}\n",
+                        "cpu_s": 0.0,
+                    })
+                except OSError:
+                    pass
+                _close_quietly(conn)
+                continue
             if pid == 0:
-                _zygote_child_exec(conn, srv, req, lde_mod, cli_mod)
-            conn.close()
-            active_pids.add(pid)
+                _zygote_child_exec(
+                    conn, srv, sig_r, sig_w, pending, out_f, err_f, r_fd, w_fd,
+                    req, lde_mod, cli_mod, lde_path, cli_path,
+                )
+            _close_quietly(w_fd)
+            pending[pid] = (conn, out_f, err_f, r_fd)
     finally:
-        srv.close()
-        for pid in list(active_pids):
+        for pid in list(pending.keys()):
             try:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
         deadline = time.monotonic() + 2.0
-        while active_pids and time.monotonic() < deadline:
-            _reap_children(active_pids)
-            if active_pids:
+        while pending and time.monotonic() < deadline:
+            _reap_pending(pending)
+            if pending:
                 time.sleep(0.02)
-        for pid in list(active_pids):
+        for pid in list(pending.keys()):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-        _reap_children(active_pids)
+        deadline = time.monotonic() + 1.0
+        while pending and time.monotonic() < deadline:
+            _reap_pending(pending)
+            if pending:
+                time.sleep(0.02)
+        for conn, out_f, err_f, r_fd in list(pending.values()):
+            _close_quietly(r_fd)
+            _close_quietly(out_f)
+            _close_quietly(err_f)
+            _close_quietly(conn)
+        pending.clear()
+        signal.set_wakeup_fd(prev_wakeup_fd)
+        _close_quietly(sig_r)
+        _close_quietly(sig_w)
+        _close_quietly(srv)
         try:
             if os.path.exists(sock_path):
                 os.unlink(sock_path)
@@ -686,20 +890,28 @@ def _serve_zygote(sock_path, expected_sig):
 class ZygoteServer:
     """Context-managed Linux single-threaded AF_UNIX fork-zygote server."""
 
-    def __init__(self, pycache_prefix, base_env=None):
+    def __init__(self, pycache_prefix, base_env=None, src_dir=None):
         self.pycache_prefix = pycache_prefix
         self.base_env = base_env
+        self.src_dir = src_dir
         self._tmpdir = None
         self.sock_path = None
         self.env_sig = None
         self._proc = None
 
     def start(self):
-        if sys.platform != "linux" or os.environ.get(NO_ZYGOTE_ENV) == "1":
+        if sys.platform != "linux":
+            return False
+        if self.base_env is not None:
+            if self.base_env.get(NO_ZYGOTE_ENV) == "1":
+                return False
+        elif os.environ.get(NO_ZYGOTE_ENV) == "1":
             return False
         env = base_python_env(pycache_prefix=self.pycache_prefix)
-        if self.base_env:
+        if self.base_env is not None:
             env.update(self.base_env)
+            if NO_ZYGOTE_ENV not in self.base_env:
+                env.pop(NO_ZYGOTE_ENV, None)
         env.pop(ZYGOTE_SOCK_ENV, None)
         env.pop(ZYGOTE_ENV_SIG_ENV, None)
         self.env_sig = env_signature(env)
@@ -711,6 +923,8 @@ class ZygoteServer:
             self.sock_path,
             self.env_sig,
         )
+        if self.src_dir is not None:
+            cmd.extend(["--src-dir", self.src_dir])
         self._proc = subprocess.Popen(
             cmd,
             cwd=ROOT,
@@ -723,9 +937,20 @@ class ZygoteServer:
         )
         line = self._proc.stdout.readline().strip()
         if line != "READY":
-            err = self._proc.stderr.read() if self._proc.stderr is not None else ""
+            err = ""
+            if self._proc.stderr is not None:
+                if self._proc.poll() is None:
+                    try:
+                        self._proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(self._proc.pid, signal.SIGKILL)
+                        except OSError:
+                            self._proc.kill()
+                        self._proc.wait(timeout=2.0)
+                err = self._proc.stderr.read()
             if err:
-                sys.stderr.write(f"[zygote] failed to start, falling back to subprocess:\n{err}\n")
+                sys.stderr.write(f"[zygote] failed to start:\n{err}\n")
             self.close()
             return False
         return True
@@ -809,10 +1034,11 @@ def parse_module_result(stdout):
 def _main():
     ap = argparse.ArgumentParser(description="Internal helper CLI for LDE tests.")
     ap.add_argument("--zygote-server", nargs=2, metavar=("SOCK_PATH", "ENV_SIG"))
+    ap.add_argument("--src-dir", default=None, metavar="SRC_DIR")
     ap.add_argument("--run-module", metavar="MODULE")
     args = ap.parse_args()
     if args.zygote_server:
-        return _serve_zygote(args.zygote_server[0], args.zygote_server[1])
+        return _serve_zygote(args.zygote_server[0], args.zygote_server[1], src_dir=args.src_dir)
     if args.run_module:
         return _run_module_main(args.run_module)
     ap.error("expected --zygote-server or --run-module")

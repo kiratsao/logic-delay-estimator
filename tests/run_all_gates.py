@@ -70,34 +70,39 @@ PART3_MODULES = MODULES[16:26]
 PART4_MODULES = MODULES[26:36]
 PART5_MODULES = MODULES[36:]
 
-# Schedule empirically longest modules first (LPT) to minimize straggler tail under --jobs > 1.
+# Schedule empirically longest modules first (LPT, measured with zygote=off) to minimize straggler tail under --jobs > 1.
 _PRIORITY_ORDER = (
     "test_pr2_review_round31",
-    "test_pr2_review_round29",
-    "test_phase5b_eval_gates",
     "test_pr2_review_round22",
     "test_pr2_review_round30",
+    "test_pr2_review_round29",
     "test_pr2_review_round23",
-    "test_pr2_review_round12",
-    "test_pr2_review_round24",
-    "test_pr2_review_round25",
-    "test_pr2_review_round28",
     "test_pr2_review_round27",
-    "test_phase4b_parallel_live_sta",
-    "test_pr2_review_round10",
+    "test_pr2_review_round12",
+    "test_pr2_review_round28",
+    "test_pr2_review_round24",
     "test_pr2_review_round18",
-    "test_determinism",
-    "test_pr2_review_round1",
+    "test_pr2_review_round15",
+    "test_pr2_review_round25",
+    "test_pr2_review_round10",
+    "test_phase5b_eval_gates",
+    "test_pr2_review_round13",
     "test_pr2_review_round14",
     "test_pr2_review_round26",
+    "test_pr2_review_round9",
+    "test_pr2_review_round11",
+    "test_pr2_review_round4",
+    "test_phase4b_parallel_live_sta",
     "test_phase4a_cache",
+    "test_pr2_review_round20",
+    "test_pr2_review_round1",
+    "test_golden_equivalence",
+    "test_pr2_review_round21",
+    "test_pr2_review_round17",
+    "test_determinism",
+    "test_pr2_review_round16",
     "test_phase5c_modeling",
     "test_phase3b_bool_arith",
-    "test_pr2_review_round13",
-    "test_golden_equivalence",
-    "test_pr2_review_round20",
-    "test_pr2_review_round9",
-    "test_pr2_review_round4",
     "test_architecture_gates",
 )
 _PRIORITY_RANK = {m: i for i, m in enumerate(_PRIORITY_ORDER)}
@@ -206,15 +211,19 @@ def main(argv=None):
     ap.add_argument("--part", choices=("1", "2", "3", "4", "5", "all"), default="all")
     ap.add_argument("--jobs", type=int, default=1,
                     help="Concurrent test-module workers (default: 1, single-process in-process mode).")
-    ap.add_argument("--timeout", type=float, default=300.0,
+    ap.add_argument("--timeout", type=float, default=600.0,
                     help="Per-module wall-clock timeout in seconds (used when --jobs > 1).")
     ap.add_argument("--profile", choices=("fast", "full"), default="full",
                     help="fast skips slow Yosys/Verilator cross-checks; full runs everything.")
+    ap.add_argument("--zygote", action="store_true", default=False,
+                    help="Opt-in Linux fork-zygote for non-time-bounded calls (--profile fast only; off in default and --profile full).")
     args = ap.parse_args(argv)
     if args.jobs < 1:
         ap.error("--jobs must be >= 1")
     if args.timeout <= 0:
         ap.error("--timeout must be > 0")
+    if args.zygote and args.profile != "fast":
+        ap.error("--zygote is only allowed with --profile fast (must stay off in default and --profile full)")
 
     selected = _select_modules(args.part)
     t0 = time.monotonic()
@@ -224,7 +233,15 @@ def main(argv=None):
             extra_env={util.PROFILE_ENV: args.profile},
             pycache_prefix=pycache_dir,
         )
-        zygote = util.ZygoteServer(pycache_prefix=pycache_dir, base_env=worker_env)
+        worker_env.pop(util.ZYGOTE_SOCK_ENV, None)
+        worker_env.pop(util.ZYGOTE_ENV_SIG_ENV, None)
+        zygote = None
+        zygote_active = False
+        if args.zygote:
+            worker_env.pop(util.NO_ZYGOTE_ENV, None)
+            zygote = util.ZygoteServer(pycache_prefix=pycache_dir, base_env=worker_env)
+        else:
+            worker_env[util.NO_ZYGOTE_ENV] = "1"
         if args.jobs == 1:
             saved_env = os.environ.copy()
             saved_pycache_prefix = sys.pycache_prefix
@@ -232,9 +249,13 @@ def main(argv=None):
             os.environ.update(worker_env)
             sys.pycache_prefix = pycache_dir
             try:
-                if zygote.start():
-                    os.environ[util.ZYGOTE_SOCK_ENV] = zygote.sock_path
-                    os.environ[util.ZYGOTE_ENV_SIG_ENV] = zygote.env_sig
+                if zygote is not None:
+                    zygote_active = zygote.start()
+                    if zygote_active:
+                        os.environ[util.ZYGOTE_SOCK_ENV] = zygote.sock_path
+                        os.environ[util.ZYGOTE_ENV_SIG_ENV] = zygote.env_sig
+                    else:
+                        os.environ[util.NO_ZYGOTE_ENV] = "1"
                 warnings.simplefilter("error", ResourceWarning)
                 loader = unittest.TestLoader()
                 suite = unittest.TestSuite()
@@ -243,7 +264,8 @@ def main(argv=None):
                 runner = unittest.TextTestRunner(verbosity=2)
                 result = runner.run(suite)
             finally:
-                zygote.close()
+                if zygote is not None:
+                    zygote.close()
                 sys.pycache_prefix = saved_pycache_prefix
                 os.environ.clear()
                 os.environ.update(saved_env)
@@ -258,11 +280,14 @@ def main(argv=None):
                 key=lambda m: (_PRIORITY_RANK.get(m, len(_PRIORITY_ORDER)), selected.index(m)),
             )
             results_by_mod = {}
-            zygote_ok = zygote.start()
             try:
-                if zygote_ok:
-                    worker_env[util.ZYGOTE_SOCK_ENV] = zygote.sock_path
-                    worker_env[util.ZYGOTE_ENV_SIG_ENV] = zygote.env_sig
+                if zygote is not None:
+                    zygote_active = zygote.start()
+                    if zygote_active:
+                        worker_env[util.ZYGOTE_SOCK_ENV] = zygote.sock_path
+                        worker_env[util.ZYGOTE_ENV_SIG_ENV] = zygote.env_sig
+                    else:
+                        worker_env[util.NO_ZYGOTE_ENV] = "1"
                 with ThreadPoolExecutor(max_workers=min(args.jobs, len(scheduled))) as pool:
                     futs = {
                         pool.submit(_run_one_module, mod, worker_env, args.timeout): mod
@@ -279,7 +304,8 @@ def main(argv=None):
                             flush=True,
                         )
             finally:
-                zygote.close()
+                if zygote is not None:
+                    zygote.close()
 
             total_ran = sum(results_by_mod[m]["ran"] for m in selected)
             total_fail = sum(results_by_mod[m]["failures"] for m in selected)
@@ -309,9 +335,9 @@ def main(argv=None):
     tag = "ALL GATES" if args.part == "all" else f"PART {args.part} GATES"
     print(
         f"{tag} {'PASS' if ok else 'FAIL'}: "
-        f"profile={args.profile} jobs={args.jobs} modules={len(selected)} "
-        f"ran={total_ran} failures={total_fail} errors={total_err} "
-        f"skipped={total_skip} elapsed={dt:.2f}s"
+        f"profile={args.profile} jobs={args.jobs} zygote={'on' if zygote_active else 'off'} "
+        f"modules={len(selected)} ran={total_ran} failures={total_fail} "
+        f"errors={total_err} skipped={total_skip} elapsed={dt:.2f}s"
     )
     return 0 if ok else 1
 

@@ -302,7 +302,7 @@ def _run_sv_with_rss(sv_text, timeout_s=30):
             fh.write(sv_text)
         code = (
             "import resource, subprocess, sys; "
-            f"r = subprocess.run([sys.executable, '-W', {_test_util.RESOURCE_WARNING_FILTER!r}, {lde_py!r}, '--top', 'top', '--no-report', "
+            f"r = subprocess.run([sys.executable, '-B', '-W', {_test_util.RESOURCE_WARNING_FILTER!r}, {lde_py!r}, '--top', 'top', '--no-report', "
             f"'--max-paths', '100000', '--format', 'json', '-o', {oj!r}, {fp!r}], "
             "capture_output=True, text=True); "
             "ru = resource.getrusage(resource.RUSAGE_CHILDREN); "
@@ -310,10 +310,10 @@ def _run_sv_with_rss(sv_text, timeout_s=30):
             "print('CHILD_CPU_S=' + str(ru.ru_utime + ru.ru_stime)); "
             "sys.exit(r.returncode)"
         )
-        env = _test_util.base_python_env()
+        env = _test_util._base_fresh_bytecode_env()
         t0 = time.monotonic()
         proc = subprocess.run(
-            _test_util.python_cmd("-c", code),
+            _test_util.python_cmd_fresh("-c", code),
             capture_output=True,
             text=True,
             timeout=timeout_s,
