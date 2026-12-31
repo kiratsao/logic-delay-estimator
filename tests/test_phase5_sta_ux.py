@@ -45,8 +45,8 @@ def _run_lde_check_no_pyslang(args_list):
         "sys.stderr.write(f'__PROBE__ rc={rc} dt={dt:.4f} pyslang={loaded}\\n')\n"
         "sys.exit(rc)\n"
     )
-    env = _test_util.base_python_env()
-    return subprocess.run(_test_util.python_cmd("-c", probe), cwd=ROOT, env=env, capture_output=True, text=True)
+    env = _test_util._base_fresh_bytecode_env()
+    return subprocess.run(_test_util.python_cmd_fresh("-c", probe), cwd=ROOT, env=env, capture_output=True, text=True)
 
 
 def _parse_probe(stderr_txt):
