@@ -497,6 +497,10 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
     if delay_w31._W31_UM_KEYS and name in delay_w31._W31_UM_KEYS:
         delay_w31._w31_um_read(name)
     _seq_susp = delay_width._suspend_seq_self(ctx)
+    _prev_svcs = delay_memo._ACTIVE_SERVICES[0]
+    _swap_svcs = _prev_svcs is not ctx.services
+    if _swap_svcs:
+        delay_memo._ACTIVE_SERVICES[0] = ctx.services
     try:
         _prev = fo4_state._W4_LHS[0]
         _prev_root = fo4_state._W4_RHS_ROOT[0]
@@ -562,6 +566,8 @@ def _w4_walk_signal(name, node, ctx, depth, _w27_framed=False):
         return result
     finally:
         delay_width._resume_seq_self(ctx, _seq_susp)
+        if _swap_svcs:
+            delay_memo._ACTIVE_SERVICES[0] = _prev_svcs
 
 
 def _try_onehot_decode_or(terms, raw_d, ctx, _depth, sig):
@@ -816,6 +822,10 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
         _dt.push_frame()
     _root_seq_susp = delay_width._suspend_seq_self(ctx) if (_depth == 0 and ctx.scc_step is None) else None
     _root_lhs_fr = delay_scc_prep._swap_w4_lhs_tok(ctx, fo4_state._W4_LHS[0], node) if (_depth == 0 and ctx.scc_step is None) else None
+    _prev_svcs = delay_memo._ACTIVE_SERVICES[0]
+    _swap_svcs = _prev_svcs is not ctx.services
+    if _swap_svcs:
+        delay_memo._ACTIVE_SERVICES[0] = ctx.services
     try:
         _dag_hit = False
         if _use_dag_memo:
@@ -935,6 +945,8 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
             delay_memo._m23_abort(_m23f)
         raise
     finally:
+        if _swap_svcs:
+            delay_memo._ACTIVE_SERVICES[0] = _prev_svcs
         if _root_lhs_fr is not None:
             delay_width._restore_w4_lhs_tok(ctx, _root_lhs_fr)
         if _root_seq_susp is not None:
@@ -1005,6 +1017,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     current_path = ctx.current_path
     rhs_dependencies = ctx.rhs_deps
     elaborator_inst_map = ctx.inst_map
+    _svcs = ctx.services
     # Cooperative timeout check, throttled to one branch per N entries to keep
     # the per-call overhead negligible. Either the per-signal deadline or the
     # global timeout flag triggers a typed exception that the main loop catches.
@@ -1383,9 +1396,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         if isinstance(_mw_hint, int) and _mw_hint > 1:
             mux_w = _mw_hint
         else:
-            tw = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, target_base) if target_base else 0
+            tw = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, target_base) if target_base else 0
             if tw < 1 and target_base and '[' in target_base:
-                tw = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, target_base.split('[', 1)[0] + "[0]")
+                tw = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, target_base.split('[', 1)[0] + "[0]")
             if tw < 1 and isinstance(inner, dict):
                 tw = delay_width._node_width(inner, global_signal_map, elaborator_inst_map)
             mux_w = tw if tw > 1 else 2
@@ -1881,8 +1894,8 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                         if worst_st and (not base_st or worst_d > base_d):
                             base_d, base_st = max(0.0, worst_d), worst_st
                             if delay_memo._M3_ON: _m3w = _m3w_e
-                total_w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, base_name)
-                elem_w  = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, base_name + "[0]")
+                total_w = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, base_name)
+                elem_w  = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, base_name + "[0]")
                 if total_w >= 1 and elem_w >= 1 and total_w >= elem_w:
                     base_width = total_w // elem_w
                 else:
@@ -2226,9 +2239,9 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         # write for that key below -- so no stale Startpoint can be cached.
         if (lookup_name not in global_signal_map and fo4_state._LAZY_SITES
                 and name and not fo4_state._LAZY_FROZEN[0]):
-            _spliced = delay_memo._lazy_splice_for(name)
+            _spliced = _svcs.lazy_splice_for(name)
             if not _spliced and norm_name != name:
-                _spliced = delay_memo._lazy_splice_for(norm_name)
+                _spliced = _svcs.lazy_splice_for(norm_name)
             if _spliced:
                 lookup_name = name if name in global_signal_map else norm_name
         if lookup_name in global_signal_map:
@@ -2344,7 +2357,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if '[' in name:
                 check_names.append(name.split('[')[0])
             for cn in check_names:
-                if delay_memo._is_parameter_name(cn, elaborator_inst_map):
+                if _svcs.is_parameter_name(cn, elaborator_inst_map):
                     result = (0.0, [_make_stage(0.0, "Const/Param", signal=name)])
                     delay_memo._memo_store_x(memo, name, result, current_path, _depth)
                     return result
@@ -3170,7 +3183,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         n = len(ops)
         lhs_ref = node.get("lhs_ref", {})
         lhs_name = extract_single_name(lhs_ref) if isinstance(lhs_ref, dict) else ""
-        width = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, lhs_name) if lhs_name else 1
+        width = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, lhs_name) if lhs_name else 1
         if width <= 1:
             # W-2 (ruled): the accumulator's DECLARED width via the R3
             # fallback (funnel site "acc") -- for(i) sum += x[i] performs
@@ -5243,7 +5256,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             width = (
                 delay_width._node_width(_uw, global_signal_map, elaborator_inst_map)
                 if _is_art_op
-                else delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, operand_name)
+                else _svcs.get_bit_width_from_elaborator(elaborator_inst_map, operand_name)
             )
             _wu_defaulted = fo4_state._LAST_WIDTH_DEFAULTED[0] if not _is_art_op else fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]
             if width <= 1 and not _is_art_op:
@@ -5371,7 +5384,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             if _is_art_op:
                 width = delay_width._node_width(_uw, global_signal_map, elaborator_inst_map)
             else:
-                width = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, operand_name)
+                width = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, operand_name)
                 if width <= 1:
                     width = delay_width._node_width(operand_expr, global_signal_map, elaborator_inst_map)
             if width > 1:
@@ -5743,6 +5756,7 @@ def _solve_dense_scc(ctx, tag, outer_blocked, start_depth=1):
                 sub_ctx = delay_memo.RunCtx(
                     gmap, _sub_memo, _cp_cls(_base_cp),
                     ctx.rhs_deps, ctx.inst_map, wmemo=_sub_wmemo, in_icg_en=ctx.in_icg_en,
+                    services=ctx.services,
                 )
                 if _pass_dag is not None:
                     if len(_pass_dag) > 65536 or fo4_state._W1_GENERATION[0] != _pass_w1_gen:

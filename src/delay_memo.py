@@ -5,50 +5,83 @@ import time
 import logging
 import hashlib
 import fo4_state
+from typing import Any, Protocol
 from knobs import env_flag01 as _env_flag01, env_int_cap as _env_int_cap
 from utils import _log2_ceil
 
 _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
 
 
-# Elab services, injected once per run by cli via set_elab_services(). This
-# replaces the old per-call `import hierarchy` shims: it removes the hot-path
-# module lookup AND the delay_calc<->hierarchy circular import (delay_calc no
-# longer imports hierarchy anywhere; cli, which already imports both, does the
-# wiring). cli binds these AFTER any hotspot patch, so the hotspot-wrapped
-# versions are captured and the [HOTSPOT] labels still fire. They live at module
-# scope (not only in RunCtx) because _node_width and _node_is_const_subtree call
-# them from outside the RunCtx path.
-_is_parameter_name = None
+class ElabServicesProtocol(Protocol):
+    """Typed interface for hierarchy-owned elaboration services passed via RunCtx."""
+
+    is_parameter_name: Any
+    get_bit_width_from_elaborator: Any
+    lazy_splice_for: Any
+    inst_params: Any
+    inst_all_params: Any
 
 
-get_bit_width_from_elaborator = None
+class ElabServices:
+    """Slotted elaboration-service bundle passed explicitly via RunCtx."""
+
+    __slots__ = (
+        "is_parameter_name",
+        "get_bit_width_from_elaborator",
+        "lazy_splice_for",
+        "inst_params",
+        "inst_all_params",
+    )
+
+    def __init__(
+        self,
+        is_parameter_name=None,
+        get_bit_width_from_elaborator=None,
+        lazy_splice_for=None,
+        inst_params=None,
+        inst_all_params=None,
+    ):
+        self.is_parameter_name = is_parameter_name
+        self.get_bit_width_from_elaborator = get_bit_width_from_elaborator
+        self.lazy_splice_for = lazy_splice_for
+        self.inst_params = inst_params
+        self.inst_all_params = inst_all_params
 
 
-_lazy_splice_for = None
+# Legacy compatibility bundle for unit tests calling delay_calc.set_elab_services()
+# or assigning delay_calc.{_is_parameter_name, get_bit_width_from_elaborator, ...}.
+# Production runs in cli.py construct a fresh ElabServices and pass it via RunCtx.
+_COMPAT_ELAB_SERVICES = ElabServices()
+_ACTIVE_SERVICES = [_COMPAT_ELAB_SERVICES]
 
 
-# W23-C (ledger 45.0 part C): hierarchy._inst_params, injected the same way
-# as the three services above -- gives the R3 layer's pure, ctx-less
-# functions (_r3_sel_width, _part_select_width) a way to look up an
-# instance's ELABORATED parameters without a delay_calc<->hierarchy import
-# cycle. Optional (default None): a caller on the old 3-arg signature (or
-# a unit test that never wires it) simply gets no overlay -- every plug
-# point checks for None before using it.
-_inst_params_svc = None
+class _ServicesScope:
+    """Exception-safe scope binding an ElabServices bundle onto _ACTIVE_SERVICES."""
 
+    __slots__ = ("_svcs", "_prev")
 
-_inst_all_params_svc = None
+    def __init__(self, svcs):
+        self._svcs = svcs
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = _ACTIVE_SERVICES[0]
+        if self._svcs is not None:
+            _ACTIVE_SERVICES[0] = self._svcs
+        return _ACTIVE_SERVICES[0]
+
+    def __exit__(self, exc_type, exc, tb):
+        _ACTIVE_SERVICES[0] = self._prev
+        return False
 
 
 def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_params=None, inst_all_params=None):
-    """Inject the hierarchy-owned elab services once per run (from cli)."""
-    global _is_parameter_name, get_bit_width_from_elaborator, _lazy_splice_for, _inst_params_svc, _inst_all_params_svc
-    _is_parameter_name = is_parameter_name
-    get_bit_width_from_elaborator = get_bit_width
-    _lazy_splice_for = lazy_splice_for
-    _inst_params_svc = inst_params
-    _inst_all_params_svc = inst_all_params
+    """Legacy test-compatibility adapter mutating fields on _COMPAT_ELAB_SERVICES."""
+    _COMPAT_ELAB_SERVICES.is_parameter_name = is_parameter_name
+    _COMPAT_ELAB_SERVICES.get_bit_width_from_elaborator = get_bit_width
+    _COMPAT_ELAB_SERVICES.lazy_splice_for = lazy_splice_for
+    _COMPAT_ELAB_SERVICES.inst_params = inst_params
+    _COMPAT_ELAB_SERVICES.inst_all_params = inst_all_params
 
 
 class RunCtx:
@@ -60,7 +93,7 @@ class RunCtx:
     see _w4_walk_signal -- shared across roots exactly like `memo`."""
     __slots__ = (
         "signal_map", "memo", "current_path", "rhs_deps", "inst_map", "wmemo",
-        "in_icg_en", "dag_memo", "canon_memo", "const_int_memo", "signed_memo",
+        "in_icg_en", "services", "dag_memo", "canon_memo", "const_int_memo", "signed_memo",
         "signed_gen", "gf2_skip_ids", "ssa_bind_memo", "ssa_frame_ids", "ssa_frame_seq",
         "sg_target_memo", "ast_has_sg_memo", "gf2_flatten_memo", "dag_memo_ctx",
         "signed_path_memo", "ssa_env_ids", "signed_ssa_memo",
@@ -70,7 +103,7 @@ class RunCtx:
         "seq_self_active", "seq_self_ref_memo", "bool_opt_memo", "w4_lhs_tok",
     )
 
-    def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False):
+    def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False, services=None):
         self.signal_map = signal_map
         self.memo = memo
         self.current_path = current_path
@@ -78,6 +111,7 @@ class RunCtx:
         self.inst_map = inst_map
         self.wmemo = wmemo if wmemo is not None else {}
         self.in_icg_en = bool(in_icg_en)
+        self.services = services if services is not None else _COMPAT_ELAB_SERVICES
         self.dag_memo = {}
         self.canon_memo = {}
         self.const_int_memo = {}

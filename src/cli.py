@@ -565,6 +565,7 @@ def _main_impl():
                     f"_node_is_const_subtree / _is_parameter_name / _operand_snippet / "
                     f"extract_signals")
 
+    _elab_services = None
     cfg = {"macro_defines": [], "debug_signals": [], "prune_instance_substrings": [], "debug_module_dump": []}
     if args.config:
         try:
@@ -3261,12 +3262,14 @@ def _main_impl():
     # _is_parameter_name / get_bit_width_from_elaborator is captured and its
     # [HOTSPOT] labels still fire. Then bundle the invariant delay-phase state; the
     # per-root current_path (seed) is set on the ctx just before each call.
-    delay_calc.set_elab_services(hierarchy._is_parameter_name,
-                                 hierarchy.get_bit_width_from_elaborator,
-                                 hierarchy._lazy_splice_for,
-                                 hierarchy._inst_params,          # W23-C
-                                 hierarchy._inst_all_params)
-    delay_calc._w31_reset(global_signal_map, elab_inst_map)       # W31-UNDER
+    _elab_services = delay_memo.ElabServices(
+        is_parameter_name=hierarchy._is_parameter_name,
+        get_bit_width_from_elaborator=hierarchy.get_bit_width_from_elaborator,
+        lazy_splice_for=hierarchy._lazy_splice_for,
+        inst_params=hierarchy._inst_params,
+        inst_all_params=hierarchy._inst_all_params,
+    )
+    delay_calc._w31_reset(global_signal_map, elab_inst_map, services=_elab_services)       # W31-UNDER
     if not delay_calc._W31_OFF:
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "
                     "guard's scan, 50.47): %.2fs, %d signals resolved, %d "
@@ -3336,7 +3339,7 @@ def _main_impl():
                     )
                     memo["@hits"] = 0
                     memo["@misses"] = 0
-    _ctx = delay_calc.RunCtx(_walk_signal_map, memo, None, rhs_dependencies, elab_inst_map)
+    _ctx = delay_calc.RunCtx(_walk_signal_map, memo, None, rhs_dependencies, elab_inst_map, services=_elab_services)
 
     _gc_froze = False
 
@@ -5110,7 +5113,7 @@ def _main_impl():
             _dmod = _fan_module(_scope)
             _w = None
             if _dmod:
-                _w, _wr = _r3_chain(_dmod, ((_leaf, ()),))
+                _w, _wr = _r3_chain(_dmod, ((_leaf, ()),), services=_elab_services)
             _sites = _e[1]
             _cross = (_dkind == "port") or any(
                 s[1].startswith("<conn") for s in _sites)

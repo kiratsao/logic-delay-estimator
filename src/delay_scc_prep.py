@@ -511,9 +511,10 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
                 if isinstance(_it, (dict, list)):
                     _stk.append(_it)
     nm0 = extract_single_name(expr)
-    if nm0 and delay_memo._is_parameter_name(nm0, elaborator_inst_map):
+    _is_param = delay_memo._ACTIVE_SERVICES[0].is_parameter_name
+    if nm0 and _is_param(nm0, elaborator_inst_map):
         return False
-    if nm0 and '[' in nm0 and delay_memo._is_parameter_name(nm0.split('[')[0], elaborator_inst_map):
+    if nm0 and '[' in nm0 and _is_param(nm0.split('[')[0], elaborator_inst_map):
         return False
     for nm in extract_signals(expr):
         cleaned = nm

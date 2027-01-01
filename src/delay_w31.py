@@ -87,11 +87,14 @@ _W31_UM_KEYS = set()
 _W31_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*")
 
 
-def _w31_reset(gmap, em=None):
+def _w31_reset(gmap, em=None, services=None):
     """cli.py, once per run, before the delay loop (after the map is frozen
     and _ARRAY_BASE_INDEX is built); `em` = the elaborated instance map (the
     R2 census's parameter-evaluated selects, the parked markers'
     declarations)."""
+    if services is not None:
+        with delay_memo._ServicesScope(services):
+            return _w31_reset(gmap, em)
     for _k in _W31_RAN:
         _W31_RAN[_k] = False
     _W31_OUTSIDE.clear()
@@ -1652,7 +1655,8 @@ def _w31_pm(base):
     declared it, so a shadowing generate localparam must not be evaluated
     as the module parameter (it stays unresolved: the read walks every
     element). None if the instance body is unknown."""
-    if ('.' not in base or delay_memo._inst_params_svc is None
+    _ip_svc = delay_memo._ACTIVE_SERVICES[0].inst_params
+    if ('.' not in base or _ip_svc is None
             or fo4_state._R3_ELABMAP[0] is None):
         return None
     ip = base.rsplit('.', 1)[0]
@@ -1664,7 +1668,7 @@ def _w31_pm(base):
         body = fo4_state._PSIG_WIDTH_BODIES.get(ip)
     pm = None
     if body is not None:
-        inst_p = delay_memo._inst_params_svc(ip, em)
+        inst_p = _ip_svc(ip, em)
         if not inst_p:
             _W31_PM[ip] = {}
             return {}

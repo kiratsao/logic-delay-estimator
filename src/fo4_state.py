@@ -1993,6 +1993,9 @@ def reset_global_state():
     _hier = sys.modules.get("hierarchy")
     if _hier is not None:
         _hier.deepfind_census_reset()
+    _dm = sys.modules.get("delay_memo")
+    if _dm is not None:
+        _dm._ACTIVE_SERVICES[0] = _dm._COMPAT_ELAB_SERVICES
     _DIAG_LOOPBRK["count"] = 0
     del _DIAG_LOOPBRK["samples"][:]
     _SITE_SELTYPE.clear()
@@ -3177,6 +3180,7 @@ EXTERNAL_STATE_REGISTRY = MappingProxyType({
     ('delay_scc_prep', '_AGG_SELFTEST_NOT_OUTSIDE'): StateSpec('_AGG_SELFTEST_NOT_OUTSIDE', 'preserve_across_runs', 'shared_readonly', 'delay_walk'),
     ('delay_scc_prep', '_AGG_SELFTEST_OUTSIDE'): StateSpec('_AGG_SELFTEST_OUTSIDE', 'preserve_across_runs', 'shared_readonly', 'delay_walk'),
     ('delay_scc_prep', '_AGG_SELFTEST_SIG'): StateSpec('_AGG_SELFTEST_SIG', 'preserve_across_runs', 'shared_readonly', 'delay_walk'),
+    ('delay_memo', '_ACTIVE_SERVICES'): StateSpec('_ACTIVE_SERVICES', 'reset_per_run', 'transient_scaffold', 'delay_walk'),
     ('delay_memo', '_M2_CNT'): StateSpec('_M2_CNT', 'clear_per_run', 'transient_scaffold', 'delay_walk'),
     ('delay_memo', '_M2_ENTRY_SITE'): StateSpec('_M2_ENTRY_SITE', 'clear_per_run', 'transient_scaffold', 'delay_walk'),
     ('delay_memo', '_M2_STACK'): StateSpec('_M2_STACK', 'clear_per_run', 'transient_scaffold', 'delay_walk'),
