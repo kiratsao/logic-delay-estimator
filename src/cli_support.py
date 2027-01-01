@@ -356,10 +356,10 @@ def _path_text(p):
 # cascade on its kind string and is then cached, so an unseeded type costs
 # one string read per RUN per TYPE (counted in _WALK_TAG_MISS and reported on
 # the survey's [PROFILE] line), never one per member.
-_WALK_TAG = {}
+_WALK_TAG = fo4_state.external_state_var("cli_support", "_WALK_TAG", dict, "reset_per_run", "transient_scaffold", "frontend")
 
 
-_WALK_TAG_MISS = [0]
+_WALK_TAG_MISS = fo4_state.external_state_var("cli_support", "_WALK_TAG_MISS", lambda: [0], "reset_per_run", "transient_scaffold", "frontend")
 
 
 def _walk_tag(m):
@@ -408,13 +408,27 @@ def _walk_tag_seed():
 # would be worse. It is now a streamed file handle opened when the knob is
 # armed; the list API below is kept so the three append sites are
 # unchanged in shape.
-_WALK_TRACE_FH = [None]
+def _reset_walk_trace_fh(v):
+    fh = v[0]
+    if fh is not None:
+        try:
+            fh.close()
+        finally:
+            v[0] = None
 
 
-_WALK_TRACE_ON = [False]
+def _reset_walk_trace_sink(v):
+    del v[:]
+    v.written = 0
 
 
-_WALK_TRACE_PATH = [""]
+_WALK_TRACE_FH = fo4_state.external_state_var("cli_support", "_WALK_TRACE_FH", lambda: [None], "reset_per_run", "transient_scaffold", "frontend", reset_fn=_reset_walk_trace_fh)
+
+
+_WALK_TRACE_ON = fo4_state.external_state_var("cli_support", "_WALK_TRACE_ON", lambda: [False], "reset_per_run", "transient_scaffold", "frontend")
+
+
+_WALK_TRACE_PATH = fo4_state.external_state_var("cli_support", "_WALK_TRACE_PATH", lambda: [""], "reset_per_run", "transient_scaffold", "frontend")
 
 
 class _WalkTraceSink(list):
@@ -438,7 +452,7 @@ class _WalkTraceSink(list):
             self.written += 1
 
 
-_WALK_TRACE = _WalkTraceSink()
+_WALK_TRACE = fo4_state.external_state_var("cli_support", "_WALK_TRACE", _WalkTraceSink, "reset_per_run", "transient_scaffold", "frontend", reset_fn=_reset_walk_trace_sink)
 
 
 def _walk_trace_dump():
@@ -456,7 +470,7 @@ def _walk_trace_dump():
 
 # M6: --config macro-defines temp-file handle; cleaned by main()'s finally on
 # every exit path (normal return, sys.exit, exception).
-_MOCK_FILE = [None]
+_MOCK_FILE = fo4_state.external_state_var("cli_support", "_MOCK_FILE", lambda: [None], "reset_per_run", "transient_scaffold", "cross_phase")
 
 
 def _build_filtered_report(

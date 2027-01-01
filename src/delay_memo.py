@@ -52,7 +52,7 @@ class ElabServices:
 # or assigning delay_calc.{_is_parameter_name, get_bit_width_from_elaborator, ...}.
 # Production runs in cli.py construct a fresh ElabServices and pass it via RunCtx.
 _COMPAT_ELAB_SERVICES = ElabServices()
-_ACTIVE_SERVICES = [_COMPAT_ELAB_SERVICES]
+_ACTIVE_SERVICES = fo4_state.external_state_var("delay_memo", "_ACTIVE_SERVICES", lambda: [_COMPAT_ELAB_SERVICES], "reset_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda v: v.__setitem__(0, _COMPAT_ELAB_SERVICES))
 
 
 class _ServicesScope:
@@ -330,13 +330,13 @@ _W27_AGREE_ON = fo4_state._W27_AGREE_ON
 # parks whose frame exited by exception. still_parked = both. Kept HERE and
 # not in fo4_state so the shard capture, which walks fo4_state's containers
 # by name, is byte-identical with the knob off.
-_W27_EVAL = []
+_W27_EVAL = fo4_state.external_state_var("delay_memo", "_W27_EVAL", list, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_W27_LIVE = fo4_state._W27_LIVE
+_W27_LIVE = fo4_state.external_state_var("delay_memo", "_W27_LIVE", lambda: fo4_state._W27_LIVE, "reset_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
-_W27_UNWOUND = fo4_state._W27_UNWOUND
+_W27_UNWOUND = fo4_state.external_state_var("delay_memo", "_W27_UNWOUND", lambda: fo4_state._W27_UNWOUND, "reset_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
 _W27_PENDING_CAP = _env_int_cap("LDE_W27_PENDING_CAP", 200000)
@@ -347,7 +347,7 @@ _W27_DIFF_SAMPLE_CAP = _env_int_cap("LDE_W27_DIFF_SAMPLES", 20)
 
 # Distinct keys with a non-conservative verdict. Separate from the sample
 # list on purpose (V3): the sample list is for reading, this is for counting.
-_W27_DIFF_KEYS = set()
+_W27_DIFF_KEYS = fo4_state.external_state_var("delay_memo", "_W27_DIFF_KEYS", set, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 # P5, armed only, reset per terminal by cli.py: rejects / reject_scan_ns /
@@ -366,7 +366,7 @@ _W27_DIFF_KEYS = set()
 # of a copy; merges / merge_ns / sum_merged still count every pop, aliased
 # or not, so merge_ns per merge and ns per name stay comparable with the
 # PERF-2a lines.
-_W27_COST = fo4_state._W27_COST
+_W27_COST = fo4_state.external_state_var("delay_memo", "_W27_COST", lambda: fo4_state._W27_COST, "reset_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
 # ---------------------------------------------------------------------------
@@ -429,17 +429,17 @@ _M2_ID_KINDS = frozenset(("IdentifierName", "IdentifierSelectName",
                           "ScopedName"))
 
 
-_M2_STACK = []
+_M2_STACK = fo4_state.external_state_var("delay_memo", "_M2_STACK", list, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_M2_ENTRY_SITE = {}
+_M2_ENTRY_SITE = fo4_state.external_state_var("delay_memo", "_M2_ENTRY_SITE", dict, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 # Per-terminal, zeroed by cli.py (_m2_reset). first_S<k> counts a site-
 # tested entry by the ABSOLUTE value of its first site (direct or via the
 # memo), so the first_S<k> sum equals site_tested; site_tested_via_memo is
 # the subset whose first site arrived through a memo hit.
-_M2_CNT = {}
+_M2_CNT = fo4_state.external_state_var("delay_memo", "_M2_CNT", dict, "clear_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda _v: _m2_reset())
 
 
 def _m2_reset():
@@ -620,25 +620,25 @@ _M23_ON = _M2_ON or _M3_ON
 _M3_COLS = ("A", "AE", "B")
 
 
-_M3_STACK = []
+_M3_STACK = fo4_state.external_state_var("delay_memo", "_M3_STACK", list, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_M3_FIRE = [0]    # reroute FIRES at the four W27 sites + memo replays
+_M3_FIRE = fo4_state.external_state_var("delay_memo", "_M3_FIRE", lambda: [0], "clear_per_run", "transient_scaffold", "delay_walk")    # reroute FIRES at the four W27 sites + memo replays
 
 
-_M3_RRT = [0]     # reroute-site TESTS evaluated + memo replays
+_M3_RRT = fo4_state.external_state_var("delay_memo", "_M3_RRT", lambda: [0], "clear_per_run", "transient_scaffold", "delay_walk")     # reroute-site TESTS evaluated + memo replays
 
 
-_M3_L = {}
+_M3_L = fo4_state.external_state_var("delay_memo", "_M3_L", dict, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_M3_CL = {_c: {} for _c in _M3_COLS}
+_M3_CL = fo4_state.external_state_var("delay_memo", "_M3_CL", lambda: {_c: {} for _c in _M3_COLS}, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_M3_SUSP = {_c: 0 for _c in _M3_COLS}
+_M3_SUSP = fo4_state.external_state_var("delay_memo", "_M3_SUSP", lambda: {_c: 0 for _c in _M3_COLS}, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_M3_EVAL = []     # one set per open W27 evaluation frame: the served columns
+_M3_EVAL = fo4_state.external_state_var("delay_memo", "_M3_EVAL", list, "clear_per_run", "transient_scaffold", "delay_walk")     # one set per open W27 evaluation frame: the served columns
 
 
 # [M3-DIFF] samples, per terminal per column: the first _M3_DIFF_SAMPLE_CAP
@@ -651,14 +651,14 @@ _M3_EVAL = []     # one set per open W27 evaluation frame: the served columns
 _M3_DIFF_SAMPLE_CAP = _env_int_cap("LDE_M3_DIFF_SAMPLES", 20)
 
 
-_M3_DIFF = {_c: [] for _c in _M3_COLS}
+_M3_DIFF = fo4_state.external_state_var("delay_memo", "_M3_DIFF", lambda: {_c: [] for _c in _M3_COLS}, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 # Run-cumulative: per (id(memo dict), key), the distinct signature hashes
 # of the real (E, N) and of each column's (E', N') -- hashes, not sets, to
 # bound memory. Cumulative because the memo is run-wide: a key's variant
 # count is a property of the run so far, not of the terminal printing it.
-_M3_KEYSIG = {}
+_M3_KEYSIG = fo4_state.external_state_var("delay_memo", "_M3_KEYSIG", dict, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 _M3_HIST_COLS = ("real", "A", "AE", "B")
@@ -676,13 +676,23 @@ _M3_COL_KEYS = ("L_hit_same", "L_hit_div", "L_hit_anyvalid_differ",
 # Per-terminal, zeroed by cli.py (_m3_reset): shared counters, one counter
 # dict per column, and per-column store statistics [sum |E'|, sum |N'|,
 # {|N'|: stores}] (the histogram makes the p50/p90/max exact).
-_M3C = {}
+_M3C = fo4_state.external_state_var("delay_memo", "_M3C", dict, "clear_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda _v: _m3_reset())
 
 
-_M3_COL = {_c: {} for _c in _M3_COLS}
+_M3_COL = fo4_state.external_state_var(
+    "delay_memo",
+    "_M3_COL",
+    lambda: {_c: {} for _c in _M3_COLS},
+    "clear_per_run",
+    "transient_scaffold",
+    "delay_walk",
+    reset_fn=lambda v: fo4_state._reset_in_place(
+        v, {_c: {_k: 0 for _k in _M3_COL_KEYS} for _c in _M3_COLS}
+    ),
+)
 
 
-_M3_STORE = {_c: [0, 0, {}] for _c in _M3_HIST_COLS}
+_M3_STORE = fo4_state.external_state_var("delay_memo", "_M3_STORE", lambda: {_c: [0, 0, {}] for _c in _M3_HIST_COLS}, "clear_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda _v: None)
 
 
 def _m3_reset():
@@ -1607,7 +1617,7 @@ def _memo_lookup(memo_dict, key, current_path, _depth):
 _PERF2A_CHECK = _env_flag01("LDE_PERF2A_CHECK")
 
 
-_PERF2A_CHECKED = [0, 0]
+_PERF2A_CHECKED = fo4_state.external_state_var("delay_memo", "_PERF2A_CHECKED", lambda: [0, 0], "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 def _perf2a_check(key, tested, current_path, e_set, n_set):
@@ -1659,10 +1669,10 @@ _PERF2B_OFF = _env_flag01("LDE_PERF2B_OFF", "PERF2B", "aliasing on")
 _PERF2B_CHECK = _env_flag01("LDE_PERF2B_CHECK", "PERF2B", "checking off")
 
 
-_PERF2B_TERM = [0, 0, hashlib.sha256()]
+_PERF2B_TERM = fo4_state.external_state_var("delay_memo", "_PERF2B_TERM", lambda: [0, 0, hashlib.sha256()], "clear_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda _v: _perf2b_reset())
 
 
-_PERF2B_RUN = [0, 0, 0]
+_PERF2B_RUN = fo4_state.external_state_var("delay_memo", "_PERF2B_RUN", lambda: [0, 0, 0], "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 def _perf2b_reset():
@@ -1860,10 +1870,10 @@ def _memo_store(memo_dict, key, value, current_path, _depth, frame=None,
 # (scripts/perf_3_tests.py (g) pins their text); every call site stores
 # through _memo_store_x and calls _w30x_hit after a hit. Nothing here
 # changes what is stored, served or billed.
-_W30_XSPAN = fo4_state._W30_XSPAN_CACHE
+_W30_XSPAN = fo4_state.external_state_var("delay_memo", "_W30_XSPAN", lambda: fo4_state._W30_XSPAN_CACHE, "clear_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
-_W30_HW = fo4_state._W30_HW
+_W30_HW = fo4_state.external_state_var("delay_memo", "_W30_HW", lambda: fo4_state._W30_HW, "clear_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
 def _memo_store_x(memo_dict, key, value, current_path, _depth, frame=None,
@@ -1914,10 +1924,10 @@ def _memo_store_x(memo_dict, key, value, current_path, _depth, frame=None,
 _W30_MARK = "<W31-W30PROV>"
 
 
-_W30_IN = [0]
+_W30_IN = fo4_state.external_state_var("delay_memo", "_W30_IN", lambda: [0], "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_W30_BOOKL = [True]
+_W30_BOOKL = fo4_state.external_state_var("delay_memo", "_W30_BOOKL", lambda: [True], "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 # Item (a)'s WIDE-READ CACHE (ledger 50.43 pre-ship). An uncapped read's
@@ -1928,7 +1938,7 @@ _W30_BOOKL = [True]
 # the store that immediately follows each helper (_w31_store -- no walk in
 # between) then caches the result EXACTLY (the same E/N validity check) up
 # to _W31_WIDE_CAP tested names. Every other store is today's.
-_W31_WIDE = [False]
+_W31_WIDE = fo4_state.external_state_var("delay_memo", "_W31_WIDE", lambda: [False], "clear_per_run", "worker_private", "delay_walk")
 
 
 _W31_WIDE_CAP = _env_int_cap("LDE_W31_WIDE_CAP", 1 << 18)

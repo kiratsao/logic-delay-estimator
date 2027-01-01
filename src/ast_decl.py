@@ -1066,8 +1066,8 @@ def _r3_type_name(type_node):
 # LRM-fixed integer atom widths (explicit keywords only -- a DEFAULT enum
 # base or an implicit type is deliberately NOT defaulted to int/32: synthesis
 # recodes enum encodings, so billing 32b there would be a guess).
-_R3_ATOM_DIMS = {"IntType": (32,), "IntegerType": (32,), "ByteType": (8,),
-                 "ShortIntType": (16,), "LongIntType": (64,)}
+_R3_ATOM_DIMS = fo4_state.external_state_var("ast_decl", "_R3_ATOM_DIMS", lambda: {"IntType": (32,), "IntegerType": (32,), "ByteType": (8,),
+                 "ShortIntType": (16,), "LongIntType": (64,)}, "preserve_across_runs", "shared_readonly", "frontend")
 
 
 def _w19_collect_param_leaves(mod_json):

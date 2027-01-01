@@ -194,6 +194,360 @@ class WaveA1bGatesTest(unittest.TestCase):
             combined = proc.stdout + "\n" + proc.stderr
             self.assertIn("[HOTSPOT]", combined)
 
+    def test_04_part_r_registry_ownership_and_aba_parity(self):
+        import ast
+        import contextlib
+        import importlib
+        import io
+        import logging
+        import re
+
+        src_dir = os.path.join(ROOT, "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        import ast_loops
+        import cli
+        import cli_support
+        import const_eval
+        import delay_memo
+        import delay_w31
+        import fo4_state
+        import hierarchy
+
+        py_mods = sorted(f[:-3] for f in os.listdir(src_dir) if f.endswith(".py"))
+        self.assertEqual(len(py_mods), 33)
+        for mname in py_mods:
+            importlib.import_module(mname)
+
+        # 1. Exact coverage and zero unregistered mutable globals across all 33 modules.
+        self.assertEqual(len(fo4_state.STATE_REGISTRY), 270)
+        self.assertEqual(len(fo4_state.EXTERNAL_STATE_REGISTRY), 78)
+        self.assertIn(("const_eval", "_SV_BUILTIN_WIDTHS"), fo4_state.EXTERNAL_STATE_REGISTRY)
+        for mname in py_mods:
+            mod = sys.modules[mname]
+            mut = {
+                n for n in dir(mod)
+                if not n.startswith("__") and isinstance(getattr(mod, n), (dict, list, set))
+            }
+            if mname == "fo4_state":
+                allowed = set(fo4_state.STATE_REGISTRY.keys()) | {"_OP_LABELS"}
+                self.assertEqual(sorted(mut - allowed), [], "Unregistered fo4_state containers")
+            else:
+                reg = {n for mn, n in fo4_state.EXTERNAL_STATE_REGISTRY.keys() if mn == mname}
+                self.assertEqual(sorted(mut - reg), [], f"Unregistered containers in {mname}")
+
+        # 2. Exact object identity with _REGISTRY and all 7 external aliases.
+        reg = fo4_state._REGISTRY
+        for name in fo4_state.STATE_REGISTRY:
+            self.assertIs(getattr(fo4_state, name), reg.get_object(name), name)
+        for (mname, name) in fo4_state.EXTERNAL_STATE_REGISTRY:
+            self.assertIs(getattr(sys.modules[mname], name), reg.get_external_object(mname, name), f"{mname}.{name}")
+        alias_pairs = (
+            (delay_memo, "_W27_LIVE", "_W27_LIVE"),
+            (delay_memo, "_W27_UNWOUND", "_W27_UNWOUND"),
+            (delay_memo, "_W27_COST", "_W27_COST"),
+            (delay_memo, "_W30_XSPAN", "_W30_XSPAN_CACHE"),
+            (delay_memo, "_W30_HW", "_W30_HW"),
+            (delay_w31, "_W30_RR", "_W4_RHS_ROOT"),
+            (delay_w31, "_W30_LHS", "_W4_LHS"),
+        )
+        for ext_mod, ext_name, fo4_name in alias_pairs:
+            self.assertIs(getattr(ext_mod, ext_name), getattr(fo4_state, fo4_name), f"{ext_mod.__name__}.{ext_name}")
+
+        # 3. Duplicate registration and invalid enum metadata fail closed.
+        with self.assertRaises(ValueError):
+            fo4_state.state_var("_W27", dict, "reset_per_run", "transient_scaffold", "delay_walk")
+        with self.assertRaises(ValueError):
+            fo4_state.external_state_var("const_eval", "_SV_BUILTIN_WIDTHS", dict, "preserve_across_runs", "shared_readonly", "frontend")
+        with self.assertRaises(ValueError):
+            fo4_state.state_var("_A1B_BAD_LC", dict, "bad_lifecycle", "worker_private", "frontend")
+        with self.assertRaises(ValueError):
+            fo4_state.external_state_var("fo4_state", "_A1B_BAD_ROLE", dict, "clear_per_run", "bad_role", "frontend")
+
+        # 4. No cross-module top-level or runtime rebinding of registered fo4_state containers
+        # (except lazy _W19_DECL_LEAVES cache in delay_width.py).
+        reg_fo4 = set(fo4_state.STATE_REGISTRY)
+        bad_rebinds = []
+        for mname in py_mods:
+            if mname == "fo4_state":
+                continue
+            path = os.path.join(src_dir, f"{mname}.py")
+            with open(path, "r", encoding="ascii") as fh:
+                tree = ast.parse(fh.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if (isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name)
+                                and tgt.value.id == "fo4_state" and tgt.attr in reg_fo4):
+                            if not (mname == "delay_width" and tgt.attr == "_W19_DECL_LEAVES"):
+                                bad_rebinds.append(f"{mname}.py:{node.lineno}: fo4_state.{tgt.attr}")
+        self.assertEqual(bad_rebinds, [], f"Forbidden cross-module rebindings: {bad_rebinds}")
+
+        # 5. Snapshot helper covering all 348 registered containers.
+        def _snap_val(v):
+            if isinstance(v, dict):
+                return (
+                    "dict",
+                    tuple(sorted((repr(k), _snap_val(val)) for k, val in v.items())),
+                )
+            if isinstance(v, list):
+                return ("list", tuple(_snap_val(x) for x in v))
+            if isinstance(v, set):
+                return ("set", tuple(sorted(_snap_val(x) for x in v)))
+            if isinstance(v, tuple):
+                return ("tuple", tuple(_snap_val(x) for x in v))
+            if v is None or isinstance(v, (bool, int, float, str)):
+                return ("atom", type(v).__name__, v)
+            if hasattr(v, "hexdigest"):
+                return ("hash", v.hexdigest())
+            return ("obj", type(v).__name__)
+
+        timing_slots = {
+            ("fo4_state", "_PSIG_STATS"): (2,),
+            ("fo4_state", "_NEXT_HEARTBEAT"): (0,),  # wall-clock epoch timestamp
+            ("delay_w31", "_W31_R2_STAT"): (0,),
+            ("delay_w31", "_W31_DOUT_STAT"): (0,),
+        }
+        len_only_keys = {
+            ("fo4_state", "_BIT_WIDTH_CACHE"),
+            ("fo4_state", "_SCAN_CACHE"),
+            ("fo4_state", "_SCAN_BODY_INDEX"),
+            ("fo4_state", "_ALL_WIDTH_BODIES_CACHE"),
+            ("fo4_state", "_INST_ALL_PARAMS_CACHE"),
+            ("fo4_state", "_NODE_WIDTH_CACHE"),
+            ("fo4_state", "_NODE_NAME_WIDTH_CACHE"),
+            ("fo4_state", "_NODE_CONST_CACHE"),
+            ("fo4_state", "_NODE_MUX_CACHE"),
+            ("fo4_state", "_NODE_PROBE_CACHE"),
+            ("fo4_state", "_NODE_WIDE_SIG_CACHE"),
+            ("fo4_state", "_NODE_SNIPPET_CACHE"),
+            ("fo4_state", "_NODE_CANON_CACHE"),
+            ("fo4_state", "_LSB0_VEC_CACHE"),
+            ("fo4_state", "_FILL1_CACHE"),
+            ("fo4_state", "_CAST_CACHE"),
+            ("fo4_state", "_SIGNED_SYNTAX_CACHE"),
+            ("fo4_state", "_MISS_LEAF_FIRST_CACHE"),
+            ("fo4_state", "_PATH_PSIG_BODIES"),
+            ("fo4_state", "_PSIG_WIDTH_BODIES"),
+            ("fo4_state", "_PACKAGE_BODIES"),
+            ("fo4_state", "_R3_ELABMAP"),
+            ("fo4_state", "_R3_INSTMAP"),
+            ("fo4_state", "_SITEFOLD_ALT_BODIES"),
+            ("fo4_state", "_PARAM_REF_NODE_KEEPALIVE"),
+            ("fo4_state", "_W4_RHS_ROOT"),
+            ("fo4_state", "_W30_AGG_MEMOS"),
+            ("fo4_state", "_W30_LINK_CACHE"),
+            ("fo4_state", "_W30_CHAIN_CACHE"),
+            ("delay_memo", "_M2_ENTRY_SITE"),
+            ("delay_memo", "_M3_L"),
+            ("delay_memo", "_M3_CL"),
+            ("delay_memo", "_M3_KEYSIG"),
+            ("delay_w31", "_W30_PI"),
+            ("delay_w31", "_W30_RR"),
+            ("delay_w31", "_W31_PM"),
+            ("delay_w31", "_W31_SIG"),
+            ("delay_w31", "_W31_SEEDIX"),
+            ("delay_w31", "_W31_R2_WD"),
+            ("delay_w31", "_W31_SG_REFS"),
+            ("delay_w31", "_W31_SG_LEAF"),
+            ("delay_w31", "_W31_SG_KR"),
+            ("delay_w31", "_W31_SG_OV"),
+            ("delay_w31", "_W31_DT"),
+            ("delay_w31", "_W31_DLEAF"),
+            ("delay_w31", "_W31_DOUT"),
+            ("delay_w31", "_W31_DK"),
+            ("delay_w31", "_W31_DREAD"),
+            ("delay_w31", "_W31_PS_CHAIN"),
+            ("delay_w31", "_W31B"),
+            ("ast_loops", "_GEN_NOBLOCK_TREES"),
+            ("hierarchy", "_DEEPFIND_BRANCH"),
+            ("hierarchy", "_DEEPFIND_CENSUS"),
+            ("cli_support", "_WALK_TAG"),
+        }
+
+        def _snap_all():
+            snap = {}
+            for name in fo4_state.STATE_REGISTRY:
+                key = ("fo4_state", name)
+                val = getattr(fo4_state, name)
+                if key in len_only_keys:
+                    snap[key] = ("len", len(val))
+                elif key in timing_slots and isinstance(val, list):
+                    idxs = timing_slots[key]
+                    snap[key] = ("list", tuple(
+                        ("timing",) if i in idxs else _snap_val(x)
+                        for i, x in enumerate(val)
+                    ))
+                else:
+                    snap[key] = _snap_val(val)
+            for (mname, name) in fo4_state.EXTERNAL_STATE_REGISTRY:
+                key = (mname, name)
+                val = getattr(sys.modules[mname], name)
+                if key in len_only_keys:
+                    snap[key] = ("len", len(val))
+                elif key in timing_slots and isinstance(val, list):
+                    idxs = timing_slots[key]
+                    snap[key] = ("list", tuple(
+                        ("timing",) if i in idxs else _snap_val(x)
+                        for i, x in enumerate(val)
+                    ))
+                else:
+                    snap[key] = _snap_val(val)
+            return snap
+
+        # Verify reset_global_state() restores all 348 containers cleanly after mutations.
+        fo4_state.reset_global_state()
+        clean_snap = _snap_all()
+        fo4_state._W27["conservative"] = 5
+        fo4_state._W27_COST["rejects"] = 9
+        fo4_state._W27_DIFF_SAMPLES.append(("d",))
+        fo4_state._W27_LIVE[0] = 2
+        fo4_state._W27_UNWOUND[0] = 3
+        fo4_state._W27_REROUTE[0] = 4
+        fo4_state._AGG_SELFTEST_DONE[0] = True
+        fo4_state._W19_DECL_LEAVES = {"sig"}
+        ast_loops._W31_SYM_BODIES.add(123)
+        ast_loops._W31_INJECTED.append({"p"})
+        cli_support._WALK_TAG[int] = "x"
+        cli_support._WALK_TAG_MISS[0] = 7
+        cli_support._WALK_TRACE.written = 9
+        delay_memo._M2_CNT["id_entries"] = 11
+        delay_memo._M3C["lookups"] = 13
+        delay_memo._M3_COL["A"]["bogus"] = 1
+        delay_memo._M3_STORE["A"][0] = 99
+        delay_memo._PERF2B_TERM[0] = 3
+        delay_memo._PERF2B_TERM[2].update(b"dirty")
+        delay_w31._W31_RAN["uncap"] = True
+        delay_w31._W31_LP_KEYS.add("k")
+        delay_w31._W31_UM_KEYS.add("u")
+        delay_w31._W31B_KEYS.add("b")
+        delay_w31._W31C_MUTE[0] = 1
+        hierarchy._DEEPFIND_BRANCH[int] = [1, 2, 3]
+        hierarchy._DEEPFIND_CENSUS[int] = [1, 2, 3]
+        fo4_state.reset_global_state()
+        self.assertEqual(_snap_all(), clean_snap)
+        self.assertIsNone(fo4_state._W19_DECL_LEAVES)
+        self.assertEqual(cli_support._WALK_TRACE.written, 0)
+        self.assertIn("A", delay_memo._M3_COL)
+        self.assertNotIn("bogus", delay_memo._M3_COL["A"])
+        self.assertEqual(delay_memo._M3_STORE["A"][0], 0)
+        self.assertEqual(delay_memo._M2_CNT["id_entries"], 0)
+        self.assertEqual(delay_memo._M3C["lookups"], 0)
+
+        # 6. In-process A-B-A parity: default, --workers 2, and --cache (warm & cold-vs-warm).
+        def _run_inproc(argv):
+            root_logger = logging.getLogger()
+            orig_handlers = list(root_logger.handlers)
+            orig_level = root_logger.level
+            orig_argv = sys.argv
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            rc = 0
+            try:
+                sys.argv = ["lde"] + list(argv)
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    try:
+                        cli.main()
+                    except SystemExit as exc:
+                        rc = 0 if exc.code is None else exc.code
+            finally:
+                sys.argv = orig_argv
+                for h in list(root_logger.handlers):
+                    if h not in orig_handlers:
+                        root_logger.removeHandler(h)
+                        h.close()
+                root_logger.setLevel(orig_level)
+            self.assertEqual(rc, 0, (out_buf.getvalue(), err_buf.getvalue()))
+            return out_buf.getvalue(), err_buf.getvalue()
+
+        def _norm_report(text):
+            return re.sub(r"\d+\.\d+s\b", "<TIME>", text)
+
+        def _diff_snaps(s1, s2):
+            diffs = []
+            for k in sorted(set(s1) | set(s2)):
+                if s1.get(k) != s2.get(k):
+                    diffs.append((k, s1.get(k), s2.get(k)))
+            return diffs
+
+        with tempfile.TemporaryDirectory(prefix="lde_a1b_aba_") as td:
+            sv_a = os.path.join(td, "design_a.sv")
+            sv_b = os.path.join(td, "design_b.sv")
+            with open(sv_a, "w", encoding="ascii", newline="\n") as fh:
+                fh.write(
+                    "module top_a(\n"
+                    "  input logic clk, input logic [7:0] a, b, input logic sel,\n"
+                    "  output logic [7:0] y0, y1, y2, y3\n"
+                    ");\n"
+                    "  logic [7:0] n0, n1, n2, n3;\n"
+                    "  assign n0 = sel ? (a + b) : (a ^ b);\n"
+                    "  assign n1 = (a & b) | (n0 << 1);\n"
+                    "  assign n2 = ~n1 + (sel ? a : b);\n"
+                    "  assign n3 = n2 ^ (a + 8'h3);\n"
+                    "  always_ff @(posedge clk) begin\n"
+                    "    y0 <= n0; y1 <= n1; y2 <= n2; y3 <= n3;\n"
+                    "  end\n"
+                    "endmodule\n"
+                )
+            with open(sv_b, "w", encoding="ascii", newline="\n") as fh:
+                fh.write(
+                    "module top_b(\n"
+                    "  input logic clk, input logic [3:0] x, y, input logic c,\n"
+                    "  output logic [3:0] q0, q1, q2, q3\n"
+                    ");\n"
+                    "  logic [3:0] m0, m1, m2, m3;\n"
+                    "  assign m0 = x ^ y;\n"
+                    "  assign m1 = c ? (m0 + x) : (m0 - y);\n"
+                    "  assign m2 = ~(m1 & x);\n"
+                    "  assign m3 = m2 | (y + 4'h1);\n"
+                    "  always_ff @(posedge clk) begin\n"
+                    "    q0 <= m0; q1 <= m1; q2 <= m2; q3 <= m3;\n"
+                    "  end\n"
+                    "endmodule\n"
+                )
+
+            def _run_case(tag, top, sv, extra_args):
+                rpt = os.path.join(td, f"{tag}.json")
+                _run_inproc(["--top", top, "--format", "json", "-o", rpt, "--no-report"] + extra_args + [sv])
+                with open(rpt, "r", encoding="ascii") as fh:
+                    return _norm_report(fh.read()), _snap_all()
+
+            # Mode 1: default A-B-A
+            r_a1, s_a1 = _run_case("def_a1", "top_a", sv_a, [])
+            _run_case("def_b", "top_b", sv_b, [])
+            r_a3, s_a3 = _run_case("def_a3", "top_a", sv_a, [])
+            self.assertEqual(r_a1, r_a3, "default A1 vs A3 report mismatch")
+            self.assertEqual(_diff_snaps(s_a1, s_a3), [], "default A1 vs A3 state mismatch")
+
+            # Mode 2: --workers 2 A-B-A
+            w_a1, ws_a1 = _run_case("w2_a1", "top_a", sv_a, ["--workers", "2"])
+            _run_case("w2_b", "top_b", sv_b, ["--workers", "2"])
+            w_a3, ws_a3 = _run_case("w2_a3", "top_a", sv_a, ["--workers", "2"])
+            self.assertEqual(w_a1, w_a3, "workers=2 A1 vs A3 report mismatch")
+            self.assertEqual(_diff_snaps(ws_a1, ws_a3), [], "workers=2 A1 vs A3 state mismatch")
+
+            # Mode 3a: --cache warm A-B-A (A0 seed -> A1 hit -> B miss/overwrite B file -> A3 hit A file)
+            cfile_a = os.path.join(td, "cache_a.json")
+            cfile_b = os.path.join(td, "cache_b.json")
+            c_a0, _ = _run_case("cw_a0", "top_a", sv_a, ["--cache", cfile_a])
+            c_a1, cs_a1 = _run_case("cw_a1", "top_a", sv_a, ["--cache", cfile_a])
+            _run_case("cw_b", "top_b", sv_b, ["--cache", cfile_b])
+            c_a3, cs_a3 = _run_case("cw_a3", "top_a", sv_a, ["--cache", cfile_a])
+            self.assertEqual(c_a0, c_a1, "cache seed vs hit report mismatch")
+            self.assertEqual(c_a1, c_a3, "cache warm A1 vs A3 report mismatch")
+            self.assertEqual(_diff_snaps(cs_a1, cs_a3), [], "cache warm A1 vs A3 state mismatch")
+
+            # Mode 3b: --cache cold-vs-warm (A1 cold -> B cold -> A3 warm hit)
+            cfile_a2 = os.path.join(td, "cache_a2.json")
+            cfile_b2 = os.path.join(td, "cache_b2.json")
+            cw_a1, _ = _run_case("cc_a1", "top_a", sv_a, ["--cache", cfile_a2])
+            _run_case("cc_b", "top_b", sv_b, ["--cache", cfile_b2])
+            cw_a3, _ = _run_case("cc_a3", "top_a", sv_a, ["--cache", cfile_a2])
+            self.assertEqual(cw_a1, cw_a3, "cache cold A1 vs warm A3 report mismatch")
+            fo4_state.reset_global_state()
+            self.assertEqual(_diff_snaps(_snap_all(), clean_snap), [], "post-cache reset mismatch")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

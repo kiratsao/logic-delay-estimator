@@ -197,10 +197,10 @@ def _loop_body_lhs_names(body_json, limit=256):
 # P-2 (ledger 50.36): cli hands the run's syntax trees here before the
 # module walks; the AST JSON carries no source locations, so a dropped
 # generate-for body is located on the syntax tree, only when one occurs.
-_GEN_NOBLOCK_TREES = [()]
+_GEN_NOBLOCK_TREES = fo4_state.external_state_var("ast_loops", "_GEN_NOBLOCK_TREES", lambda: [()], "reset_per_run", "transient_scaffold", "frontend")
 
 
-_GEN_NOBLOCK_QUIET = [False]
+_GEN_NOBLOCK_QUIET = fo4_state.external_state_var("ast_loops", "_GEN_NOBLOCK_QUIET", lambda: [False], "reset_per_run", "transient_scaffold", "frontend")
 
 
 def _gen_noblock_sites(module, gv):
@@ -262,7 +262,7 @@ def _gen_noblock_warn(gv):
 # The keys such a walk registers are stamped `__w31lp` (the walk tags their
 # readers "<W31-LOOPLP>"). A bound that STILL does not resolve is recorded
 # for the LOUD [GEN-BOUND-UNRESOLVED] line (cli.py, consumed sites only).
-_W31_SYM_BODIES = set()     # ids of loop bodies walked symbolically now
+_W31_SYM_BODIES = fo4_state.external_state_var("ast_loops", "_W31_SYM_BODIES", set, "clear_per_run", "worker_private", "frontend")     # ids of loop bodies walked symbolically now
 
 
 def _w31_shadows(node, names):
@@ -398,7 +398,7 @@ def _w31_merge_base(lhs_name):
 # one must not see the outer value -- through the const map, a bound that
 # names it would resolve to the OUTER scope's localparam (the shadow guard
 # keeps it out of the substituted text; this keeps it out of the map).
-_W31_INJECTED = []
+_W31_INJECTED = fo4_state.external_state_var("ast_loops", "_W31_INJECTED", list, "clear_per_run", "transient_scaffold", "frontend")
 
 
 def _w31_scope_cm(lps, const_map):

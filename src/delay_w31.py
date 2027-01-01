@@ -52,8 +52,8 @@ _W31_TAG = "<W31"
 # frozen map, so shard- and memo-safe) keeps today's cap, LOUD through
 # [PORT-CAP32]. Diagnostic knob LDE_W31_UNCAP_MAX (default 4096).
 # item -> the item changed a walk in this process (the guard rule, below).
-_W31_RAN = {"uncap": False, "slice2d": False, "looplp": False,
-            "slice1d": False, "portslice": False}
+_W31_RAN = fo4_state.external_state_var("delay_w31", "_W31_RAN", lambda: {"uncap": False, "slice2d": False, "looplp": False,
+            "slice1d": False, "portslice": False}, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 _W31_ITEM_TAGS = (("uncap", "<W31-UNCAP"), ("slice2d", "<W31-SLICE2D"),
@@ -69,7 +69,7 @@ _W31_COVER_TAGS = (("cover_p4", "<W31-COVER-P4>"), ("cover_p4c", "<W31-COVER-P4C
 
 
 # read name -> the keys of its base provably outside the read's selects.
-_W31_OUTSIDE = {}
+_W31_OUTSIDE = fo4_state.external_state_var("delay_w31", "_W31_OUTSIDE", dict, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 # Item (b): the map keys a localparam-substituted generate walk wrote (their
@@ -78,10 +78,10 @@ _W31_OUTSIDE = {}
 # today a read of it went through that merged driver -- a read of one now
 # carries the P-4 fall tag (a superset: the engine cannot evaluate the
 # merged driver that no longer exists).
-_W31_LP_KEYS = set()
+_W31_LP_KEYS = fo4_state.external_state_var("delay_w31", "_W31_LP_KEYS", set, "clear_per_run", "shared_readonly", "delay_walk")
 
 
-_W31_UM_KEYS = set()
+_W31_UM_KEYS = fo4_state.external_state_var("delay_w31", "_W31_UM_KEYS", set, "clear_per_run", "shared_readonly", "delay_walk")
 
 
 _W31_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*")
@@ -199,7 +199,7 @@ _W31_DSM_TAG = "<W31-DYNSEL>"
 
 # id(a stored dynamic-select stages list) -> (that list, the storing read's
 # node); the list is held, so its id cannot be reused while recorded
-_W31_DSM_REC = {}
+_W31_DSM_REC = fo4_state.external_state_var("delay_w31", "_W31_DSM_REC", dict, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 def _w31_dsm_store(node, stages):
@@ -378,14 +378,14 @@ def _w31_still_capped(kind, base, n):
 # the LDE_W31_R2_OFF=1 path of 50.56), and the arrays R2 would have
 # narrowed are named by a LOUD structural census instead ([W31-SEED]
 # r2_withdrawn= / [W31-SEED-WD], cli.py) -- W32's field target list.
-_W31_SIG = {}            # key -> _literal_elem_sig(key) (per run)
+_W31_SIG = fo4_state.external_state_var("delay_w31", "_W31_SIG", dict, "clear_per_run", "worker_private", "delay_walk")            # key -> _literal_elem_sig(key) (per run)
 
 
 # The seed split per bucket (_w31_seed_split): prefix -> (bucket frozenset,
 # keys with no literal signature, {literal signature: keys} when every
 # literal key is a point select of one shape -- non-distinct iff equal --,
 # else None: the pairwise rule).
-_W31_SEEDIX = {}
+_W31_SEEDIX = fo4_state.external_state_var("delay_w31", "_W31_SEEDIX", dict, "clear_per_run", "worker_private", "delay_walk")
 
 
 # THE R2 CENSUS (ledger 50.57), computed by R2's STATIC per-array guard
@@ -412,10 +412,10 @@ _W31_SEEDIX = {}
 # that has a sibling chain (L >= 1), whatever its W; an array with L = 0 is
 # not listed (no element reaches a sibling, so withdrawing R2 changes
 # nothing there).
-_W31_R2_WD = {}
+_W31_R2_WD = fo4_state.external_state_var("delay_w31", "_W31_R2_WD", dict, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
-_W31_R2_STAT = [0.0, 0]  # the static guard's seconds, signals resolved
+_W31_R2_STAT = fo4_state.external_state_var("delay_w31", "_W31_R2_STAT", lambda: [0.0, 0], "clear_per_run", "transient_scaffold", "delay_walk")  # the static guard's seconds, signals resolved
 
 
 # D_out (ledger 50.49): the depth of the signal-dependency graph, a bounded
@@ -424,10 +424,10 @@ _W31_R2_STAT = [0.0, 0]  # the static guard's seconds, signals resolved
 # guard resolves (_w31_refs: no name extraction of its own); a signal's own
 # driver levels count down to its leaves (top inputs, undriven names,
 # constants; ledger 50.52 (2)); W is not an upper bound of the walk (50.56).
-_W31_DOUT = {}            # signal -> depth, capped at _DELAY_MAX_DEPTH + 1
+_W31_DOUT = fo4_state.external_state_var("delay_w31", "_W31_DOUT", dict, "clear_per_run", "worker_private", "delay_walk")            # signal -> depth, capped at _DELAY_MAX_DEPTH + 1
 
 
-_W31_DOUT_STAT = [0.0, 0]  # D_out's seconds, signals whose depth was computed
+_W31_DOUT_STAT = fo4_state.external_state_var("delay_w31", "_W31_DOUT_STAT", lambda: [0.0, 0], "clear_per_run", "worker_private", "delay_walk")  # D_out's seconds, signals whose depth was computed
 
 
 # ITEM (d) PER COVERED READ (ledger 50.49): W = 2 + d_r + D_out(r), d_r the
@@ -438,10 +438,10 @@ _W31_DOUT_STAT = [0.0, 0]  # D_out's seconds, signals whose depth was computed
 # covering rung applies iff W <= _DELAY_MAX_DEPTH, else the read takes
 # today's non-covering route (the P-4 over-count kept), named LOUDLY
 # ([W31-COVER-SKIP] d_not_applied=, cli.py; _DIAG_W31["dskip_sites"]).
-_W31_DK = {}              # 1-D covering-write key -> (d_k, D_k), before the walk
+_W31_DK = fo4_state.external_state_var("delay_w31", "_W31_DK", dict, "clear_per_run", "worker_private", "delay_walk")              # 1-D covering-write key -> (d_k, D_k), before the walk
 
 
-_W31_DREAD = {}           # read name -> the rung reverted (static, cached)
+_W31_DREAD = fo4_state.external_state_var("delay_w31", "_W31_DREAD", dict, "clear_per_run", "worker_private", "delay_walk")           # read name -> the rung reverted (static, cached)
 
 
 # LOUD markers for three PRE-EXISTING under-counts the W31 fixtures found,
@@ -459,7 +459,7 @@ _W31_DREAD = {}           # read name -> the rung reverted (static, cached)
 #      array: the read reaches the element only through the whole-bucket
 #      enumeration, every sibling blocked, so the element's chain is cut at
 #      once (a constant / startpoint / one gate).
-_W31_PARKED = {"U1": {}, "U2": {}, "U3": {}}
+_W31_PARKED = fo4_state.external_state_var("delay_w31", "_W31_PARKED", lambda: {"U1": {}, "U2": {}, "U3": {}}, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 _W31_IDENT_ONLY = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*)\]$")
@@ -651,22 +651,22 @@ def _w31_parked_scan(gmap, em):
             _W31_PARKED["U2"][key] = n
 
 
-_W31_SG_REFS = {}        # signal -> its driver's references (see _w31_sg_refs)
+_W31_SG_REFS = fo4_state.external_state_var("delay_w31", "_W31_SG_REFS", dict, "clear_per_run", "worker_private", "delay_walk")        # signal -> its driver's references (see _w31_sg_refs)
 
 
-_W31_SG_LEAF = {}        # signal -> its driver's own leaf level (_w31_refs)
+_W31_SG_LEAF = fo4_state.external_state_var("delay_w31", "_W31_SG_LEAF", dict, "clear_per_run", "worker_private", "delay_walk")        # signal -> its driver's own leaf level (_w31_refs)
 
 
-_W31_SG_KR = {}          # bucket key -> its selects' ranges (_w31_sg_overlap)
+_W31_SG_KR = fo4_state.external_state_var("delay_w31", "_W31_SG_KR", dict, "clear_per_run", "worker_private", "delay_walk")          # bucket key -> its selects' ranges (_w31_sg_overlap)
 
 
-_W31_SG_OV = {}          # (bucket, read tail) -> the keys it touches
+_W31_SG_OV = fo4_state.external_state_var("delay_w31", "_W31_SG_OV", dict, "clear_per_run", "worker_private", "delay_walk")          # (bucket, read tail) -> the keys it touches
 
 
-_W31_DT = {}             # signal -> D_out's edges (_w31_dtargets)
+_W31_DT = fo4_state.external_state_var("delay_w31", "_W31_DT", dict, "clear_per_run", "worker_private", "delay_walk")             # signal -> D_out's edges (_w31_dtargets)
 
 
-_W31_DLEAF = {}          # signal -> D_out's leaf level (_w31_dtargets)
+_W31_DLEAF = fo4_state.external_state_var("delay_w31", "_W31_DLEAF", dict, "clear_per_run", "worker_private", "delay_walk")          # signal -> D_out's leaf level (_w31_dtargets)
 
 
 _W31_SG_EXPR = ("PortCrossing", "ArtificialMux", "InlinedStructReturn", "ArtificialCoverMax",
@@ -1375,7 +1375,7 @@ def _w31_uncap(n_struct):
 
 # Item (c)'s ancestor markers pushed by _w4_walk_signal: the marker added
 # for each eligible key walked, or None where it was already on the stack.
-_W31B_MSTACK = []
+_W31B_MSTACK = fo4_state.external_state_var("delay_w31", "_W31B_MSTACK", list, "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 def _w31b_enter(name, ctx):
@@ -1484,10 +1484,10 @@ def _w31_range(txt, pm):
 # false cut (P-4), else today's result byte for byte. Hot path: one dict
 # truth test per rung visit and one set truth test per walk while no base is
 # eligible (the index is built only for buckets holding a 2-group key).
-_W31B = {}           # 'base[' -> {row tuple: [(lo, hi, key), ...]}, D
+_W31B = fo4_state.external_state_var("delay_w31", "_W31B", dict, "clear_per_run", "transient_scaffold", "delay_walk")           # 'base[' -> {row tuple: [(lo, hi, key), ...]}, D
 
 
-_W31B_KEYS = set()   # every key of an eligible base
+_W31B_KEYS = fo4_state.external_state_var("delay_w31", "_W31B_KEYS", set, "clear_per_run", "shared_readonly", "delay_walk")   # every key of an eligible base
 
 
 _W31B_ANC = "\x01w31anc:"
@@ -1502,7 +1502,7 @@ _W31B_OFFM = "\x01w31off"
 _W31B_INM = "\x01w31in"
 
 
-_W31C_MUTE = [0]
+_W31C_MUTE = fo4_state.external_state_var("delay_w31", "_W31C_MUTE", lambda: [0], "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 def _w31b_build(gmap):
@@ -1645,7 +1645,7 @@ def _w31_in_range(name, base, indexed, enum_keys, node):
     return enum_keys[:32] + [k for k in enum_keys[32:] if k not in out]
 
 
-_W31_PM = {}         # instance path -> _w31_pm's parameters (per run)
+_W31_PM = fo4_state.external_state_var("delay_w31", "_W31_PM", dict, "clear_per_run", "worker_private", "delay_walk")         # instance path -> _w31_pm's parameters (per run)
 
 
 def _w31_pm(base):
@@ -1721,7 +1721,7 @@ def _w31_pm(base):
 # kept when (a) is off) wherever that is BELOW today's whole-name result --
 # a fall, named 'port-slice' by [W31-COVER] -- else today's result byte for
 # byte. LDE_W31_PS_OFF=1 restores today's route.
-_W31_PS_CHAIN = {}   # strip base -> (bucket, {index: key}, decl range) | None
+_W31_PS_CHAIN = fo4_state.external_state_var("delay_w31", "_W31_PS_CHAIN", dict, "clear_per_run", "worker_private", "delay_walk")   # strip base -> (bucket, {index: key}, decl range) | None
 
 
 def _w31_decl_range(abs_name, inst_map):
@@ -1827,7 +1827,7 @@ _W30_KEY_RE = re.compile(r'^(.*)\[(\d+)\]$')
 
 
 # op -> (label, per-level LD = op_fo4(op, 1), identity element)
-_W30_OPS = {"|": ("Or", 1.0, 0), "&": ("And", 1.0, 1), "^": ("Xor", 1.6, 0)}
+_W30_OPS = fo4_state.external_state_var("delay_w31", "_W30_OPS", lambda: {"|": ("Or", 1.0, 0), "&": ("And", 1.0, 1), "^": ("Xor", 1.6, 0)}, "preserve_across_runs", "shared_readonly", "delay_walk")
 
 
 _W30_MISS = object()
@@ -1837,13 +1837,13 @@ _W30_MISS = object()
 # these bindings (both lists are only ever mutated in place); _W30_PI holds
 # the inner node the Parenthesized handler last reached from the RHS root
 # (possibly stale -- the hook re-checks the exact identity before calling).
-_W30_RR = fo4_state._W4_RHS_ROOT
+_W30_RR = fo4_state.external_state_var("delay_w31", "_W30_RR", lambda: fo4_state._W4_RHS_ROOT, "clear_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
-_W30_LHS = fo4_state._W4_LHS
+_W30_LHS = fo4_state.external_state_var("delay_w31", "_W30_LHS", lambda: fo4_state._W4_LHS, "clear_per_run", "transient_scaffold", "delay_walk", alias=True)
 
 
-_W30_PI = [None]
+_W30_PI = fo4_state.external_state_var("delay_w31", "_W30_PI", lambda: [None], "clear_per_run", "transient_scaffold", "delay_walk")
 
 
 def _w30_bail(reason):
