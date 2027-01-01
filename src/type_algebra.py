@@ -7,6 +7,7 @@ Pure stateless evaluators built on const_eval (Layer 1, rank 0) and utils
 from dataclasses import dataclass
 from enum import Enum
 
+import synth_ir
 from const_eval import (
     _eval_const_int,
     _extract_invocation_args,
@@ -124,13 +125,13 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
     n = orig_node
     for _ in range(8):
         n = _unwrap_prop_seq_expr(n)
-        if isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression":
+        if isinstance(n, synth_ir.AST_NODE_TYPES) and n.get("kind") == "ParenthesizedExpression":
             inner = n.get("expression") or n.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 n = inner
                 continue
         break
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         if orig_id is not None:
             _memo[orig_id] = (orig_node, Signedness.UNKNOWN)
         return Signedness.UNKNOWN
@@ -261,7 +262,7 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
 
     left = n.get("left")
     right = n.get("right")
-    if isinstance(left, dict) and isinstance(right, dict):
+    if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         op_tok = n.get("operatorToken", {})
         op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if k == "PowerExpression" or op == "**":
@@ -307,7 +308,7 @@ def _is_strict_zero_prefix(node, const_map, depth=0):
     if depth > 16:
         return False
     n = _unwrap_eval_parens(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return False
     k = n.get("kind", "")
     if k == "UnbasedUnsizedLiteralExpression":
@@ -335,7 +336,7 @@ def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
     if depth > 16:
         return None
     n = _unwrap_eval_parens(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     k = n.get("kind", "")
     if k == "IntegerLiteralExpression":
@@ -365,7 +366,7 @@ def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
         return None
     left = n.get("left")
     right = n.get("right")
-    if isinstance(left, dict) and isinstance(right, dict):
+    if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         op_tok = n.get("operatorToken")
         op = (get_text_safe(op_tok) if isinstance(op_tok, dict) else "").strip()
         if op in ("+", "-", "*"):
@@ -384,7 +385,7 @@ def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
 def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, memo=None, type_lookup=None):
     """Conservative 2-state interval propagation; returns None (fail-closed) if unknown."""
     n = _unwrap_prop_seq_expr(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     if memo is None:
         memo = {}
@@ -464,7 +465,7 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
     else:
         left = n.get("left")
         right = n.get("right")
-        if isinstance(left, dict) and isinstance(right, dict):
+        if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
             op_tok = n.get("operatorToken", {})
             op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
             liv = eval_interval(left, width_lookup, signed_lookup, const_map, memo, type_lookup)

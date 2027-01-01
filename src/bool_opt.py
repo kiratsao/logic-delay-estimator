@@ -12,6 +12,7 @@ import heapq
 import math
 from types import MappingProxyType
 
+import synth_ir
 from const_eval import (
     _unwrap_prop_seq_expr,
     eval_safe_unsigned_leaf_int,
@@ -33,11 +34,11 @@ def _unparen(node, limit=8):
     cur = node
     for _ in range(limit):
         cur = _unwrap_prop_seq_expr(cur)
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             return cur
         if cur.get("kind") == "ParenthesizedExpression":
             inner = cur.get("expression") or cur.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 cur = inner
                 continue
         break
@@ -46,7 +47,7 @@ def _unparen(node, limit=8):
 
 def _bin_op_text(node):
     """Return normalized binary operator text for a pyslang expression node."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return ""
     k = node.get("kind", "")
     tok = node.get("operatorToken")
@@ -108,7 +109,7 @@ def flatten_gf2_xor(node, const_map=None, max_nodes=256, _canon_memo=None, nocan
             aborted[0] = True
             return
         n = _unparen(cur)
-        if isinstance(n, dict) and _bin_op_text(n) == "^" and isinstance(n.get("left"), dict) and isinstance(n.get("right"), dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES) and _bin_op_text(n) == "^" and isinstance(n.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(n.get("right"), synth_ir.AST_NODE_TYPES):
             _walk(n.get("left"))
             _walk(n.get("right"))
             return
@@ -136,7 +137,7 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None
             aborted[0] = True
             return
         n = _unparen(cur)
-        if isinstance(n, dict) and _bin_op_text(n) == "^" and isinstance(n.get("left"), dict) and isinstance(n.get("right"), dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES) and _bin_op_text(n) == "^" and isinstance(n.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(n.get("right"), synth_ir.AST_NODE_TYPES):
             _walk(n.get("left"))
             _walk(n.get("right"))
             return
@@ -154,7 +155,7 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None
 def _shallow_leaf_sig(leaf):
     """Cheap shallow signature guaranteed equal for any two structurally identical leaves."""
     n = _unparen(leaf)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return ("__other__", str(n))
     k = n.get("kind", "")
     if k == "IdentifierName":
@@ -426,11 +427,11 @@ def simplify_const_eq_disjunction(
     minterms = set()
     for t in terms:
         n = _unparen(t)
-        if not isinstance(n, dict) or _bin_op_text(n) != "==":
+        if not isinstance(n, synth_ir.AST_NODE_TYPES) or _bin_op_text(n) != "==":
             return None
         left = n.get("left")
         right = n.get("right")
-        if not isinstance(left, dict) or not isinstance(right, dict):
+        if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
             return None
         rc = _eval_safe_unsigned_const(right, const_map)
         lc = _eval_safe_unsigned_const(left, const_map)
@@ -503,7 +504,7 @@ def _flatten_exact_op(node, target_op, limit=64):
         if steps > limit:
             return None
         cur = _unparen(stack.pop())
-        if isinstance(cur, dict) and _bin_op_text(cur) == target_op and isinstance(cur.get("left"), dict) and isinstance(cur.get("right"), dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES) and _bin_op_text(cur) == target_op and isinstance(cur.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(cur.get("right"), synth_ir.AST_NODE_TYPES):
             stack.append(cur.get("right"))
             stack.append(cur.get("left"))
         else:
@@ -524,12 +525,12 @@ def find_absorbed_indices(op, operands, ast_equal_fn):
         "IntegerLiteralExpression", "IntegerVectorExpression",
         "UnbasedUnsizedLiteralExpression",
     )
-    if all(isinstance(o, dict) and o.get("kind") in _leaf_kinds for o in operands):
+    if all(isinstance(o, synth_ir.AST_NODE_TYPES) and o.get("kind") in _leaf_kinds for o in operands):
         return set()
     dual_parts = []
     for o in operands:
         n = _unparen(o)
-        if isinstance(n, dict) and _bin_op_text(n) == dual and isinstance(n.get("left"), dict) and isinstance(n.get("right"), dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES) and _bin_op_text(n) == dual and isinstance(n.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(n.get("right"), synth_ir.AST_NODE_TYPES):
             flat = _flatten_exact_op(n, dual)
             dual_parts.append(flat if flat and len(flat) >= 2 else None)
         else:

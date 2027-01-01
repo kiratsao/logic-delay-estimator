@@ -56,6 +56,7 @@ _META_ITEMS = (
     ("__folded_sym", "folded_sym"),
     ("__compound_op", "compound_op_meta"),
     ("__concat_lhs", "concat_lhs"),
+    ("__multi_write", "multi_write"),
 )
 
 _META_SLOTS = tuple(slot for _k, slot in _META_ITEMS)
@@ -482,7 +483,6 @@ class ArtificialMux(SynthNode):
         ("__loop_jump_conds", "loop_jump_conds"),
         ("__no_csa", "no_csa"),
         ("__serial_acc", "serial_acc"),
-        ("__multi_write", "multi_write"),
         ("__reassigned_select", "reassigned_select"),
         ("__key", "key"),
         ("__trace_key", "trace_key"),
@@ -612,6 +612,14 @@ def shallow_copy(obj):
     if isinstance(obj, SynthNode):
         return obj.copy()
     return dict(obj)
+
+
+def with_fields(obj, updates):
+    if isinstance(obj, SynthNode):
+        return obj.copy(**updates)
+    out = dict(obj)
+    out.update(updates)
+    return out
 
 
 def from_dict(d, provenance=Provenance.COMPAT_DICT):
@@ -828,6 +836,7 @@ __all__ = [
     "is_synth_node",
     "node_kind",
     "shallow_copy",
+    "with_fields",
     "from_dict",
     "to_shard_tag",
     "from_shard_tag",

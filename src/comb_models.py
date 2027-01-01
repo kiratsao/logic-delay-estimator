@@ -13,6 +13,7 @@ Implements the first-principles models from docs/BLUEPRINT.md sec 3 & 4.2:
 
 import heapq
 import math
+import synth_ir
 
 from const_eval import (
     _eval_const_int,
@@ -29,11 +30,11 @@ def _unparen(node, limit=8):
     cur = node
     for _ in range(limit):
         cur = _unwrap_prop_seq_expr(cur)
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             return cur
         if cur.get("kind") == "ParenthesizedExpression":
             inner = cur.get("expression") or cur.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 cur = inner
                 continue
         break
@@ -50,7 +51,7 @@ def _eval_safe_const_int(node, const_map=None, allow_signed=True):
 
 def _bin_op_text(node):
     """Return normalized binary operator text for a pyslang expression node."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return ""
     k = node.get("kind", "")
     tok = node.get("operatorToken")
@@ -92,7 +93,7 @@ def _unary_op_text(node):
 def _is_const_literal_node(node):
     """True for plain numeric or unsized fill ('0/'1) literals."""
     n = _unparen(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return False
     if n.get("kind") == "UnbasedUnsizedLiteralExpression":
         lit = n.get("literal", {})
@@ -233,7 +234,7 @@ def _flatten_and(node, via_bw_and=False):
         if bop in ("&", "&&"):
             left = cur.get("left")
             right = cur.get("right")
-            if isinstance(left, dict) and isinstance(right, dict):
+            if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
                 child_bw = True if bop == "&" else via_bw_and
                 return _flatten_and(left, child_bw) + _flatten_and(right, child_bw)
     return [(cur, via_bw_and)] if isinstance(cur, dict) else []
@@ -242,11 +243,11 @@ def _flatten_and(node, via_bw_and=False):
 def _extract_eq_target_const(node, const_map):
     """Extract (target_node, non_neg_int_const) from whole `target == C` or `C == target`."""
     cur = _unparen(node)
-    if not isinstance(cur, dict) or _bin_op_text(cur) not in ("==", "==="):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES) or _bin_op_text(cur) not in ("==", "==="):
         return None
     left = _unparen(cur.get("left"))
     right = _unparen(cur.get("right"))
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     rv = _eval_safe_const_int(right, const_map, allow_signed=False)
     if rv is not None and _eval_const_int(left, const_map) is None:
@@ -260,7 +261,7 @@ def _extract_eq_target_const(node, const_map):
 def _extract_rel_constraint(node, const_map):
     """Extract (target_node, op, non_neg_int_const) for <, <=, >, >=, == constraints."""
     cur = _unparen(node)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return None
     op = _bin_op_text(cur)
     if op not in ("<", "<=", ">", ">=", "==", "==="):
@@ -269,7 +270,7 @@ def _extract_rel_constraint(node, const_map):
         op = "=="
     left = _unparen(cur.get("left"))
     right = _unparen(cur.get("right"))
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     rv = _eval_safe_const_int(right, const_map, allow_signed=False)
     if rv is not None and _eval_const_int(left, const_map) is None:
@@ -295,7 +296,7 @@ def _is_boolean_expr(node):
 def _extract_bool_literal(node, width_fn, allow_tilde=True):
     """Extract (atom_node, polarity) for a 1-bit boolean literal, else None."""
     cur = _unparen(node)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return None
     uop = _unary_op_text(cur)
     if uop == "!":
@@ -319,7 +320,7 @@ def _extract_bool_literal(node, width_fn, allow_tilde=True):
 def _is_self_determined_ref(node):
     """True only for plain identifier / select / scoped references (no arithmetic width shift)."""
     cur = _unparen(node)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return False
     k = cur.get("kind", "")
     if k in ("IdentifierName", "IdentifierSelectName", "ScopedName"):
@@ -528,11 +529,11 @@ def barrel_shift_delay(
 def _extract_masked_operand(node, const_map):
     """Extract (x_node, mask_int) from `(x & M)` or `(M & x)` with safe M >= 0."""
     cur = _unparen(node)
-    if not isinstance(cur, dict) or _bin_op_text(cur) != "&":
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES) or _bin_op_text(cur) != "&":
         return None
     left = _unparen(cur.get("left"))
     right = _unparen(cur.get("right"))
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     mv = _eval_safe_const_int(right, const_map, allow_signed=True)
     if mv is not None and mv >= 0 and _eval_const_int(left, const_map) is None:
@@ -582,7 +583,7 @@ def _unwrap_transparent_cast(node, limit=6):
     cur = node
     for _ in range(limit):
         cur = _unwrap_prop_seq_expr(cur)
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             return cur
         k = cur.get("kind", "")
         if k in ("ParenthesizedExpression", "CastExpression"):
@@ -596,12 +597,12 @@ def _unwrap_transparent_cast(node, limit=6):
 
 def _match_direct_hold(node, is_self_q_fn):
     n = _unwrap_transparent_cast(node)
-    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind") != "ConditionalExpression":
         return None
     pred = n.get("predicate")
     left = n.get("left")
     right = n.get("right")
-    if pred is None or not isinstance(left, dict) or not isinstance(right, dict):
+    if pred is None or not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     if is_self_q_fn(right):
         return (pred, left, False)
@@ -617,7 +618,7 @@ def analyze_root_self_hold(node, is_self_q_fn):
     (or `clr || !en` when inner hold is inverted), and data cone is `D = clr ? const : d`.
     """
     n = _unwrap_transparent_cast(node)
-    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind") != "ConditionalExpression":
         return None
     direct = _match_direct_hold(n, is_self_q_fn)
     if direct is not None:
@@ -627,7 +628,7 @@ def analyze_root_self_hold(node, is_self_q_fn):
     pred = n.get("predicate")
     left = n.get("left")
     right = n.get("right")
-    if pred is None or not isinstance(left, dict) or not isinstance(right, dict):
+    if pred is None or not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     if _is_const_literal_node(left):
         inner = _match_direct_hold(right, is_self_q_fn)
@@ -667,7 +668,7 @@ def match_onehot_shift_decoder(node, const_map=None, signed_fn=None, width_fn=No
     if signed_fn is None or width_fn is None:
         return None
     n = _unwrap_transparent_cast(node)
-    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind") != "ConditionalExpression":
         return None
     pred = _unwrap_pred_node(n.get("predicate"))
     if pred is None:
@@ -676,7 +677,7 @@ def match_onehot_shift_decoder(node, const_map=None, signed_fn=None, width_fn=No
         return None
     left = _unparen(n.get("left"))
     right = _unparen(n.get("right"))
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
 
     l_is_zero = (
@@ -761,14 +762,14 @@ def analyze_onehot_decode_or_bit(
 def match_factored_add_mux(node, ast_equal_fn):
     """Match `sel ? (base + A) : (base + B)` (commutative +) or matching `-`."""
     n = _unwrap_transparent_cast(node)
-    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind") != "ConditionalExpression":
         return None
     pred = _unwrap_pred_node(n.get("predicate"))
     if pred is None:
         return None
     left = _unparen(n.get("left"))
     right = _unparen(n.get("right"))
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     lop = _bin_op_text(left)
     rop = _bin_op_text(right)
@@ -797,12 +798,12 @@ def match_unsigned_abs_diff(node, ast_equal_fn, signed_fn=None):
     if signed_fn is None:
         return None
     n = _unwrap_transparent_cast(node)
-    if not isinstance(n, dict) or n.get("kind") != "ConditionalExpression":
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind") != "ConditionalExpression":
         return None
     pred = _unwrap_pred_node(n.get("predicate"))
     left = _unparen(n.get("left"))
     right = _unparen(n.get("right"))
-    if pred is None or not isinstance(left, dict) or not isinstance(right, dict):
+    if pred is None or not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     if _bin_op_text(left) != "-" or _bin_op_text(right) != "-":
         return None

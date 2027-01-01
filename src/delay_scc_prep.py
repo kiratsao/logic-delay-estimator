@@ -3,6 +3,7 @@
 import re
 import logging
 import fo4_state
+import synth_ir
 import delay_memo
 import delay_w31
 import delay_width
@@ -1959,7 +1960,7 @@ def _safe_anc_default_node(ctx, anc, tag, comp_by_tag, safe_cache, wire_ctx=None
         elif len(safe_brs) == 1 and not safe_sels and not safe_ljc:
             safe_cache[ck] = ("synth", safe_brs[0])
         else:
-            synth = dict(node)
+            synth = synth_ir.shallow_copy(node)
             synth[bkey] = safe_brs
             orig_bo = node.get("branch_origins")
             if isinstance(orig_bo, (list, tuple)) and len(orig_bo) == len(brs):
@@ -2510,7 +2511,7 @@ def _in_comp_or_field_alias(k, comp, gmap, ctx=None):
             elif '[' in k[len(pref) + 1:]:
                 return False
             tn = gmap[pref]
-            if isinstance(tn, dict):
+            if isinstance(tn, synth_ir.AST_NODE_TYPES):
                 tk = tn.get("kind", "")
                 if tk == "PortCrossing" and extract_single_name(tn.get("expr", {})):
                     return False

@@ -5,6 +5,7 @@ import time
 import logging
 import hashlib
 import fo4_state
+import synth_ir
 from typing import Any, Protocol
 from knobs import env_flag01 as _env_flag01, env_int_cap as _env_int_cap
 from utils import _log2_ceil
@@ -859,7 +860,7 @@ def _m23_open(node):
     and the M2 frame of an identifier-kind node (returned, else None)."""
     if _M3_ON:
         _m3_push()
-    if _M2_ON and isinstance(node, dict) and node.get("kind") in _M2_ID_KINDS:
+    if _M2_ON and isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") in _M2_ID_KINDS:
         return _m2_open()
     return None
 

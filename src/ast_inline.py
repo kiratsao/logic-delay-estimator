@@ -3,6 +3,7 @@
 import logging
 import copy
 import fo4_state
+import synth_ir
 import ast_decl
 import ast_loops
 import ast_subst
@@ -478,16 +479,16 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
                     nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
                 )
         _wrapped = _wrap_ssa_graph(_res_v, _ssa_bindings, _slot_memo=_slot_memo)
-        if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
+        if isinstance(_wrapped, synth_ir.AST_NODE_TYPES) and _wrapped.get("kind") == "ArtificialSeqGraph":
             _wrapped["__snap_frozen"] = True
         _prev_v = local_map.get(_k)
         _mark_mw = (
             fo4_state._FOR_LOOP_DEPTH[0] > 0
-            or (isinstance(_prev_v, dict) and not _prev_v.get("__uninit_decl"))
+            or (isinstance(_prev_v, synth_ir.AST_NODE_TYPES) and not _prev_v.get("__uninit_decl"))
         )
         _store_v = (
-            {**_wrapped, "__multi_write": True}
-            if (_mark_mw and isinstance(_wrapped, dict))
+            synth_ir.with_fields(_wrapped, {"__multi_write": True})
+            if (_mark_mw and isinstance(_wrapped, synth_ir.AST_NODE_TYPES))
             else _wrapped
         )
         if (force_overwrite_scalars and fo4_state._COND_ELSE_DEPTH[0] == 0
@@ -850,9 +851,9 @@ def _dag_budget_account(node, dag_budget, depth_only=False):
 def _stamp_var_dict(local_vars, nm, site, nonfold_ids=None, no_inv_ids=None):
     """Non-mutatingly stamp `__capped=site` on `local_vars[nm]` preserving memo sets."""
     cur = local_vars.get(nm)
-    if isinstance(cur, dict):
+    if isinstance(cur, synth_ir.AST_NODE_TYPES):
         prev_id = id(cur)
-        stamped = {**cur, "__capped": site}
+        stamped = synth_ir.with_fields(cur, {"__capped": site})
         if nonfold_ids is not None and prev_id in nonfold_ids:
             nonfold_ids[id(stamped)] = stamped
         if no_inv_ids is not None and prev_id in no_inv_ids:

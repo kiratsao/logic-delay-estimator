@@ -6,6 +6,7 @@ import itertools
 import atexit
 import functools
 import fo4_state
+import synth_ir
 
 _CURLY_BRACKET_SPACE_RE = re.compile(r'[{}\[\]\s]')
 _BRACKET_RE = re.compile(r'\[[^\[\]]*\]')
@@ -589,7 +590,7 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                 # subtree already registered per-field -- counting it again
                 # mints phantom reads/sites (p2top probe: a=6/4 vs true
                 # 3/3). Fields carry the counts; the whole key never does.
-                count_reads=(not (isinstance(rhs, dict)
+                count_reads=(not (isinstance(rhs, synth_ir.AST_NODE_TYPES)
                                   and rhs.get("kind")
                                   == "InlinedStructReturn")),
                 _shared_cloned=_inst_prefix_memo,

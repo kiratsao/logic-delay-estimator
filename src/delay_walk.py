@@ -3,6 +3,7 @@
 import time
 import logging
 import fo4_state
+import synth_ir
 import delay_memo
 import delay_scc_prep
 import delay_w31
@@ -759,7 +760,7 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
     W28-M2/M3 (armed only): the call also opens its shadow frame and, for an
     identifier-kind node, its M2 frame; both close on every exit (an
     exception exit closes the M2 frame as aborted). Knob off: two tests."""
-    _capped_tag = node.get("__capped") if isinstance(node, dict) else None
+    _capped_tag = node.get("__capped") if isinstance(node, synth_ir.AST_NODE_TYPES) else None
     if _depth == 0:
         _cur_dm_ctx = (
             fo4_state._R3_SCOPE[0],
@@ -804,7 +805,7 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
     _use_dag_memo = (
         _depth > 0
         and not delay_memo._M2_ON
-        and isinstance(node, dict)
+        and isinstance(node, synth_ir.AST_NODE_TYPES)
         and node is not delay_w31._W30_RR[0]
         and node is not delay_w31._W30_PI[0]
         and node.get("kind", "") not in delay_scc_prep._DAG_MEMO_SKIP_KINDS
@@ -1052,7 +1053,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             fo4_state._TAINT_STACK[-1][2] = True
         return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
                                   signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return (0.0, [_make_stage(0.0, "Unknown", signal=str(node))])
 
     # W23-LOOPFORM round-3 fix (V1, taint propagation -- replaces the
@@ -1085,11 +1086,11 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     # literals) folds to 0 delay regardless of operator. Syntactic check only -- no
     # recursion through calculate_tree_delay -- so this is a cheap defensive backstop
     # for paths that bypass the per-handler const-fold checks below.
-    if isinstance(node.get("left"), dict) and isinstance(node.get("right"), dict):
+    if isinstance(node.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(node.get("right"), synth_ir.AST_NODE_TYPES):
         if delay_width._node_is_const_subtree(node, elaborator_inst_map):
             return (0.0, [_make_stage(0.0, "Const/Param",
                                       signal=LazySignal(delay_width._sig_operand, node))])
-    elif isinstance(node.get("operand"), dict):
+    elif isinstance(node.get("operand"), synth_ir.AST_NODE_TYPES):
         if delay_width._node_is_const_subtree(node, elaborator_inst_map):
             return (0.0, [_make_stage(0.0, "Const/Param",
                                       signal=LazySignal(delay_width._sig_operand, node))])
@@ -1323,7 +1324,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         best_d, best_st = -1.0, None
         if delay_memo._M3_ON: _m3w = None; _m3ix = []
         _base_expr = node.get("base_expr")
-        if isinstance(_base_expr, dict):
+        if isinstance(_base_expr, synth_ir.AST_NODE_TYPES):
             d, st = calculate_tree_delay(_base_expr, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
             if delay_memo._M3_ON: _m3ix.append(delay_memo._m3_kid())
             if (best_st is None or d > best_d
@@ -1351,7 +1352,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         best_d, best_st = -1.0, None
         if delay_memo._M3_ON: _m3w = None; _m3ix = []
         for _arm in arms:
-            if not isinstance(_arm, dict):
+            if not isinstance(_arm, synth_ir.AST_NODE_TYPES):
                 continue
             d, st = calculate_tree_delay(_arm, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
             if delay_memo._M3_ON: _m3ix.append(delay_memo._m3_kid())
@@ -1361,7 +1362,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 if delay_memo._M3_ON: _m3w = delay_memo._m3_kid()
         if (best_st is None or delay_memo._is_const_only(best_st)) and node.get("loop_conds"):
             for _lc in node["loop_conds"]:
-                if not isinstance(_lc, dict):
+                if not isinstance(_lc, synth_ir.AST_NODE_TYPES):
                     continue
                 d, st = calculate_tree_delay(_lc, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
                 if delay_memo._M3_ON: _m3ix.append(delay_memo._m3_kid())
@@ -1377,7 +1378,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     if kind == "ArtificialDynWriteSel":
         inner = node.get("expr")
         if delay_memo._M3_ON: _m3w = None; _m3s = None; _m3ix = []
-        if isinstance(inner, dict):
+        if isinstance(inner, synth_ir.AST_NODE_TYPES):
             data_d, data_st = calculate_tree_delay(inner, ctx, _depth + 1, _ctx_signed=_eff_ctx_signed)
             if delay_memo._M3_ON:
                 _m3w = delay_memo._m3_kid()
@@ -1399,7 +1400,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
             tw = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, target_base) if target_base else 0
             if tw < 1 and target_base and '[' in target_base:
                 tw = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, target_base.split('[', 1)[0] + "[0]")
-            if tw < 1 and isinstance(inner, dict):
+            if tw < 1 and isinstance(inner, synth_ir.AST_NODE_TYPES):
                 tw = delay_width._node_width(inner, global_signal_map, elaborator_inst_map)
             mux_w = tw if tw > 1 else 2
         _dyn_elem_dec = bool(node.get("__dyn_elem_decode"))
@@ -1434,7 +1435,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
     if kind in ("ArtificialExprSelect", "ArtificialExprMember"):
         inner = node.get("expr")
         if (kind == "ArtificialExprSelect"
-                and isinstance(inner, dict)
+                and isinstance(inner, synth_ir.AST_NODE_TYPES)
                 and inner.get("kind") == "ArtificialSsaSlot"
                 and node.get("selectors")):
             _slot_id = (inner.get("slot_tag") or {}).get("text", "")
@@ -5237,13 +5238,13 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         op = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or text)
         operand_expr = node.get("operand", {})
         _uw = operand_expr
-        while isinstance(_uw, dict) and _uw.get("kind") == "ParenthesizedExpression":
+        while isinstance(_uw, synth_ir.AST_NODE_TYPES) and _uw.get("kind") == "ParenthesizedExpression":
             _nxt = _uw.get("expression") or _uw.get("expr")
-            if not isinstance(_nxt, dict):
+            if not isinstance(_nxt, synth_ir.AST_NODE_TYPES):
                 break
             _uw = _nxt
         _is_art_op = (
-            isinstance(_uw, dict)
+            isinstance(_uw, synth_ir.AST_NODE_TYPES)
             and _uw.get("kind") in (
                 "ArtificialExprSelect", "ArtificialExprMember",
                 "InlinedStructReturn", "ArtificialSeqGraph",
@@ -6360,7 +6361,7 @@ def _w4_scc_dispatch(name, node, ctx, depth):
         )
         if (_hl_next is not None and node is gmap.get(name)
                 and s_track_toks and any(w in ctx.current_path for w in s_track_toks)
-                and isinstance(node, dict) and node.get("kind") == "ArtificialMux"
+                and isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "ArtificialMux"
                 and node.get("selects")):
             _hl_hk = ("_hl_info", s_tag, name)
             _hl_info = s_sc.get(_hl_hk)
@@ -6544,7 +6545,7 @@ def _walk_optional_write_fallback_m3(lookup_name, ctx, _depth, cur_d, cur_st, wi
                 local_ancs.add(prefix)
                 target_node = global_signal_map[prefix]
                 base_name = ""
-                if isinstance(target_node, dict):
+                if isinstance(target_node, synth_ir.AST_NODE_TYPES):
                     if target_node.get("kind") == "PortCrossing":
                         base_name = extract_single_name(target_node.get("expr", {}))
                     elif target_node.get("kind") in delay_scc_prep._OPT_REF_KS:
@@ -7028,7 +7029,7 @@ def _ast_equal(a, b, _memo=None):
     if _ta is str:
         if type(b) is str:
             return a == b
-    if isinstance(a, dict) and isinstance(b, dict):
+    if isinstance(a, synth_ir.AST_NODE_TYPES) and isinstance(b, synth_ir.AST_NODE_TYPES):
         if _memo is None:
             _memo = {}
         _pair = (id(a), id(b))
@@ -7065,7 +7066,7 @@ def _ast_equal(a, b, _memo=None):
         _res = all(_ast_equal(x, y, _memo) for x, y in zip(a, b))
         _memo[_pair] = _res
         return _res
-    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+    if isinstance(a, synth_ir.AST_CONTAINER_TYPES) or isinstance(b, synth_ir.AST_CONTAINER_TYPES):
         return False
     return a == b
 

@@ -5,6 +5,7 @@ import ast as _pyast
 import time
 import logging
 import fo4_state
+import synth_ir
 import delay_memo
 from types import MappingProxyType
 from comb_models import _eval_safe_const_int
@@ -2415,7 +2416,7 @@ def _collect_dyn_sels_from_sel(sel_node, depth=0):
 
 def _decl_node_width(n):
     """Return declared packed bit-width stamped on AST dict `n`, or 0 when absent/unresolved."""
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return 0
     dw = n.get("__decl_width")
     if isinstance(dw, int) and not isinstance(dw, bool) and dw > 0:
@@ -2690,7 +2691,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     Cached by id(node): the result is a pure function of the AST subtree shape
     and the (per-run-constant) elaborator state, so memoising by id is safe
     for the lifetime of a delay-calc pass."""
-    _is_ssa_slot = isinstance(node, dict) and node.get("kind") == "ArtificialSsaSlot"
+    _is_ssa_slot = isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "ArtificialSsaSlot"
     _wsig = fo4_state._SSA_WIDTH_SIG[-1] if fo4_state._SSA_WIDTH_SIG else 0
     nid = id(node)
     if _wsig != 0 and not _is_ssa_slot:
@@ -2755,7 +2756,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     p_memo = fo4_state._NODE_PROBE_CACHE
 
     def _contains_mux_expr(root):
-        if not isinstance(root, (dict, list)):
+        if not isinstance(root, synth_ir.AST_CONTAINER_TYPES):
             return False
         rid = id(root)
         cached_m = mux_memo.get(rid)
@@ -2780,7 +2781,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                     continue
                 in_progress.add(cid)
                 cycle_flags.append(False)
-                if isinstance(cur, dict):
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
                     if cur.get("kind", "") in (
                         "ConditionalExpression", "ArtificialMux",
                         "ArtificialCoverMax", "InlinedStructReturn",
@@ -2794,10 +2795,10 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                         continue
                     children = [
                         vv for kk, vv in cur.items()
-                        if kk not in _SKIP_META_KEYS and isinstance(vv, (dict, list))
+                        if kk not in _SKIP_META_KEYS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES)
                     ]
                 else:
-                    children = [it for it in cur if isinstance(it, (dict, list))]
+                    children = [it for it in cur if isinstance(it, synth_ir.AST_CONTAINER_TYPES)]
                 frames.append((1, (cid, cur, len(children))))
                 for ch in reversed(children):
                     frames.append((0, ch))
@@ -2904,7 +2905,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     p_cycles = []
 
     def probe(n):
-        if not isinstance(n, dict):
+        if not isinstance(n, synth_ir.AST_NODE_TYPES):
             return 0
         if n.get("kind") == "ArtificialSsaSlot":
             _sid = (n.get("slot_tag") or {}).get("text", "")
@@ -2966,7 +2967,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             fo4_state._SSA_WIDTH_SIG.append(_parent_wsig)
             try:
                 for _bnd in (n.get("bindings") or ()):
-                    if not isinstance(_bnd, dict):
+                    if not isinstance(_bnd, synth_ir.AST_NODE_TYPES):
                         continue
                     _sid = (_bnd.get("slot_tag") or {}).get("text", "")
                     if _sid:
@@ -3001,7 +3002,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             if dw > 0:
                 return dw
             best = 0
-            if isinstance(n.get("base_expr"), dict):
+            if isinstance(n.get("base_expr"), synth_ir.AST_NODE_TYPES):
                 best = max(best, probe(n.get("base_expr")))
             for fv in (n.get("fields") or {}).values():
                 fw = probe(fv)
@@ -3635,7 +3636,7 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
     delay recursion when we can statically prove constness.
 
     Bounded recursion (12) keeps pathological trees safe."""
-    if _depth > 12 or not isinstance(node, dict): return False
+    if _depth > 12 or not isinstance(node, synth_ir.AST_NODE_TYPES): return False
 
     kind = node.get("kind", "")
     if kind == "ArtificialSsaSlot":
@@ -3750,7 +3751,7 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
     expressions that share a first leaf don't both collapse to that leaf; pass
     `_keying=True` to suppress this (for the few callers that use the result as
     a decision key, so their behaviour is provably unchanged by the display)."""
-    if not isinstance(node, dict): return "..."
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return "..."
     _sk = (id(node), _qualified, _keying, _cdepth)
     _sc = fo4_state._NODE_SNIPPET_CACHE.get(_sk)
     if _sc is not None and _sc[0] is node:

@@ -3,6 +3,7 @@
 import re
 import logging
 import fo4_state
+import synth_ir
 import ast_decl
 import ast_subst
 from utils import (
@@ -325,17 +326,19 @@ def _w31_subst(node, subst, lpn, local_names=frozenset(), nonfold_ids=None, cow=
     if cow:
         out = None
         for k, v in node.items():
-            if isinstance(v, (dict, list)):
+            if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                 nv = _w31_subst(v, subst, lpn, local_names, nonfold_ids=nonfold_ids, cow=True, target_ids=target_ids)
                 if nv is not v:
                     if out is None:
-                        out = dict(node)
+                        out = synth_ir.shallow_copy(node)
                     out[k] = nv
         return node if out is None else out
-    out = {}
+    out = node.copy() if isinstance(node, synth_ir.SynthNode) else {}
     for k, v in node.items():
+        if isinstance(node, synth_ir.SynthNode) and k == "kind":
+            continue
         out[k] = (_w31_subst(v, subst, lpn, local_names, nonfold_ids=nonfold_ids, cow=False)
-                  if isinstance(v, (dict, list)) else v)
+                  if isinstance(v, synth_ir.AST_CONTAINER_TYPES) else v)
     return out
 
 
@@ -420,8 +423,8 @@ def _w31_stamp(before, local_map, site, unmerged=()):
     site for [W31-LOOPLP]."""
     stamped = 0
     for k, v in local_map.items():
-        if before.get(k) is not v and isinstance(v, dict):
-            nv = dict(v)
+        if before.get(k) is not v and isinstance(v, synth_ir.AST_NODE_TYPES):
+            nv = synth_ir.shallow_copy(v)
             nv["__w31lp"] = True
             if unmerged and k.split('[', 1)[0] in unmerged:
                 nv["__w31um"] = True
@@ -687,7 +690,7 @@ def _merge_proc_const(dst, branch_pcs):
 
 def _snapshot_mux_for_ssa(root, _memo=None):
     """Iterative post-order clone of ArtificialMux nodes and ancestor spine to avoid cycles."""
-    if not isinstance(root, (dict, list)):
+    if not isinstance(root, synth_ir.AST_CONTAINER_TYPES):
         return root
     if _memo is None:
         _memo = {}
@@ -698,10 +701,10 @@ def _snapshot_mux_for_ssa(root, _memo=None):
     while frames:
         st, cur = frames.pop()
         if st == 0:
-            if not isinstance(cur, (dict, list)):
+            if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
                 results.append((cur, False))
                 continue
-            if isinstance(cur, dict) and cur.get("__snap_frozen"):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("__snap_frozen"):
                 results.append((cur, False))
                 continue
             cid = id(cur)
@@ -715,8 +718,8 @@ def _snapshot_mux_for_ssa(root, _memo=None):
                 continue
             in_progress.add(cid)
             cycle_flags.append(False)
-            if isinstance(cur, dict):
-                items = [(k, v) for k, v in cur.items() if isinstance(v, (dict, list))]
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
+                items = [(k, v) for k, v in cur.items() if isinstance(v, synth_ir.AST_CONTAINER_TYPES)]
                 frames.append((1, (cid, cur, items, True)))
                 for _k, v in reversed(items):
                     frames.append((0, v))
@@ -739,7 +742,7 @@ def _snapshot_mux_for_ssa(root, _memo=None):
             if is_dict:
                 is_mux = cur.get("kind") == "ArtificialMux"
                 if is_mux or any_chg:
-                    nd = dict(cur)
+                    nd = synth_ir.shallow_copy(cur)
                     for (k, _ov), (nv, chg) in zip(items, child_res):
                         if chg:
                             nd[k] = nv

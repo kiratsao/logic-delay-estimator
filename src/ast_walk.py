@@ -4,6 +4,7 @@ import logging
 import copy
 import time
 import fo4_state
+import synth_ir
 import ast_decl
 import ast_inline
 import ast_loops
@@ -965,9 +966,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                    _stop_r, bound, cmp_op, step, n, _lhs_names)
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split('[', 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
             ast_inline._poison_modified_scalars(item, scalar_env, func_map=func_map)
             walk_json_for_assignments(item, local_map, active_conds, func_map, hdr_cm, param_types=hdr_pt,
@@ -1027,9 +1028,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                        item.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
-                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                     ast_subst._mark_proc_dirty(_mk)
-                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                    local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 with fo4_state.CompositeScope(
                     fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
@@ -1061,9 +1062,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                    item.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
         else:
             def _cf_wl_init(lv):
@@ -1132,9 +1133,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                            item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                 _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                 for _mk, _mv in local_map.items():
-                                    if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                         ast_subst._mark_proc_dirty(_mk)
-                                        local_map[_mk] = {**_mv, "__capped": _site}
+                                        local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 _saw_brk = False
                 with fo4_state.CompositeScope(
@@ -1188,9 +1189,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                    item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
         ast_inline._poison_modified_scalars(item, scalar_env, func_map=func_map)
         walk_json_for_assignments(item, local_map, active_conds, func_map, _eff_cm, param_types=_eff_pt,
@@ -1946,9 +1947,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _lhs_u = ast_decl._unwrap_prop_seq(lhs_f)
                     while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
                         _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
-                    _rhs_reg = ({**rhs, "__concat_lhs": True}
+                    _rhs_reg = (synth_ir.with_fields(rhs, {"__concat_lhs": True})
                                 if (isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                                    and len(_lhs_sigs) > 1 and isinstance(rhs, dict))
+                                    and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES))
                                 else rhs)
                     for lhs_name in _lhs_sigs:
                         ast_subst._record_param_sym_lhs(lhs_name, _rhs_reg, cur_cm, cur_ucm, is_ff=_is_ff, lhs_node=lhs_f)
@@ -1980,9 +1981,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _lhs_u = ast_decl._unwrap_prop_seq(lhs_f)
                 while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
                     _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
-                _rhs_reg = ({**rhs, "__concat_lhs": True}
+                _rhs_reg = (synth_ir.with_fields(rhs, {"__concat_lhs": True})
                             if (isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                                and len(_lhs_sigs) > 1 and isinstance(rhs, dict))
+                                and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES))
                             else rhs)
                 for lhs_name in _lhs_sigs:
                     ast_subst._record_param_sym_lhs(lhs_name, _rhs_reg, cur_cm, cur_ucm, is_ff=_is_ff, lhs_node=lhs_f)
@@ -2236,9 +2237,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                    bound, cmp_op, step, n, _lhs_names)
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split('[', 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         _psig_warn_once(("unroll-cap", "behavioral-for", loop_var),
                                         "behavioral for-loop unroll hit the %d cap "
                                         "-- iterations beyond the cap DROPPED (under-count)"
@@ -2346,9 +2347,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                                    _inv_cond, _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                         for _mk, _mv in local_map.items():
-                                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                                 ast_subst._mark_proc_dirty(_mk)
-                                                local_map[_mk] = {**_mv, "__capped": _site}
+                                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                                     return
                             _saw_brk = False
                             with fo4_state.CompositeScope(
@@ -2386,9 +2387,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                                _inv_cond, _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                     _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                     for _mk, _mv in local_map.items():
-                                        if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                        if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                             ast_subst._mark_proc_dirty(_mk)
-                                            local_map[_mk] = {**_mv, "__capped": _site}
+                                            local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                             return
             _can_for_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
@@ -2459,9 +2460,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                        json_node.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
-                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                     ast_subst._mark_proc_dirty(_mk)
-                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                    local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 with fo4_state.CompositeScope(
                     fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls),
@@ -2485,9 +2486,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                    json_node.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
             _can_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
@@ -2558,9 +2559,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                            _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                 _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                 for _mk, _mv in local_map.items():
-                                    if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                         ast_subst._mark_proc_dirty(_mk)
-                                        local_map[_mk] = {**_mv, "__capped": _site}
+                                        local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 _saw_brk = False
                 with fo4_state.CompositeScope(
@@ -2597,9 +2598,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                    _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
             if _wrsn == "unrecognised-step":
                 _ms = ast_loops._extract_while_bounded_multistep(_eff_while_node, _wl_init, _wl_cm, is_do_while=_is_dw)
@@ -3199,7 +3200,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     for _mk, _mv in local_map.items():
                         if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
                             ast_subst._mark_proc_dirty(_mk)
-                            local_map[_mk] = {**_mv, "__capped": _site}
+                            local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                     _psig_warn_once(("unroll-cap", "loop-generate", gv),
                                     "generate-for unroll hit the %d cap -- "
                                     "slots beyond the cap DROPPED (under-count)"
@@ -3334,9 +3335,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
                 _is_concat_lhs = (
                     isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                    and len(_lhs_sigs) > 1 and isinstance(rhs, dict)
+                    and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES)
                 )
-                _rhs_reg = {**rhs, "__concat_lhs": True} if _is_concat_lhs else rhs
+                _rhs_reg = synth_ir.with_fields(rhs, {"__concat_lhs": True}) if _is_concat_lhs else rhs
                 for lhs_name in _lhs_sigs:
                     _rhs_eff = _rhs_reg if _is_concat_lhs else _wrap_dyn_write_rhs(_rhs_reg, lhs_f, lhs_name, const_map)
                     ast_subst._record_param_sym_lhs(lhs_name, _rhs_eff, const_map, unroll_const_map, is_ff=False, lhs_node=lhs_f)
@@ -3416,9 +3417,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
         _is_concat_lhs = (
             isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-            and len(_lhs_sigs) > 1 and isinstance(rhs, dict)
+            and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES)
         )
-        _rhs_reg = {**rhs, "__concat_lhs": True} if _is_concat_lhs else rhs
+        _rhs_reg = synth_ir.with_fields(rhs, {"__concat_lhs": True}) if _is_concat_lhs else rhs
         for lhs_name in _lhs_sigs:
             _rhs_eff = (_rhs_reg if (is_ff or _is_concat_lhs)
                         else _wrap_dyn_write_rhs(_rhs_reg, lhs_f, lhs_name, const_map))

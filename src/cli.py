@@ -25,6 +25,7 @@ import cache_contract
 import cache_store
 import delay_calc
 import fo4_state
+import synth_ir
 import hierarchy
 import incremental
 import knobs
@@ -3007,16 +3008,16 @@ def _main_impl():
         hits = 0
         for sig, rhs in global_signal_map.items():
             if needle not in sig: continue
-            if not isinstance(rhs, dict) or rhs.get("kind") != "ArtificialMux": continue
+            if not isinstance(rhs, synth_ir.AST_NODE_TYPES) or rhs.get("kind") != "ArtificialMux": continue
             br = rhs.get("branches", []) or rhs.get("operands", []) or []
             sel = rhs.get("selects", []) or []
             print(f"  {sig}")
             print(f"    branches ({len(br)}):")
             for i, b in enumerate(br[:16]):
                 bk = b.get(
-"kind", "?") if isinstance(b, dict) else type(b).__name__
-                bc = _eval_const_int(b) if isinstance(b, dict) else None
-                snip = _operand_snippet(b) if isinstance(b, dict) else "?"
+"kind", "?") if isinstance(b, synth_ir.AST_NODE_TYPES) else type(b).__name__
+                bc = _eval_const_int(b) if isinstance(b, synth_ir.AST_NODE_TYPES) else None
+                snip = _operand_snippet(b) if isinstance(b, synth_ir.AST_NODE_TYPES) else "?"
                 print(f"      [{i}] kind={bk}, const={bc}, snippet={snip!r}")
             if len(br) > 16: print(f"      ... ({len(br) - 16} more)")
             print(f"    selects ({len(sel)}):")
@@ -5105,7 +5106,7 @@ def _main_impl():
                 _drv = global_signal_map.get(_nm)
                 if _drv is None:
                     _dkind = "none"
-                elif isinstance(_drv, dict):
+                elif isinstance(_drv, synth_ir.AST_NODE_TYPES):
                     _dkind = {"PortCrossing": "port",
                               "ArtificialMux": "mux"}.get(
                                   _drv.get("kind", ""), "comb")

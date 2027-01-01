@@ -13,6 +13,7 @@ containers, and exception classes.
 from dataclasses import dataclass
 from types import MappingProxyType
 from knobs import env_present, env_raw
+import synth_ir
 import bisect
 import re
 import sys
@@ -2584,6 +2585,8 @@ def _shard_enc(v, _budget=None):
         _budget[0] += 1
         if _budget[0] > 150000:
             raise _ShardTooBigError("node-budget")
+    if isinstance(v, synth_ir.SynthNode):
+        return synth_ir.to_shard_tag(v, lambda _x: _shard_enc(_x, _budget))
     if isinstance(v, dict):
         if all(isinstance(_k, str) for _k in v):
             return {_k: _shard_enc(_x, _budget) for _k, _x in v.items()}
@@ -2605,6 +2608,8 @@ def _shard_enc(v, _budget=None):
 
 def _shard_dec(v):
     if isinstance(v, dict):
+        if "__synth__" in v and len(v) == 1:
+            return synth_ir.from_shard_tag(v["__synth__"], _shard_dec)
         if "__tk__" in v and len(v) == 1:
             return {_shard_dec(_k): _shard_dec(_x) for _k, _x in v["__tk__"]}
         if "__t__" in v and len(v) == 1:
