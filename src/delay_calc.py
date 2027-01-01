@@ -183,7 +183,6 @@ _STATE_ONLY = frozenset({
     '_W31B_KEYS',
     '_W31B_MSTACK',
     '_W31C_MUTE',
-    '_W31_CEVAL_BIN',
     '_W31_DK',
     '_W31_DLEAF',
     '_W31_DOUT',
@@ -664,8 +663,11 @@ class _FacadeModule(_types.ModuleType):
         raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
 
     def __setattr__(self, name, value):
+        if name.startswith("__") and name.endswith("__"):
+            super().__setattr__(name, value)
+            return
         owner = _OWNER_MAP.get(name)
-        if owner is not None:
+        if owner is not None and owner in _SUBMODULES:
             setattr(owner, name, value)
         for sub in _SUBMODULES:
             if name in sub.__dict__:
