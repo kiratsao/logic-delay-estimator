@@ -4,22 +4,6 @@ import sys as _sys
 import types as _types
 from types import MappingProxyType as _MappingProxyType
 
-import cli_elab
-import cli_support
-
-from cli_elab import (
-    _FLIST_ARG_OPTS, _TRUNC_ROOTS_ON, _ab_find_child_inst, _ab_find_hier_insts,
-    _ab_find_parents, _ab_iter_modules, _ab_prepare, _ab_select_target, _ab_sentinel_params,
-    _ab_verify_and_report, _b1_closure_files, _build_single_unit_compilation,
-    _build_single_unit_tree, _compile_single_unit_tree, _fail_on_error_diags, _flist_collect,
-    _flist_resolve, _hier_children, _hier_resolve, _hier_scope_of, _load_pyslang,
-    _pyslang_version_str,
-)
-from cli_support import (
-    _CACHE_BYPASS_KNOBS, _WalkTraceSink, _build_arg_parser, _build_filtered_report,
-    _cache_bypass_reason, _is_terminal_signal, _near_miss_candidates, _path_text,
-    _resolve_featab_key, _walk_tag, _walk_tag_seed, _walk_trace_dump, _write_filtered_report,
-)
 import sys
 import os
 import gc
@@ -74,6 +58,22 @@ from ast_extract import (
     _psig_of_body, _reachable_visit_key, _scan_bare_ifgen, extract_function_decls,
     extract_param_types, extract_param_values, _census_scan_wrapper_params,
     parse_module_interface, walk_json_for_assignments,
+)
+import cli_elab
+import cli_support
+
+from cli_elab import (
+    _FLIST_ARG_OPTS, _TRUNC_ROOTS_ON, _ab_find_child_inst, _ab_find_hier_insts,
+    _ab_find_parents, _ab_iter_modules, _ab_prepare, _ab_select_target, _ab_sentinel_params,
+    _ab_verify_and_report, _b1_closure_files, _build_single_unit_compilation,
+    _build_single_unit_tree, _compile_single_unit_tree, _fail_on_error_diags, _flist_collect,
+    _flist_resolve, _hier_children, _hier_resolve, _hier_scope_of, _load_pyslang,
+    _pyslang_version_str,
+)
+from cli_support import (
+    _CACHE_BYPASS_KNOBS, _WalkTraceSink, _build_arg_parser, _build_filtered_report,
+    _cache_bypass_reason, _is_terminal_signal, _near_miss_candidates, _path_text,
+    _resolve_featab_key, _walk_tag, _walk_tag_seed, _walk_trace_dump, _write_filtered_report,
 )
 
 __all__ = ['_build_arg_parser', 'main']
@@ -565,6 +565,7 @@ def _main_impl():
                     f"_node_is_const_subtree / _is_parameter_name / _operand_snippet / "
                     f"extract_signals")
 
+    _elab_services = None
     cfg = {"macro_defines": [], "debug_signals": [], "prune_instance_substrings": [], "debug_module_dump": []}
     if args.config:
         try:
@@ -3261,12 +3262,15 @@ def _main_impl():
     # _is_parameter_name / get_bit_width_from_elaborator is captured and its
     # [HOTSPOT] labels still fire. Then bundle the invariant delay-phase state; the
     # per-root current_path (seed) is set on the ctx just before each call.
-    delay_calc.set_elab_services(hierarchy._is_parameter_name,
-                                 hierarchy.get_bit_width_from_elaborator,
-                                 hierarchy._lazy_splice_for,
-                                 hierarchy._inst_params,          # W23-C
-                                 hierarchy._inst_all_params)
-    delay_calc._w31_reset(global_signal_map, elab_inst_map)       # W31-UNDER
+    delay_calc.set_elab_services(
+        hierarchy._is_parameter_name,
+        hierarchy.get_bit_width_from_elaborator,
+        hierarchy._lazy_splice_for,
+        hierarchy._inst_params,
+        hierarchy._inst_all_params,
+    )
+    _elab_services = delay_memo._COMPAT_ELAB_SERVICES
+    delay_calc._w31_reset(global_signal_map, elab_inst_map, services=_elab_services)       # W31-UNDER
     if not delay_calc._W31_OFF:
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "
                     "guard's scan, 50.47): %.2fs, %d signals resolved, %d "
@@ -3336,7 +3340,7 @@ def _main_impl():
                     )
                     memo["@hits"] = 0
                     memo["@misses"] = 0
-    _ctx = delay_calc.RunCtx(_walk_signal_map, memo, None, rhs_dependencies, elab_inst_map)
+    _ctx = delay_calc.RunCtx(_walk_signal_map, memo, None, rhs_dependencies, elab_inst_map, services=_elab_services)
 
     _gc_froze = False
 
@@ -5110,7 +5114,7 @@ def _main_impl():
             _dmod = _fan_module(_scope)
             _w = None
             if _dmod:
-                _w, _wr = _r3_chain(_dmod, ((_leaf, ()),))
+                _w, _wr = _r3_chain(_dmod, ((_leaf, ()),), services=_elab_services)
             _sites = _e[1]
             _cross = (_dkind == "port") or any(
                 s[1].startswith("<conn") for s in _sites)
@@ -6136,6 +6140,21 @@ class _FacadeModule(_types.ModuleType):
                 setattr(sub, name, value)
         if name not in _STATE_ONLY:
             super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            super().__delattr__(name)
+            return
+        deleted = False
+        owner = _OWNER_MAP.get(name)
+        if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
+            delattr(owner, name)
+            deleted = True
+        if name in self.__dict__:
+            super().__delattr__(name)
+            deleted = True
+        if not deleted:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
 
 
 _sys.modules[__name__].__class__ = _FacadeModule

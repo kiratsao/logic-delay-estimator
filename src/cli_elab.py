@@ -514,8 +514,14 @@ def _ab_prepare(trees, top, logger):
       - 0 parents mid-ascent  -> WARN + root at the highest ancestor found.
       - >1 parents / >1 sites -> take the FIRST + WARN listing all.
     """
-    fo4_state._AUTOBIND = {"active": False, "top": top, "sentinels": [],
-                           "chain": [], "top_mod_json": None}
+    fo4_state._AUTOBIND.clear()
+    fo4_state._AUTOBIND.update({
+        "active": False,
+        "top": top,
+        "sentinels": [],
+        "chain": [],
+        "top_mod_json": None,
+    })
     if not top:
         return top
     top_node = None
@@ -830,10 +836,15 @@ def _hier_resolve(top_instances, args, logger):
                 continue
             if get_safe(_p, "isOverridden", False):
                 all_default = False
-    fo4_state._HIER = {"active": True, "path": args.hier,
-                       "hierarchicalPath": get_safe(target, "hierarchicalPath", ""),
-                       "inst_name": get_safe(target, "name", ""),
-                       "definition": _defn, "params": params}
+    fo4_state._HIER.clear()
+    fo4_state._HIER.update({
+        "active": True,
+        "path": args.hier,
+        "hierarchicalPath": get_safe(target, "hierarchicalPath", ""),
+        "inst_name": get_safe(target, "name", ""),
+        "definition": _defn,
+        "params": params,
+    })
     logger.info(f"[hier] analyzing instance "
                 f"{get_safe(target, 'hierarchicalPath', '')!r} (definition "
                 f"'{_defn}'); key params: {params or '(none)'}")

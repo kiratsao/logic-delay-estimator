@@ -1066,8 +1066,8 @@ def _r3_type_name(type_node):
 # LRM-fixed integer atom widths (explicit keywords only -- a DEFAULT enum
 # base or an implicit type is deliberately NOT defaulted to int/32: synthesis
 # recodes enum encodings, so billing 32b there would be a guess).
-_R3_ATOM_DIMS = {"IntType": (32,), "IntegerType": (32,), "ByteType": (8,),
-                 "ShortIntType": (16,), "LongIntType": (64,)}
+_R3_ATOM_DIMS = fo4_state.external_state_var("ast_decl", "_R3_ATOM_DIMS", lambda: {"IntType": (32,), "IntegerType": (32,), "ByteType": (8,),
+                 "ShortIntType": (16,), "LongIntType": (64,)}, "preserve_across_runs", "shared_readonly", "frontend")
 
 
 def _w19_collect_param_leaves(mod_json):
@@ -2399,10 +2399,10 @@ def parse_module_interface(mod_json, port_dict, inst_list):
 # ---------------------------------------------------------
 # Timing Calculation Engine
 # ---------------------------------------------------------
-fo4_state._BIT_WIDTH_CACHE = {}  # absolute_path -> bit_width; cleared per main() run.
+# absolute_path -> bit_width; cleared per main() run.
 
 
-fo4_state._SCAN_CACHE = {}  # SCANCACHE (ledger 50.54): (body, name) -> symbol; same lifetime.
+# SCANCACHE (ledger 50.54): (body, name) -> symbol; same lifetime.
 
 
 # beta2 width channel: instance path -> deep-found psig body, for sites whose
@@ -2413,4 +2413,3 @@ fo4_state._SCAN_CACHE = {}  # SCANCACHE (ledger 50.54): (body, name) -> symbol; 
 # under a deferred chain probes width 1 and reduction stages degenerate to
 # Wire 0 (the real-design `(|u_or.in_trans[0])` op='Wire' lines: a NumIn=100
 # reduction billed at ZERO cost).
-fo4_state._PSIG_WIDTH_BODIES = {}

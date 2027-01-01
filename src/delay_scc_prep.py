@@ -63,25 +63,25 @@ def _agg_relation(request, winner):
 # alias / containment / overlap as NOT-outside. The POSITIVE rows are what
 # stop a classifier that answers "undecidable" to everything from passing
 # vacuously -- the w13_foldneg lesson.
-_AGG_SELFTEST_SIG = [
+_AGG_SELFTEST_SIG = fo4_state.external_state_var("delay_scc_prep", "_AGG_SELFTEST_SIG", lambda: [
     ("v[2:2]", "v[2]"), ("tgt_sel[0][1-1:0]", "tgt_sel[0][0]"),
     ("v[1-1]", "v[0]"), ("r[1-1][0]", "r[0][0]"),
     ("acc[idx[0]]", None), ("acc[g]", None), ("x[1 +: 2]", None),
     ("x[2'd1]", None),
-]
+], "preserve_across_runs", "shared_readonly", "delay_walk")
 
 
-_AGG_SELFTEST_NOT_OUTSIDE = [
+_AGG_SELFTEST_NOT_OUTSIDE = fo4_state.external_state_var("delay_scc_prep", "_AGG_SELFTEST_NOT_OUTSIDE", lambda: [
     ("v[2]", "v[2:2]"), ("x[0]", "x[0:0]"),          # ALIAS: same bit
     ("r[0]", "r[0][1]"), ("arr[0]", "arr[0].f"),     # CONTAINMENT
     ("v[1:0]", "v[0]"), ("v[2:1]", "v[1:0]"),        # OVERLAP
-]
+], "preserve_across_runs", "shared_readonly", "delay_walk")
 
 
-_AGG_SELFTEST_OUTSIDE = [
+_AGG_SELFTEST_OUTSIDE = fo4_state.external_state_var("delay_scc_prep", "_AGG_SELFTEST_OUTSIDE", lambda: [
     ("v[1:0]", "v[3]"), ("r[0][0]", "r[1][0]"), ("v[0]", "v[1]"),
     ("v[1:0]", "v[3:2]"),
-]
+], "preserve_across_runs", "shared_readonly", "delay_walk")
 
 
 def _agg_selftest():
@@ -511,9 +511,10 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
                 if isinstance(_it, (dict, list)):
                     _stk.append(_it)
     nm0 = extract_single_name(expr)
-    if nm0 and delay_memo._is_parameter_name(nm0, elaborator_inst_map):
+    _is_param = delay_memo._ACTIVE_SERVICES[0].is_parameter_name
+    if nm0 and _is_param(nm0, elaborator_inst_map):
         return False
-    if nm0 and '[' in nm0 and delay_memo._is_parameter_name(nm0.split('[')[0], elaborator_inst_map):
+    if nm0 and '[' in nm0 and _is_param(nm0.split('[')[0], elaborator_inst_map):
         return False
     for nm in extract_signals(expr):
         cleaned = nm

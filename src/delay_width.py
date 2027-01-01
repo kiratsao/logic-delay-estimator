@@ -484,10 +484,11 @@ def _r3_sel_width(sel_text, mod):
         st = st.replace(fo4_state._R3_INST[0] + ".", "")
     _ovs = ()
     if fo4_state._R3_INST[0] and fo4_state._R3_ELABMAP[0] is not None:
-        if delay_memo._inst_all_params_svc is not None:
-            _ovs = delay_memo._inst_all_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0]) or ()
-        elif delay_memo._inst_params_svc is not None:
-            _ov0 = delay_memo._inst_params_svc(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0])
+        _svcs = delay_memo._ACTIVE_SERVICES[0]
+        if _svcs.inst_all_params is not None:
+            _ovs = _svcs.inst_all_params(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0]) or ()
+        elif _svcs.inst_params is not None:
+            _ov0 = _svcs.inst_params(fo4_state._R3_INST[0], fo4_state._R3_ELABMAP[0])
             _ovs = (_ov0,) if _ov0 else ()
     if len(_ovs) > 1:
         _rk = tuple(sorted(set(fo4_state._IDENT_RE.findall(st))))
@@ -770,9 +771,12 @@ def _r3_chain_from(state, data, mod):
         state = (member[0], member[1], member[2])
 
 
-def _r3_chain(mod, data):
+def _r3_chain(mod, data, services=None):
     """Resolve a DATA-segment chain in module scope: base DECLARATION,
     then _r3_chain_from. -> (width, None) or (None, reason)."""
+    if services is not None:
+        with delay_memo._ServicesScope(services):
+            return _r3_chain(mod, data)
     entry = fo4_state._R3_DECL.get(mod, {}).get(data[0][0])
     if entry is None:
         return None, "base-not-found"
@@ -2058,7 +2062,7 @@ def _is_proven_1b(expr_node, elaborator_inst_map):
     nm = extract_single_name(cur)
     if not nm or "[?]" in nm or ":" in nm:
         return False
-    w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, nm)
+    w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, nm)
     return bool(w == 1 and not fo4_state._LAST_WIDTH_DEFAULTED[0])
 
 
@@ -2152,7 +2156,7 @@ def _make_strict_width_fn(global_signal_map, elaborator_inst_map):
         ):
             nm = extract_single_name(cur)
             if nm and "[?]" not in nm and ":" not in nm and not _has_part_select(cur):
-                ew = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                ew = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, nm)
                 if ew > 0 and not fo4_state._LAST_WIDTH_DEFAULTED[0]:
                     return ew
             return 1 if _is_proven_1b(cur, elaborator_inst_map) else None
@@ -2394,10 +2398,10 @@ def _collect_dyn_sels_from_sel(sel_node, depth=0):
 #     leaking into real wires through the output PortCrossing + mux merge.
 # Because the delay loop's `roots` snapshot is taken before tracing, spliced
 # child-internal keys never become report endpoints.
-fo4_state._LAZY_SITES = {}   # child instance path -> build_hybrid_hierarchy args, or None (blocked)
+# child instance path -> build_hybrid_hierarchy args, or None (blocked)
 
 
-fo4_state._SITE_OCC = {}     # (parent def name, child inst name) -> [n_concrete, n_uninstantiated]
+# (parent def name, child inst name) -> [n_concrete, n_uninstantiated]
 
 
 # Defs reachable WITHOUT generate descent (the pre-descent baseline rule).
@@ -2407,7 +2411,6 @@ fo4_state._SITE_OCC = {}     # (parent def name, child inst name) -> [n_concrete
 # flop _dpin inside a generate-nested instance of a plain-reachable module
 # was a report root at baseline and must stay one). This makes lazy-splice
 # strictly additive over the baseline universe.
-fo4_state._PLAIN_REACHABLE = set()
 
 
 def _decl_node_width(n):
@@ -2616,8 +2619,9 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True
                                 return bw
                 except Exception:
                     continue
-    if bare_fallback and delay_memo.get_bit_width_from_elaborator is not None:
-        w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, m_tag.rsplit(".", 1)[-1])
+    _gbw = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator
+    if bare_fallback and _gbw is not None:
+        w = _gbw(elaborator_inst_map, m_tag.rsplit(".", 1)[-1])
         if isinstance(w, int) and w > 1:
             return w
     return 0
@@ -2846,7 +2850,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                     continue
                 if cur.get("kind", "") in _SIG_LEAF_KINDS:
                     nm = get_node_name(cur)
-                    w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, nm) if nm else 0
+                    w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, nm) if nm else 0
                     if w <= 1 and nm:
                         w = _gen_mangled_r3_width(nm, elaborator_inst_map)
                     res = w if w > 1 else 0
@@ -3110,13 +3114,13 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 full_name = nm
                 break
             if full_name:
-                w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, full_name)
+                w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, full_name)
                 if w > 1: return w
             right = n.get("right") or n.get("name") or n.get("member")
             if isinstance(right, dict):
                 right_name = extract_single_name(right)
                 if right_name:
-                    w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, right_name)
+                    w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, right_name)
                     if w > 1: return w
             # Drill failed entirely. Return 0 -> _node_width caller
             # treats as 1, a safer pessimistic value than the LEFT's
@@ -3143,12 +3147,12 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             if _has_part_select(n):
                 for nm in extract_signals(n):
                     base = nm.split('[')[0] if '[' in nm else nm
-                    w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, base)
+                    w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, base)
                     if w <= 1 and base:
                         w = _gen_mangled_r3_width(base, elaborator_inst_map)
                     if w > 1: return w
             for nm in extract_signals(n):
-                w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, nm)
                 if w <= 1 and nm:
                     w = _gen_mangled_r3_width(nm, elaborator_inst_map)
                 if w > 1: return w
@@ -3156,7 +3160,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         if kind == "IdentifierName":
             best = _decl_node_width(n)
             for nm in extract_signals(n):
-                w = delay_memo.get_bit_width_from_elaborator(elaborator_inst_map, nm)
+                w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, nm)
                 if w <= 1 and nm:
                     w = _gen_mangled_r3_width(nm, elaborator_inst_map)
                 if w > best: best = w
@@ -3240,7 +3244,8 @@ def _inst_overlay_pm_for_node(node):
     outside a real cli run), or the instance has no elaborated parameters
     at all -- callers keep today's _GLOBAL_PARAM_VALUES-only behavior
     UNCHANGED on None. Never mutates fo4_state._GLOBAL_PARAM_VALUES."""
-    if delay_memo._inst_params_svc is None or fo4_state._R3_ELABMAP[0] is None:
+    _ip_svc = delay_memo._ACTIVE_SERVICES[0].inst_params
+    if _ip_svc is None or fo4_state._R3_ELABMAP[0] is None:
         return None
     names = extract_signals(node)
     if not names:
@@ -3250,10 +3255,10 @@ def _inst_overlay_pm_for_node(node):
         return None
     inst_path = base.rsplit(".", 1)[0]
     elab = fo4_state._R3_ELABMAP[0]
-    ov = delay_memo._inst_params_svc(inst_path, elab)
+    ov = _ip_svc(inst_path, elab)
     while not ov and not _is_inst_boundary(inst_path) and "." in inst_path:
         inst_path = inst_path.rsplit(".", 1)[0]
-        ov = delay_memo._inst_params_svc(inst_path, elab)
+        ov = _ip_svc(inst_path, elab)
     mod_pm = None
     body = (elab.get(inst_path) if elab is not None else None) or fo4_state._PSIG_WIDTH_BODIES.get(inst_path)
     if body is not None:
@@ -3273,7 +3278,8 @@ def _inst_overlay_pm_for_node(node):
 
 def _inst_overlay_pms_for_node(node, ref_ids=None):
     """Return (inst_path, [(ov_i, pm_i), ...]) across all live slot bodies for `node`."""
-    if (delay_memo._inst_params_svc is None and delay_memo._inst_all_params_svc is None) or fo4_state._R3_ELABMAP[0] is None:
+    _svcs = delay_memo._ACTIVE_SERVICES[0]
+    if (_svcs.inst_params is None and _svcs.inst_all_params is None) or fo4_state._R3_ELABMAP[0] is None:
         return (None, ())
     names = extract_signals(node)
     if not names:
@@ -3284,16 +3290,16 @@ def _inst_overlay_pms_for_node(node, ref_ids=None):
     inst_path = base.rsplit(".", 1)[0]
     elab = fo4_state._R3_ELABMAP[0]
     ovs = ()
-    if delay_memo._inst_all_params_svc is not None:
-        ovs = delay_memo._inst_all_params_svc(inst_path, elab) or ()
+    if _svcs.inst_all_params is not None:
+        ovs = _svcs.inst_all_params(inst_path, elab) or ()
         while not ovs and not _is_inst_boundary(inst_path) and "." in inst_path:
             inst_path = inst_path.rsplit(".", 1)[0]
-            ovs = delay_memo._inst_all_params_svc(inst_path, elab) or ()
+            ovs = _svcs.inst_all_params(inst_path, elab) or ()
     else:
-        ov0 = delay_memo._inst_params_svc(inst_path, elab)
+        ov0 = _svcs.inst_params(inst_path, elab)
         while not ov0 and not _is_inst_boundary(inst_path) and "." in inst_path:
             inst_path = inst_path.rsplit(".", 1)[0]
-            ov0 = delay_memo._inst_params_svc(inst_path, elab)
+            ov0 = _svcs.inst_params(inst_path, elab)
         ovs = (ov0,) if ov0 else ()
     if ref_ids is not None and len(ovs) > 1:
         _rk = tuple(sorted(set(ref_ids)))
@@ -3367,7 +3373,8 @@ def _inst_path_and_overlay_for_node(node):
     Duplicated rather than threaded through that helper's return value so
     the existing width-resolution path stays byte-for-byte unchanged.
     (None, None) on any of the same no-overlay conditions it checks."""
-    if delay_memo._inst_params_svc is None or fo4_state._R3_ELABMAP[0] is None:
+    _ip_svc = delay_memo._ACTIVE_SERVICES[0].inst_params
+    if _ip_svc is None or fo4_state._R3_ELABMAP[0] is None:
         return None, None
     names = extract_signals(node)
     if not names:
@@ -3376,10 +3383,10 @@ def _inst_path_and_overlay_for_node(node):
     if "." not in base:
         return None, None
     inst_path = base.rsplit(".", 1)[0]
-    ov = delay_memo._inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
+    ov = _ip_svc(inst_path, fo4_state._R3_ELABMAP[0])
     while not ov and not _is_inst_boundary(inst_path) and "." in inst_path:
         inst_path = inst_path.rsplit(".", 1)[0]
-        ov = delay_memo._inst_params_svc(inst_path, fo4_state._R3_ELABMAP[0])
+        ov = _ip_svc(inst_path, fo4_state._R3_ELABMAP[0])
     return (inst_path, ov) if ov else (None, None)
 
 
@@ -3580,7 +3587,7 @@ def _part_select_width(node):
     return 0
 
 
-fo4_state._NODE_WIDTH_CACHE = {}  # id(node) -> width; cleared per run.
+# id(node) -> width; cleared per run.
 
 
 # Bounded diagnostics for the two real-design correctness gaps the
@@ -3593,10 +3600,8 @@ fo4_state._NODE_WIDTH_CACHE = {}  # id(node) -> width; cleared per run.
 # Both are flushed once per main() at the end of the calc phase. Caps
 # are hard-coded so a real design with 500+ candidates can't blow the
 # log size.
-fo4_state._MUX_DIAG   = {"hits": 0, "samples": []}
 
 
-fo4_state._WIDTH_DIAG = {"hits": 0, "samples": []}
 
 
 def _has_part_select(node):
@@ -3703,7 +3708,7 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
         if not fo4_state._CONST_NAME_RE.match(nm):
             fo4_state._NODE_CONST_CACHE[nid] = False
             return False
-        rv = delay_memo._is_parameter_name(nm, elaborator_inst_map)
+        rv = delay_memo._ACTIVE_SERVICES[0].is_parameter_name(nm, elaborator_inst_map)
         fo4_state._NODE_CONST_CACHE[nid] = rv
         return rv
 
@@ -4175,7 +4180,6 @@ fo4_state._BINOP_TEXTS = (
 # Without this cache the universal const-binop short-circuit at the top of
 # calculate_tree_delay caused O(N^2) AST traversal: every recursive entry
 # re-walked the same subtree to recompute the same answer.
-fo4_state._NODE_CONST_CACHE = {}
 
 
 def _node_binop_text(n):

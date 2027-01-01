@@ -14,7 +14,7 @@ _W31_CEVAL_TOK = re.compile(
     r"|\*\*|<<<|>>>|<<|>>|<=|>=|==|!=|&&|\|\||[()+\-*/%?:<>!~&|^])")
 # binary operator -> (precedence, function); SV: ** binds tightest and is
 # right-associative, `/` and `%` truncate toward zero
-_W31_CEVAL_BIN = {
+_W31_CEVAL_BIN = fo4_state.external_state_var("const_eval", "_W31_CEVAL_BIN", lambda: {
     "**": (9, None), "*": (8, lambda a, b: a * b), "/": (8, None),
     "%": (8, None), "+": (7, lambda a, b: a + b), "-": (7, lambda a, b: a - b),
     "<<": (6, None), ">>": (6, None), "<<<": (6, None), ">>>": (6, None),
@@ -23,7 +23,7 @@ _W31_CEVAL_BIN = {
     "==": (4, lambda a, b: int(a == b)), "!=": (4, lambda a, b: int(a != b)),
     "&": (3, lambda a, b: a & b), "^": (2, lambda a, b: a ^ b),
     "|": (1, lambda a, b: a | b), "&&": (0, lambda a, b: int(bool(a and b))),
-    "||": (-1, lambda a, b: int(bool(a or b)))}
+    "||": (-1, lambda a, b: int(bool(a or b)))}, "preserve_across_runs", "shared_readonly", "delay_walk")
 
 
 def _trunc_div(a, b):
@@ -1088,13 +1088,13 @@ def _node_has_risky_sv_op_or_unsigned(node, param_types):
     return False
 
 
-_SV_BUILTIN_WIDTHS = {
+_SV_BUILTIN_WIDTHS = fo4_state.external_state_var("const_eval", "_SV_BUILTIN_WIDTHS", lambda: {
     "IntType": (32, True),
     "IntegerType": (32, True),
     "ShortIntType": (16, True),
     "LongIntType": (64, True),
     "ByteType": (8, True),
-}
+}, "preserve_across_runs", "shared_readonly", "frontend")
 
 
 def _sv_lookup_val(nm, const_map):

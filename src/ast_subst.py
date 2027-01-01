@@ -3282,14 +3282,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
 # ---------------------------------------------------------
 # Control-Flow & AST Logic Mapper
 # ---------------------------------------------------------
-fo4_state._FOR_LOOP_DEPTH = [0]  # incremented by behavioral ForLoopStatement unroll;
+# incremented by behavioral ForLoopStatement unroll;
 
 
 # read by register_assignment to tag the origin of each branch so the
 # mux dispatcher can distinguish a for-loop one-hot fanout (decoded)
 # from a hand-written if / else-if priority chain that happens to also
 # use `sel[i]` shaped conditions.
-fo4_state._LOOP_LOCAL_FRAMES = []  # stack of name-sets, one per active behavioral
+# stack of name-sets, one per active behavioral
 
 
 # for-loop unroll. register_assignment consults the union to decide whether

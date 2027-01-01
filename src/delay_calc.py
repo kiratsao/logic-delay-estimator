@@ -12,9 +12,9 @@ import delay_walk
 import const_eval
 
 from delay_memo import (
-    DepSet, M3DepSet, RunCtx, _BRACKET_RE, _M23_ON, _M2_ALIAS, _M2_ID_KINDS, _M2_ON, _M2_SITES,
+    DepSet, ElabServices, ElabServicesProtocol, M3DepSet, RunCtx, _BRACKET_RE, _M23_ON, _M2_ALIAS, _M2_ID_KINDS, _M2_ON, _M2_SITES,
     _M3_COLS, _M3_COL_KEYS, _M3_DIFF_SAMPLE_CAP, _M3_HIST_COLS, _M3_ON, _O1_MEMO_CAP,
-    _PERF2A_CHECK, _PERF2B_CHECK, _PERF2B_OFF, _W27_AGREE_ON, _W27_DIFF_SAMPLE_CAP,
+    _PERF2A_CHECK, _PERF2B_CHECK, _PERF2B_OFF, _ServicesScope, _W27_AGREE_ON, _W27_DIFF_SAMPLE_CAP,
     _W27_PENDING_CAP, _W30_MARK, _W31_WIDE_CAP, _classify_miss_old, _diag_record_migration,
     _diag_record_miss, _intern_frozenset, _is_const_only, _m23_abort, _m23_close, _m23_evict,
     _m23_memo_reset, _m23_open, _m23_open_w4, _m23_reroute_test, _m23_stored, _m2_carry,
@@ -206,16 +206,15 @@ _STATE_ONLY = frozenset({
     '_W31_SIG',
     '_W31_UM_KEYS',
     '_W31_WIDE',
-    '_inst_all_params_svc',
-    '_inst_params_svc',
-    '_is_parameter_name',
-    '_lazy_splice_for',
-    'get_bit_width_from_elaborator',
+    '_ACTIVE_SERVICES',
 })
 _OWNER_MAP = _MappingProxyType({
     'DepSet': delay_memo,
+    'ElabServices': delay_memo,
+    'ElabServicesProtocol': delay_memo,
     'M3DepSet': delay_memo,
     'RunCtx': delay_memo,
+    '_ACTIVE_SERVICES': delay_memo,
     '_AEQ_IN_PROG': delay_width,
     '_AEQ_TRIVIA': delay_walk,
     '_AGG_SELFTEST_NOT_OUTSIDE': delay_scc_prep,
@@ -279,6 +278,7 @@ _OWNER_MAP = _MappingProxyType({
     '_PERF2B_OFF': delay_memo,
     '_PERF2B_RUN': delay_memo,
     '_PERF2B_TERM': delay_memo,
+    '_ServicesScope': delay_memo,
     '_W27_AGREE_ON': delay_memo,
     '_W27_COST': delay_memo,
     '_W27_DIFF_KEYS': delay_memo,
@@ -399,10 +399,8 @@ _OWNER_MAP = _MappingProxyType({
     '_hotspot_wrap': delay_width,
     '_ids_in_node': delay_width,
     '_in_comp_or_field_alias': delay_scc_prep,
-    '_inst_all_params_svc': delay_memo,
     '_inst_overlay_pm_for_node': delay_width,
     '_inst_overlay_pms_for_node': delay_width,
-    '_inst_params_svc': delay_memo,
     '_inst_path_and_overlay_for_node': delay_width,
     '_interleaved_scc_order': delay_scc_prep,
     '_intern_frozenset': delay_memo,
@@ -417,13 +415,11 @@ _OWNER_MAP = _MappingProxyType({
     '_is_lit_zero_node': delay_width,
     '_is_lsb0_packed_vector': delay_width,
     '_is_multi_write_entry': delay_scc_prep,
-    '_is_parameter_name': delay_memo,
     '_is_proven_1b': delay_width,
     '_is_proven_const_zero': delay_width,
     '_is_runtime_selector_expr': delay_scc_prep,
     '_is_self_q_expr': delay_width,
     '_is_var_or_net': delay_width,
-    '_lazy_splice_for': delay_memo,
     '_leading_int_brackets': delay_width,
     '_leaf_mentions_multi_write': delay_scc_prep,
     '_literal_elem_sig': delay_w31,
@@ -649,14 +645,24 @@ _OWNER_MAP = _MappingProxyType({
     '_walk_sym_aliases': delay_walk,
     '_with_signal': delay_width,
     'calculate_tree_delay': delay_walk,
-    'get_bit_width_from_elaborator': delay_memo,
     'op_fo4': delay_memo,
     'set_elab_services': delay_memo,
+})
+
+_LEGACY_SVC_ATTRS = _MappingProxyType({
+    '_is_parameter_name': 'is_parameter_name',
+    'get_bit_width_from_elaborator': 'get_bit_width_from_elaborator',
+    '_lazy_splice_for': 'lazy_splice_for',
+    '_inst_params_svc': 'inst_params',
+    '_inst_all_params_svc': 'inst_all_params',
 })
 
 
 class _FacadeModule(_types.ModuleType):
     def __getattr__(self, name):
+        svc_field = _LEGACY_SVC_ATTRS.get(name)
+        if svc_field is not None:
+            return getattr(delay_memo._ACTIVE_SERVICES[0], svc_field)
         owner = _OWNER_MAP.get(name)
         if owner is not None:
             return getattr(owner, name)
@@ -666,6 +672,10 @@ class _FacadeModule(_types.ModuleType):
         if name.startswith("__") and name.endswith("__"):
             super().__setattr__(name, value)
             return
+        svc_field = _LEGACY_SVC_ATTRS.get(name)
+        if svc_field is not None:
+            setattr(delay_memo._ACTIVE_SERVICES[0], svc_field, value)
+            return
         owner = _OWNER_MAP.get(name)
         if owner is not None and owner in _SUBMODULES:
             setattr(owner, name, value)
@@ -674,6 +684,25 @@ class _FacadeModule(_types.ModuleType):
                 setattr(sub, name, value)
         if name not in _STATE_ONLY:
             super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            super().__delattr__(name)
+            return
+        svc_field = _LEGACY_SVC_ATTRS.get(name)
+        if svc_field is not None:
+            delattr(delay_memo._ACTIVE_SERVICES[0], svc_field)
+            return
+        deleted = False
+        owner = _OWNER_MAP.get(name)
+        if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
+            delattr(owner, name)
+            deleted = True
+        if name in self.__dict__:
+            super().__delattr__(name)
+            deleted = True
+        if not deleted:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
 
 
 _sys.modules[__name__].__class__ = _FacadeModule
