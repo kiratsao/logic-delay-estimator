@@ -1,3 +1,25 @@
+"""Thin compatibility facade for Wave A1a move-only split of cli.py."""
+
+import sys as _sys
+import types as _types
+from types import MappingProxyType as _MappingProxyType
+
+import cli_elab
+import cli_support
+
+from cli_elab import (
+    _FLIST_ARG_OPTS, _TRUNC_ROOTS_ON, _ab_find_child_inst, _ab_find_hier_insts,
+    _ab_find_parents, _ab_iter_modules, _ab_prepare, _ab_select_target, _ab_sentinel_params,
+    _ab_verify_and_report, _b1_closure_files, _build_single_unit_compilation,
+    _build_single_unit_tree, _compile_single_unit_tree, _fail_on_error_diags, _flist_collect,
+    _flist_resolve, _hier_children, _hier_resolve, _hier_scope_of, _load_pyslang,
+    _pyslang_version_str,
+)
+from cli_support import (
+    _CACHE_BYPASS_KNOBS, _WalkTraceSink, _build_arg_parser, _build_filtered_report,
+    _cache_bypass_reason, _is_terminal_signal, _near_miss_candidates, _path_text,
+    _resolve_featab_key, _walk_tag, _walk_tag_seed, _walk_trace_dump, _write_filtered_report,
+)
 import sys
 import os
 import gc
@@ -24,1131 +46,92 @@ import incremental
 import knobs
 import parallel_fork
 import utils
+import ast_loops
+import delay_memo
+import delay_w31
 from const_eval import _eval_const_int, _r3_eval, _r3_expr_text
-
-
-def _load_pyslang():
-    import pyslang
-    return pyslang
-
-
-def _pyslang_version_str():
-    import importlib.metadata
-    try:
-        return importlib.metadata.version("pyslang")
-    except Exception:
-        return _load_pyslang().__version__
-from knobs import (env_flag01 as _ef01, env_float_default as _env_float_default,
-                   env_int_default as _env_int_default, env_raw)
-from reporting import (_report_sources_summary, _w31_cover_rows,
-                       _w31_gen_bound_consumed, _write_report_file)
-from utils import (_build_path_records, _make_stage, _materialize_stages,
-                   _print_path_block, _psig_warn_summary,
-                   _psig_warn_once, export_report, get_safe, get_text_safe,
-                   setup_logger, AstDepthError)
-from delay_calc import (_hotspot_wrap, _operand_snippet,
-                        _r3_chain, _w19_decl_leaf_blocklist,
-                        calculate_tree_delay)
-from hierarchy import (_build_global_param_leaves, build_hybrid_hierarchy,
-                       deepfind_census_line, scancache_census_line)
-from ast_extract import (extract_decl_widths, _has_loop_generate, _has_param_for_loop,
-                         _int_params_of_body, _psig_of_body, _reachable_visit_key,
-                         _scan_bare_ifgen, extract_function_decls, extract_param_types,
-                         extract_param_values, _census_scan_wrapper_params,
-                         parse_module_interface, walk_json_for_assignments)
+from knobs import (
+    env_flag01 as _ef01, env_float_default as _env_float_default,
+    env_int_default as _env_int_default, env_raw,
+)
+from reporting import (
+    _report_sources_summary, _w31_cover_rows, _w31_gen_bound_consumed, _write_report_file,
+)
+from utils import (
+    _build_path_records, _make_stage, _materialize_stages, _print_path_block,
+    _psig_warn_summary, _psig_warn_once, export_report, get_safe, get_text_safe, setup_logger,
+    AstDepthError,
+)
+from delay_calc import (
+    _hotspot_wrap, _operand_snippet, _r3_chain, _w19_decl_leaf_blocklist, calculate_tree_delay,
+)
+from hierarchy import (
+    _build_global_param_leaves, build_hybrid_hierarchy, deepfind_census_line,
+    scancache_census_line,
+)
+from ast_extract import (
+    extract_decl_widths, _has_loop_generate, _has_param_for_loop, _int_params_of_body,
+    _psig_of_body, _reachable_visit_key, _scan_bare_ifgen, extract_function_decls,
+    extract_param_types, extract_param_values, _census_scan_wrapper_params,
+    parse_module_interface, walk_json_for_assignments,
+)
 
 __all__ = ['_build_arg_parser', 'main']
 
-# LDE_TRUNC_ROOTS=1 (debug, read once, log only): every terminal's DEPTH_LIMIT
-# truncation count as one [TRUNC-ROOTS] line -- the W30 gate's F4 scope
-# (ledger 50.36) -- and the terminals whose walk had a guard-crossing memo
-# hit as one [GUARD-ROOTS] line. Never in json / csv / rpt.
-_TRUNC_ROOTS_ON = _ef01("LDE_TRUNC_ROOTS", "TRUNC-ROOTS", "off")
-
-
-def _flist_resolve(p, base):
-    """Resolve a filelist token to a path: CWD-relative first (matching standard
-    EDA tool behavior), then filelist-relative; if neither exists, return the
-    CWD-relative abspath so the caller's readSource raises and the LOUD guard
-    reports it (never silently drop a source)."""
-    p = os.path.expandvars(os.path.expanduser(p))
-    if os.path.isabs(p):
-        return p
-    if os.path.exists(p):
-        return os.path.abspath(p)
-    alt = os.path.join(base, p)
-    if os.path.exists(alt):
-        return os.path.abspath(alt)
-    return os.path.abspath(p)
-
-
-# M9: known options that TAKE an argument but have no estimator meaning --
-# swallow option+argument WITH a named warning so the argument can never be
-# misread as a source file.
-_FLIST_ARG_OPTS = frozenset({"-timescale"})
-
-
-def _flist_collect(fpath, incdirs, defines, sources, seen, logger=None, ylib_dirs=None):
-    """Parse a Verilog command-file (.f): +incdir+ (one or many '+'-joined
-    dirs), +define+, -y <dir>, -v <file>, nested -f/-F <file>, '//' and '#'
-    comments, quoted paths (shlex), blank lines, and one-or-many tokens per
-    line. Appends to incdirs/defines/sources in file order; recurses nested
-    filelists once per path (seen-guarded). M9 (fail-loud): an unparseable
-    line raises; unrecognized options are dropped WITH a named WARNING (never
-    silently); known argument-taking options consume their argument. No
-    pyslang here -- pure text."""
-    _log = logger or logging.getLogger(__name__)
-    fpath = os.path.abspath(fpath)
-    if fpath in seen:
-        return
-    seen.add(fpath)
-    base = os.path.dirname(fpath)
-    toks = []
-    with open(fpath) as fh:
-        for _ln, raw in enumerate(fh, 1):
-            line = raw.split("//", 1)[0]   # legacy '//' comments, anywhere on the line
-            try:
-                # shlex: '#' comments + quoted paths with spaces (M9)
-                toks.extend(shlex.split(line, comments=True, posix=True))
-            except ValueError as _e:       # e.g. unbalanced quote -- fail loud
-                raise RuntimeError(f"[flist] unparseable line {fpath}:{_ln}: "
-                                   f"{raw.rstrip()!r} ({_e})")
-    i, n = 0, len(toks)
-    while i < n:
-        t = os.path.expandvars(os.path.expanduser(toks[i]))
-        if t.startswith("+incdir+"):
-            for d in t[len("+incdir+"):].split("+"):
-                if d:
-                    incdirs.append(_flist_resolve(d, base))
-        elif t.startswith("+define+"):
-            for dfn in t[len("+define+"):].split("+"):
-                if dfn:
-                    defines.append(dfn)
-        elif t in ("-f", "-F") and i + 1 < n:
-            _flist_collect(_flist_resolve(toks[i + 1], base),
-                           incdirs, defines, sources, seen, logger,
-                           ylib_dirs=ylib_dirs)
-            i += 1
-        elif t == "-y" and i + 1 < n:
-            yd = _flist_resolve(toks[i + 1], base)
-            incdirs.append(yd)
-            if ylib_dirs is not None:
-                ylib_dirs.append(yd)
-            i += 1
-        elif t == "-v" and i + 1 < n:
-            sources.append(_flist_resolve(toks[i + 1], base)); i += 1
-        elif t in _FLIST_ARG_OPTS and i + 1 < n:
-            _log.warning("[flist] dropped option with argument: %s %s", t, toks[i + 1])
-            i += 1
-        elif t.startswith("+") or t.startswith("-"):
-            # other plusarg / option -- not a source; dropped, never silently (M9)
-            _log.warning("[flist] dropped unrecognized option: %s", t)
-        else:
-            sources.append(_flist_resolve(t, base))
-        i += 1
-
-
-def _build_single_unit_tree(filelists, cli_incdirs, cli_defines,
-                            cli_sources, mock_file, logger):
-    """env-compat (2026-07): the venv-rebuilt pyslang command-line API cannot do
-    filelist-expansion + --single-unit together (parseCommandLine is str-only;
-    str-form -f goes through processCommandFiles which is always MULTI-unit, so
-    per-file `include macros don't persist across files -> "unknown macro
-    `MY_FF"). Build the ONE translation unit PROGRAMMATICALLY instead:
-    SourceManager + readSource -> SourceBuffers -> SyntaxTree.fromBuffers (single
-    unit -> cross-file `include macros persist, exactly like a working
-    --single-unit command line). Returns (tree, sm, n_buffers).
-
-    W15 (autobind): parse stage split from the compile stage so the CP1 syntax
-    sentinel scan can run on the tree BEFORE the one-and-only elaboration
-    (compiling first would elaborate the bare top just to throw it away).
-
-    LOUD by design (never silent-skip; dropping RTL under-counts): raises on any
-    read failure, a null tree, or any ERROR-severity parse diagnostic
-    (structured codes, B1). `filelists` may be one path or a list (B2: EVERY
-    -f/-F on the command line is loaded, in order)."""
-    pyslang = _load_pyslang()
-    from pyslang.syntax import SyntaxTree
-    incdirs = list(cli_incdirs)
-    defines = list(cli_defines)
-    sources = list(cli_sources)
-    if isinstance(filelists, (str, os.PathLike)):
-        filelists = [filelists]
-    _flseen = set()
-    for _fl in filelists:
-        logger.info("[env-compat] loading filelist: %s", _fl)
-        _flist_collect(_fl, incdirs, defines, sources, _flseen, logger)
-    if mock_file:
-        sources.insert(0, os.path.abspath(mock_file))   # estimator macro_defines, unit-first
-    _seen = set()
-    incdirs = [d for d in incdirs if not (d in _seen or _seen.add(d))]  # de-dup, keep order
-
-    sm = pyslang.SourceManager()
-    for d in incdirs:
-        sm.addUserDirectories(d)                          # ONE str per call
-
-    bufs, failed = [], []
-    for p in sources:
-        try:
-            bufs.append(sm.readSource(p, None))           # the SourceBuffer IS the item
-        except Exception as e:
-            failed.append((p, repr(e)))
-    logger.info("[env-compat] programmatic single-unit build: %d source(s), "
-                "%d incdir(s), %d define(s), %d read-failure(s)",
-                len(sources), len(incdirs), len(defines), len(failed))
-    if failed:
-        raise RuntimeError("[env-compat] %d source file(s) failed to read -- "
-                           "dropping RTL under-counts, refusing. First offenders: %r"
-                           % (len(failed), failed[:20]))
-    if not bufs:
-        raise RuntimeError("[env-compat] no source buffers collected from " + str(filelists))
-
-    bag = pyslang.Bag()
-    if defines:
-        po = pyslang.parsing.PreprocessorOptions()
-        po.predefines = list(defines)
-        bag = pyslang.Bag([po])
-    tree = SyntaxTree.fromBuffers(bufs, sm, bag)
-    if tree is None:
-        raise RuntimeError("[env-compat] SyntaxTree.fromBuffers returned None")
-
-    # B1 parse gate (structured codes, NOT rendered-English matching): any
-    # ERROR-severity parse diagnostic refuses the run. UnknownDirective (a
-    # macro used before/without its `define) adds the macro-scope hint that
-    # the old substring guard existed for.
-    _pd = list(tree.diagnostics)
-    _perrs = [dg for dg in _pd if dg.isError()]
-    if _perrs:
-        de = pyslang.DiagnosticEngine(sm)
-        _hint = ""
-        _lines = []
-        for dg in _perrs[:50]:
-            if hasattr(pyslang, "Diags") and dg.code == pyslang.Diags.UnknownDirective:
-                _hint = ("\n[env-compat] UnknownDirective present: a macro is used "
-                         "before/without its `define -- macro scope broken or a "
-                         "macro file is missing from the filelist.")
-            try:
-                _loc = dg.location
-                _lines.append(f"  {sm.getFileName(_loc)}:{sm.getLineNumber(_loc)}: "
-                              f"[{dg.code}] {de.formatMessage(dg)}")
-            except Exception:
-                _lines.append(f"  [{dg.code}] {de.formatMessage(dg)}")
-        if len(_perrs) > 50:
-            _lines.append(f"  ... {len(_perrs) - 50} more suppressed")
-        raise RuntimeError("[env-compat] %d parse error(s) in the single-unit "
-                           "build -- refusing (a mis-parsed source under-counts).%s\n%s"
-                           % (len(_perrs), _hint, "\n".join(_lines)))
-    return tree, sm, len(bufs)
-
-
-def _compile_single_unit_tree(tree, top, logger):
-    """Compile stage of the programmatic single-unit build: root the
-    compilation at `top` (which under autobind is the EFFECTIVE top, i.e. the
-    auto-selected parent) and fail loud on an unresolved top."""
-    pyslang = _load_pyslang()
-    copts = pyslang.ast.CompilationOptions()
-    if top:
-        copts.topModules = {top}                          # match command-line --top
-    comp = pyslang.ast.Compilation(pyslang.Bag([copts]))
-    comp.addSyntaxTree(tree)
-
-    if top:
-        _tops = [x.name for x in comp.getRoot().topInstances]
-        if top not in _tops:
-            raise RuntimeError("[env-compat] --top '%s' not among resolved top "
-                               "instances %r after single-unit build" % (top, _tops[:20]))
-    return comp
-
-
-def _build_single_unit_compilation(filelists, cli_incdirs, cli_defines,
-                                   cli_sources, mock_file, top, logger):
-    """Back-compat wrapper (selftest_single_unit.py and any external caller):
-    parse stage + compile stage in one call, exactly the pre-W15 behavior.
-    Returns (comp, sm, n_buffers). Does NOT autobind -- the autobind decision
-    lives in the main() flow, which calls the two stages separately."""
-    tree, sm, nbuf = _build_single_unit_tree(filelists, cli_incdirs, cli_defines,
-                                             cli_sources, mock_file, logger)
-    comp = _compile_single_unit_tree(tree, top, logger)
-    return comp, sm, nbuf
-
-
-def _fail_on_error_diags(comp, sm, phase, closure_files=None, cone_top=None,
-                         logger=None):
-    """B1 (fail-loud): run every compilation diagnostic (parse + semantic /
-    elaboration) through a DiagnosticEngine; if ANY error-severity diagnostic
-    exists, print each one to stderr (file:line [code] message) and exit
-    non-zero -- a broken compilation silently under-counts (dropped logic,
-    blackboxed modules). Clean input (0 errors) prints nothing, so behavior on
-    clean designs is unchanged (warnings, as before, are not rendered).
-
-    W15-C4 (ruled: Reachability-Scoped Diagnostics, supersedes the CP3
-    constant): with `closure_files` given (autobind mode), an error is fatal
-    only if its source file belongs to the analysis cone's file closure OR its
-    file cannot be mapped (conservative). Errors outside the closure belong to
-    sibling cones the analysis never touches (e.g. external simulation models
-    absent from a synthesis filelist by design) -- they are reported in
-    FULL as a LOUD WARN and the run proceeds. With closure_files=None (bare
-    top = compilation root) every error is fatal, byte-equivalent to the
-    pre-C4 gate."""
-    dl = list(comp.getAllDiagnostics())
-    errs = [dg for dg in dl if dg.isError()]
-    if not errs:
-        return
-    pyslang = _load_pyslang()
-    de = pyslang.DiagnosticEngine(sm) if sm is not None else None
-
-    def _render(dg):
-        try:
-            loc = dg.location
-            return (f"{sm.getFileName(loc)}:{sm.getLineNumber(loc)}: "
-                    f"[{dg.code}] {de.formatMessage(dg)}")
-        except Exception:
-            return f"[{dg.code}]"
-
-    if closure_files is not None:
-        fatal, outside = [], []
-        for dg in errs:
-            try:
-                _f = sm.getFileName(dg.location)
-            except Exception:
-                _f = None
-            if _f and _f not in closure_files:
-                outside.append(dg)
-            else:
-                # in-closure OR unmappable location: fatal (conservative)
-                fatal.append(dg)
-        if outside:
-            logger.warning(f"[compile] {len(outside)} diagnostic(s) outside "
-                           f"analysis cone of '{cone_top}' (modules not "
-                           f"analyzed; non-fatal):")
-            for dg in outside:
-                logger.warning(f"[compile]   {_render(dg)}")
-        if not fatal:
-            return
-        errs = fatal
-    sys.stderr.write(f"[{phase}] {len(errs)} error diagnostic(s) -- refusing to "
-                     f"produce a report from a broken compilation (dropped/"
-                     f"mis-parsed logic under-counts):\n")
-    for dg in errs[:100]:
-        try:
-            loc = dg.location
-            sys.stderr.write(f"  {sm.getFileName(loc)}:{sm.getLineNumber(loc)}: "
-                             f"[{dg.code}] {de.formatMessage(dg)}\n")
-        except Exception:
-            sys.stderr.write(f"  [{dg.code}]\n")
-    if len(errs) > 100:
-        sys.stderr.write(f"  ... {len(errs) - 100} more suppressed\n")
-    sys.stderr.flush()
-    sys.exit(1)
-
-
-# ---------------------------------------------------------------------------
-# W15: Auto-Parent Binding (docs/AUTOBIND_PLAN.md, operator-approved).
-#
-# UX iron law: the user only ever gives --top + -f. Modules whose type
-# parameters are declared with the 1-bit placeholder default
-# (`parameter type X = logic`) cannot be analyzed bare -- production binding
-# lives at the parent's instantiation site. CP1 (ruled): detection is a
-# SYNTAX-level sentinel scan (no bare elaboration); only on trigger do we do
-# a SINGLE parent-rooted elaboration and lock analysis onto the target
-# instance subtree. All [bind] messages go through the logger (CP2) -- the
-# report body is never polluted.
-# ---------------------------------------------------------------------------
-
-# (W15-C4: the CP3 _AUTOBIND_STRICT_DIAGS constant was removed -- superseded
-# by Reachability-Scoped Diagnostics; see _fail_on_error_diags and
-# _b1_closure_files.)
-
-
-def _b1_closure_files(target_inst, sm):
-    """W15-C4 (Reachability-Scoped Diagnostics): the source-file closure of
-    the analysis cone -- every file contributing ANY symbol location in the
-    --top instance subtree: module definition sites, body members (which
-    attributes `include'd headers by their buffer file, per ruling), selected
-    generate scopes. Dedup mirrors _collect_reachable (definition + complete
-    param binding via _reachable_visit_key): identical instantiations
-    contribute identical files. Files outside this closure define modules the
-    analysis never touches."""
-    files = set()
-    visited = set()
-
-    def _add_loc(sym):
-        loc = getattr(sym, "location", None)
-        if loc:
-            try:
-                _f = sm.getFileName(loc)
-                if _f:
-                    files.add(_f)
-            except Exception:
-                pass
-
-    def _visit(sym, depth=0):
-        if depth > 64 or getattr(sym, "isUninstantiated", False):
-            return
-        body = getattr(sym, "body", None)
-        if body is not None:
-            defn = getattr(body, "definition", None)
-            name = getattr(defn, "name", "") if defn is not None else ""
-            if defn is not None:
-                _add_loc(defn)
-            if name:
-                _vk = _reachable_visit_key(body, name)
-                if _vk is not None:
-                    if _vk in visited:
-                        return
-                    visited.add(_vk)
-            scope = body
-        else:
-            scope = sym          # generate scope: iterate the symbol itself
-        try:
-            members = list(scope)
-        except TypeError:
-            return
-        for m in members:
-            _add_loc(m)
-            if (getattr(m, "body", None) is not None
-                    or "Generate" in str(getattr(m, "kind", ""))):
-                _visit(m, depth + 1)
-
-    _visit(target_inst)
-    return files
-
-
-def _ab_iter_modules(trees):
-    """Yield (name, module_syntax_node, tree) for every ModuleDeclaration in
-    the given syntax trees. Native member walk (the extract_nodes pattern) --
-    no JSON serialization at this level, so it is cheap enough to run
-    unconditionally on every invocation."""
-    for tree in trees:
-        root = getattr(tree, "root", None)
-        # FIFO (index cursor, not pop()): modules must yield in FILE ORDER --
-        # the multi-parent rule is "take the FIRST", and a LIFO walk inverted
-        # it (caught by the autobind_multiparent anchor at W15-C2).
-        queue = list(getattr(root, "members", []) or [])
-        qi = 0
-        while qi < len(queue):
-            node = queue[qi]
-            qi += 1
-            kind = getattr(getattr(node, "kind", None), "name", "")
-            if kind == "ModuleDeclaration":
-                hdr = getattr(node, "header", None)
-                nm = getattr(getattr(hdr, "name", None), "valueText", "") if hdr is not None else ""
-                if nm:
-                    yield nm, node, tree
-            queue.extend(getattr(node, "members", []) or [])
-
-
-def _ab_sentinel_params(mod_node):
-    """CP1 sentinel: names of `parameter type X = logic` declarations (the
-    bare 1-bit placeholder, no packed dimensions) in the module HEADER's
-    parameter port list. JSON cost is bounded to the header only. A type
-    param with a non-trivial default (e.g. `= logic [3:0]`, `= some_struct_t`)
-    is self-sufficient and does NOT count."""
-    hdr = getattr(mod_node, "header", None)
-    plist = getattr(hdr, "parameters", None) if hdr is not None else None
-    if plist is None:
-        return []
-    try:
-        pj = json.loads(plist.to_json())
-    except Exception:
-        return []
-    out = []
-
-    def _walk(n):
-        if isinstance(n, dict):
-            if n.get("kind") == "TypeParameterDeclaration":
-                for d in n.get("declarators", []) or []:
-                    if not isinstance(d, dict) or d.get("kind") != "TypeAssignment":
-                        continue
-                    nm = (d.get("name") or {}).get("text", "")
-                    ty = ((d.get("assignment") or {}).get("type")) or {}
-                    if nm and ty.get("kind") == "LogicType" and not ty.get("dimensions"):
-                        out.append(nm)
-                return
-            for v in n.values():
-                _walk(v)
-        elif isinstance(n, list):
-            for i in n:
-                _walk(i)
-
-    _walk(pj)
-    return out
-
-
-def _ab_find_hier_insts(mod_node, top):
-    """Native child-walk of ONE module's syntax subtree for
-    HierarchyInstantiation statements whose type is `top` (generate-nested
-    included; `ifdef'd-out code never reaches the tree). Returns the syntax
-    nodes so the caller can report exact file:line."""
-    hits, stack = [], [mod_node]
-    while stack:
-        node = stack.pop()
-        try:
-            n = len(node)
-        except TypeError:
-            continue
-        for i in range(n):
-            try:
-                ch = node[i]
-            except Exception:
-                continue
-            if ch is None:
-                continue
-            kind = getattr(getattr(ch, "kind", None), "name", "")
-            if kind == "HierarchyInstantiation":
-                tt = getattr(getattr(ch, "type", None), "valueText", None)
-                if tt is None:
-                    tt = str(getattr(ch, "type", "")).strip()
-                if tt == top:
-                    hits.append(ch)
-                continue  # do not descend into the instantiation itself
-            if hasattr(ch, "__len__"):
-                stack.append(ch)
-    return hits
-
-
-def _ab_find_parents(trees, top):
-    """Syntax-level parent scan (P2: the ONLY reliable mechanism -- under a
-    bare top the compilation has no elaborated parent instance, only unused
-    definitions). Returns [(parent_name, file, line, n_sites)] in tree order.
-    A cheap str(module) text prefilter keeps the precise child-walk off the
-    ~99% of modules that never mention `top`."""
-    parents = []
-    for nm, node, tree in _ab_iter_modules(trees):
-        if nm == top:
-            continue
-        try:
-            if str(node).find(top) < 0:
-                continue
-        except Exception:
-            pass
-        hits = _ab_find_hier_insts(node, top)
-        if not hits:
-            continue
-        fname, line = "?", 0
-        smgr = getattr(tree, "sourceManager", None)
-        sr = getattr(hits[0], "sourceRange", None)
-        if smgr is not None and sr is not None:
-            try:
-                fname = smgr.getFileName(sr.start)
-                line = smgr.getLineNumber(sr.start)
-            except Exception:
-                pass
-        parents.append((nm, fname, line, len(hits)))
-    return parents
-
-
-def _ab_prepare(trees, top, logger):
-    """Autobind decision point, run BEFORE the one elaboration (CP1).
-    Populates fo4_state._AUTOBIND and returns the EFFECTIVE top module name to
-    root the compilation at (== `top` when autobind does not trigger).
-
-    Trigger: `top` declares >=1 sentinel type param. Then climb parents
-    (E3 recursive ascent, cap 4) until a level with no sentinels:
-      - 0 parents at level 0  -> WARN (ruled text) + proceed bare, B1 is the
-        safety net. NEVER a hard error.
-      - 0 parents mid-ascent  -> WARN + root at the highest ancestor found.
-      - >1 parents / >1 sites -> take the FIRST + WARN listing all.
-    """
-    fo4_state._AUTOBIND = {"active": False, "top": top, "sentinels": [],
-                           "chain": [], "top_mod_json": None}
-    if not top:
-        return top
-    top_node = None
-    for nm, node, _t in _ab_iter_modules(trees):
-        if nm == top:
-            top_node = node
-            break
-    if top_node is None:
-        return top      # unresolved top: the compile stage fails loud as before
-    sentinels = _ab_sentinel_params(top_node)
-    if not sentinels:
-        return top      # no placeholder type params -> current flow, zero delta
-    try:
-        fo4_state._AUTOBIND["top_mod_json"] = json.loads(top_node.to_json())
-    except Exception as _e:
-        logger.debug(f"[bind] top module JSON capture failed ({_e!r}); "
-                     f"value-param diff will be skipped")
-    fo4_state._AUTOBIND["sentinels"] = list(sentinels)
-
-    chain = []          # bottom-up: [immediate parent, ..., highest ancestor]
-    cur, cur_sents = top, list(sentinels)
-    for _level in range(4):
-        if not cur_sents:
-            break
-        parents = _ab_find_parents(trees, cur)
-        if not parents:
-            if not chain:
-                logger.warning(
-                    f"[bind] {len(cur_sents)} sentinel type param(s) on '{top}', "
-                    f"no parent instantiation found in filelist; proceeding bare "
-                    f"-- compile errors below (if any) likely stem from unbound "
-                    f"struct types; add the natural parent file to the filelist")
-                return top
-            logger.warning(
-                f"[bind] ancestor '{cur}' still has sentinel type param(s) "
-                f"{cur_sents} but nothing instantiates it; rooting at highest "
-                f"ancestor found ('{chain[-1][0]}')")
-            break
-        if len(parents) > 1:
-            listing = ", ".join(f"'{p[0]}' ({p[1]}:{p[2]})" for p in parents)
-            logger.warning(f"[bind] multiple parents instantiate '{cur}': "
-                           f"{listing} -- using the FIRST")
-        p = parents[0]
-        if p[3] > 1:
-            logger.warning(f"[bind] parent '{p[0]}' instantiates '{cur}' at "
-                           f"{p[3]} sites -- using the FIRST elaborated instance")
-        chain.append((p[0], p[1], p[2]))
-        cur = p[0]
-        cur_sents = []
-        for nm, node, _t in _ab_iter_modules(trees):
-            if nm == cur:
-                cur_sents = _ab_sentinel_params(node)
-                break
-    else:
-        if cur_sents:
-            logger.warning(f"[bind] ascent cap (4) reached at '{cur}' with "
-                           f"sentinel(s) {cur_sents} still unbound; rooting at "
-                           f"'{chain[-1][0]}'")
-
-    fo4_state._AUTOBIND["active"] = True
-    fo4_state._AUTOBIND["chain"] = chain
-    via = ""
-    if len(chain) > 1:
-        via = " via chain " + " -> ".join(c[0] for c in chain)
-    logger.info(f"[bind] top '{top}' has {len(sentinels)} unbound type "
-                f"param(s) ({', '.join(sentinels)}); auto-rooted under parent "
-                f"'{chain[-1][0]}' ({chain[0][1]}:{chain[0][2]}){via}")
-    return chain[-1][0]
-
-
-def _ab_find_child_inst(body, defname):
-    """Deep-find the first elaborated instance whose DEFINITION name is
-    `defname`, searching `body` and its SELECTED generate scopes only --
-    never crossing another instance boundary (per-level chain semantics).
-    Mirrors _collect_reachable's walk-only-selected guard."""
-    stack = [body]
-    depth = 0
-    while stack and depth < 4096:
-        scope = stack.pop(0)
-        depth += 1
-        try:
-            members = list(scope)
-        except TypeError:
-            continue
-        for m in members:
-            if getattr(m, "isUninstantiated", False):
-                continue        # unselected generate arm: never descend
-            mb = getattr(m, "body", None)
-            if mb is not None:
-                if getattr(getattr(mb, "definition", None), "name", "") == defname:
-                    return m
-                continue        # a different child instance: do not cross
-            if "Generate" in str(getattr(m, "kind", "")):
-                stack.append(m)
-    return None
-
-
-def _ab_select_target(top_instances, logger):
-    """Resolve the analysis target under autobind: start at the effective
-    root (the auto-selected ancestor) and descend the chain level by level to
-    the requested --top instance. E2 (ruled message): a parent whose
-    instantiation exists in syntax but was not elaborated (unselected
-    generate arm) is a LOUD error, not a silent fallback."""
-    ab = fo4_state._AUTOBIND
-    chain, top = ab["chain"], ab["top"]
-    root_name = chain[-1][0]
-    node = None
-    for _inst in top_instances:
-        if get_safe(_inst, "name") == root_name:
-            node = _inst
-            break
-    if node is None:
-        logger.error(f"[bind] effective root '{root_name}' not among elaborated "
-                     f"top instances "
-                     f"{[get_safe(i, 'name', '?') for i in top_instances]} -- "
-                     f"cannot bind '{top}'")
-        sys.exit(1)
-    # descent sequence: ancestors below the root (top-down), then the top itself
-    for step, (defname, sfile, sline) in enumerate(
-            [(c[0], c[1], c[2]) for c in reversed(chain[:-1])] + [(top, chain[0][1], chain[0][2])]):
-        body = get_safe(node, "body")
-        child = _ab_find_child_inst(body, defname) if body is not None else None
-        if child is None:
-            logger.error(
-                f"[bind] parent instantiation of '{defname}' exists in syntax "
-                f"({sfile}:{sline}) but not elaborated (unselected generate "
-                f"arm?) -- cannot bind '{top}'")
-            sys.exit(1)
-        node = child
-    return node
-
-
-def _ab_verify_and_report(target_inst, logger):
-    """Post-bind gate (ruled): every SENTINEL type param on the target
-    instance must come back isOverridden==True -- any False means the parent
-    did not actually bind it, and continuing would silently analyze
-    placeholder types: LOUD raise. Then the param-value diff: resolved value
-    params vs the module's own declared defaults (syntax-evaluated via
-    extract_param_values -- CP1 keeps this elaboration-free); a non-empty
-    diff is WARNed per item (non-fatal)."""
-    ab = fo4_state._AUTOBIND
-    body = get_safe(target_inst, "body")
-    tparams, vparams = [], []
-    for p in (getattr(body, "parameters", []) or []):
-        tn = type(p).__name__
-        if tn == "TypeParameterSymbol":
-            tparams.append(p)
-        elif tn == "ParameterSymbol" and getattr(p, "isPortParam", False) \
-                and not getattr(p, "isLocalParam", False):
-            vparams.append(p)
-    sset = set(ab["sentinels"])
-    _sent_present = [p for p in tparams if p.name in sset]
-    unbound = [p.name for p in _sent_present
-               if not getattr(p, "isOverridden", False)]
-    _total_s = len(_sent_present)
-    _bound_s = _total_s - len(unbound)
-    ab["sentinels_total"] = _total_s
-    ab["sentinels_bound"] = _bound_s
-    ab["sentinels_unbound"] = list(unbound)
-    # W3-C0 (ruled): tri-state -- the rooted elaboration IS the production
-    # truth. A parent that leaves SOME sentinels at default (typically
-    # declared via a shared decl header but unused by this module) matches
-    # the production configuration (e.g. a shared parameter header declaring unused
-    # sentinels where the build still compiles cleanly with zero B1 errors). In-cone B1 stays
-    # the final safety net for any member access on a defaulted type.
-    if unbound and _bound_s == 0:
-        # Rooting achieved nothing -> the mechanism failed; refuse as before.
-        raise RuntimeError(
-            f"[bind] post-bind assertion FAILED: sentinel type param(s) "
-            f"{unbound} on target '{ab['top']}' remain unbound after rooting "
-            f"under '{ab['chain'][-1][0]}' -- the parent instantiation does "
-            f"not override them; refusing to analyze placeholder types")
-    if unbound:
-        logger.warning(
-            f"[bind] {len(unbound)} of {_total_s} sentinel type param(s) "
-            f"remain at DEFAULT under production parent "
-            f"'{ab['chain'][-1][0]}': {unbound} -- the parent instantiation "
-            f"leaves them unbound (typically declared via a shared decl "
-            f"header but unused by this module); this matches the production "
-            f"elaboration. Any member access on these types inside the "
-            f"analysis cone will still fail loudly.")
-    n_bound = sum(1 for p in tparams if getattr(p, "isOverridden", False))
-
-    defaults = {}
-    if ab.get("top_mod_json") is not None:
-        try:
-            # W24-C (hygiene C.i): stamp the autobind TARGET's own module
-            # name before extraction so a param-unresolved census row from
-            # THIS call names it instead of falling through to "?" -- runs
-            # well before the main per-module loop below ever sets
-            # _CUR_MODULE, so there is nothing to restore afterward (that
-            # loop's own stamp always wins once it starts).
-            fo4_state._CUR_MODULE[0] = ab.get("top") or fo4_state._CUR_MODULE[0]
-            defaults = extract_param_values(ab["top_mod_json"]) or {}
-        except Exception as _e:
-            logger.debug(f"[bind] default-param evaluation failed ({_e!r}); "
-                         f"value-param diff skipped")
-    k_rebound = sum(1 for p in vparams if getattr(p, "isOverridden", False))
-    diff = []
-    for p in vparams:
-        if p.name not in defaults:
-            continue
-        try:
-            bound = int(str(getattr(p, "value", None)), 0)
-        except (TypeError, ValueError):
-            logger.debug(f"[bind] value param '{p.name}' has a non-integer "
-                         f"elaborated value ({getattr(p, 'value', None)!r}); "
-                         f"excluded from diff")
-            continue
-        if bound != int(defaults[p.name]):
-            diff.append((p.name, int(defaults[p.name]), bound))
-    dtxt = "none" if not diff else "; ".join(f"{n}: {d} -> {b}" for n, d, b in diff)
-    logger.info(f"[bind] {n_bound} type param(s) bound; {len(vparams)} value "
-                f"param(s): {k_rebound} rebound, diff={dtxt}")
-    for n, d, b in diff:
-        logger.warning(f"[bind] value param '{n}' changes under parent "
-                       f"binding: bare default {d} -> bound {b}")
-
-
-def _hier_scope_of(sym):
-    """Lookup scope of a resolved symbol: InstanceSymbol -> .body; a
-    GenerateBlock is already a scope -> itself."""
-    b = get_safe(sym, "body")
-    return b if b is not None else sym
-
-
-def _hier_children(scope):
-    """Instance + generate-block names visible in `scope`, for a near-miss
-    list. Generate arrays render as 'lbl[0..k-1]' counting SELECTED
-    GenerateBlock slots only (the array's Genvar member is excluded)."""
-    out = []
-    try:
-        for m in scope:
-            k = str(get_safe(m, "kind", ""))
-            nm = get_safe(m, "name", "")
-            if get_safe(m, "body") is not None and nm:
-                out.append(nm)                                   # instance
-            elif "GenerateBlockArray" in k and nm:
-                nslot = sum(1 for sub in m
-                            if "GenerateBlock" in str(get_safe(sub, "kind", ""))
-                            and not get_safe(sub, "isUninstantiated", False))
-                out.append(f"{nm}[0..{nslot - 1}]" if nslot else f"{nm}[](empty)")
-            elif "GenerateBlock" in k and nm:
-                out.append(nm)
-    except TypeError:
-        pass
-    return sorted(out)
-
-
-def _hier_resolve(top_instances, args, logger):
-    """W4 --hier (ruled): resolve an instance path UNDER --top (the
-    elaboration root that binds the params). Dual-spelling: a leading
-    '<top>.' is stripped, otherwise the path is relative. Generate [i] /
-    gen_ labels resolve via body.lookupName. A None (OOB [i], typo segment,
-    unselected slot) is a LOUD near-miss error naming the valid candidates
-    at the break point (E2 rule -- never a silent fallback). Populates
-    fo4_state._HIER and returns the target InstanceSymbol (or exits)."""
-    root_inst = None
-    for _i in top_instances:
-        if get_safe(_i, "name") == args.top:
-            root_inst = _i
-            break
-    if root_inst is None:
-        root_inst = top_instances[0]
-    _rootname = get_safe(root_inst, "name", "")
-    rel = args.hier.strip()
-    if _rootname and (rel == _rootname or rel.startswith(_rootname + ".")):
-        rel = rel[len(_rootname):].lstrip(".")          # strip top prefix
-    if not rel:
-        logger.error(f"[hier] --hier {args.hier!r} points at the root "
-                     f"'{_rootname}' itself -- give a sub-instance path, or "
-                     f"drop --hier to analyze the whole top")
-        sys.exit(1)
-    segs = [x for x in rel.split(".") if x]
-    body = get_safe(root_inst, "body")
-    target = None
-    try:
-        target = body.lookupName(rel) if body is not None else None
-    except Exception:
-        target = None
-    if target is None or get_safe(target, "body") is None:
-        # near-miss: incremental walk to the first failing segment
-        cur, brk, brkseg, cands = root_inst, None, None, []
-        for _i, seg in enumerate(segs):
-            sc = _hier_scope_of(cur)
-            nxt = None
-            try:
-                nxt = sc.lookupName(seg)
-            except Exception:
-                nxt = None
-            if nxt is None:
-                brk, brkseg, cands = _i, seg, _hier_children(sc)
-                break
-            cur = nxt
-        if brkseg is None:            # resolved but not an instance (e.g. a net)
-            brkseg = segs[-1] if segs else rel
-            cands = _hier_children(_hier_scope_of(cur))
-        logger.error(f"[hier] path {args.hier!r} does not resolve to an "
-                     f"instance under '{_rootname}': segment {brkseg!r} "
-                     f"(position {brk if brk is not None else len(segs) - 1}) "
-                     f"not found. Valid instances/blocks at that scope: "
-                     f"{cands if cands else '(none)'}")
-        sys.exit(1)
-    tbody = get_safe(target, "body")
-    _defn = get_safe(get_safe(tbody, "definition"), "name", "")
-    params, all_default = {}, True
-    for _p in (getattr(tbody, "parameters", []) or []):
-        if type(_p).__name__ == "ParameterSymbol":
-            try:
-                params[_p.name] = int(str(get_safe(_p, "value", None)), 0)
-            except (TypeError, ValueError):
-                continue
-            if get_safe(_p, "isOverridden", False):
-                all_default = False
-    fo4_state._HIER = {"active": True, "path": args.hier,
-                       "hierarchicalPath": get_safe(target, "hierarchicalPath", ""),
-                       "inst_name": get_safe(target, "name", ""),
-                       "definition": _defn, "params": params}
-    logger.info(f"[hier] analyzing instance "
-                f"{get_safe(target, 'hierarchicalPath', '')!r} (definition "
-                f"'{_defn}'); key params: {params or '(none)'}")
-    # R4 (root too LOW): value params all at declared default -> likely not
-    # rooted high enough to bind them (the bare-collapse bug).
-    if params and all_default:
-        logger.warning(f"[hier] all {len(params)} value param(s) on the target "
-                       f"are at their DECLARED DEFAULT ({params}) -- if you "
-                       f"expected instance-bound values, --top '{args.top}' may "
-                       f"be too LOW to bind them; root higher.")
-    # R2 (root too HIGH): a deep target hints a smaller --top would elaborate
-    # less (soft, non-blocker).
-    elif len(segs) >= 3:
-        logger.info(f"[hier] note: target is {len(segs)} levels below --top "
-                    f"'{args.top}'; the smallest ancestor that still binds the "
-                    f"params is the cheapest --top (elaboration cost, R2).")
-    return target
-
-
-# W25-D (ledger 47.2 part D): env-as-argparse-default hardening for the
-# NEW budget/skip-stop knobs below, following LDE_PARAM_CENSUS_TOP's shape
-# (cli.py ~2910) but applied at PARSER-BUILD time rather than at a use site
-# -- an argparse `default=float(os.environ.get(...))` expression would
-# otherwise raise ValueError and crash the whole run before the logger (or
-# even argparse itself) exists, for a mistyped env value. A bad value here
-# must fall back LOUD, never crash and never silently mean 0.
-def _build_arg_parser():
-    """Construct the CLI argument parser. Extracted verbatim from main() so the
-    CLI surface lives in one place and main() reads as orchestration."""
-    parser = argparse.ArgumentParser(
-        description="Hybrid Elaboration-AST LDE (Logic Delay Estimator)",
-        epilog=(
-            "Offline zero-pyslang subcommands (pass as first argument): "
-            "doctor, summary, explain, diff, sta. "
-            "Run 'lde <subcommand> --help' for details."
-        ),
-    )
-    parser.add_argument("--version", action="version", version="LDE 0.5.0")
-    parser.add_argument("--format", choices=['stdout', 'csv', 'json'], default='stdout')
-    parser.add_argument("-o", "--output", default="timing_report.csv")
-    parser.add_argument("-v", "--verbose", action="store_true")
-    parser.add_argument("--top", help="Explicitly specify the top module")
-    parser.add_argument("--terminal-only", action="store_true")
-    parser.add_argument("--lint", action="store_true")
-    parser.add_argument("--find", type=str, default="", help="Filter output by trace keyword")
-    parser.add_argument("--report-dir", type=str, default="", metavar="DIR",
-                        help="Directory for the timestamped report file "
-                             "(default: current working directory). stdout "
-                             "format only; write failure is non-fatal.")
-    parser.add_argument("--no-report", action="store_true",
-                        help="Do not write the timestamped .rpt report file "
-                             "(for CI/batch runs that don't want the artifact); "
-                             "stdout is unchanged. Default: the file IS written.")
-    parser.add_argument("--hier", type=str, default="", metavar="PATH",
-                        help="Analyze a specific instance by hierarchical path "
-                             "UNDER --top (the elaboration root). Path is "
-                             "relative to --top's body; a leading '<top>.' is "
-                             "accepted and stripped. Supports generate arrays "
-                             "gen_lbl[i] and gen_ labels. Zero match is a LOUD "
-                             "error listing valid candidates. Does not trigger "
-                             "autobind (params are bound by the --top elab).")
-    parser.add_argument("--endpoint", action="append", default=None, metavar="PATTERN",
-                        help="Analyze only endpoints matching this fnmatch pattern "
-                             "(repeatable; patterns OR together). Applied to the "
-                             "endpoint SET before path enumeration; zero matches is "
-                             "a LOUD error listing near-miss candidates. Composes "
-                             "with --terminal-only.")
-    # FEAT-AB: constrained A->B analysis. --to generalizes the endpoint
-    # notion to ANY registered key (an internal signal is a legal target;
-    # a terminal target behaves exactly as before). --from additionally
-    # constrains the LAUNCH point, so the report is the worst path INSIDE
-    # the A->B sub-cone -- the differential-workflow query.
-    parser.add_argument("--to", type=str, default="", metavar="KEY",
-                        help="FEAT-AB: analyze paths that END at this key "
-                             "(any registered signal, not only a terminal). "
-                             "Unknown key is a LOUD error with near-miss "
-                             "candidates. Mutually exclusive with --endpoint.")
-    parser.add_argument("--from", dest="from_key", type=str, default="",
-                        metavar="KEY",
-                        help="FEAT-AB: analyze only paths that pass THROUGH "
-                             "this key, which becomes the launch point at "
-                             "arrival 0. Requires --to. If the key is not in "
-                             "the target's cone the run fails LOUD.")
-    parser.add_argument("--config", type=str, default="",
-                        help="Path to JSON config: macro_defines, debug_signals, prune_instance_substrings, debug_module_dump")
-    parser.add_argument("--max-paths", type=int, default=25,
-                        help="Maximum number of paths to print/include in report (default 25)")
-    parser.add_argument("--detail", action="store_true",
-                        help="CSV mode: also write a per-stage detail CSV next to the summary")
-    parser.add_argument("--am-trace", type=str, default="",
-                        help="When set, print every ArtificialMux entry whose lvalue contains "
-                             "this substring -- branch count, branch kinds, select kinds. "
-                             "Use to diagnose unexpected priority/decoded MUX classification.")
-    parser.add_argument("--timeout", type=int, default=0,
-                        help="Abort the delay-calculation phase after N seconds and report "
-                             "whatever endpoints completed so far (0 = no timeout, default).")
-    parser.add_argument("--signal-timeout", type=float,
-                        default=float(env_raw("LDE_TERMINAL_BUDGET_S", "600")),
-                        help="Per-terminal time budget in seconds. DEFAULT-ON "
-                             "(W22): env LDE_TERMINAL_BUDGET_S if set, "
-                             "else 600s; 0 = unlimited. Any single endpoint "
-                             "exceeding this is aborted with a loud "
-                             "[SKIPPED-BUDGET] (+ [BUDGET-CENSUS] at end of run) "
-                             "and a TIMEOUT stage; the next endpoint is "
-                             "processed and the run exits non-zero (PARTIAL).")
-    parser.add_argument("--heartbeat-interval", type=float,
-                        default=float(env_raw("LDE_HEARTBEAT_S", "30")),
-                        help="Emit a [HEARTBEAT] log line at most once every N "
-                             "seconds while a terminal's delay walk is in "
-                             "progress, naming the terminal and the W22 route "
-                             "counters (default: env LDE_HEARTBEAT_S if set, "
-                             "else 30; 0 = disabled).")
-    # W25-D (ledger 47.2 part D): ADAPTIVE PER-TERMINAL BUDGET. The estimator
-    # is the only side that sees per-terminal wall time as it happens and
-    # already recomputes the deadline fresh at the top of every terminal, so
-    # it owns the adaptation (see the ledger for why a runner-side two-phase
-    # probe was rejected). k=0 (the default) is OFF: the static
-    # --signal-timeout/LDE_TERMINAL_BUDGET_S value is used unchanged, exactly
-    # as before this wave. Armed (k>0), after --terminal-budget-warmup
-    # COMPLETED terminals the per-terminal budget becomes
-    # min(--signal-timeout, max(--terminal-budget-floor, k * median of
-    # completed terminals' elapsed seconds)) -- adaptation may only LOWER
-    # the budget, never raise it, so --signal-timeout/LDE_TERMINAL_BUDGET_S
-    # stays the ceiling.
-    parser.add_argument("--terminal-budget-adapt", type=float,
-                        default=_env_float_default("LDE_TERMINAL_BUDGET_ADAPT", 0.0),
-                        help="Adaptive per-terminal budget multiplier k "
-                             "(env LDE_TERMINAL_BUDGET_ADAPT; default 0 = "
-                             "off, static budget only). When >0, after "
-                             "--terminal-budget-warmup completed terminals "
-                             "the budget becomes "
-                             "min(--signal-timeout, max(--terminal-budget-"
-                             "floor, k * median completed elapsed)) -- "
-                             "may only lower the budget, never raise it.")
-    parser.add_argument("--terminal-budget-warmup", type=int,
-                        default=_env_int_default("LDE_TERMINAL_BUDGET_WARMUP", 8),
-                        help="Number of COMPLETED terminals required before "
-                             "--terminal-budget-adapt may fire (env "
-                             "LDE_TERMINAL_BUDGET_WARMUP; default 8). "
-                             "Aborted terminals never count toward this: "
-                             "sampling them would ratchet the median to the "
-                             "budget itself.")
-    parser.add_argument("--terminal-budget-floor", type=float,
-                        default=_env_float_default("LDE_TERMINAL_BUDGET_FLOOR_S", 10.0),
-                        help="Floor in seconds the adaptive budget may never "
-                             "go below (env LDE_TERMINAL_BUDGET_FLOOR_S; "
-                             "default 10).")
-    # W25-D: EARLY NAMED STOP. Distinct from the global --timeout / per-
-    # terminal --signal-timeout machinery: this stops the WHOLE RUN, loud
-    # and named, once too many terminals have been individually skipped on
-    # budget -- rather than burning the remaining wall on terminals that are
-    # very likely to skip too (field: 76/126 = 60.3% skipped on the fixed
-    # 120s budget that motivated this wave). Both default to 0 (off); when
-    # BOTH are set the run stops at whichever threshold is reached first.
-    parser.add_argument("--max-skipped", type=int,
-                        default=_env_int_default("LDE_MAX_SKIPPED", 0),
-                        help="Absolute count of [SKIPPED-BUDGET] terminals "
-                             "after which the run stops early, LOUD, with "
-                             "reason 'skip-threshold' (env LDE_MAX_SKIPPED; "
-                             "default 0 = off).")
-    parser.add_argument("--max-skipped-frac", type=float,
-                        default=_env_float_default("LDE_MAX_SKIPPED_FRAC", 0.0),
-                        help="Fraction (0.0-1.0) of terminals STARTED so far "
-                             "that may be [SKIPPED-BUDGET] before the run "
-                             "stops early (env LDE_MAX_SKIPPED_FRAC; "
-                             "default 0.0 = off). Evaluated only once at "
-                             "least one terminal has completed or skipped, "
-                             "so a 1-of-1 skip on a debug run does not "
-                             "trivially trip a small fraction.")
-    # ------------------------------------------------------------------
-    # W26-A (ledger 48.1): SHARD PARALLELISM.
-    # The premise is a proof this project already has twice: 424 module
-    # tops (46.4) and 434 (47.3) are byte-identical with the O1 memo on and
-    # off, so no terminal's RESULT depends on state another terminal built.
-    # Terminals are therefore independent and may be billed in separate
-    # processes -- but ONLY if the merge is exact, which is why the merge
-    # process rebuilds the report through the SINGLE existing assembly path
-    # rather than stitching text: see the --shard-merge block below.
-    parser.add_argument("--shard", default="", metavar="I/N",
-                        help="Bill only shard I of N of the terminal list "
-                             "(1 <= I <= N), striding the list so the shards "
-                             "interleave rather than take contiguous blocks. "
-                             "Numerically neutral by construction: the split "
-                             "happens AFTER every endpoint filter, so each "
-                             "shard sees the same canonical root order. Pair "
-                             "with --shard-out; merge with --shard-merge.")
-    parser.add_argument("--shard-out", default="", metavar="PATH",
-                        help="Write this shard's per-endpoint results (and "
-                             "the census DELTA its terminals produced) to "
-                             "PATH as JSON and EXIT WITHOUT REPORTING. "
-                             "Requires --shard.")
-    parser.add_argument("--shard-merge", default="", metavar="PATHS",
-                        help="Comma-separated shard files written by "
-                             "--shard-out. Bills NO terminals of its own: "
-                             "loads every shard's results, replays them in "
-                             "the canonical root order (so ties sort exactly "
-                             "as they do unsharded) and produces ONE report. "
-                             "Refuses a set of shards that is not a complete, "
-                             "non-overlapping 1..N cover.")
-    parser.add_argument("--slow-threshold", type=float, default=1.0,
-                        help="Log [SLOW] for any terminal whose delay calculation takes longer "
-                             "than this many seconds (default 1.0).")
-    parser.add_argument("--progress-every", type=int, default=50,
-                        help="Emit [PROGRESS] log every N terminals processed (default 50).")
-    parser.add_argument("--profile", type=int, default=0, metavar="N",
-                        help="Run cProfile on the first N terminals and print the top 25 "
-                             "cumulative entries to stderr. Use to locate hot helpers when "
-                             "calculate_tree_delay times appear inflated. 0 = off (default).")
-    parser.add_argument("--hotspot", type=float, default=0.0, metavar="SEC",
-                        help="When >0, emit [HOTSPOT] line for any single helper call "
-                             "(_node_width, get_bit_width_from_elaborator, _node_is_const_subtree, "
-                             "_is_parameter_name, _operand_snippet) that exceeds SEC seconds. "
-                             "Adds per-call wall-clock probe -- only enable when diagnosing.")
-    parser.add_argument("--check-leaf", type=str, default="", metavar="NAMES",
-                        help="Comma-separated list of leaf names; after building the "
-                             "global param-leaf set, print [LEAF] name -> True/False for "
-                             "each. Use to diagnose 'genvar showing as runtime' issues.")
-    parser.add_argument("--dump-genvars", action="store_true",
-                        help="Print every Genvar symbol found by the visitor "
-                             "(with hierarchical path) and the total count. Use "
-                             "to verify which genvars the walker is reaching.")
-    parser.add_argument("--cache", type=str, default="", metavar="PATH",
-                        help="Path to seekable incremental cache file "
-                             "(Tier-1 warm hit and Tier-3 incremental recompute).")
-    parser.add_argument("--cache-readonly", action="store_true",
-                        help="Read cache if valid, never write or replace it.")
-    parser.add_argument("--no-cache", action="store_true",
-                        help="Disable reading and writing the cache even if --cache is given.")
-    parser.add_argument("--workers", type=int, default=_env_int_default("LDE_WORKERS", 1),
-                        metavar="N",
-                        help="Linux CoW fork worker count using Union-Find affinity clustering "
-                             "and LPT scheduling (default 1 = sequential; falls back to sequential "
-                             "when fork is unsafe).")
-    return parser
-
-
-_CACHE_BYPASS_KNOBS = (
-    "LDE_WIDTH_DUMP",
-    "LDE_MISS_DUMP",
-    "LDE_FANOUT_DUMP",
-    "LDE_AGG_DIAG",
-    "LDE_WALKER_TRACE",
-    "LDE_SURVEY_DUMP",
-    "LDE_PSIG_BODIES_DUMP",
-    "LDE_PARAMLEAF_DUMP",
-    "LDE_DEEPFIND_TRACE",
-    "LDE_MUX_TRACE",
-    "LDE_W27_AGREE",
-    "LDE_M2_REGION",
-    "LDE_M3_SHADOW",
-    "LDE_PERF2A_CHECK",
-    "LDE_PERF2B_CHECK",
-    "LDE_TRUNC_ROOTS",
-)
-
-
-def _cache_bypass_reason(args, cfg=None):
-    """Return a short reason string if caching must be bypassed, else empty string."""
-    for flag, val in (
-        ("--shard", args.shard),
-        ("--shard-out", args.shard_out),
-        ("--shard-merge", args.shard_merge),
-        ("--workers", getattr(args, "workers", 1) > 1),
-        ("--lint", args.lint),
-        ("--am-trace", args.am_trace),
-        ("--check-leaf", args.check_leaf),
-        ("--dump-genvars", args.dump_genvars),
-        ("--profile", args.profile > 0),
-        ("--hotspot", args.hotspot > 0.0),
-    ):
-        if val:
-            return flag
-    if cfg and cfg.get("debug_signals"):
-        return "debug_signals"
-    for kname in _CACHE_BYPASS_KNOBS:
-        raw = env_raw(kname, "")
-        if raw and raw != "0":
-            return kname
-    return ""
+_SUBMODULES = (cli_elab, cli_support,)
+_STATE_ONLY = frozenset({
+    '_MOCK_FILE',
+    '_WALK_TAG',
+    '_WALK_TAG_MISS',
+    '_WALK_TRACE',
+    '_WALK_TRACE_FH',
+    '_WALK_TRACE_ON',
+    '_WALK_TRACE_PATH',
+})
+_OWNER_MAP = _MappingProxyType({
+    '_CACHE_BYPASS_KNOBS': cli_support,
+    '_FLIST_ARG_OPTS': cli_elab,
+    '_MOCK_FILE': cli_support,
+    '_TRUNC_ROOTS_ON': cli_elab,
+    '_WALK_TAG': cli_support,
+    '_WALK_TAG_MISS': cli_support,
+    '_WALK_TRACE': cli_support,
+    '_WALK_TRACE_FH': cli_support,
+    '_WALK_TRACE_ON': cli_support,
+    '_WALK_TRACE_PATH': cli_support,
+    '_WalkTraceSink': cli_support,
+    '_ab_find_child_inst': cli_elab,
+    '_ab_find_hier_insts': cli_elab,
+    '_ab_find_parents': cli_elab,
+    '_ab_iter_modules': cli_elab,
+    '_ab_prepare': cli_elab,
+    '_ab_select_target': cli_elab,
+    '_ab_sentinel_params': cli_elab,
+    '_ab_verify_and_report': cli_elab,
+    '_b1_closure_files': cli_elab,
+    '_build_arg_parser': cli_support,
+    '_build_filtered_report': cli_support,
+    '_build_single_unit_compilation': cli_elab,
+    '_build_single_unit_tree': cli_elab,
+    '_cache_bypass_reason': cli_support,
+    '_compile_single_unit_tree': cli_elab,
+    '_fail_on_error_diags': cli_elab,
+    '_flist_collect': cli_elab,
+    '_flist_resolve': cli_elab,
+    '_hier_children': cli_elab,
+    '_hier_resolve': cli_elab,
+    '_hier_scope_of': cli_elab,
+    '_is_terminal_signal': cli_support,
+    '_load_pyslang': cli_elab,
+    '_near_miss_candidates': cli_support,
+    '_path_text': cli_support,
+    '_pyslang_version_str': cli_elab,
+    '_resolve_featab_key': cli_support,
+    '_walk_tag': cli_support,
+    '_walk_tag_seed': cli_support,
+    '_walk_trace_dump': cli_support,
+    '_write_filtered_report': cli_support,
+})
 
 
 _SLANG_EXTRA_VALUE_OPTS = frozenset((
@@ -1289,7 +272,7 @@ def _compute_cache_inputs(args, cfg, slang_args, logger):
         fl_ylib = []
         fl_seen = set()
         for fl in filelists:
-            _flist_collect(fl, fl_inc, fl_def, fl_src, fl_seen, logger, ylib_dirs=fl_ylib)
+            cli_elab._flist_collect(fl, fl_inc, fl_def, fl_src, fl_seen, logger, ylib_dirs=fl_ylib)
         if fl_ylib:
             has_ylib = True
         ordered_inputs = tuple(os.path.abspath(p) for p in fl_src)
@@ -1329,76 +312,11 @@ def _compute_cache_inputs(args, cfg, slang_args, logger):
     expected_pk = cache_contract.build_provenance_key(
         ordered_inputs=ordered_inputs,
         compilation_mode=comp_mode,
-        pyslang_version=_pyslang_version_str(),
+        pyslang_version=cli_elab._pyslang_version_str(),
         query_fingerprint=q_fp,
         config_sha256=cfg_fp,
     )
     return expected_pk, ordered_inputs, incdirs, filelist_paths, has_ylib
-
-
-def _near_miss_candidates(pool, patterns, cap=15):
-    """Ranked-by-nothing-but-useful near-miss list for an unknown key (the
-    GT-key episode's legacy): substring / leaf-stem / prefix hits against
-    the live key pool, alphabetical, capped. Returns (shown, had_hits) --
-    on zero hits the caller says so and shows the first `cap` keys, which
-    is what tells a user their whole prefix is wrong rather than one name.
-    Factored out of the --endpoint block so FEAT-AB reuses it VERBATIM;
-    the emitted text for the endpoint path is unchanged."""
-    cands = set()
-    for p in patterns:
-        core = p.strip("*?[]!")
-        if not core:
-            continue
-        stem = core.split(".")[-1].split("[")[0]
-        for s in pool:
-            if core in s or (stem and stem in s) or s.startswith(core):
-                cands.add(s)
-    return (sorted(cands)[:cap] if cands else sorted(pool)[:cap]), bool(cands)
-
-
-def _resolve_featab_key(key, pool, flag, logger):
-    """FEAT-AB name resolution: exact registered key first, then a unique
-    fnmatch glob. Ambiguity and misses are LOUD (never a silent pick), and
-    a miss carries the near-miss candidates."""
-    import fnmatch as _fn      # module-scope helper: cli imports fnmatch
-    if key in pool:            # inside _main_impl, not at module level
-        return key
-    hits = sorted(s for s in pool if _fn.fnmatchcase(s, key))
-    if len(hits) == 1:
-        return hits[0]
-    if len(hits) > 1:
-        logger.error("[featab] %s %r is AMBIGUOUS -- %d keys match: %s%s. "
-                     "Give an exact key.", flag, key, len(hits), hits[:15],
-                     " ..." if len(hits) > 15 else "")
-        sys.exit(1)
-    shown, had = _near_miss_candidates(pool, [key])
-    logger.error("[featab] %s %r is not a registered key (%d keys in the "
-                 "map) -- refusing to guess. Near-miss candidates: %s%s",
-                 flag, key, len(pool), shown,
-                 "" if had else " (no substring/prefix hits; first keys shown)")
-    sys.exit(1)
-
-
-def _is_terminal_signal(sname, top_name, port_map):
-    """True if `sname` is a report endpoint: an FF D-pin (`*_dpin`) or a top
-    output/inout port (indexed top outputs match by their pre-bracket leaf --
-    Bug X S2.3). Extracted from main() (step 9) so it's a testable module fn."""
-    if sname.endswith("_dpin"): return True
-    if top_name in port_map:
-        prefix = f"{top_name}."
-        if sname.startswith(prefix):
-            leaf = sname[len(prefix):]
-            b = leaf.find('[')
-            if b >= 0:
-                leaf = leaf[:b]
-            if port_map[top_name].get(leaf, "") in ("output", "inout"):
-                return True
-    return False
-
-
-def _path_text(p):
-    """Flattened endpoint + per-stage signal/operator text for the --find filter."""
-    return p["endpoint"] + " " + " ".join(st.get("signal", "") + " " + st.get("operator", "") for st in p["stages"])
 
 
 def _survey_state_dump(path, reachable_defs, logger):
@@ -1452,380 +370,6 @@ def _survey_state_dump(path, reachable_defs, logger):
     logger.info(f"[SURVEY-DUMP] wrote {len(blob)} byte(s) to {path}")
 
 
-# ---------------------------------------------------------------------------
-# C1b (ledger 49.8): member classification in the two cli.py scope walkers.
-#
-# Both walkers used to classify EVERY member with `str(getattr(m,'kind',''))`
-# + substring tests. On pyslang 11.0.0 `Symbol.kind` is a BASE-class pybind
-# property read through a DERIVED wrapper and costs ~10.2 us per member;
-# `type(m)` is 9-27 ns. A member's kind string is a property of its WRAPPER
-# CLASS, so the substring cascade's verdict is a pure function of `type(m)`
-# and can be memoised per type.
-#
-# The tag is EXACTLY the branch the cascade takes, in the cascade's own order
-# -- the order is load-bearing, because 'Instance' is a substring of
-# 'InstanceArray' and 'GenerateBlock' of 'GenerateBlockArray'. The five
-# classes the walkers care about are seeded so the common design pays no
-# string at all; any OTHER type is classified ONCE by running the original
-# cascade on its kind string and is then cached, so an unseeded type costs
-# one string read per RUN per TYPE (counted in _WALK_TAG_MISS and reported on
-# the survey's [PROFILE] line), never one per member.
-_WALK_TAG = {}
-_WALK_TAG_MISS = [0]
-
-
-def _walk_tag(m):
-    """'uninst' / 'instarray' / 'genarray' / 'genblock' / '' for one member,
-    identical to the `str(getattr(m,'kind',''))` substring cascade both
-    walkers used before."""
-    t = type(m)
-    tag = _WALK_TAG.get(t)
-    if tag is None:
-        _WALK_TAG_MISS[0] += 1
-        mkind = str(getattr(m, 'kind', ''))
-        if 'Uninstantiated' in mkind:
-            tag = 'uninst'
-        elif 'InstanceArray' in mkind:
-            tag = 'instarray'
-        elif 'Generate' in mkind:
-            tag = 'genarray' if 'GenerateBlockArray' in mkind else 'genblock'
-        else:
-            tag = ''
-        _WALK_TAG[t] = tag
-    return tag
-
-
-def _walk_tag_seed():
-    """Seed the type table from the pyslang classes so the hot designs never
-    run the string cascade. getattr-guarded: a build missing one of these
-    classes just takes the one-per-type fall-through in _walk_tag."""
-    pyslang = _load_pyslang()
-    _ast = getattr(pyslang, 'ast', None)
-    for _cls, _tag in (('UninstantiatedDefSymbol', 'uninst'),
-                       ('InstanceArraySymbol', 'instarray'),
-                       ('GenerateBlockArraySymbol', 'genarray'),
-                       ('GenerateBlockSymbol', 'genblock'),
-                       ('InstanceSymbol', '')):
-        _c = getattr(_ast, _cls, None) if _ast is not None else None
-        if _c is not None:
-            _WALK_TAG[_c] = _tag
-
-
-# LDE_WALKER_TRACE=<path>: per-object BRANCH-TAKEN log from both scope
-# walkers, the direct witness that type dispatch reproduces the substring
-# cascade object for object. Inert (and zero-cost: one list truthiness test
-# per member) when the env var is unset.
-# Worker B (ledger 49.24): this was an unbounded in-memory list -- on a
-# gred-sized design ~1M strings before a single write, and a real design
-# would be worse. It is now a streamed file handle opened when the knob is
-# armed; the list API below is kept so the three append sites are
-# unchanged in shape.
-_WALK_TRACE_FH = [None]
-_WALK_TRACE_ON = [False]
-_WALK_TRACE_PATH = [""]
-
-
-class _WalkTraceSink(list):
-    """append() writes the line straight to the armed file; nothing is
-    retained. `del sink[:]` and len() keep working for the arming code.
-
-    `written` counts the records that actually reached the file (ledger 49.36
-    defect 1): the streamed sink never grows, so the [WALKER-TRACE] line's
-    len() was pinned at 0 while the file held every record."""
-    __slots__ = ("written",)
-
-    def __init__(self):
-        list.__init__(self)
-        self.written = 0
-
-    def append(self, line):
-        _fh = _WALK_TRACE_FH[0]
-        if _fh is not None:
-            _fh.write(line)
-            _fh.write("\n")
-            self.written += 1
-
-
-_WALK_TRACE = _WalkTraceSink()
-
-
-def _walk_trace_dump():
-    """Flush and close the armed trace file and return the path it was
-    actually written to. The path is fixed when the file is opened, so the
-    caller reports THAT rather than re-reading the env var (ledger 49.36
-    defect 1: the old `path` argument was accepted and then ignored)."""
-    _fh = _WALK_TRACE_FH[0]
-    if _fh is not None:
-        _fh.flush()
-        _fh.close()
-        _WALK_TRACE_FH[0] = None
-    return _WALK_TRACE_PATH[0]
-
-
-# M6: --config macro-defines temp-file handle; cleaned by main()'s finally on
-# every exit path (normal return, sys.exit, exception).
-_MOCK_FILE = [None]
-
-
-def _build_filtered_report(
-    temp_delays, args, top_name, port_map, logger,
-    global_signal_map=None, _timed_out_roots=None,
-    _ep_note=None, _ab_note=None, _capped_taint_by_root=None,
-    emit_xcheck=True,
-):
-    """Build final_delays, filter/rank paths, update diagnostics, and compute cap notes."""
-    _to_roots = _timed_out_roots if _timed_out_roots is not None else set()
-    _ct_by_root = _capped_taint_by_root if _capped_taint_by_root is not None else {}
-    final_delays = {}
-    for signal_name, (comb_delay, stages) in temp_delays.items():
-        is_dpin = signal_name.endswith("_dpin")
-        is_terminal = _is_terminal_signal(signal_name, top_name, port_map)
-        _start_sig = stages[0].get("signal", "") if stages else ""
-        _stop_meta = (stages[0].get("_stop") or {}) if stages else {}
-        _scls = _stop_meta.get("cls")
-        if _scls is None:
-            _op0 = stages[0].get("operator", "") if stages else ""
-            _scls = {"Const/Param": "CONST", "Empty": "CONST",
-                     "LoopBreak": "LOOPBRK"}.get(_op0, "TRUNCATION")
-        _launch = is_terminal and _scls == "QPIN"
-        if is_terminal and emit_xcheck and global_signal_map is not None:
-            if signal_name in _to_roots:
-                fo4_state._DIAG_XCHECK["budget_artefact"] += 1
-                fo4_state._DIAG_XCHECK["budget_samples"].append(
-                    (signal_name, _start_sig, _scls))
-                _old_probe = None
-            else:
-                _old_probe = delay_calc._p1_is_ff_q(_start_sig, global_signal_map)
-            if _old_probe is not None and _old_probe != _launch:
-                fo4_state._DIAG_XCHECK["count"] += 1
-                fo4_state._DIAG_XCHECK["samples"].append(
-                    (signal_name, _start_sig, _scls, _old_probe))
-                if _old_probe and not _launch:
-                    fo4_state._DIAG_XCHECK["under"] += 1
-                    fo4_state._DIAG_XCHECK["under_samples"].append(
-                        (signal_name, _start_sig, _scls, _old_probe))
-                    logger.warning(
-                        "[P1-XCHECK][UNDER] launch DROPPED at %s: the walk"
-                        " stopped with stop_class=%s (no launch billed) but"
-                        " the legacy flop-Q probe resolves startpoint %r as"
-                        " a register Q -- if the probe is right this path"
-                        " is UNDER-billed by %.1f FO4 (walk verdict billed)",
-                        signal_name, _scls, _start_sig, fo4_state.FF_LAUNCH)
-                else:
-                    fo4_state._DIAG_XCHECK["benign"] += 1
-        _capture = is_dpin
-        ff_split = ((fo4_state.FF_LAUNCH if _launch else 0.0)
-                    + (fo4_state.FF_SETUP if _capture else 0.0))
-        total_delay = comb_delay + ff_split
-        final_delays[signal_name] = {
-            "comb_delay": comb_delay,
-            "total_delay": total_delay,
-            "stages": stages,
-            "is_terminal": is_terminal,
-            "ff_split": ff_split,
-            "ff_launch": _launch,
-            "ff_capture": _capture,
-        }
-
-    paths = _build_path_records(final_delays)
-    filtered = []
-    zero_comb_filtered = 0
-    _p3_excluded = []
-    for p in paths:
-        if p["comb_fo4"] <= 0 and p["endpoint"] not in _to_roots:
-            if args.endpoint or args.to:
-                p["zero_comb"] = True
-            else:
-                zero_comb_filtered += 1
-                continue
-        if args.terminal_only and not p["is_terminal"]:
-            continue
-        if args.find and args.find not in _path_text(p):
-            if args.endpoint:
-                _p3_excluded.append((p["endpoint"], f"--find {args.find!r} mismatch"))
-            continue
-        filtered.append(p)
-        if not args.find and len(filtered) >= args.max_paths:
-            if args.endpoint:
-                for _rest in paths[paths.index(p) + 1:]:
-                    _p3_excluded.append((_rest["endpoint"], "below --max-paths cap"))
-            break
-    if _to_roots:
-        _in_report = {p["endpoint"] for p in filtered}
-        for p in paths:
-            if (p["endpoint"] in _to_roots
-                    and p["endpoint"] not in _in_report
-                    and not (args.terminal_only and not p["is_terminal"])):
-                filtered.append(p)
-
-    if args.endpoint and _ep_note is not None and _ep_note[1] > 0 and not filtered:
-        if not _p3_excluded:
-            _p3_excluded = [(r, "not in the computed path set") for r in
-                            sorted({p["endpoint"] for p in paths})[:15]] or \
-                           [("(unknown)", "no path records built")]
-        logger.warning(f"[endpoint] {_ep_note[1]} endpoint(s) matched the "
-                       f"filter but 0 survived to the report:")
-        for _ep, _why in _p3_excluded[:15]:
-            logger.warning(f"[endpoint]   {_ep}: {_why}")
-        logger.error("[endpoint] selected endpoints were all filtered out -- "
-                     "refusing to produce an empty report (exit non-zero)")
-        sys.exit(1)
-
-    fo4_state._DIAG_P1_SPLIT[0] = sum(
-        1 for p in filtered if p["endpoint"] not in _to_roots
-        and final_delays.get(p["endpoint"], {}).get("ff_launch"))
-    fo4_state._DIAG_P1_SPLIT[1] = sum(
-        1 for p in filtered if p["endpoint"] not in _to_roots
-        and final_delays.get(p["endpoint"], {}).get("ff_capture"))
-    fo4_state._DIAG_P1_SPLIT[2] = sum(
-        1 for p in filtered if p["endpoint"] not in _to_roots)
-
-    for p in filtered:
-        _st0 = (p["stages"][0] if p.get("stages") else {}) or {}
-        _sm = _st0.get("_stop") or {}
-        _cls = _sm.get("cls")
-        if _cls is None:
-            _cls = {"Const/Param": "CONST", "Empty": "CONST",
-                    "LoopBreak": "LOOPBRK"}.get(_st0.get("operator", ""),
-                                                "TRUNCATION")
-        if p["endpoint"] in _to_roots:
-            _cls = "budget-aborted"
-        _key = "QPIN-reanchored" if (_cls == "QPIN" and _sm.get("reanchored")) \
-            else _cls
-        fo4_state._DIAG_STOPCLASS["counts"][_key] = \
-            fo4_state._DIAG_STOPCLASS["counts"].get(_key, 0) + 1
-        _samp = fo4_state._DIAG_STOPCLASS["samples"].setdefault(_key, [])
-        if len(_samp) < 5:
-            _entry = (p["endpoint"], _st0.get("signal", ""))
-            if _cls == "TRUNCATION" and _sm.get("ladder_cls") not in (None, "OTHER"):
-                _entry = _entry + ("ladder_cls=" + str(_sm.get("ladder_cls")),)
-            _samp.append(_entry)
-        if _cls == "LOOPBRK":
-            p["_loopbrk"] = True
-            fo4_state._DIAG_LOOPBRK["count"] += 1
-            if len(fo4_state._DIAG_LOOPBRK["samples"]) < 5:
-                fo4_state._DIAG_LOOPBRK["samples"].append(
-                    (p["endpoint"], _sm.get("raw", "?"),
-                     _st0.get("signal", ""), _sm.get("line", "?")))
-        if _cls == "CONST" and p.get("is_terminal"):
-            fo4_state._DIAG_CONST_START["count"] += 1
-            if len(fo4_state._DIAG_CONST_START["samples"]) < 5:
-                fo4_state._DIAG_CONST_START["samples"].append(
-                    (p["endpoint"], _st0.get("signal", "")))
-            logger.warning(
-                "[CONST-START] terminal path (endpoint %s) starts at constant "
-                "%r with no non-const operand to re-anchor to -- billed "
-                "conservatively at setup-only (1.5); check the cone.",
-                p["endpoint"], _st0.get("signal", ""))
-    logger.info("[DIAG] %d endpoints with comb<=0 filtered", zero_comb_filtered)
-
-    for new_rank, p in enumerate(filtered, start=1):
-        p["rank"] = new_rank
-
-    _capped_report_note = None
-    _capped_report_sites = set()
-    _capped_hit_paths = []
-    for p in filtered:
-        _ep = p.get("endpoint", "")
-        _p_sites = set()
-        _stamp_site = None
-        for st in p.get("stages", []):
-            _cs = st.get("_capped")
-            if _cs:
-                _p_sites.add(_cs)
-                if _stamp_site is None:
-                    _stamp_site = _cs
-        if _stamp_site is not None:
-            _capped_report_sites.add(_stamp_site)
-            _capped_hit_paths.append((_ep, _stamp_site, "stamp"))
-        _taint = _ct_by_root.get(_ep)
-        if _taint:
-            for _site in sorted(_taint):
-                _p_sites.add(_site)
-                if _site == _stamp_site:
-                    continue
-                _capped_report_sites.add(_site)
-                _capped_hit_paths.append((_ep, _site, "taint"))
-        if _p_sites:
-            p["capped"] = True
-            p["capped_sites"] = sorted(_p_sites)
-    if _capped_report_sites:
-        _k_capped = len(_capped_hit_paths)
-        fo4_state._RUN_FAILURES.append("unroll-cap-in-report")
-        _mech_detail = ", ".join(
-            f"{ep}:{site}({mech})" for ep, site, mech in _capped_hit_paths)
-        logger.error(
-            "[UNROLL-CAP-IN-REPORT] %d reported path(s) carry a capped-loop "
-            "stage: %s -- %s", _k_capped,
-            ", ".join(sorted(_capped_report_sites)), _mech_detail)
-        _capped_report_note = (
-            f"{_k_capped} reported path(s) carry an [UNROLL-CAP] stage "
-            f"from {', '.join(sorted(_capped_report_sites))}")
-    return final_delays, filtered, _capped_report_sites, _capped_report_note
-
-
-def _write_filtered_report(
-    filtered, args, top_name, logger,
-    _timed_out_roots=None, _ep_note=None, _ab_note=None,
-    _capped_report_note=None, _not_attempted_roots=None,
-):
-    """Emit report via CSV/JSON export or identical stdout + optional timestamped .rpt file."""
-    if args.format in ('csv', 'json'):
-        export_report(filtered, args.format, args.output, top_name, logger, detail=args.detail)
-        return
-
-    def _emit_report():
-        bar = "=" * 80
-        _units_line = ("Units: LDE = pre-synthesis logic-delay estimate "
-                       "(FO4-calibrated). NOT comparable to post-synthesis "
-                       "timing or logic-level reports.")
-        print(f"\n{bar}\nLDE (Logic Delay Estimator) -- Report for: {top_name}\n{bar}")
-        print(_units_line)
-        print(f"FF Launch: {fo4_state.FF_LAUNCH} LDE | FF Setup: {fo4_state.FF_SETUP} LDE | Total Overhead: {fo4_state.FF_TOTAL_OVERHEAD} LDE")
-        print(f"Paths reported: {len(filtered)} (use --max-paths N to change, --terminal-only for FF/output endpoints only)")
-        _n_loopbrk = sum(1 for _p in filtered if _p.get("_loopbrk"))
-        if _n_loopbrk:
-            print(f"!!! WARNING: {_n_loopbrk} path(s) start at broken "
-                  f"combinational loops -- storage/loop semantics suspect. "
-                  f"Their startpoints are 0-cost loop cuts, NOT real launch "
-                  f"points; see [DIAG] [LOOPBRK] for the cut sites.")
-        if _ep_note is not None:
-            print(f"Endpoint filter: {_ep_note[0]} -- {_ep_note[1]}/{_ep_note[2]} endpoint(s) analyzed")
-        if _ab_note is not None:
-            print(f"CONSTRAINED A->B  FROM={_ab_note[0] or '(any launch)'}"
-                  f"  TO={_ab_note[1]}")
-            print("  (worst path INSIDE this sub-cone -- NOT the module "
-                  "worst path; absolute values still governed by the "
-                  "accuracy ledger in README.md)")
-        print(bar + "\n")
-        for p in filtered:
-            _print_path_block(p)
-        if filtered:
-            worst = filtered[0]
-            print(bar)
-            print(f"Summary: {len(filtered)} paths reported | Worst: {worst['total_fo4']} LDE ({worst['endpoint']})")
-            print(_units_line)
-            print(bar)
-        else:
-            print("(no paths matched filters)")
-
-    _emit_report()
-    if not args.no_report:
-        try:
-            import io as _io
-            import contextlib as _ctxlib
-            _rpt_buf = _io.StringIO()
-            with _ctxlib.redirect_stdout(_rpt_buf):
-                _emit_report()
-            _write_report_file(_rpt_buf.getvalue(), args, top_name, logger,
-                               skipped_roots=_timed_out_roots or set(),
-                               capped_note=_capped_report_note,
-                               not_attempted=_not_attempted_roots or [])
-        except Exception as _rpt_e:
-            logger.error(f"[report] could not write report file: {_rpt_e} "
-                         f"(stdout report is authoritative)")
-
-
 def main():
     """CLI entry point: delegates to _main_impl inside try/finally so the
     --config macro-defines temp file is removed on EVERY exit path (M6).
@@ -1849,9 +393,9 @@ def main():
     try:
         return _main_impl()
     finally:
-        _mf = _MOCK_FILE[0]
+        _mf = cli_support._MOCK_FILE[0]
         if _mf:
-            _MOCK_FILE[0] = None
+            cli_support._MOCK_FILE[0] = None
             try:
                 os.remove(_mf)
             except OSError:
@@ -1907,7 +451,7 @@ def _main_impl():
     # (matching LDE_FANOUT_DUMP's own env-only precedent). "0" disables;
     # anything else (including unset) leaves it on.
     fo4_state._O1_MEMO_ON[0] = env_raw("LDE_O1_MEMO", "1") != "0"
-    parser = _build_arg_parser()
+    parser = cli_support._build_arg_parser()
 
     args, slang_args = parser.parse_known_args()
     logger = setup_logger(args.verbose)
@@ -2045,7 +589,7 @@ def _main_impl():
     _cache_filelist_paths = ()
     _cache_has_ylib = False
     if _cache_path:
-        _bypass_why = _cache_bypass_reason(args, cfg)
+        _bypass_why = cli_support._cache_bypass_reason(args, cfg)
         if _bypass_why:
             logger.info("[CACHE] bypassed due to diagnostic/shard mode (%s)", _bypass_why)
             _cache_path = ""
@@ -2111,7 +655,7 @@ def _main_impl():
                         "[CACHE] Tier-1 warm hit: skipping parse/elaborate/walk (%d roots)",
                         len(_t1_td),
                     )
-                    _t1_fd, _t1_filt, _t1_csites, _t1_cnote = _build_filtered_report(
+                    _t1_fd, _t1_filt, _t1_csites, _t1_cnote = cli_support._build_filtered_report(
                         _t1_td, args, _t1_top, _t1_pm, logger,
                         global_signal_map=None,
                         _timed_out_roots=set(),
@@ -2120,7 +664,7 @@ def _main_impl():
                         _capped_taint_by_root=None,
                         emit_xcheck=False,
                     )
-                    _write_filtered_report(
+                    cli_support._write_filtered_report(
                         _t1_filt, args, _t1_top, logger,
                         _timed_out_roots=set(),
                         _ep_note=_t1_ep_note,
@@ -2130,7 +674,7 @@ def _main_impl():
                     )
                     return 0
 
-    pyslang = _load_pyslang()
+    pyslang = cli_elab._load_pyslang()
     mock_file = None
     if cfg["macro_defines"]:
         # M6: unique tempfile (no fixed-name collision between concurrent runs
@@ -2142,7 +686,7 @@ def _main_impl():
         _tf.write("\n".join(cfg["macro_defines"]) + "\n")
         _tf.close()
         mock_file = _tf.name
-        _MOCK_FILE[0] = mock_file
+        cli_support._MOCK_FILE[0] = mock_file
 
     # DISCRIMINATOR: a -f/-F <filelist> in the passthrough args means the
     # filelist invocation (e.g. `--top top_mod -f design.f`).
@@ -2213,7 +757,7 @@ def _main_impl():
     if _filelists:
         _t_phase_start = time.time()
         logger.info("Parsing & Elaborating RTL sources...")
-        _tree_prog, _sm_prog, _nbuf = _build_single_unit_tree(
+        _tree_prog, _sm_prog, _nbuf = cli_elab._build_single_unit_tree(
             _filelists, _cli_incdirs, _cli_defines, _cli_sources,
             mock_file, logger)
         # W15 autobind (CP1): syntax sentinel scan on the parsed tree BEFORE
@@ -2221,8 +765,8 @@ def _main_impl():
         # at the auto-selected parent instead of the bare --top.
         # W4 --hier: skip autobind parent-search -- params are bound by
         # the --top elaboration; --hier selects the target below.
-        _eff_top = args.top if args.hier else _ab_prepare([_tree_prog], args.top, logger)
-        comp = _compile_single_unit_tree(_tree_prog, _eff_top, logger)
+        _eff_top = args.top if args.hier else cli_elab._ab_prepare([_tree_prog], args.top, logger)
+        comp = cli_elab._compile_single_unit_tree(_tree_prog, _eff_top, logger)
         _t_parse = time.time()
         logger.info(f"[PROFILE] Parse + Elaborate: {_t_parse - _t_phase_start:.2f}s "
                     f"(programmatic single-unit, {_nbuf} buffers)")
@@ -2271,7 +815,7 @@ def _main_impl():
         # getRoot/getAllDiagnostics), so the triggered path still performs a
         # single elaboration (CP1); the untriggered path is byte-identical.
         _dtrees = list(comp.getSyntaxTrees())
-        _eff_top = args.top if args.hier else _ab_prepare(_dtrees, args.top, logger)
+        _eff_top = args.top if args.hier else cli_elab._ab_prepare(_dtrees, args.top, logger)
         if fo4_state._AUTOBIND.get("active"):
             _copts2 = pyslang.ast.CompilationOptions()
             _copts2.topModules = {_eff_top}
@@ -2341,16 +885,16 @@ def _main_impl():
 
     # C1b: seed the scope walkers' type table and arm the branch-taken trace
     # before either walker runs.
-    _WALK_TAG.clear()
-    _WALK_TAG_MISS[0] = 0
-    del _WALK_TRACE[:]
-    _WALK_TRACE.written = 0
-    _walk_tag_seed()
+    cli_support._WALK_TAG.clear()
+    cli_support._WALK_TAG_MISS[0] = 0
+    del cli_support._WALK_TRACE[:]
+    cli_support._WALK_TRACE.written = 0
+    cli_support._walk_tag_seed()
     hierarchy._deepfind_seed()
-    _WALK_TRACE_ON[0] = bool(env_raw("LDE_WALKER_TRACE"))
-    if _WALK_TRACE_ON[0]:
-        _WALK_TRACE_PATH[0] = env_raw("LDE_WALKER_TRACE", "")
-        _WALK_TRACE_FH[0] = open(_WALK_TRACE_PATH[0], "w")
+    cli_support._WALK_TRACE_ON[0] = bool(env_raw("LDE_WALKER_TRACE"))
+    if cli_support._WALK_TRACE_ON[0]:
+        cli_support._WALK_TRACE_PATH[0] = env_raw("LDE_WALKER_TRACE", "")
+        cli_support._WALK_TRACE_FH[0] = open(cli_support._WALK_TRACE_PATH[0], "w")
 
     # Register user packages so _is_parameter_name can resolve package-imported
     # parameters (`import pkg::*; ... PKG_NENT`). Skip `std` (built-in) -- it
@@ -2374,7 +918,7 @@ def _main_impl():
     if args.lint:
         # lint mode has no analysis cone: keep the pre-C4 semantics exactly
         # (any error-severity diagnostic prints + exits non-zero).
-        _fail_on_error_diags(comp, _b1_sm, "compile")
+        cli_elab._fail_on_error_diags(comp, _b1_sm, "compile")
         sys.exit(0)
 
     # Determine reachable module DEFINITION names from --top via pyslang's
@@ -2389,14 +933,14 @@ def _main_impl():
         if args.hier:
             # W4 --hier: resolve an explicit instance path under --top (the
             # elaboration root). LOUD near-miss on miss; no autobind.
-            target_inst = _hier_resolve(top_instances, args, logger)
+            target_inst = cli_elab._hier_resolve(top_instances, args, logger)
         elif fo4_state._AUTOBIND.get("active"):
             # W15 autobind: the compilation is rooted at the auto-selected
             # parent; descend the chain to the requested --top instance and
             # run the post-bind gate (sentinel isOverridden assertion +
             # value-param diff) on it.
-            target_inst = _ab_select_target(top_instances, logger)
-            _ab_verify_and_report(target_inst, logger)
+            target_inst = cli_elab._ab_select_target(top_instances, logger)
+            cli_elab._ab_verify_and_report(target_inst, logger)
         elif args.top:
             for _inst in top_instances:
                 if get_safe(_inst, "name") == args.top:
@@ -2425,13 +969,13 @@ def _main_impl():
         # sibling cones (e.g. the SX flavor when analyzing LS) are out-of-cone
         # WARN, not fatal -- same rule as autobind.
         _cone = fo4_state._HIER.get("inst_name") or args.top
-        _fail_on_error_diags(comp, _b1_sm, "compile",
-                             closure_files=_b1_closure_files(target_inst, _b1_sm),
+        cli_elab._fail_on_error_diags(comp, _b1_sm, "compile",
+                             closure_files=cli_elab._b1_closure_files(target_inst, _b1_sm),
                              cone_top=_cone, logger=logger)
     else:
         # bare top (closure = whole compilation) OR no SourceManager to map
         # files with (conservative): every error fatal, pre-C4 semantics.
-        _fail_on_error_diags(comp, _b1_sm, "compile")
+        cli_elab._fail_on_error_diags(comp, _b1_sm, "compile")
 
     reachable_defs = set()
     if target_inst is not None:
@@ -2454,8 +998,8 @@ def _main_impl():
             # instead (stage-1) pulled unselected-branch modules into
             # module_map and cross-wired false cones.
             if getattr(sym, 'isUninstantiated', False):
-                if _WALK_TRACE_ON[0]:
-                    _WALK_TRACE.append(f"reach-enter|{getattr(sym, 'name', '')}|"
+                if cli_support._WALK_TRACE_ON[0]:
+                    cli_support._WALK_TRACE.append(f"reach-enter|{getattr(sym, 'name', '')}|"
                                        f"{str(getattr(sym, 'kind', ''))}|unsel-return")
                 return
             body = getattr(sym, 'body', None)
@@ -2469,15 +1013,15 @@ def _main_impl():
                     _vk = _reachable_visit_key(body, name)
                     if _vk is not None:
                         if _vk in _reach_visited:
-                            if _WALK_TRACE_ON[0]:
-                                _WALK_TRACE.append(
+                            if cli_support._WALK_TRACE_ON[0]:
+                                cli_support._WALK_TRACE.append(
                                     f"reach-enter|{getattr(sym, 'name', '')}|"
                                     f"{str(getattr(sym, 'kind', ''))}|dedup-return|{name}")
                             return  # identical instantiation already walked
                         _reach_visited.add(_vk)
                 scope = body
-                if _WALK_TRACE_ON[0]:
-                    _WALK_TRACE.append(f"reach-enter|{getattr(sym, 'name', '')}|"
+                if cli_support._WALK_TRACE_ON[0]:
+                    cli_support._WALK_TRACE.append(f"reach-enter|{getattr(sym, 'name', '')}|"
                                        f"{str(getattr(sym, 'kind', ''))}|body|{name}")
             else:
                 # Generate scope (GenerateBlock / GenerateBlockArray): no
@@ -2488,8 +1032,8 @@ def _main_impl():
                 # capture here: UninstantiatedDef only appears under unselected
                 # branches (or for genuinely missing modules, unwalkable anyway).
                 scope = sym
-                if _WALK_TRACE_ON[0]:
-                    _WALK_TRACE.append(f"reach-enter|{getattr(sym, 'name', '')}|"
+                if cli_support._WALK_TRACE_ON[0]:
+                    cli_support._WALK_TRACE.append(f"reach-enter|{getattr(sym, 'name', '')}|"
                                        f"{str(getattr(sym, 'kind', ''))}|genscope")
             try:
                 for m in scope:
@@ -2506,11 +1050,11 @@ def _main_impl():
                     # reachable -- a strict blocker for the array-instance
                     # fixture, not just a psig-channel gap). Deliberately
                     # NOT UninstantiatedDef -- see selection guard above.
-                    _tag = _walk_tag(m)
+                    _tag = cli_support._walk_tag(m)
                     _rec = (_tag in ('genblock', 'genarray', 'instarray')
                             or getattr(m, 'body', None) is not None)
-                    if _WALK_TRACE_ON[0]:
-                        _WALK_TRACE.append(
+                    if cli_support._WALK_TRACE_ON[0]:
+                        cli_support._WALK_TRACE.append(
                             f"reach|{getattr(sym, 'name', '')}|"
                             f"{str(getattr(m, 'kind', ''))}|"
                             f"{getattr(m, 'name', '')}|"
@@ -2749,7 +1293,7 @@ def _main_impl():
                     _survey_sites(_ebody, _ecdef, _depth + 1,
                                   psig_ctx=[None, _ebody], in_array=False)
                 else:
-                    _etag = _walk_tag(_e)
+                    _etag = cli_support._walk_tag(_e)
                     if _etag == 'instarray':
                         _survey_instarray(_e, _mname, _parent_def, _depth + 1)
                     elif _etag == 'uninst':
@@ -2771,8 +1315,8 @@ def _main_impl():
                 mbody = getattr(m, 'body', None)
                 if mbody is not None:
                     mname = getattr(m, 'name', '') or ''
-                    if _WALK_TRACE_ON[0]:
-                        _WALK_TRACE.append(f"survey|{parent_def}|"
+                    if cli_support._WALK_TRACE_ON[0]:
+                        cli_support._WALK_TRACE.append(f"survey|{parent_def}|"
                                            f"{str(getattr(m, 'kind', ''))}|{mname}|body")
                     fo4_state._SITE_OCC.setdefault((parent_def, mname), [0, 0])[0] += 1
                     _defn = getattr(mbody, 'definition', None)
@@ -2800,9 +1344,9 @@ def _main_impl():
                 # (the generate arm fetches it only when the cheap guards
                 # already passed, so array slots and unselected/psig-less
                 # subtrees never pay the ~10 us name read).
-                _tag = _walk_tag(m)
-                if _WALK_TRACE_ON[0]:
-                    _WALK_TRACE.append(f"survey|{parent_def}|"
+                _tag = cli_support._walk_tag(m)
+                if cli_support._WALK_TRACE_ON[0]:
+                    cli_support._WALK_TRACE.append(f"survey|{parent_def}|"
                                        f"{str(getattr(m, 'kind', ''))}|"
                                        f"{getattr(m, 'name', '')}|{_tag or 'none'}")
                 if _tag == 'uninst':
@@ -2908,14 +1452,14 @@ def _main_impl():
                 f"{len(fo4_state._SITE_OCC)} (parent,inst) site keys")
     # C1b: its own line -- the survey's [PROFILE] line is parsed elsewhere
     # (tools/run_wave.sh, scripts/subtree_reach_tests.py) and stays byte-stable.
-    logger.info(f"[PROFILE] Scope-walker member types: {len(_WALK_TAG)} types "
-                f"({_WALK_TAG_MISS[0]} classified by kind string)")
+    logger.info(f"[PROFILE] Scope-walker member types: {len(cli_support._WALK_TAG)} types "
+                f"({cli_support._WALK_TAG_MISS[0]} classified by kind string)")
     _dump_path = env_raw("LDE_SURVEY_DUMP")
     if _dump_path:
         _survey_state_dump(_dump_path, reachable_defs, logger)
-    if _WALK_TRACE_ON[0]:
-        _trace_path = _walk_trace_dump()
-        logger.info(f"[WALKER-TRACE] wrote {_WALK_TRACE.written} branch record(s) "
+    if cli_support._WALK_TRACE_ON[0]:
+        _trace_path = cli_support._walk_trace_dump()
+        logger.info(f"[WALKER-TRACE] wrote {cli_support._WALK_TRACE.written} branch record(s) "
                     f"to {_trace_path}")
 
     logger.info("Extracting AST topologies and Interface boundaries...")
@@ -3566,10 +2110,10 @@ def _main_impl():
 
     # P-2 (ledger 50.36): the module walks locate a dropped generate-for
     # body on these trees (the AST JSON has no source locations).
-    ast_extract._GEN_NOBLOCK_TREES[0] = _syntax_trees
+    ast_loops._GEN_NOBLOCK_TREES[0] = _syntax_trees
     # Printed by the process that writes the report (unsharded, or the
     # merge), never by a --shard-out worker.
-    ast_extract._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
+    ast_loops._GEN_NOBLOCK_QUIET[0] = bool(args.shard_out)
     def _has_any_ifgen(root):
         if not isinstance(root, (dict, list)):
             return False
@@ -3810,7 +2354,7 @@ def _main_impl():
                         _force_eager_psig = bool(
                             len(_by_psig) <= 8
                             or env_raw("LDE_SURVEY_DUMP")
-                            or _WALK_TRACE_ON[0]
+                            or cli_support._WALK_TRACE_ON[0]
                             or fo4_state._WIDTH_DUMP is not None
                         )
                         if not _force_eager_psig:
@@ -3839,7 +2383,7 @@ def _main_impl():
                                         and fo4_state._GEN_ANON_SEQ[0] == _anon_seq_before
                                         and len(fo4_state._DIAG_GEN_BOUND) == _gen_bound_before
                                         and len(fo4_state._DIAG_GEN_NOBLOCK) == _gen_noblock_before
-                                        and not _WALK_TRACE_ON[0]
+                                        and not cli_support._WALK_TRACE_ON[0]
                                         and not env_raw("LDE_SURVEY_DUMP")
                                         and fo4_state._WIDTH_DUMP is None
                                         and not fo4_state._MUX_TRACE):
@@ -4516,7 +3060,7 @@ def _main_impl():
     # of internal signals) is never built. Real-design observation: a 6.5k-signal
     # design typically has <10% terminals, so this is the dominant optimization.
     if args.terminal_only:
-        roots = [s for s in global_signal_map if _is_terminal_signal(s, top_name, port_map)]
+        roots = [s for s in global_signal_map if cli_support._is_terminal_signal(s, top_name, port_map)]
         logger.info(f"[PROFILE] Terminal roots: {len(roots)}/{len(global_signal_map)} "
                     f"terminal endpoints (eager-composed map; intermediates resolved inline)")
     else:
@@ -4536,7 +3080,7 @@ def _main_impl():
         logger.info(f"[endpoint] filter {args.endpoint}: kept "
                     f"{len(roots)}/{len(_ep_pool)} endpoint(s)")
         if not roots:
-            _shown, _hit = _near_miss_candidates(_ep_pool, args.endpoint)
+            _shown, _hit = cli_support._near_miss_candidates(_ep_pool, args.endpoint)
             logger.error(f"[endpoint] 0 of {len(_ep_pool)} endpoint(s) match "
                          f"{args.endpoint} -- refusing to produce an empty "
                          f"report. Near-miss candidates: {_shown}"
@@ -4561,7 +3105,7 @@ def _main_impl():
         sys.exit(1)
     if args.to:
         _ab_to_pool = list(global_signal_map.keys())
-        _ab_to = _resolve_featab_key(args.to, _ab_to_pool, "--to", logger)
+        _ab_to = cli_support._resolve_featab_key(args.to, _ab_to_pool, "--to", logger)
         roots = [_ab_to]
         _ab_from = ""
         if args.from_key:
@@ -4573,7 +3117,7 @@ def _main_impl():
                 if _d in ("input", "inout"):
                     _ab_from_set.add(f"{top_name}.{_p}")
             _ab_from_pool = sorted(_ab_from_set)
-            _ab_from = _resolve_featab_key(args.from_key, _ab_from_pool, "--from",
+            _ab_from = cli_support._resolve_featab_key(args.from_key, _ab_from_pool, "--from",
                                            logger)
             if _ab_from == _ab_to:
                 logger.error("[featab] --from and --to resolve to the same "
@@ -4727,11 +3271,11 @@ def _main_impl():
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "
                     "guard's scan, 50.47): %.2fs, %d signals resolved, %d "
                     "array(s) R2 would narrow (withdrawn to W32)",
-                    delay_calc._W31_R2_STAT[0], delay_calc._W31_R2_STAT[1],
-                    len(delay_calc._W31_R2_WD))
+                    delay_w31._W31_R2_STAT[0], delay_w31._W31_R2_STAT[1],
+                    len(delay_w31._W31_R2_WD))
         # D_out, the third structural scan (ledger 50.49): its cost
         logger.info("[W31-DOUT] signals=%d wall=%.3fs",
-                    delay_calc._W31_DOUT_STAT[1], delay_calc._W31_DOUT_STAT[0])
+                    delay_w31._W31_DOUT_STAT[1], delay_w31._W31_DOUT_STAT[0])
     # W31 (e): the guard bookkeeping is armed only for a design with a W30
     # chain or W31 candidate (ledger 50.41 decision 3).
     _w31_book = delay_calc._w31_book_arm(global_signal_map)
@@ -4752,7 +3296,7 @@ def _main_impl():
     if _cache_path:
         _gctx_info = incremental.compute_global_ctx_digest(
             top_name, port_map, inst_map, elab_inst_map, comp,
-            _w31_book, delay_calc._W31_R2_WD, delay_calc._W31B_KEYS,
+            _w31_book, delay_w31._W31_R2_WD, delay_w31._W31B_KEYS,
         )
         _new_sig_digests = incremental.compute_signal_digests(global_signal_map)
         _new_csr = incremental.build_reverse_csr(
@@ -4999,12 +3543,12 @@ def _main_impl():
                             for _k27 in fo4_state._W27:
                                 fo4_state._W27[_k27] = 0
                             del fo4_state._W27_DIFF_SAMPLES[:]
-                            del delay_calc._W27_EVAL[:]
-                            delay_calc._W27_LIVE[0] = 0
-                            delay_calc._W27_UNWOUND[0] = 0
-                            for _k27 in delay_calc._W27_COST:
-                                delay_calc._W27_COST[_k27] = 0
-                            delay_calc._W27_DIFF_KEYS.clear()
+                            del delay_memo._W27_EVAL[:]
+                            delay_memo._W27_LIVE[0] = 0
+                            delay_memo._W27_UNWOUND[0] = 0
+                            for _k27 in delay_memo._W27_COST:
+                                delay_memo._W27_COST[_k27] = 0
+                            delay_memo._W27_DIFF_KEYS.clear()
                             fo4_state._W27_REROUTE[0] = 0
                             _cw27 = signal_name
                         if delay_calc._M23_ON:
@@ -5022,7 +3566,7 @@ def _main_impl():
                         _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
                         fo4_state._W30_GUARD[0] = False
                         fo4_state._W30_HW[0] = 0
-                        delay_calc._W30_IN[0] = 0
+                        delay_memo._W30_IN[0] = 0
                         _aborted = False
                         try:
                             try:
@@ -5030,8 +3574,8 @@ def _main_impl():
                                 if '[' in signal_name:
                                     _pfx = signal_name[:signal_name.find('[') + 1]
                                     seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
-                                    if (delay_calc._W31B_KEYS
-                                            and signal_name in delay_calc._W31B_KEYS):
+                                    if (delay_w31._W31B_KEYS
+                                            and signal_name in delay_w31._W31B_KEYS):
                                         seed.add(delay_calc._W31B_ANC + signal_name)
                                 _ctx.current_path = (
                                     delay_calc.M3DepSet if delay_calc._M3_ON
@@ -5077,7 +3621,7 @@ def _main_impl():
                             _materialize_stages(stages)
                             c_delays[signal_name] = [comb_delay, stages]
                             _w30_tr = fo4_state._DEPTH_LIMIT_HITS[0] - _w30_t0
-                            if _TRUNC_ROOTS_ON:
+                            if cli_elab._TRUNC_ROOTS_ON:
                                 if _w30_tr:
                                     fo4_state._TRUNC_ROOTS[signal_name] = _w30_tr
                                 if fo4_state._W30_GUARD[0]:
@@ -5310,12 +3854,12 @@ def _main_impl():
                 for _k27 in fo4_state._W27:
                     fo4_state._W27[_k27] = 0
                 del fo4_state._W27_DIFF_SAMPLES[:]
-                del delay_calc._W27_EVAL[:]
-                delay_calc._W27_LIVE[0] = 0
-                delay_calc._W27_UNWOUND[0] = 0
-                for _k27 in delay_calc._W27_COST:
-                    delay_calc._W27_COST[_k27] = 0
-                delay_calc._W27_DIFF_KEYS.clear()
+                del delay_memo._W27_EVAL[:]
+                delay_memo._W27_LIVE[0] = 0
+                delay_memo._W27_UNWOUND[0] = 0
+                for _k27 in delay_memo._W27_COST:
+                    delay_memo._W27_COST[_k27] = 0
+                delay_memo._W27_DIFF_KEYS.clear()
                 fo4_state._W27_REROUTE[0] = 0
                 _w27_open = signal_name
             # W28-M2 / W28-M3: per-terminal counters and frame stacks, reset
@@ -5344,7 +3888,7 @@ def _main_impl():
             _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
             fo4_state._W30_GUARD[0] = False
             fo4_state._W30_HW[0] = 0
-            delay_calc._W30_IN[0] = 0
+            delay_memo._W30_IN[0] = 0
             try:
                 # Seed current_path with the signal we're computing so the FIRST
                 # self-reference inside the RHS short-circuits to LoopBreak.
@@ -5360,8 +3904,8 @@ def _main_impl():
                     _pfx = signal_name[:signal_name.find('[') + 1]
                     seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
                     # W31(c): the root's own key is an ANCESTOR of its walk.
-                    if (delay_calc._W31B_KEYS
-                            and signal_name in delay_calc._W31B_KEYS):
+                    if (delay_w31._W31B_KEYS
+                            and signal_name in delay_w31._W31B_KEYS):
                         seed.add(delay_calc._W31B_ANC + signal_name)
                 # W24-B (ledger 46.1b): current_path is a DepSet so every
                 # `in` / `not in` test against it anywhere in the walk
@@ -5545,7 +4089,7 @@ def _main_impl():
             # walk touched the depth guard (a DEPTH_LIMIT truncation, or a
             # memo hit whose extent bound crosses it), chain or not.
             _w30_tr = fo4_state._DEPTH_LIMIT_HITS[0] - _w30_t0
-            if _TRUNC_ROOTS_ON:
+            if cli_elab._TRUNC_ROOTS_ON:
                 if _w30_tr:
                     fo4_state._TRUNC_ROOTS[signal_name] = _w30_tr
                 if fo4_state._W30_GUARD[0]:
@@ -5823,13 +4367,13 @@ def _main_impl():
                 _w30_t0 = fo4_state._DEPTH_LIMIT_HITS[0]
                 fo4_state._W30_GUARD[0] = False
                 fo4_state._W30_HW[0] = 0
-                delay_calc._W30_IN[0] = 0
+                delay_memo._W30_IN[0] = 0
                 try:
                     seed = {signal_name}
                     if '[' in signal_name:
                         _pfx = signal_name[:signal_name.find('[') + 1]
                         seed.update(fo4_state._ARRAY_BASE_INDEX.get(_pfx, ()))
-                        if delay_calc._W31B_KEYS and signal_name in delay_calc._W31B_KEYS:
+                        if delay_w31._W31B_KEYS and signal_name in delay_w31._W31B_KEYS:
                             seed.add(delay_calc._W31B_ANC + signal_name)
                     _ctx.current_path = delay_calc.DepSet(seed)
                     fo4_state._R3_SCOPE[0] = ".".join(signal_name.split("[", 1)[0].split(".")[:-1])
@@ -6211,7 +4755,7 @@ def _main_impl():
             print(f"DEBUG NODE: {dbg_sig} = {dbg_val[0]} LD | stages={len(dbg_val[1])}")
 
     _t_post = time.time()
-    final_delays, filtered, _capped_report_sites, _capped_report_note = _build_filtered_report(
+    final_delays, filtered, _capped_report_sites, _capped_report_note = cli_support._build_filtered_report(
         temp_delays, args, top_name, port_map, logger,
         global_signal_map=global_signal_map,
         _timed_out_roots=_timed_out_roots,
@@ -6603,7 +5147,7 @@ def _main_impl():
         except OSError as _fe:
             logger.error("[FANOUT-DUMP] WRITE FAILED (%s) -- run "
                          "continues, dump lost", _fe)
-    _write_filtered_report(
+    cli_support._write_filtered_report(
         filtered, args, top_name, logger,
         _timed_out_roots=_timed_out_roots,
         _ep_note=_ep_note,
@@ -7004,7 +5548,7 @@ def _main_impl():
              "one symbolic endpoint"),
             ("U3", "a bit read of an unpacked array element (m[59][0]-style) "
              "resolves to a constant / startpoint")):
-        for _w31s, _w31n in sorted(delay_calc._W31_PARKED[_w31u].items()):
+        for _w31s, _w31n in sorted(delay_w31._W31_PARKED[_w31u].items()):
             logger.error("[W31-PARKED] %s site=%s reads=%d -- %s: a possible "
                          "UNDER-count, pre-existing and identical with W31 "
                          "off, PARKED (ledger 50.47)", _w31u, _w31s, _w31n,
@@ -7014,7 +5558,7 @@ def _main_impl():
     # list, with the static guard's numbers (W is not an upper bound, 50.56;
     # never in _RUN_FAILURES; a --shard-out worker never gets here).
     if not delay_calc._W31_OFF:
-        _w31wd = delay_calc._W31_R2_WD
+        _w31wd = delay_w31._W31_R2_WD
         if _w31wd:
             logger.error(
                 "[W31-SEED] r2_withdrawn=%d -- R2 (the narrowed root sibling "
@@ -7142,7 +5686,7 @@ def _main_impl():
             "candidate): armed late, those terminals poisoned (named, "
             "imprecise): %s", len(_w31d["book_late"]),
             " ".join(sorted(_w31d["book_late"])[:20]))
-    if _TRUNC_ROOTS_ON:
+    if cli_elab._TRUNC_ROOTS_ON:
         logger.info("[TRUNC-ROOTS] roots=%d: %s", len(fo4_state._TRUNC_ROOTS),
                     " ".join("%s=%d" % _kv for _kv in
                              sorted(fo4_state._TRUNC_ROOTS.items())))
@@ -7571,6 +6115,31 @@ def _main_impl():
                      "-- exiting non-zero (report above may be PARTIAL)",
                      len(_uniq), _uniq[:20])
         sys.exit(2)
+
+
+class _FacadeModule(_types.ModuleType):
+    def __getattr__(self, name):
+        owner = _OWNER_MAP.get(name)
+        if owner is not None:
+            return getattr(owner, name)
+        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+    def __setattr__(self, name, value):
+        if name.startswith("__") and name.endswith("__"):
+            super().__setattr__(name, value)
+            return
+        owner = _OWNER_MAP.get(name)
+        if owner is not None and owner in _SUBMODULES:
+            setattr(owner, name, value)
+        for sub in _SUBMODULES:
+            if name in sub.__dict__:
+                setattr(sub, name, value)
+        if name not in _STATE_ONLY:
+            super().__setattr__(name, value)
+
+
+_sys.modules[__name__].__class__ = _FacadeModule
+
 
 if __name__ == "__main__":
     main()
