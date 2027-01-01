@@ -75,7 +75,12 @@ class Phase5BEvalGatesTest(unittest.TestCase):
         self.assertNotEqual(f1["sim_hash"], f2["sim_hash"])
 
     def test_06_t2_cached_yosys_truth_ratchet_and_verdict_json(self):
-        verdict = eval_harness.run_t2_gates(truth_dir=eval_harness.DEFAULT_TRUTH_DIR)
+        prev_pycache = os.environ.pop("PYTHONPYCACHEPREFIX", None)
+        try:
+            verdict = eval_harness.run_t2_gates(truth_dir=eval_harness.DEFAULT_TRUTH_DIR)
+        finally:
+            if prev_pycache is not None:
+                os.environ["PYTHONPYCACHEPREFIX"] = prev_pycache
         self.assertTrue(verdict["manifest_ok"], verdict.get("failures"))
         self.assertTrue(verdict["passed"], verdict.get("failures"))
         self.assertEqual(verdict["schema_version"], 1)

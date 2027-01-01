@@ -245,6 +245,7 @@ class TestWave0Infra(unittest.TestCase):
             util.write_file(
                 os.path.join(src_dir, "lde.py"),
                 "import os\n"
+                "import resource\n"
                 "import signal\n"
                 "def main():\n"
                 "    cpath = os.environ['LDE_TEST_K2_COUNTER']\n"
@@ -254,6 +255,7 @@ class TestWave0Infra(unittest.TestCase):
                 "    mpath = os.environ['LDE_TEST_K2_CRASH_MARKER']\n"
                 "    if os.path.exists(mpath):\n"
                 "        os.unlink(mpath)\n"
+                "        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
                 "        os.kill(os.getpid(), signal.SIGSEGV)\n"
                 "    print('OK')\n",
             )
