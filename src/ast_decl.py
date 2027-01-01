@@ -2399,10 +2399,10 @@ def parse_module_interface(mod_json, port_dict, inst_list):
 # ---------------------------------------------------------
 # Timing Calculation Engine
 # ---------------------------------------------------------
-fo4_state._BIT_WIDTH_CACHE = {}  # absolute_path -> bit_width; cleared per main() run.
+# absolute_path -> bit_width; cleared per main() run.
 
 
-fo4_state._SCAN_CACHE = {}  # SCANCACHE (ledger 50.54): (body, name) -> symbol; same lifetime.
+# SCANCACHE (ledger 50.54): (body, name) -> symbol; same lifetime.
 
 
 # beta2 width channel: instance path -> deep-found psig body, for sites whose
@@ -2413,4 +2413,3 @@ fo4_state._SCAN_CACHE = {}  # SCANCACHE (ledger 50.54): (body, name) -> symbol; 
 # under a deferred chain probes width 1 and reduction stages degenerate to
 # Wire 0 (the real-design `(|u_or.in_trans[0])` op='Wire' lines: a NumIn=100
 # reduction billed at ZERO cost).
-fo4_state._PSIG_WIDTH_BODIES = {}

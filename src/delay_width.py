@@ -2398,10 +2398,10 @@ def _collect_dyn_sels_from_sel(sel_node, depth=0):
 #     leaking into real wires through the output PortCrossing + mux merge.
 # Because the delay loop's `roots` snapshot is taken before tracing, spliced
 # child-internal keys never become report endpoints.
-fo4_state._LAZY_SITES = {}   # child instance path -> build_hybrid_hierarchy args, or None (blocked)
+# child instance path -> build_hybrid_hierarchy args, or None (blocked)
 
 
-fo4_state._SITE_OCC = {}     # (parent def name, child inst name) -> [n_concrete, n_uninstantiated]
+# (parent def name, child inst name) -> [n_concrete, n_uninstantiated]
 
 
 # Defs reachable WITHOUT generate descent (the pre-descent baseline rule).
@@ -2411,7 +2411,6 @@ fo4_state._SITE_OCC = {}     # (parent def name, child inst name) -> [n_concrete
 # flop _dpin inside a generate-nested instance of a plain-reachable module
 # was a report root at baseline and must stay one). This makes lazy-splice
 # strictly additive over the baseline universe.
-fo4_state._PLAIN_REACHABLE = set()
 
 
 def _decl_node_width(n):
@@ -3588,7 +3587,7 @@ def _part_select_width(node):
     return 0
 
 
-fo4_state._NODE_WIDTH_CACHE = {}  # id(node) -> width; cleared per run.
+# id(node) -> width; cleared per run.
 
 
 # Bounded diagnostics for the two real-design correctness gaps the
@@ -3601,10 +3600,8 @@ fo4_state._NODE_WIDTH_CACHE = {}  # id(node) -> width; cleared per run.
 # Both are flushed once per main() at the end of the calc phase. Caps
 # are hard-coded so a real design with 500+ candidates can't blow the
 # log size.
-fo4_state._MUX_DIAG   = {"hits": 0, "samples": []}
 
 
-fo4_state._WIDTH_DIAG = {"hits": 0, "samples": []}
 
 
 def _has_part_select(node):
@@ -4183,7 +4180,6 @@ fo4_state._BINOP_TEXTS = (
 # Without this cache the universal const-binop short-circuit at the top of
 # calculate_tree_delay caused O(N^2) AST traversal: every recursive entry
 # re-walked the same subtree to recompute the same answer.
-fo4_state._NODE_CONST_CACHE = {}
 
 
 def _node_binop_text(n):

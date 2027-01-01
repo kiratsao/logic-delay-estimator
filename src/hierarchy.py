@@ -3323,12 +3323,10 @@ def _find_in_elab_recursive(body, sig_name, depth=0, depth_limit=8):
 # the whole elaborator tree (depth 8 per call) -- on a 1100-module design with
 # 288 reachable signals each calling _is_parameter_name multiple times, the
 # uncached version took 34s. With this cache the same run finishes in <1s.
-fo4_state._PARAM_NAME_CACHE = {}
 # Global negative cache for leaf names that miss in every body + package.
 # Cleared per run. Avoids re-scanning all bodies for the same leaf when the
 # same identifier appears under multiple instance prefixes (common in large
 # designs: a parameter named `WIDTH` is referenced in dozens of places).
-fo4_state._PARAM_LEAF_NEGATIVE_CACHE = set()
 
 # Global POSITIVE set: every leaf name that exists as a Parameter / Localparam /
 # EnumValue / Genvar anywhere in the elaborator tree (all instance bodies +
@@ -3340,8 +3338,6 @@ fo4_state._PARAM_LEAF_NEGATIVE_CACHE = set()
 # This converted real-design `_is_parameter_name` from O(elab_tree_size) per
 # negative call (134k recursive _find_in_elab_recursive calls in the profile
 # trace) into O(1) for the common case.
-fo4_state._GLOBAL_PARAM_LEAVES = set()
-fo4_state._GLOBAL_PARAM_LEAVES_BUILT = [False]
 
 # bug(b) scope-aware fix: leaf names that ALSO name a driven signal/net, built
 # ONCE from global_signal_map keys after hierarchy build. A leaf present in BOTH
@@ -3351,8 +3347,7 @@ fo4_state._GLOBAL_PARAM_LEAVES_BUILT = [False]
 # (and only those) _is_parameter_name resolves the name in its OWN hierarchical
 # scope instead of blindly folding it to a parameter (which mis-folded a whole
 # SOP-of-i[*] to Const/Param). Non-colliding param-leaves keep the O(1) shortcut.
-fo4_state._SIGNAL_LEAF_NAMES = set()
-fo4_state._PARAM_SCOPE_CACHE = {}   # full-name -> authoritative bool (collision leaves only)
+# full-name -> authoritative bool (collision leaves only)
 
 # Global map of statically-evaluable parameter leaf-name -> int value. Built
 # alongside fo4_state._GLOBAL_PARAM_LEAVES. Used by _part_select_width so that ranges
@@ -3360,7 +3355,6 @@ fo4_state._PARAM_SCOPE_CACHE = {}   # full-name -> authoritative bool (collision
 # to ints. Leaf-keyed (same caveat as fo4_state._GLOBAL_PARAM_LEAVES: name collisions
 # across scopes resolve to the first-seen value, which is fine for width
 # estimation since width is a structural property of the type).
-fo4_state._GLOBAL_PARAM_VALUES = {}
 
 # SyntaxKind NAMES whose `declarators` list directly carries parameter names.
 # NOTE: `ParameterDeclarationStatement` is an outer wrapper whose declarators
@@ -3742,7 +3736,6 @@ def _dump_param_leaves(leaves):
 # parameters (`import pkg::*; ... pkg::PARAM`) don't live in any instance body
 # in elaborator_inst_map -- they live in their package scope. _is_parameter_name
 # walks this list as a last resort after the instance-body passes fail.
-fo4_state._PACKAGE_BODIES = []
 
 # Per-run set of all port names across every reachable module (filled at main()
 # after port_map is built). Used by the IdentifierName-resolution fallback in
@@ -3751,14 +3744,12 @@ fo4_state._PACKAGE_BODIES = []
 # signal -- by elimination it must be a genvar / localparam / enum value that
 # escaped _is_parameter_name (e.g. genvar living inside a GenerateBlockArray
 # scope that _find_in_elab_recursive cannot reach).
-fo4_state._KNOWN_PORTS = set()
 
 # Per-run index from `array_base + "["` -> list of global_signal_map keys with
 # that prefix. Built once after global_signal_map is finalized so the enum-
 # entry fallback in calculate_tree_delay is O(1) instead of O(len(signal_map))
 # per miss. Without this, a 6500-signal design re-scanned the entire map on
 # every unresolved `name[i]` reference -> seconds per slow endpoint.
-fo4_state._ARRAY_BASE_INDEX = {}
 
 
 def _lazy_splice_for(name):

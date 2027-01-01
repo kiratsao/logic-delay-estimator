@@ -2385,7 +2385,6 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
     # ReturnStatement is handled at the caller level (inline_function_call
     # breaks on the first ReturnStatement and uses its returnValue).
 
-fo4_state._INLINE_DIAG = {"name_misses": 0, "lookup_misses": 0, "samples": [], "fn_probe_hits": 0, "return_miss": 0, "funcmap_miss": 0}
 
 
 def _extract_call_fname(invocation):

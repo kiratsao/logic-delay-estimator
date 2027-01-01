@@ -3803,40 +3803,40 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
 # (e.g. NumIn) unroll with instance truth instead of declaration defaults.
 # Defs without the construct keep the per-def single-key path byte-identical.
 # ---------------------------------------------------------------------------
-fo4_state._IFGEN_SELECTION = {}   # def -> {psig -> {'sel': set, 'unsel': set, 'params': {name: int}}}
+# def -> {psig -> {'sel': set, 'unsel': set, 'params': {name: int}}}
 
 
-fo4_state._PSIG_MODULE_MAP = {}   # (def, psig) -> per-psig signal map
+# (def, psig) -> per-psig signal map
 
 
-fo4_state._PSIG_ACTIVE_DEFS = set()  # defs with >=1 per-psig map built (resolver gate)
+# defs with >=1 per-psig map built (resolver gate)
 
 
-fo4_state._PSIG_CTX = [None]      # (def, psig) while a per-psig walk is active, else None
+# (def, psig) while a per-psig walk is active, else None
 
 
-fo4_state._PSIG_WARNED = set()    # one-shot warning keys
+# one-shot warning keys
 
 
-fo4_state._PSIG_STATS = [0, 0, 0.0]  # [hit defs, per-psig walks, seconds] per run
+# [hit defs, per-psig walks, seconds] per run
 
 
-fo4_state._PSIG_SCAN_HITS = []    # defs whose SYNTAX has a bare param-conditional if-gen
+# defs whose SYNTAX has a bare param-conditional if-gen
 
 
-fo4_state._PSIG_SURVEY_DEFS = []  # walked defs with >=1 surveyed psig selection record
+# walked defs with >=1 surveyed psig selection record
 
 
-fo4_state._PSIG_RESOLVE_STATS = {}   # def -> {attempts, hit, fb_nobody, fb_nopsig, fb_nomap, first_reason}
+# def -> {attempts, hit, fb_nobody, fb_nopsig, fb_nomap, first_reason}
 
 
-fo4_state._PSIG_WALK_LOOKUPS = [0, 0]  # walk-side fo4_state._IFGEN_SELECTION lookups: [hit, miss/fallback]
+# walk-side fo4_state._IFGEN_SELECTION lookups: [hit, miss/fallback]
 
 
-fo4_state._PSIG_CONFLICT_DROPPED = []  # (def, psig) dropped by the sel/unsel conflict guard
+# (def, psig) dropped by the sel/unsel conflict guard
 
 
-fo4_state._PSIG_IN_LOOP = [0]     # >0 while walking inside a LoopGenerate body (any mode)
+# >0 while walking inside a LoopGenerate body (any mode)
 
 
 def _psig_of_body(body):
