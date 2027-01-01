@@ -26,10 +26,20 @@ LAYER_MAP = {
     "utils": (0, 2),
     "const_eval": (1, 0),
     "type_algebra": (1, 1),
-    "ast_extract": (1, 2),
+    "ast_decl": (1, 2),
+    "ast_subst": (1, 3),
+    "ast_loops": (1, 4),
+    "ast_inline": (1, 5),
+    "ast_walk": (1, 6),
+    "ast_extract": (1, 7),
     "bool_opt": (2, 0),
     "comb_models": (2, 0),
-    "delay_calc": (2, 1),
+    "delay_memo": (2, 1),
+    "delay_width": (2, 2),
+    "delay_w31": (2, 3),
+    "delay_scc_prep": (2, 4),
+    "delay_walk": (2, 5),
+    "delay_calc": (2, 6),
     "cache_contract": (3, 0),
     "parallel_fork": (3, 0),
     "cache_store": (3, 1),
@@ -37,8 +47,10 @@ LAYER_MAP = {
     "hierarchy": (4, 0),
     "reporting": (4, 0),
     "ux_cli": (4, 0),
-    "cli": (4, 1),
-    "lde": (4, 2),
+    "cli_elab": (4, 1),
+    "cli_support": (4, 2),
+    "cli": (4, 3),
+    "lde": (4, 4),
 }
 
 VALID_LIFECYCLES = {"reset_per_run", "clear_per_run", "preserve_across_runs", "env_config"}
@@ -168,7 +180,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_extract", "bool_opt", "cache_contract", "cache_store", "cli", "comb_models", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
+        for modname in ("ast_decl", "ast_subst", "ast_loops", "ast_inline", "ast_walk", "ast_extract", "bool_opt", "cache_contract", "cache_store", "cli_elab", "cli_support", "cli", "comb_models", "delay_memo", "delay_width", "delay_w31", "delay_scc_prep", "delay_walk", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -282,7 +294,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 21)
+        self.assertEqual(len(py_files), 33)
         for fn in py_files:
             with open(os.path.join(SRC, fn), "rb") as fh:
                 raw = fh.read()
@@ -296,7 +308,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 21)
+        self.assertEqual(len(rows), 33)
 
     def test_06_pyslang_api_probes(self):
         import pyslang
