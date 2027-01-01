@@ -6137,6 +6137,25 @@ class _FacadeModule(_types.ModuleType):
         if name not in _STATE_ONLY:
             super().__setattr__(name, value)
 
+    def __delattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            super().__delattr__(name)
+            return
+        deleted = False
+        owner = _OWNER_MAP.get(name)
+        if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
+            delattr(owner, name)
+            deleted = True
+        for sub in _SUBMODULES:
+            if name in sub.__dict__:
+                delattr(sub, name)
+                deleted = True
+        if name in self.__dict__:
+            super().__delattr__(name)
+            deleted = True
+        if not deleted:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
 
 _sys.modules[__name__].__class__ = _FacadeModule
 
