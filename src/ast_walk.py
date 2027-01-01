@@ -239,20 +239,13 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                     if _blk_lp_vals:
                         blk_shadow.difference_update(_blk_lp_vals.keys())
                     continue
-                if _blk_tds:
-                    fo4_state._ENCL_TYPEDEF_STACK.append(
-                        (_blk_tds, ast_decl._strip_shadow(cur_cm, blk_shadow) or {})
-                    )
-                try:
+                with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_blk_tds, ast_decl._strip_shadow(cur_cm, blk_shadow) or {})) if _blk_tds else fo4_state.CompositeScope()):
                     _walk_const_for_item(sub, local_map, active_conds, func_map, cur_cm, scalar_env, scalar_decls,
                                          param_types=cur_pt, scalar_ptypes=scalar_ptypes,
                                          shadow_decls=blk_shadow, block_saved=blk_saved,
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                          unroll_const_map=cur_ucm,
                                          proc_const=proc_const, pc_saved=blk_pc_saved)
-                finally:
-                    if _blk_tds:
-                        fo4_state._ENCL_TYPEDEF_STACK.pop()
                 if isinstance(sub, dict) and sub.get("kind") == "ParameterDeclarationStatement":
                     _lp_eval_cm = ast_decl._strip_shadow(cur_cm, blk_shadow) or {}
                     _lp_eval_pt = ast_decl._strip_shadow(cur_pt, blk_shadow)
@@ -610,86 +603,87 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         n += 1
                     _run_capped = bool(n >= max_iter and ast_decl._loop_continues(_tmp_i, bound, cmp_op))
                 n = 0
-                fo4_state._FOR_LOOP_DEPTH[0] += 1
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(body))
-                fo4_state._LOOP_JUMP_STACK.append([[], []])
-                _poisoned_opt = False
-                _loop_nf = {}
-                _loop_tids = (
-                    ast_subst._collect_var_subtree_ids(body, {loop_var}, nonfold_ids=_loop_nf)
-                    if len(_run_vals) > 1 else None
-                )
-                _body_has_jump = False
-                if isinstance(body, (dict, list)):
-                    _j_stk = [body]
-                    _j_seen = set()
-                    while _j_stk:
-                        _jn = _j_stk.pop()
-                        _jid = id(_jn)
-                        if _jid in _j_seen:
-                            continue
-                        _j_seen.add(_jid)
-                        if isinstance(_jn, dict):
-                            if "text" in _jn:
+                with fo4_state.CompositeScope(
+                    fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
+                    lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(body)),
+                    fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                ):
+                    _poisoned_opt = False
+                    _loop_nf = {}
+                    _loop_tids = (
+                        ast_subst._collect_var_subtree_ids(body, {loop_var}, nonfold_ids=_loop_nf)
+                        if len(_run_vals) > 1 else None
+                    )
+                    _body_has_jump = False
+                    if isinstance(body, (dict, list)):
+                        _j_stk = [body]
+                        _j_seen = set()
+                        while _j_stk:
+                            _jn = _j_stk.pop()
+                            _jid = id(_jn)
+                            if _jid in _j_seen:
                                 continue
-                            _jk = _jn.get("kind", "")
-                            if _jk in ("BreakStatement", "ContinueStatement"):
-                                _body_has_jump = True
-                                break
-                            if _jk in ast_subst._SUBST_LEAF_KINDS:
-                                continue
-                            for _jkk, _jvv in _jn.items():
-                                if _jkk not in ast_subst._SUBST_SKIP_KEYS and isinstance(_jvv, (dict, list)):
-                                    _j_stk.append(_jvv)
-                        else:
-                            for _jit in _jn:
-                                if isinstance(_jit, (dict, list)):
-                                    _j_stk.append(_jit)
-                _hoist_cm = None
-                _hoist_pt = None
-                _hoist_ucm = None
-                if not scalar_env:
-                    _hoist_cm = ast_decl._strip_shadow(const_map, _body_shadow) or {}
-                    _hoist_pt = dict(ast_decl._strip_shadow(param_types, _body_shadow) or {})
-                    if _lv_type is not None:
-                        _hoist_pt[loop_var] = _lv_type
-                    elif loop_var in _hdr_decls:
-                        _hoist_pt.pop(loop_var, None)
-                    _hoist_ucm = ast_subst._strip_shadow_unroll(unroll_const_map, _body_shadow)
-                _fast_if = None
-                if (not scalar_env and proc_const is None and not _body_has_jump
-                        and not _opt_iters and _hoist_cm is not None
-                        and isinstance(body, dict)
-                        and body.get("kind") == "ConditionalStatement"
-                        and body.get("elseClause") is None):
-                    _fp_pnode = body.get("predicate")
-                    _fp_conds = _fp_pnode.get("conditions") if isinstance(_fp_pnode, dict) and _fp_pnode.get("kind") == "ConditionalPredicate" else None
-                    if (isinstance(_fp_conds, list) and len(_fp_conds) == 1
-                            and isinstance(_fp_conds[0], dict)
-                            and _fp_conds[0].get("kind") in ("", "ConditionalPattern")
-                            and _fp_conds[0].get("matchesClause") is None
-                            and set(_fp_conds[0].keys()) <= {"kind", "expr"}
-                            and isinstance(_fp_conds[0].get("expr"), dict)):
-                        _fp_stmt = body.get("statement")
-                        if isinstance(_fp_stmt, dict) and _fp_stmt.get("kind") == "ExpressionStatement":
-                            _fp_stmt = _fp_stmt.get("expr")
-                        if isinstance(_fp_stmt, dict) and _fp_stmt.get("kind") == "AssignmentExpression":
-                            _fp_op = _fp_stmt.get("operator", "")
-                            _fp_ot = _fp_stmt.get("operatorToken")
-                            if isinstance(_fp_ot, dict) and _fp_ot.get("text"):
-                                _fp_op = _fp_ot["text"]
-                            _fp_lhs = _fp_stmt.get("left")
-                            _fp_rhs = _fp_stmt.get("right")
-                            _fp_pexpr = _fp_conds[0]["expr"]
-                            if (_fp_op != "<=" and "Nonblocking" not in _fp_op
-                                    and isinstance(_fp_lhs, dict)
-                                    and _fp_lhs.get("kind") not in ("ConcatenationExpression", "ParenthesizedExpression")
-                                    and isinstance(_fp_rhs, dict)
-                                    and not ast_loops._has_side_effect_expr(_fp_pexpr)
-                                    and not ast_loops._has_side_effect_expr(_fp_lhs)
-                                    and not ast_loops._has_side_effect_expr(_fp_rhs)):
-                                _fast_if = (_fp_pexpr, _fp_lhs, _fp_rhs)
-                try:
+                            _j_seen.add(_jid)
+                            if isinstance(_jn, dict):
+                                if "text" in _jn:
+                                    continue
+                                _jk = _jn.get("kind", "")
+                                if _jk in ("BreakStatement", "ContinueStatement"):
+                                    _body_has_jump = True
+                                    break
+                                if _jk in ast_subst._SUBST_LEAF_KINDS:
+                                    continue
+                                for _jkk, _jvv in _jn.items():
+                                    if _jkk not in ast_subst._SUBST_SKIP_KEYS and isinstance(_jvv, (dict, list)):
+                                        _j_stk.append(_jvv)
+                            else:
+                                for _jit in _jn:
+                                    if isinstance(_jit, (dict, list)):
+                                        _j_stk.append(_jit)
+                    _hoist_cm = None
+                    _hoist_pt = None
+                    _hoist_ucm = None
+                    if not scalar_env:
+                        _hoist_cm = ast_decl._strip_shadow(const_map, _body_shadow) or {}
+                        _hoist_pt = dict(ast_decl._strip_shadow(param_types, _body_shadow) or {})
+                        if _lv_type is not None:
+                            _hoist_pt[loop_var] = _lv_type
+                        elif loop_var in _hdr_decls:
+                            _hoist_pt.pop(loop_var, None)
+                        _hoist_ucm = ast_subst._strip_shadow_unroll(unroll_const_map, _body_shadow)
+                    _fast_if = None
+                    if (not scalar_env and proc_const is None and not _body_has_jump
+                            and not _opt_iters and _hoist_cm is not None
+                            and isinstance(body, dict)
+                            and body.get("kind") == "ConditionalStatement"
+                            and body.get("elseClause") is None):
+                        _fp_pnode = body.get("predicate")
+                        _fp_conds = _fp_pnode.get("conditions") if isinstance(_fp_pnode, dict) and _fp_pnode.get("kind") == "ConditionalPredicate" else None
+                        if (isinstance(_fp_conds, list) and len(_fp_conds) == 1
+                                and isinstance(_fp_conds[0], dict)
+                                and _fp_conds[0].get("kind") in ("", "ConditionalPattern")
+                                and _fp_conds[0].get("matchesClause") is None
+                                and set(_fp_conds[0].keys()) <= {"kind", "expr"}
+                                and isinstance(_fp_conds[0].get("expr"), dict)):
+                            _fp_stmt = body.get("statement")
+                            if isinstance(_fp_stmt, dict) and _fp_stmt.get("kind") == "ExpressionStatement":
+                                _fp_stmt = _fp_stmt.get("expr")
+                            if isinstance(_fp_stmt, dict) and _fp_stmt.get("kind") == "AssignmentExpression":
+                                _fp_op = _fp_stmt.get("operator", "")
+                                _fp_ot = _fp_stmt.get("operatorToken")
+                                if isinstance(_fp_ot, dict) and _fp_ot.get("text"):
+                                    _fp_op = _fp_ot["text"]
+                                _fp_lhs = _fp_stmt.get("left")
+                                _fp_rhs = _fp_stmt.get("right")
+                                _fp_pexpr = _fp_conds[0]["expr"]
+                                if (_fp_op != "<=" and "Nonblocking" not in _fp_op
+                                        and isinstance(_fp_lhs, dict)
+                                        and _fp_lhs.get("kind") not in ("ConcatenationExpression", "ParenthesizedExpression")
+                                        and isinstance(_fp_rhs, dict)
+                                        and not ast_loops._has_side_effect_expr(_fp_pexpr)
+                                        and not ast_loops._has_side_effect_expr(_fp_lhs)
+                                        and not ast_loops._has_side_effect_expr(_fp_rhs)):
+                                    _fast_if = (_fp_pexpr, _fp_lhs, _fp_rhs)
                     if _fast_if is not None:
                         _fp_pred, _fp_lhs, _fp_rhs = _fast_if
 
@@ -928,34 +922,31 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             iter_saved = {}
                             iter_pc_saved = {} if proc_const is not None else None
                             _pre_opt_pc = dict(proc_const) if (_is_opt and proc_const is not None) else None
-                            if _is_opt:
-                                fo4_state._OPTIONAL_WRITE_DEPTH[0] += 1
-                            try:
-                                _walk_const_for_item(subst_body, local_map, active_conds, func_map, iter_cm, scalar_env, scalar_decls,
-                                                     param_types=iter_pt, scalar_ptypes=scalar_ptypes,
-                                                     shadow_decls=set(_body_shadow), block_saved=iter_saved,
-                                                     fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                                     unroll_const_map=iter_ucm,
-                                                     fn_unroll_const_map=fn_unroll_const_map,
-                                                     proc_const=proc_const, pc_saved=iter_pc_saved)
-                                if (_body_has_jump
-                                        and isinstance(subst_body, dict)
-                                        and subst_body.get("kind") in ("ConditionalStatement", "CaseStatement")):
-                                    _, _bp = ast_loops._extract_jump_preds(subst_body, iter_cm, iter_pt)
-                                    if _bp:
-                                        fo4_state._LOOP_JUMP_STACK[-1][1].extend(_bp)
-                            finally:
-                                if _is_opt:
-                                    fo4_state._OPTIONAL_WRITE_DEPTH[0] -= 1
-                                ast_subst._restore_scalar_locals(iter_saved, scalar_env, scalar_decls, scalar_ptypes)
-                                if proc_const is not None and iter_pc_saved:
-                                    for _pnm, (_had_p, _old_p) in iter_pc_saved.items():
-                                        if _had_p:
-                                            proc_const[_pnm] = _old_p
-                                        else:
-                                            proc_const.pop(_pnm, None)
-                                if _pre_opt_pc is not None:
-                                    ast_loops._merge_proc_const(proc_const, [_pre_opt_pc, proc_const])
+                            with (fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH) if _is_opt else fo4_state.CompositeScope()):
+                                try:
+                                    _walk_const_for_item(subst_body, local_map, active_conds, func_map, iter_cm, scalar_env, scalar_decls,
+                                                         param_types=iter_pt, scalar_ptypes=scalar_ptypes,
+                                                         shadow_decls=set(_body_shadow), block_saved=iter_saved,
+                                                         fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                         unroll_const_map=iter_ucm,
+                                                         fn_unroll_const_map=fn_unroll_const_map,
+                                                         proc_const=proc_const, pc_saved=iter_pc_saved)
+                                    if (_body_has_jump
+                                            and isinstance(subst_body, dict)
+                                            and subst_body.get("kind") in ("ConditionalStatement", "CaseStatement")):
+                                        _, _bp = ast_loops._extract_jump_preds(subst_body, iter_cm, iter_pt)
+                                        if _bp:
+                                            fo4_state._LOOP_JUMP_STACK[-1][1].extend(_bp)
+                                finally:
+                                    ast_subst._restore_scalar_locals(iter_saved, scalar_env, scalar_decls, scalar_ptypes)
+                                    if proc_const is not None and iter_pc_saved:
+                                        for _pnm, (_had_p, _old_p) in iter_pc_saved.items():
+                                            if _had_p:
+                                                proc_const[_pnm] = _old_p
+                                            else:
+                                                proc_const.pop(_pnm, None)
+                                    if _pre_opt_pc is not None:
+                                        ast_loops._merge_proc_const(proc_const, [_pre_opt_pc, proc_const])
                             n += 1
                     if proc_const is not None and loop_var not in _hdr_decls:
                         proc_const[loop_var] = None
@@ -969,10 +960,6 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
                                 local_map[_mk] = {**_mv, "__capped": _site}
-                finally:
-                    fo4_state._LOOP_JUMP_STACK.pop()
-                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                    fo4_state._FOR_LOOP_DEPTH[0] -= 1
                 return
             ast_inline._poison_modified_scalars(item, scalar_env, func_map=func_map)
             walk_json_for_assignments(item, local_map, active_conds, func_map, hdr_cm, param_types=hdr_pt,
@@ -1036,10 +1023,11 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                     ast_subst._mark_proc_dirty(_mk)
                                     local_map[_mk] = {**_mv, "__capped": _site}
                         return
-                fo4_state._FOR_LOOP_DEPTH[0] += 1
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(_lbody))
-                fo4_state._LOOP_JUMP_STACK.append([[], []])
-                try:
+                with fo4_state.CompositeScope(
+                    fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
+                    lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(_lbody)),
+                    fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                ):
                     for _ in range(_limit):
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
                         _iter_saved = {}
@@ -1068,10 +1056,6 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
                                 local_map[_mk] = {**_mv, "__capped": _site}
-                finally:
-                    fo4_state._LOOP_JUMP_STACK.pop()
-                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                    fo4_state._FOR_LOOP_DEPTH[0] -= 1
                 return
         else:
             def _cf_wl_init(lv):
@@ -1145,10 +1129,11 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                         local_map[_mk] = {**_mv, "__capped": _site}
                         return
                 _saw_brk = False
-                fo4_state._FOR_LOOP_DEPTH[0] += 1
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(_lbody))
-                fo4_state._LOOP_JUMP_STACK.append([[], []])
-                try:
+                with fo4_state.CompositeScope(
+                    fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
+                    lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(_lbody)),
+                    fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                ):
                     for _wi in _wvals:
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
                         _wb_sub = ast_loops._build_while_iter_stmt(_lbody, _wlv, _wi, _wstep, _wsi, _wtype)
@@ -1198,10 +1183,6 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
                                 local_map[_mk] = {**_mv, "__capped": _site}
-                finally:
-                    fo4_state._LOOP_JUMP_STACK.pop()
-                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                    fo4_state._FOR_LOOP_DEPTH[0] -= 1
                 return
         ast_inline._poison_modified_scalars(item, scalar_env, func_map=func_map)
         walk_json_for_assignments(item, local_map, active_conds, func_map, _eff_cm, param_types=_eff_pt,
@@ -1603,15 +1584,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _blk_lp_types.update(_lp_pt)
                                 cur_pt = dict(cur_pt or {})
                                 cur_pt.update(_lp_pt)
-                if _blk_tds:
-                    fo4_state._ENCL_TYPEDEF_STACK.append((_blk_tds, cur_cm))
-                try:
+                with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_blk_tds, cur_cm)) if _blk_tds else fo4_state.CompositeScope()):
                     walk_json_for_assignments(_sub, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
                                               fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                               unroll_const_map=cur_ucm, proc_const=proc_const)
-                finally:
-                    if _blk_tds:
-                        fo4_state._ENCL_TYPEDEF_STACK.pop()
                 if (fo4_state._LOOP_JUMP_STACK and isinstance(_sub, dict)
                         and _sub.get("kind") in ("ConditionalStatement", "CaseStatement")):
                     _cp, _bp = ast_loops._extract_jump_preds(_sub, cur_cm, cur_pt)
@@ -1694,13 +1670,12 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                       unroll_const_map=unroll_const_map, proc_const=_proc_pc)
             return
         _dirty = set()
-        fo4_state._PROC_DIRTY_KEYS_STACK.append(_dirty)
         try:
-            walk_json_for_assignments(_p_stmt, local_map, active_conds, func_map, const_map, param_types=param_types,
-                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                      unroll_const_map=unroll_const_map, proc_const=_proc_pc)
+            with fo4_state.StackFrameScope(fo4_state._PROC_DIRTY_KEYS_STACK, _dirty):
+                walk_json_for_assignments(_p_stmt, local_map, active_conds, func_map, const_map, param_types=param_types,
+                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                          unroll_const_map=unroll_const_map, proc_const=_proc_pc)
         finally:
-            fo4_state._PROC_DIRTY_KEYS_STACK.pop()
             if fo4_state._PROC_DIRTY_KEYS_STACK and _dirty:
                 fo4_state._PROC_DIRTY_KEYS_STACK[-1].update(_dirty)
         _sel_hit_cache = {}
@@ -1865,14 +1840,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         _blk_lp_types.update(_lp_pt)
                                         seq_pt = dict(seq_pt or {})
                                         seq_pt.update(_lp_pt)
-                        if _blk_tds:
-                            fo4_state._ENCL_TYPEDEF_STACK.append((_blk_tds, seq_cm))
-                        try:
+                        with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_blk_tds, seq_cm)) if _blk_tds else fo4_state.CompositeScope()):
                             _collect_case_assigns(_sit, seq_cm, seq_pt, seq_ucm, arm_uncond=arm_uncond,
                                                   in_cond=in_cond, arm_pc=arm_pc, arm_state=arm_state)
-                        finally:
-                            if _blk_tds:
-                                fo4_state._ENCL_TYPEDEF_STACK.pop()
                 finally:
                     if arm_pc is not None and _c_pc_saved:
                         for _pnm, (_had_p, _old_p) in _c_pc_saved.items():
@@ -2016,14 +1986,11 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             if ck == "CaseStatement":
                 # Nested case -- mark writes optional inside outer case arm.
                 ast_inline._poison_proc_const(clause, arm_pc, func_map=func_map)
-                fo4_state._OPTIONAL_WRITE_DEPTH[0] += 1
-                try:
+                with fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH):
                     walk_json_for_assignments(clause, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
                                               fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                               unroll_const_map=cur_ucm,
                                               fn_unroll_const_map=fn_unroll_const_map)
-                finally:
-                    fo4_state._OPTIONAL_WRITE_DEPTH[0] -= 1
                 return
             for kk, vv in clause.items():
                 if kk in ("kind", "operator", "operatorToken", "type", "attributes"): continue
@@ -2058,11 +2025,8 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         "case_qualifier": case_qualifier}
             provably_all_arms = has_default and bool(arm_records) and all(lv in au for _, au in arm_records)
             if not provably_all_arms and ('[' in lv or '.' in lv):
-                fo4_state._OPTIONAL_WRITE_DEPTH[0] += 1
-                try:
+                with fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH):
                     ast_subst.register_assignment(lv, case_mux, local_map, active_conds)
-                finally:
-                    fo4_state._OPTIONAL_WRITE_DEPTH[0] -= 1
             else:
                 ast_subst.register_assignment(lv, case_mux, local_map, active_conds)
         return
@@ -2161,33 +2125,27 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             },
                             "statement": sticky_info["body_stmt"],
                         }
-                        fo4_state._LOOP_LOCAL_FRAMES.append(set())
-                        try:
+                        with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, set()):
                             for _sv in reversed(_sf_vals):
                                 substituted = ast_subst._substitute_idents(synth_if, {loop_var: ast_decl._int_literal_node(_sv)})
                                 _is_opt = _sv in _opt_iters
-                                fo4_state._FOR_LOOP_DEPTH[0] += 1
-                                if _is_opt:
-                                    fo4_state._OPTIONAL_WRITE_DEPTH[0] += 1
-                                try:
+                                with fo4_state.CompositeScope(
+                                    fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
+                                    fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH) if _is_opt else None,
+                                ):
                                     walk_json_for_assignments(substituted, local_map, active_conds, func_map, for_cm, param_types=for_pt,
                                                               fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                                               unroll_const_map=for_ucm,
                                                               fn_unroll_const_map=fn_unroll_const_map)
-                                finally:
-                                    if _is_opt:
-                                        fo4_state._OPTIONAL_WRITE_DEPTH[0] -= 1
-                                    fo4_state._FOR_LOOP_DEPTH[0] -= 1
-                        finally:
-                            fo4_state._LOOP_LOCAL_FRAMES.pop()
                         return
 
                 body = json_node.get("statement", {})
                 loop_locals = ast_decl._loop_body_decl_names(body)
-                fo4_state._LOOP_LOCAL_FRAMES.append(loop_locals)
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(body))
-                fo4_state._LOOP_JUMP_STACK.append([[], []])
-                try:
+                with fo4_state.CompositeScope(
+                    fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, loop_locals),
+                    lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(body)),
+                    fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                ):
                     max_iter = fo4_state._UNROLL_CAP
                     if _ov_iters is not None:
                         _run_vals, _run_capped = _ov_iters
@@ -2227,26 +2185,24 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                        loop_var, i, sample_lhs[:4])
                         _is_opt = i in _opt_iters
                         _pre_opt_pc = dict(proc_const) if (_is_opt and proc_const is not None) else None
-                        fo4_state._FOR_LOOP_DEPTH[0] += 1
-                        if _is_opt:
-                            fo4_state._OPTIONAL_WRITE_DEPTH[0] += 1
-                        try:
-                            walk_json_for_assignments(substituted, local_map, active_conds, func_map, for_cm, param_types=for_pt,
-                                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                                      unroll_const_map=for_ucm,
-                                                      fn_unroll_const_map=fn_unroll_const_map,
-                                                      proc_const=proc_const)
-                            if (isinstance(substituted, dict)
-                                    and substituted.get("kind") in ("ConditionalStatement", "CaseStatement")):
-                                _, _bp = ast_loops._extract_jump_preds(substituted, for_cm, for_pt)
-                                if _bp:
-                                    fo4_state._LOOP_JUMP_STACK[-1][1].extend(_bp)
-                        finally:
-                            if _is_opt:
-                                fo4_state._OPTIONAL_WRITE_DEPTH[0] -= 1
-                            fo4_state._FOR_LOOP_DEPTH[0] -= 1
-                            if _pre_opt_pc is not None:
-                                ast_loops._merge_proc_const(proc_const, [_pre_opt_pc, proc_const])
+                        with fo4_state.CompositeScope(
+                            fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
+                            fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH) if _is_opt else None,
+                        ):
+                            try:
+                                walk_json_for_assignments(substituted, local_map, active_conds, func_map, for_cm, param_types=for_pt,
+                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                          unroll_const_map=for_ucm,
+                                                          fn_unroll_const_map=fn_unroll_const_map,
+                                                          proc_const=proc_const)
+                                if (isinstance(substituted, dict)
+                                        and substituted.get("kind") in ("ConditionalStatement", "CaseStatement")):
+                                    _, _bp = ast_loops._extract_jump_preds(substituted, for_cm, for_pt)
+                                    if _bp:
+                                        fo4_state._LOOP_JUMP_STACK[-1][1].extend(_bp)
+                            finally:
+                                if _pre_opt_pc is not None:
+                                    ast_loops._merge_proc_const(proc_const, [_pre_opt_pc, proc_const])
                         n += 1
                     if proc_const is not None and loop_var not in _hdr_decls:
                         proc_const[loop_var] = None
@@ -2264,10 +2220,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         "behavioral for-loop unroll hit the %d cap "
                                         "-- iterations beyond the cap DROPPED (under-count)"
                                         % fo4_state._UNROLL_CAP)
-                finally:
-                    fo4_state._LOOP_JUMP_STACK.pop()
-                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                    fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
             _for_body = json_node.get("statement", {})
             _for_wl_cm = (
@@ -2376,15 +2328,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                 local_map[_mk] = {**_mv, "__capped": _site}
                                     return
                             _saw_brk = False
-                            fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-                            fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(_stripped_body))
-                            fo4_state._LOOP_JUMP_STACK.append([[], []])
-                            try:
+                            with fo4_state.CompositeScope(
+                                fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls),
+                                lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(_stripped_body)),
+                                fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                            ):
                                 for _wi in _wvals:
                                     fo4_state._LOOP_JUMP_STACK[-1][0].clear()
                                     _wb_sub = ast_loops._build_while_iter_stmt(_stripped_body, _wlv, _wi, _wstep, _wsi)
-                                    fo4_state._FOR_LOOP_DEPTH[0] += 1
-                                    try:
+                                    with fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH):
                                         walk_json_for_assignments(
                                             _wb_sub, local_map, active_conds, func_map, for_cm,
                                             param_types=for_pt, fn_const_map=fn_const_map,
@@ -2392,8 +2344,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                             fn_unroll_const_map=fn_unroll_const_map,
                                             proc_const=proc_const,
                                         )
-                                    finally:
-                                        fo4_state._FOR_LOOP_DEPTH[0] -= 1
                                     if fo4_state._LOOP_JUMP_STACK[-1][1]:
                                         _saw_brk = True
                                 ast_inline._poison_proc_const(_stripped_body, proc_const, func_map=func_map)
@@ -2416,10 +2366,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
                                             ast_subst._mark_proc_dirty(_mk)
                                             local_map[_mk] = {**_mv, "__capped": _site}
-                            finally:
-                                fo4_state._LOOP_JUMP_STACK.pop()
-                                fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                                fo4_state._LOOP_LOCAL_FRAMES.pop()
                             return
             _can_for_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
@@ -2442,15 +2388,12 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 ast_inline._poison_proc_const(json_node, proc_const, func_map=func_map)
                 return
             ast_inline._poison_proc_const(json_node, proc_const, func_map=func_map)
-            fo4_state._LOOP_LOCAL_FRAMES.append(ast_decl._loop_body_decl_names(_for_body))
-            try:
+            with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, ast_decl._loop_body_decl_names(_for_body)):
                 for k, v in json_node.items():
                     if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
                         walk_json_for_assignments(v, local_map, active_conds, func_map, for_cm, param_types=for_pt,
                                                   fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                                   unroll_const_map=for_ucm, proc_const=proc_const)
-            finally:
-                fo4_state._LOOP_LOCAL_FRAMES.pop()
             return
         finally:
             if proc_const is not None and _pc_hdr_saved:
@@ -2497,14 +2440,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     ast_subst._mark_proc_dirty(_mk)
                                     local_map[_mk] = {**_mv, "__capped": _site}
                         return
-                fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(_lbody))
-                fo4_state._LOOP_JUMP_STACK.append([[], []])
-                try:
+                with fo4_state.CompositeScope(
+                    fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls),
+                    lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(_lbody)),
+                    fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                ):
                     for _ in range(_limit):
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
-                        fo4_state._FOR_LOOP_DEPTH[0] += 1
-                        try:
+                        with fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH):
                             walk_json_for_assignments(
                                 _lbody, local_map, active_conds, func_map, const_map,
                                 param_types=param_types, fn_const_map=fn_const_map,
@@ -2512,8 +2455,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 fn_unroll_const_map=fn_unroll_const_map,
                                 proc_const=proc_const,
                             )
-                        finally:
-                            fo4_state._FOR_LOOP_DEPTH[0] -= 1
                     ast_inline._poison_proc_const(_lbody, proc_const, func_map=func_map)
                     if _run_capped:
                         _lhs_names = ast_loops._loop_body_lhs_names(_lbody)
@@ -2524,10 +2465,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
                                 local_map[_mk] = {**_mv, "__capped": _site}
-                finally:
-                    fo4_state._LOOP_JUMP_STACK.pop()
-                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                    fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
             _can_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
@@ -2603,15 +2540,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         local_map[_mk] = {**_mv, "__capped": _site}
                         return
                 _saw_brk = False
-                fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-                fo4_state._LOOP_ACC_FLAGS_STACK.append(ast_loops._analyze_loop_body_accum(_eff_lbody))
-                fo4_state._LOOP_JUMP_STACK.append([[], []])
-                try:
+                with fo4_state.CompositeScope(
+                    fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls),
+                    lambda: fo4_state.StackFrameScope(fo4_state._LOOP_ACC_FLAGS_STACK, ast_loops._analyze_loop_body_accum(_eff_lbody)),
+                    fo4_state.StackFrameScope(fo4_state._LOOP_JUMP_STACK, [[], []]),
+                ):
                     for _wi in _wvals:
                         fo4_state._LOOP_JUMP_STACK[-1][0].clear()
                         _wb_sub = ast_loops._build_while_iter_stmt(_eff_lbody, _wlv, _wi, _wstep, _wsi)
-                        fo4_state._FOR_LOOP_DEPTH[0] += 1
-                        try:
+                        with fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH):
                             walk_json_for_assignments(
                                 _wb_sub, local_map, active_conds, func_map, const_map,
                                 param_types=param_types, fn_const_map=fn_const_map,
@@ -2619,8 +2556,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 fn_unroll_const_map=fn_unroll_const_map,
                                 proc_const=proc_const,
                             )
-                        finally:
-                            fo4_state._FOR_LOOP_DEPTH[0] -= 1
                         if fo4_state._LOOP_JUMP_STACK[-1][1]:
                             _saw_brk = True
                     ast_inline._poison_proc_const(_eff_lbody, proc_const, func_map=func_map)
@@ -2642,10 +2577,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
                                 local_map[_mk] = {**_mv, "__capped": _site}
-                finally:
-                    fo4_state._LOOP_JUMP_STACK.pop()
-                    fo4_state._LOOP_ACC_FLAGS_STACK.pop()
-                    fo4_state._LOOP_LOCAL_FRAMES.pop()
                 return
             if _wrsn == "unrecognised-step":
                 _ms = ast_loops._extract_while_bounded_multistep(_eff_while_node, _wl_init, _wl_cm, is_do_while=_is_dw)
@@ -2685,8 +2616,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 unroll_const_map, proc_const, is_repeat=_is_repeat,
             )
         else:
-            fo4_state._LOOP_LOCAL_FRAMES.append(ast_decl._loop_body_decl_names(_lbody))
-            try:
+            with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, ast_decl._loop_body_decl_names(_lbody)):
                 for k, v in json_node.items():
                     if k not in ("kind", "operator", "operatorToken", "attributes", "type"):
                         walk_json_for_assignments(v, local_map, active_conds, func_map, const_map,
@@ -2695,8 +2625,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                   fn_unroll_const_map=fn_unroll_const_map,
                                                   unroll_const_map=unroll_const_map,
                                                   proc_const=proc_const)
-            finally:
-                fo4_state._LOOP_LOCAL_FRAMES.pop()
         ast_inline._poison_proc_const(json_node, proc_const, func_map=func_map)
         return
 
@@ -2718,13 +2646,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         if force_scope or arm.get("kind") not in ("GenerateBlock", "IfGenerate"):
             fo4_state._GEN_ANON_SEQ[0] += 1
             _pfx = "K" if force_scope else "C"
-            fo4_state._GEN_SCOPE_STACK.append((f"{_pfx}{fo4_state._GEN_ANON_SEQ[0]}", 0))
-            try:
+            with fo4_state.StackFrameScope(fo4_state._GEN_SCOPE_STACK, (f"{_pfx}{fo4_state._GEN_ANON_SEQ[0]}", 0)):
                 walk_json_for_assignments(arm, local_map, active_conds, func_map, const_map, param_types=param_types,
                                           fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                           unroll_const_map=unroll_const_map)
-            finally:
-                fo4_state._GEN_SCOPE_STACK.pop()
             return
         walk_json_for_assignments(arm, local_map, active_conds, func_map, const_map, param_types=param_types,
                                   fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
@@ -2826,8 +2751,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         else:
             fo4_state._GEN_ANON_SEQ[0] += 1
             _gb_tag = f"C{fo4_state._GEN_ANON_SEQ[0]}"
-        fo4_state._GEN_SCOPE_STACK.append((_gb_tag, 0))
-        try:
+        with fo4_state.StackFrameScope(fo4_state._GEN_SCOPE_STACK, (_gb_tag, 0)):
             _gb_mems = json_node.get("members")
             _gb_lps = ast_decl._w31_scope_lps(_gb_mems) if isinstance(_gb_mems, list) else ()
             _gb_tds = ast_decl._collect_block_typedefs(_gb_mems) if isinstance(_gb_mems, list) else []
@@ -2900,18 +2824,16 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _w31cm_in = {**_w31cm_in, **_gb_td_bits}
                                 if _w31ucm_in is not None:
                                     _w31ucm_in = ast_subst._merge_unroll_dict(_w31ucm_in, _gb_td_bits)
-                            fo4_state._ENCL_TYPEDEF_STACK.append((_gb_tds, {**_w31cm_in, **_w31v}))
-                        try:
-                            _w31um = _w31_lp_walk(_w31m, _w31v, _gb_subst, local_map, active_conds,
-                                                  func_map, _w31cm_in, skip_decls=bool(_gb_local_sigs),
-                                                  local_names=_gb_local_names, param_types=_w31pt, lps_types=_w31t,
-                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                                  unroll_const_map=_w31ucm_in)
-                        finally:
-                            if _gb_tds:
-                                fo4_state._ENCL_TYPEDEF_STACK.pop()
-                            if _gb_psym is not None and unroll_const_map is not None:
-                                _gb_psym[2] = _saved_clpe
+                        with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_gb_tds, {**_w31cm_in, **_w31v})) if _gb_tds else fo4_state.CompositeScope()):
+                            try:
+                                _w31um = _w31_lp_walk(_w31m, _w31v, _gb_subst, local_map, active_conds,
+                                                      func_map, _w31cm_in, skip_decls=bool(_gb_local_sigs),
+                                                      local_names=_gb_local_names, param_types=_w31pt, lps_types=_w31t,
+                                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                                      unroll_const_map=_w31ucm_in)
+                            finally:
+                                if _gb_psym is not None and unroll_const_map is not None:
+                                    _gb_psym[2] = _saved_clpe
                         ast_loops._w31_stamp(_w31b4, local_map, "%s:%s" % (
                             ast_decl._cur_module_name(), _gb_lbl or "-"),
                             _w31um)
@@ -2963,40 +2885,36 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _gb_cm = {**_gb_cm, **_gb_td_bits}
                     if _gb_ucm is not None:
                         _gb_ucm = ast_subst._merge_unroll_dict(_gb_ucm, _gb_td_bits)
-                fo4_state._ENCL_TYPEDEF_STACK.append((_gb_tds, _gb_cm))
-            try:
-                if _gb_local_sigs:
-                    for m in _gb_mems:
-                        if not isinstance(m, dict):
-                            continue
-                        if m.get("kind") in ("DataDeclaration", "NetDeclaration"):
-                            continue
-                        if m.get("kind") == "HierarchyInstantiation":
-                            walk_json_for_assignments(m, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
+            with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_gb_tds, _gb_cm)) if _gb_tds else fo4_state.CompositeScope()):
+                try:
+                    if _gb_local_sigs:
+                        for m in _gb_mems:
+                            if not isinstance(m, dict):
+                                continue
+                            if m.get("kind") in ("DataDeclaration", "NetDeclaration"):
+                                continue
+                            if m.get("kind") == "HierarchyInstantiation":
+                                walk_json_for_assignments(m, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
+                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                                          unroll_const_map=_gb_ucm)
+                                continue
+                            _sub_m = ast_subst._fold_const_selects(
+                                ast_subst._gen_subst_locals(m, _gb_subst, _gb_local_names, cow=True),
+                                _gb_cm, _gb_pt,
+                            )
+                            walk_json_for_assignments(_sub_m, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
                                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                                       unroll_const_map=_gb_ucm)
-                            continue
-                        _sub_m = ast_subst._fold_const_selects(
-                            ast_subst._gen_subst_locals(m, _gb_subst, _gb_local_names, cow=True),
-                            _gb_cm, _gb_pt,
-                        )
-                        walk_json_for_assignments(_sub_m, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
-                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                                  unroll_const_map=_gb_ucm)
-                else:
-                    for _gk, _gv in json_node.items():
-                        if _gk not in ("kind", "operator", "operatorToken", "attributes", "type"):
-                            walk_json_for_assignments(_gv, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
-                                                      fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
-                                                      unroll_const_map=_gb_ucm)
-            finally:
-                if _gb_tds:
-                    fo4_state._ENCL_TYPEDEF_STACK.pop()
-                if _gb_psym is not None and unroll_const_map is not None:
-                    _gb_psym[2] = _saved_clpe
+                    else:
+                        for _gk, _gv in json_node.items():
+                            if _gk not in ("kind", "operator", "operatorToken", "attributes", "type"):
+                                walk_json_for_assignments(_gv, local_map, active_conds, func_map, _gb_cm, param_types=_gb_pt,
+                                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
+                                                          unroll_const_map=_gb_ucm)
+                finally:
+                    if _gb_psym is not None and unroll_const_map is not None:
+                        _gb_psym[2] = _saved_clpe
             return
-        finally:
-            fo4_state._GEN_SCOPE_STACK.pop()
 
     if kind == "LoopGenerate":
         _SINGLE_GEN_KINDS = (
@@ -3082,35 +3000,34 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             # genvar-conditional; the per-(def,psig) selection table cannot
             # represent per-slot arms -- the psig handler declines while the
             # flag is up and the generic all-arms behavior is preserved.
-            fo4_state._PSIG_IN_LOOP[0] += 1
-            n = 0
-            _loop_nf = {}
-            _lg_lpn = frozenset(nm for nm, _ in _w31l) if _w31l else frozenset()
-            _lg_shadow_info = {}
-            _lg_raw_nonsimple = {}
-            _lg_tids = {}
-            if _w31l and isinstance(members, list):
-                _lg_subst_names = {gv} | local_names | _lg_lpn
-                for _sm in members:
-                    if isinstance(_sm, dict) and _sm.get("kind") not in ("HierarchyInstantiation", "DataDeclaration", "NetDeclaration"):
-                        _lg_shadow_info[id(_sm)] = (
-                            bool(_lg_lpn and ast_loops._w31_shadows(_sm, _lg_lpn)),
-                            bool(local_names and ast_subst._gen_shadows_locals(_sm, local_names)),
-                        )
-                        _rlhs = ast_loops._loop_body_lhs_names(_sm)
-                        _lg_raw_nonsimple[id(_sm)] = (
-                            len(_rlhs) >= 256
-                            or any(ast_loops._w31_merge_base(_ln) is not None for _ln in _rlhs)
-                        )
-                        if len(_run_vals) > 1:
-                            _lg_tids[id(_sm)] = ast_subst._collect_var_subtree_ids(_sm, _lg_subst_names, nonfold_ids=_loop_nf)
-            try:
+            with fo4_state.DepthScope(fo4_state._PSIG_IN_LOOP):
+                n = 0
+                _loop_nf = {}
+                _lg_lpn = frozenset(nm for nm, _ in _w31l) if _w31l else frozenset()
+                _lg_shadow_info = {}
+                _lg_raw_nonsimple = {}
+                _lg_tids = {}
+                if _w31l and isinstance(members, list):
+                    _lg_subst_names = {gv} | local_names | _lg_lpn
+                    for _sm in members:
+                        if isinstance(_sm, dict) and _sm.get("kind") not in ("HierarchyInstantiation", "DataDeclaration", "NetDeclaration"):
+                            _lg_shadow_info[id(_sm)] = (
+                                bool(_lg_lpn and ast_loops._w31_shadows(_sm, _lg_lpn)),
+                                bool(local_names and ast_subst._gen_shadows_locals(_sm, local_names)),
+                            )
+                            _rlhs = ast_loops._loop_body_lhs_names(_sm)
+                            _lg_raw_nonsimple[id(_sm)] = (
+                                len(_rlhs) >= 256
+                                or any(ast_loops._w31_merge_base(_ln) is not None for _ln in _rlhs)
+                            )
+                            if len(_run_vals) > 1:
+                                _lg_tids[id(_sm)] = ast_subst._collect_var_subtree_ids(_sm, _lg_subst_names, nonfold_ids=_loop_nf)
                 for i in _run_vals:
                     _is_opt = i in _opt_iters
-                    fo4_state._GEN_SCOPE_STACK.append((blk_label, i))
-                    if _is_opt:
-                        fo4_state._OPTIONAL_WRITE_DEPTH[0] += 1
-                    try:
+                    with fo4_state.CompositeScope(
+                        fo4_state.StackFrameScope(fo4_state._GEN_SCOPE_STACK, (blk_label, i)),
+                        fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH) if _is_opt else None,
+                    ):
                         subst = {gv: ast_decl._int_literal_node(i)}
                         iter_cm = dict(const_map or {})
                         iter_cm[gv] = i
@@ -3171,26 +3088,24 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     _w31cm_in = {**_w31cm_in, **_lg_td_bits}
                                     if _w31ucm_in is not None:
                                         _w31ucm_in = ast_subst._merge_unroll_dict(_w31ucm_in, _lg_td_bits)
-                                fo4_state._ENCL_TYPEDEF_STACK.append((_lg_tds, _eff_iter_cm))
-                            try:
-                                _w31um |= _w31_lp_walk(
-                                    members, _w31v, subst, local_map,
-                                    active_conds, func_map, _w31cm_in,
-                                    skip_inst=True, skip_decls=bool(local_sigs),
-                                    local_names=local_names, param_types=_w31pt, lps_types=_w31t,
-                                    fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                    unroll_const_map=_w31ucm_in,
-                                    fn_unroll_const_map=fn_unroll_const_map,
-                                    nonfold_ids=_loop_nf, cow=True,
-                                    shadow_info=_lg_shadow_info,
-                                    raw_lhs_has_nonsimple=_lg_raw_nonsimple,
-                                    target_ids_map=(_lg_tids or None),
-                                )
-                            finally:
-                                if _lg_tds:
-                                    fo4_state._ENCL_TYPEDEF_STACK.pop()
-                                if _lg_psym is not None and unroll_const_map is not None:
-                                    _lg_psym[2] = _saved_clpe
+                            with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_lg_tds, _eff_iter_cm)) if _lg_tds else fo4_state.CompositeScope()):
+                                try:
+                                    _w31um |= _w31_lp_walk(
+                                        members, _w31v, subst, local_map,
+                                        active_conds, func_map, _w31cm_in,
+                                        skip_inst=True, skip_decls=bool(local_sigs),
+                                        local_names=local_names, param_types=_w31pt, lps_types=_w31t,
+                                        fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                        unroll_const_map=_w31ucm_in,
+                                        fn_unroll_const_map=fn_unroll_const_map,
+                                        nonfold_ids=_loop_nf, cow=True,
+                                        shadow_info=_lg_shadow_info,
+                                        raw_lhs_has_nonsimple=_lg_raw_nonsimple,
+                                        target_ids_map=(_lg_tids or None),
+                                    )
+                                finally:
+                                    if _lg_psym is not None and unroll_const_map is not None:
+                                        _lg_psym[2] = _saved_clpe
                         else:
                             _lp_sh = _lg_direct | ({nm for nm, _ in _w31l} if _w31l else set())
                             _m_cm = ast_decl._strip_shadow(iter_cm, _lp_sh) or {}
@@ -3212,38 +3127,32 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     _m_cm = {**_m_cm, **_lg_td_bits}
                                     if _m_ucm is not None:
                                         _m_ucm = ast_subst._merge_unroll_dict(_m_ucm, _lg_td_bits)
-                                fo4_state._ENCL_TYPEDEF_STACK.append((_lg_tds, _m_cm))
-                            try:
-                                for m in (members if isinstance(members, list) else []):
-                                    if not isinstance(m, dict): continue
-                                    # Instances stay symbolic for the existing elaborator path;
-                                    # don't unroll them (avoids double-registering instance signals).
-                                    if m.get("kind") == "HierarchyInstantiation":
-                                        ast_subst._record_param_sym_inst(m, _m_cm, _m_ucm)
-                                        continue
-                                    if local_sigs and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
-                                        continue
-                                    _sub_node = (ast_subst._gen_subst_locals(m, subst, local_names, nonfold_ids=_loop_nf, cow=True)
-                                                 if local_names else ast_subst._substitute_idents(
-                                                     m, subst, nonfold_ids=_loop_nf,
-                                                     _has_brk_keys=False, cow=True,
-                                                 ))
-                                    _sub_m = ast_subst._fold_const_selects(_sub_node, _m_cm, _m_pt)
-                                    walk_json_for_assignments(_sub_m,
-                                                              local_map, active_conds, func_map, _m_cm,
-                                                              param_types=_m_pt,
-                                                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
-                                                              unroll_const_map=_m_ucm,
-                                                              fn_unroll_const_map=fn_unroll_const_map)
-                            finally:
-                                if _lg_tds:
-                                    fo4_state._ENCL_TYPEDEF_STACK.pop()
-                                if _lg_psym is not None and unroll_const_map is not None:
-                                    _lg_psym[2] = _saved_clpe
-                    finally:
-                        if _is_opt:
-                            fo4_state._OPTIONAL_WRITE_DEPTH[0] -= 1
-                        fo4_state._GEN_SCOPE_STACK.pop()
+                            with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_lg_tds, _m_cm)) if _lg_tds else fo4_state.CompositeScope()):
+                                try:
+                                    for m in (members if isinstance(members, list) else []):
+                                        if not isinstance(m, dict): continue
+                                        # Instances stay symbolic for the existing elaborator path;
+                                        # don't unroll them (avoids double-registering instance signals).
+                                        if m.get("kind") == "HierarchyInstantiation":
+                                            ast_subst._record_param_sym_inst(m, _m_cm, _m_ucm)
+                                            continue
+                                        if local_sigs and m.get("kind") in ("DataDeclaration", "NetDeclaration"):
+                                            continue
+                                        _sub_node = (ast_subst._gen_subst_locals(m, subst, local_names, nonfold_ids=_loop_nf, cow=True)
+                                                     if local_names else ast_subst._substitute_idents(
+                                                         m, subst, nonfold_ids=_loop_nf,
+                                                         _has_brk_keys=False, cow=True,
+                                                     ))
+                                        _sub_m = ast_subst._fold_const_selects(_sub_node, _m_cm, _m_pt)
+                                        walk_json_for_assignments(_sub_m,
+                                                                  local_map, active_conds, func_map, _m_cm,
+                                                                  param_types=_m_pt,
+                                                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
+                                                                  unroll_const_map=_m_ucm,
+                                                                  fn_unroll_const_map=fn_unroll_const_map)
+                                finally:
+                                    if _lg_psym is not None and unroll_const_map is not None:
+                                        _lg_psym[2] = _saved_clpe
                     n += 1
                 if _w31any and _w31_do_stamp:
                     ast_loops._w31_stamp(_w31b4, local_map, "%s:%s" % (ast_decl._cur_module_name(), gv),
@@ -3267,8 +3176,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     "generate-for unroll hit the %d cap -- "
                                     "slots beyond the cap DROPPED (under-count)"
                                     % fo4_state._UNROLL_CAP)
-            finally:
-                fo4_state._PSIG_IN_LOOP[0] -= 1
             return
         # Not unrollable -> keep today's behavior (generic, symbolic walk).
         # The generate-scope-local skip decision above (has_local_decl ->
@@ -3288,12 +3195,12 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         if (_W31_B_ON and not has_local_decl and gv is not None
                 and (init_val is None or bound is None)):
             ast_loops._w31_bound_unresolved(json_node, gv)
-        fo4_state._LOOP_LOCAL_FRAMES.append(ast_decl._loop_body_decl_names(block))
-        fo4_state._PSIG_IN_LOOP[0] += 1   # L1/C3: see the unrolled branch above
         _w31sb = id(block) if (_W31_B_ON and isinstance(block, dict)) else None
-        if _w31sb is not None:
-            ast_loops._W31_SYM_BODIES.add(_w31sb)
-        try:
+        with fo4_state.CompositeScope(
+            lambda: fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, ast_decl._loop_body_decl_names(block)),
+            fo4_state.DepthScope(fo4_state._PSIG_IN_LOOP),  # L1/C3: see the unrolled branch above
+            fo4_state.SetMemberScope(ast_loops._W31_SYM_BODIES, _w31sb) if _w31sb is not None else None,
+        ):
             _lg_sh = ({gv} if gv else set()) | (
                 (ast_decl._gen_direct_decl_names(members) | {nm for nm, _ in ast_decl._w31_scope_lps(members)})
                 if isinstance(members, list) else set()
@@ -3318,11 +3225,6 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             finally:
                 if _lg_psym_f is not None:
                     _lg_psym_f[2] = _saved_f_clpe
-        finally:
-            if _w31sb is not None:
-                ast_loops._W31_SYM_BODIES.discard(_w31sb)
-            fo4_state._PSIG_IN_LOOP[0] -= 1
-            fo4_state._LOOP_LOCAL_FRAMES.pop()
         return
 
     if kind == "ConditionalStatement":
@@ -3372,13 +3274,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                       unroll_const_map=unroll_const_map, proc_const=_then_pc)
         if "elseClause" in json_node:
-            fo4_state._COND_ELSE_DEPTH[0] += 1
-            try:
+            with fo4_state.DepthScope(fo4_state._COND_ELSE_DEPTH):
                 walk_json_for_assignments(json_node["elseClause"], local_map, pred_conds, func_map, const_map, param_types=param_types,
                                           fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                           unroll_const_map=unroll_const_map, proc_const=_else_pc)
-            finally:
-                fo4_state._COND_ELSE_DEPTH[0] -= 1
         if proc_const is not None:
             ast_loops._merge_proc_const(proc_const, [_then_pc, _else_pc])
         _opt_set = fo4_state._OPT_WRITE_OUT[0]
@@ -3586,8 +3485,7 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
         )
     )
     merged = set()
-    ast_loops._W31_INJECTED.append(lpn)
-    try:
+    with fo4_state.StackFrameScope(ast_loops._W31_INJECTED, lpn):
         for m in members if isinstance(members, list) else ():
             if not isinstance(m, dict):
                 continue
@@ -3619,8 +3517,6 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                       unroll_const_map=iucm,
                                       fn_unroll_const_map=fn_unroll_const_map)
-    finally:
-        ast_loops._W31_INJECTED.pop()
     return {b for b in merged if b not in local_map}
 
 
@@ -3648,8 +3544,7 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
     if isinstance(full_node, dict) and full_node.get("kind") == "ForLoopStatement":
         _for_inits = full_node.get("initializers")
         if _for_inits:
-            fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-            try:
+            with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls):
                 walk_json_for_assignments(
                     _for_inits, local_map, active_conds, func_map, const_map,
                     param_types=param_types, fn_const_map=fn_const_map,
@@ -3658,8 +3553,6 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
                     unroll_const_map=unroll_const_map,
                     proc_const=proc_const,
                 )
-            finally:
-                fo4_state._LOOP_LOCAL_FRAMES.pop()
             _did_for_init = True
 
     # Fast linear SSA path inside an outer static loop (KEEP-61-b): avoids
@@ -3671,11 +3564,11 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
             lbody, wcond, _brk_conds, wlv, local_map, wl_cm,
             step_stmts=step_stmts, init_const_names=init_const_names,
         )
-        _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
-        fo4_state._OPT_WRITE_OUT[0] = None
-        fo4_state._WHILE_FB_DEPTH[0] += 1
         _fast_ok = False
-        try:
+        with fo4_state.CompositeScope(
+            fo4_state.SlotValueScope(fo4_state._OPT_WRITE_OUT, None),
+            fo4_state.DepthScope(fo4_state._WHILE_FB_DEPTH),
+        ):
             _fast_ok = ast_inline._unroll_while_via_ssa(
                 [lbody] * _fb_iters, local_map, active_conds, func_map,
                 const_map, param_types, unroll_const_map,
@@ -3684,9 +3577,6 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
                 force_overwrite_scalars=True, extra_skip_names=_fast_ctrs,
                 step_stmts=step_stmts,
             )
-        finally:
-            fo4_state._WHILE_FB_DEPTH[0] -= 1
-            fo4_state._OPT_WRITE_OUT[0] = _saved_fb_ow
         if _fast_ok:
             return True
 
@@ -3696,8 +3586,7 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
         for _sk, _sv in local_map.items()
         if isinstance(_sv, dict) and not _sv.get("__uninit_decl")
     }
-    fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-    try:
+    with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls):
         for k, v in full_node.items():
             if k in ("kind", "operator", "operatorToken", "attributes", "type"):
                 continue
@@ -3709,8 +3598,6 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
                                       fn_unroll_const_map=fn_unroll_const_map,
                                       unroll_const_map=unroll_const_map,
                                       proc_const=proc_const)
-    finally:
-        fo4_state._LOOP_LOCAL_FRAMES.pop()
 
     _counter_vars = ast_inline._while_fb_counter_vars(
         lbody, wcond, _brk_conds, wlv, _pre_snap, wl_cm,
@@ -3727,13 +3614,12 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
         )
         for _tk, _tv in _tmp_map.items()
     }
-    _saved_fb_ow = fo4_state._OPT_WRITE_OUT[0]
-    _saved_fb_else = fo4_state._COND_ELSE_DEPTH[0]
-    fo4_state._OPT_WRITE_OUT[0] = None
-    fo4_state._COND_ELSE_DEPTH[0] = 0
-    fo4_state._WHILE_FB_DEPTH[0] += 1
     _fb_ok = False
-    try:
+    with fo4_state.CompositeScope(
+        fo4_state.SlotValueScope(fo4_state._OPT_WRITE_OUT, None),
+        fo4_state.SlotValueScope(fo4_state._COND_ELSE_DEPTH, 0),
+        fo4_state.DepthScope(fo4_state._WHILE_FB_DEPTH),
+    ):
         if ast_loops._stmt_can_use_while_ssa(lbody):
             _fb_ok = ast_inline._unroll_while_via_ssa(
                 [lbody] * _fb_iters, _tmp_map, [], func_map,
@@ -3753,8 +3639,7 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
                             _tmp_map.pop(_tk, None)
                     for _pk in _pop_keys:
                         _tmp_pc.pop(_pk, None)
-                fo4_state._LOOP_LOCAL_FRAMES.append(_b_decls)
-                try:
+                with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls):
                     walk_json_for_assignments(
                         _fb_body, _tmp_map, [], func_map, const_map,
                         param_types=param_types, fn_const_map=fn_const_map,
@@ -3773,13 +3658,7 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
                                 unroll_const_map=unroll_const_map,
                                 proc_const=_tmp_pc,
                             )
-                finally:
-                    fo4_state._LOOP_LOCAL_FRAMES.pop()
             _fb_ok = True
-    finally:
-        fo4_state._WHILE_FB_DEPTH[0] -= 1
-        fo4_state._COND_ELSE_DEPTH[0] = _saved_fb_else
-        fo4_state._OPT_WRITE_OUT[0] = _saved_fb_ow
     if _fb_ok:
         for _tk, _tv in _tmp_map.items():
             _base_k = _tk.split("[", 1)[0].split(".", 1)[0]
@@ -4099,26 +3978,10 @@ def _ensure_psig_built(mod_name, psig):
                                scope_defaults=_mod_scope_base)
     _pt = ast_decl.extract_param_types(mod_json, _cm)
     fo4_state._PSIG_CONST_MAPS[(mod_name, psig)] = (_cm, _pt)
-    _saved_mod = fo4_state._CUR_MODULE[0]
-    _saved_ctx = fo4_state._PSIG_CTX[0]
-    _saved_psym = fo4_state._PARAM_SYM_OUT[0]
-    _saved_freads = fo4_state._FOLDED_READS_OUT[0]
-    _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
-    _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
-    _saved_cedepth = fo4_state._COND_ELSE_DEPTH[0]
-    _saved_td_stack = list(fo4_state._ENCL_TYPEDEF_STACK)
     _fold_reads_p = set()
     _opt_writes_p = set()
-    fo4_state._CUR_MODULE[0] = mod_name
-    fo4_state._PSIG_CTX[0] = (mod_name, psig)
-    fo4_state._PARAM_SYM_OUT[0] = None
-    fo4_state._FOLDED_READS_OUT[0] = _fold_reads_p
-    fo4_state._OPT_WRITE_OUT[0] = _opt_writes_p
-    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
-    fo4_state._COND_ELSE_DEPTH[0] = 0
-    fo4_state._ENCL_TYPEDEF_STACK.clear()
     _psig_walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
-    try:
+    with fo4_state.module_walk_scope(mod_name, (mod_name, psig), None, _fold_reads_p, _opt_writes_p):
         _pm = {}
         walk_json_for_assignments(mod_json, _pm, func_map=fmap,
                                   const_map=_psig_walk_cm, param_types=_pt)
@@ -4127,15 +3990,6 @@ def _ensure_psig_built(mod_name, psig):
             fo4_state._SIGMAP_FOLDED_READS[id(_pm)] = frozenset(_fold_reads_p)
         if _opt_writes_p:
             fo4_state._SIGMAP_OPT_WRITES[id(_pm)] = frozenset(_opt_writes_p)
-    finally:
-        fo4_state._CUR_MODULE[0] = _saved_mod
-        fo4_state._PSIG_CTX[0] = _saved_ctx
-        fo4_state._PARAM_SYM_OUT[0] = _saved_psym
-        fo4_state._FOLDED_READS_OUT[0] = _saved_freads
-        fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
-        fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
-        fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth
-        fo4_state._ENCL_TYPEDEF_STACK[:] = _saved_td_stack
     fo4_state._PSIG_STATS[1] += 1
     fo4_state._PSIG_STATS[2] += time.time() - _t0
     return True
@@ -4297,39 +4151,20 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
         if (_ucm_tuple and _scope_ext) else _ucm_tuple
     )
     _pm = {}
-    _saved_mod = fo4_state._CUR_MODULE[0]
-    _saved_ctx = fo4_state._PSIG_CTX[0]
-    _saved_psym = fo4_state._PARAM_SYM_OUT[0]
-    _saved_freads = fo4_state._FOLDED_READS_OUT[0]
-    _saved_owrite = fo4_state._OPT_WRITE_OUT[0]
-    _saved_owdepth = fo4_state._OPTIONAL_WRITE_DEPTH[0]
-    _saved_cedepth = fo4_state._COND_ELSE_DEPTH[0]
-    _saved_td_stack = list(fo4_state._ENCL_TYPEDEF_STACK)
     _sym_lhs = set()
     _sym_reads = set()
     _sym_inst = {}
     _fold_reads = set()
     _opt_writes = set()
-    fo4_state._CUR_MODULE[0] = ast_mod_type
-    fo4_state._PSIG_CTX[0] = (ast_mod_type, _sel_psig) if _sel_psig is not None else None
-    fo4_state._PARAM_SYM_OUT[0] = [_sym_lhs, _sym_reads, {}, _sym_inst] if _ucm_tuple else None
-    fo4_state._FOLDED_READS_OUT[0] = _fold_reads
-    fo4_state._OPT_WRITE_OUT[0] = _opt_writes
-    fo4_state._OPTIONAL_WRITE_DEPTH[0] = 0
-    fo4_state._COND_ELSE_DEPTH[0] = 0
-    fo4_state._ENCL_TYPEDEF_STACK.clear()
-    try:
+    with fo4_state.module_walk_scope(
+        ast_mod_type,
+        (ast_mod_type, _sel_psig) if _sel_psig is not None else None,
+        [_sym_lhs, _sym_reads, {}, _sym_inst] if _ucm_tuple else None,
+        _fold_reads,
+        _opt_writes,
+    ):
         walk_json_for_assignments(mod_json, _pm, func_map=fmap, const_map=_walk_cm, param_types=_pt,
                                   unroll_const_map=_walk_ucm)
-    finally:
-        fo4_state._CUR_MODULE[0] = _saved_mod
-        fo4_state._PSIG_CTX[0] = _saved_ctx
-        fo4_state._PARAM_SYM_OUT[0] = _saved_psym
-        fo4_state._FOLDED_READS_OUT[0] = _saved_freads
-        fo4_state._OPT_WRITE_OUT[0] = _saved_owrite
-        fo4_state._OPTIONAL_WRITE_DEPTH[0] = _saved_owdepth
-        fo4_state._COND_ELSE_DEPTH[0] = _saved_cedepth
-        fo4_state._ENCL_TYPEDEF_STACK[:] = _saved_td_stack
     if _ucm_tuple:
         _mod_stripped = frozenset(ast_subst._active_stripped_params(_cm, _ucm_tuple))
         if _sym_lhs or _sym_reads or _mod_stripped or _sym_inst:

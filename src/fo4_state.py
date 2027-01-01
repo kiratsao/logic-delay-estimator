@@ -165,6 +165,175 @@ EXTERNAL_STATE_REGISTRY = MappingProxyType(_REGISTRY._ext_specs)
 state_var = _REGISTRY.define
 external_state_var = _REGISTRY.define_external
 
+
+# ----- Slotted exception-safe lexical scope context managers ---------------
+class StackFrameScope:
+    """Push one frame onto a stack list on entry and pop it on exit."""
+    __slots__ = ("_stack", "_value", "_entered")
+
+    def __init__(self, stack, value):
+        self._stack = stack
+        self._value = value
+        self._entered = False
+
+    def __enter__(self):
+        self._stack.append(self._value)
+        self._entered = True
+        return self._value
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            self._stack.pop()
+        return False
+
+
+class DepthScope:
+    """Increment a single-slot integer depth cell on entry and decrement on exit."""
+    __slots__ = ("_cell", "_delta", "_entered")
+
+    def __init__(self, cell, delta=1):
+        self._cell = cell
+        self._delta = delta
+        self._entered = False
+
+    def __enter__(self):
+        if self._delta:
+            self._cell[0] += self._delta
+            self._entered = True
+        return self._cell[0]
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            self._cell[0] -= self._delta
+        return False
+
+
+class SetMemberScope:
+    """Add an item to a set on entry and discard it on exit if added here."""
+    __slots__ = ("_target", "_item", "_added")
+
+    def __init__(self, target, item):
+        self._target = target
+        self._item = item
+        self._added = False
+
+    def __enter__(self):
+        if self._item not in self._target:
+            self._target.add(self._item)
+            self._added = True
+        return self._item
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._added:
+            self._added = False
+            self._target.discard(self._item)
+        return False
+
+
+class SlotValueScope:
+    """Save and replace a single-slot list cell on entry, restoring on exit."""
+    __slots__ = ("_cell", "_value", "_prev", "_entered")
+
+    def __init__(self, cell, value):
+        self._cell = cell
+        self._value = value
+        self._prev = None
+        self._entered = False
+
+    def __enter__(self):
+        self._prev = self._cell[0]
+        self._cell[0] = self._value
+        self._entered = True
+        return self._value
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            self._cell[0] = self._prev
+        return False
+
+
+class ListClearScope:
+    """Snapshot and clear a list on entry, restoring its elements on exit."""
+    __slots__ = ("_target", "_saved", "_entered")
+
+    def __init__(self, target):
+        self._target = target
+        self._saved = None
+        self._entered = False
+
+    def __enter__(self):
+        self._saved = list(self._target)
+        self._target.clear()
+        self._entered = True
+        return self._saved
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            self._target[:] = self._saved
+            self._saved = None
+        return False
+
+
+class CompositeScope:
+    """Enter scopes (or zero-arg lazy scope factories) with LIFO rollback."""
+    __slots__ = ("_steps", "_entered")
+
+    def __init__(self, *steps):
+        self._steps = steps
+        self._entered = []
+
+    def __enter__(self):
+        entered = self._entered
+        try:
+            for step in self._steps:
+                if step is None:
+                    continue
+                sc = step() if callable(step) else step
+                if sc is None:
+                    continue
+                sc.__enter__()
+                entered.append(sc)
+        except BaseException:
+            exc_info = sys.exc_info()
+            self._unwind(*exc_info)
+            raise
+        return self
+
+    def _unwind(self, exc_type, exc_val, exc_tb):
+        entered = self._entered
+        err = None
+        while entered:
+            sc = entered.pop()
+            try:
+                sc.__exit__(exc_type, exc_val, exc_tb)
+            except BaseException as exc:
+                if err is None:
+                    err = exc
+        if err is not None and exc_type is None:
+            raise err
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._unwind(exc_type, exc_val, exc_tb)
+        return False
+
+
+def module_walk_scope(cur_module, psig_ctx, param_sym_out, folded_reads_out, opt_write_out):
+    """Save and isolate the 8 module-walk state slots across a single walk."""
+    return CompositeScope(
+        SlotValueScope(_CUR_MODULE, cur_module),
+        SlotValueScope(_PSIG_CTX, psig_ctx),
+        SlotValueScope(_PARAM_SYM_OUT, param_sym_out),
+        SlotValueScope(_FOLDED_READS_OUT, folded_reads_out),
+        SlotValueScope(_OPT_WRITE_OUT, opt_write_out),
+        SlotValueScope(_OPTIONAL_WRITE_DEPTH, 0),
+        SlotValueScope(_COND_ELSE_DEPTH, 0),
+        ListClearScope(_ENCL_TYPEDEF_STACK),
+    )
+
 # ----- FO4 delay constants -------------------------------------------------
 FF_LAUNCH = 2.0
 FF_SETUP = 1.5

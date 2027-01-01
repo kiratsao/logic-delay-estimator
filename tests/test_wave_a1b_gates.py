@@ -547,7 +547,220 @@ class WaveA1bGatesTest(unittest.TestCase):
             fo4_state.reset_global_state()
             self.assertEqual(_diff_snaps(_snap_all(), clean_snap), [], "post-cache reset mismatch")
 
+    def test_05_part_c_exception_safe_scopes_and_partial_enter_rollback(self):
+        import ast
+        from unittest import mock
+
+        src_dir = os.path.join(ROOT, "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        import ast_loops
+        import ast_walk
+        import fo4_state
+
+        # 1. All 6 scope classes use __slots__ (no __dict__) and zero contextmanager decorators in fo4_state.py.
+        scope_classes = (
+            fo4_state.StackFrameScope,
+            fo4_state.DepthScope,
+            fo4_state.SetMemberScope,
+            fo4_state.SlotValueScope,
+            fo4_state.ListClearScope,
+            fo4_state.CompositeScope,
+        )
+        for cls in scope_classes:
+            self.assertTrue(hasattr(cls, "__slots__"), f"{cls.__name__} missing __slots__")
+            inst = cls([]) if cls is fo4_state.ListClearScope else (
+                cls() if cls is fo4_state.CompositeScope else cls([0], 1)
+            )
+            self.assertFalse(hasattr(inst, "__dict__"), f"{cls.__name__} has __dict__")
+
+        fo4_path = os.path.join(src_dir, "fo4_state.py")
+        with open(fo4_path, "r", encoding="ascii") as fh:
+            fo4_tree = ast.parse(fh.read(), filename=fo4_path)
+        for node in ast.walk(fo4_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    dname = dec.attr if isinstance(dec, ast.Attribute) else getattr(dec, "id", "")
+                    self.assertNotEqual(dname, "contextmanager", f"Forbidden @contextmanager on {node.name}")
+
+        # 2. Normal exit, RuntimeError, and BaseException (_SignalTimeout/_GlobalTimeout) unwind cleanly.
+        for exc_cls in (None, RuntimeError, fo4_state._SignalTimeout, fo4_state._GlobalTimeout):
+            stk = ["base"]
+            cell = [2]
+            slot = ["orig"]
+            s = {"pre"}
+            lst = ["a", "b"]
+            cm = fo4_state.CompositeScope(
+                fo4_state.StackFrameScope(stk, "top"),
+                fo4_state.DepthScope(cell, 3),
+                fo4_state.SlotValueScope(slot, "new"),
+                fo4_state.SetMemberScope(s, "tmp"),
+                fo4_state.SetMemberScope(s, "pre"),
+                fo4_state.ListClearScope(lst),
+            )
+            if exc_cls is None:
+                with cm:
+                    self.assertEqual(stk, ["base", "top"])
+                    self.assertEqual(cell, [5])
+                    self.assertEqual(slot, ["new"])
+                    self.assertEqual(s, {"pre", "tmp"})
+                    self.assertEqual(lst, [])
+            else:
+                with self.assertRaises(exc_cls):
+                    with cm:
+                        self.assertEqual(stk, ["base", "top"])
+                        raise exc_cls("boom")
+            self.assertEqual(stk, ["base"])
+            self.assertEqual(cell, [2])
+            self.assertEqual(slot, ["orig"])
+            self.assertEqual(s, {"pre"})
+            self.assertEqual(lst, ["a", "b"])
+
+        # module_walk_scope restores all 8 slots on BaseException.
+        fo4_state.reset_global_state()
+        fo4_state._CUR_MODULE[0] = "m0"
+        fo4_state._PSIG_CTX[0] = ("m0", "p0")
+        fo4_state._PARAM_SYM_OUT[0] = ["ps"]
+        fo4_state._FOLDED_READS_OUT[0] = {"fr"}
+        fo4_state._OPT_WRITE_OUT[0] = {"ow"}
+        fo4_state._OPTIONAL_WRITE_DEPTH[0] = 2
+        fo4_state._COND_ELSE_DEPTH[0] = 1
+        fo4_state._ENCL_TYPEDEF_STACK[:] = [("td", {})]
+        with self.assertRaises(fo4_state._SignalTimeout):
+            with fo4_state.module_walk_scope("m1", ("m1", "p1"), None, set(), set()):
+                self.assertEqual(fo4_state._CUR_MODULE[0], "m1")
+                self.assertEqual(fo4_state._ENCL_TYPEDEF_STACK, [])
+                raise fo4_state._SignalTimeout()
+        self.assertEqual(fo4_state._CUR_MODULE[0], "m0")
+        self.assertEqual(fo4_state._PSIG_CTX[0], ("m0", "p0"))
+        self.assertEqual(fo4_state._PARAM_SYM_OUT[0], ["ps"])
+        self.assertEqual(fo4_state._FOLDED_READS_OUT[0], {"fr"})
+        self.assertEqual(fo4_state._OPT_WRITE_OUT[0], {"ow"})
+        self.assertEqual(fo4_state._OPTIONAL_WRITE_DEPTH[0], 2)
+        self.assertEqual(fo4_state._COND_ELSE_DEPTH[0], 1)
+        self.assertEqual(fo4_state._ENCL_TYPEDEF_STACK, [("td", {})])
+        fo4_state.reset_global_state()
+
+        # 3. CompositeScope partial-entry rollback in LIFO order + __exit__ exception resilience.
+        for exc_cls in (RuntimeError, fo4_state._SignalTimeout):
+            order = []
+            depth = [0]
+            stk = []
+
+            class _RecScope:
+                __slots__ = ("_tag", "_fail_exit")
+
+                def __init__(self, tag, fail_exit=False):
+                    self._tag = tag
+                    self._fail_exit = fail_exit
+
+                def __enter__(self):
+                    order.append(f"enter:{self._tag}")
+                    return self
+
+                def __exit__(self, _t, _v, _tb):
+                    order.append(f"exit:{self._tag}")
+                    if self._fail_exit:
+                        raise RuntimeError("exit-boom")
+                    return False
+
+            def _boom():
+                raise exc_cls("mid-enter-fail")
+
+            with self.assertRaises(exc_cls):
+                with fo4_state.CompositeScope(
+                    fo4_state.DepthScope(depth),
+                    fo4_state.StackFrameScope(stk, "f"),
+                    _RecScope("r0"),
+                    _boom,
+                    _RecScope("never"),
+                ):
+                    self.fail("body must not execute")
+            self.assertEqual(depth, [0])
+            self.assertEqual(stk, [])
+            self.assertEqual(order, ["enter:r0", "exit:r0"])
+
+            # Inner __exit__ raising must still unwind outer scopes.
+            order2 = []
+
+            class _Rec2:
+                __slots__ = ("_tag", "_fail")
+
+                def __init__(self, tag, fail=False):
+                    self._tag = tag
+                    self._fail = fail
+
+                def __enter__(self):
+                    order2.append(f"+{self._tag}")
+                    return self
+
+                def __exit__(self, _t, _v, _tb):
+                    order2.append(f"-{self._tag}")
+                    if self._fail:
+                        raise RuntimeError("inner-exit-err")
+                    return False
+
+            with self.assertRaisesRegex(RuntimeError, "inner-exit-err"):
+                with fo4_state.CompositeScope(_Rec2("outer"), _Rec2("inner", fail=True)):
+                    pass
+            self.assertEqual(order2, ["+outer", "+inner", "-inner", "-outer"])
+
+        # 4. Live ast_walk partial-entry rollback when _analyze_loop_body_accum raises.
+        import json
+        import pyslang
+
+        fo4_state.reset_global_state()
+        tree = pyslang.syntax.SyntaxTree.fromText(
+            "module m(input logic [3:0] a, output logic [3:0] y);\n"
+            "  always_comb begin\n"
+            "    for (int i = 0; i < 4; i = i + 1) y[i] = a[i];\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        mod_json = json.loads(tree.root.to_json())
+        with mock.patch.object(
+            ast_loops,
+            "_analyze_loop_body_accum",
+            side_effect=RuntimeError("injected-accum-err"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected-accum-err"):
+                ast_walk.walk_json_for_assignments(mod_json, {}, [], {}, {})
+        self.assertEqual(fo4_state._LOOP_LOCAL_FRAMES, [])
+        self.assertEqual(fo4_state._LOOP_ACC_FLAGS_STACK, [])
+        self.assertEqual(fo4_state._LOOP_JUMP_STACK, [])
+        self.assertEqual(fo4_state._FOR_LOOP_DEPTH, [0])
+
+        # 5. Static AST check: zero manual push/pop/inc/dec remain in ast_walk.py on the 13 scope globals.
+        scoped = {
+            "_GEN_SCOPE_STACK", "_ENCL_TYPEDEF_STACK", "_LOOP_LOCAL_FRAMES",
+            "_LOOP_JUMP_STACK", "_LOOP_ACC_FLAGS_STACK", "_PROC_DIRTY_KEYS_STACK",
+            "_FOR_LOOP_DEPTH", "_PSIG_IN_LOOP", "_OPTIONAL_WRITE_DEPTH",
+            "_COND_ELSE_DEPTH", "_WHILE_FB_DEPTH", "_W31_INJECTED", "_W31_SYM_BODIES",
+        }
+        aw_path = os.path.join(src_dir, "ast_walk.py")
+        with open(aw_path, "r", encoding="ascii") as fh:
+            aw_tree = ast.parse(fh.read(), filename=aw_path)
+        leftovers = []
+        for node in ast.walk(aw_tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("append", "pop", "add", "discard")):
+                val = node.func.value
+                nm = val.attr if isinstance(val, ast.Attribute) else (val.id if isinstance(val, ast.Name) else None)
+                if nm in scoped:
+                    leftovers.append((node.lineno, nm, node.func.attr))
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Subscript):
+                val = node.target.value
+                nm = val.attr if isinstance(val, ast.Attribute) else (val.id if isinstance(val, ast.Name) else None)
+                if nm in scoped:
+                    leftovers.append((node.lineno, nm, type(node.op).__name__))
+        self.assertEqual(leftovers, [], f"Manual scope ops left in ast_walk.py: {leftovers}")
+
+        # 6. Registry and shard-capturable invariants stay untouched (ignoring delay_width's _OP_LABELS constant if loaded).
+        self.assertEqual(len(fo4_state.STATE_REGISTRY), 270)
+        self.assertEqual(len(set(fo4_state._shard_capturable()) - {"_OP_LABELS"}), 167)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
