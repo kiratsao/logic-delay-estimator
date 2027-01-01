@@ -267,6 +267,24 @@ class WaveA1bGatesTest(unittest.TestCase):
             self.assertIsInstance(delay_val, tuple)
             self.assertIsInstance(delay_val[0], (int, float))
 
+        # A1b-NOTE-8: catches routing legacy facade hook attrs to _COMPAT_ELAB_SERVICES instead of _ACTIVE_SERVICES[0].
+        compat_ipn_before = delay_memo._COMPAT_ELAB_SERVICES.is_parameter_name
+        fn_scoped = lambda *_a, **_k: False
+        fn_override = lambda *_a, **_k: True
+        scoped_svcs = delay_calc.ElabServices(
+            is_parameter_name=fn_scoped,
+            get_bit_width_from_elaborator=lambda *_a, **_k: 9,
+            lazy_splice_for=lambda *_a, **_k: None,
+        )
+        self.assertIsNot(scoped_svcs, delay_memo._COMPAT_ELAB_SERVICES)
+        with delay_memo._ServicesScope(scoped_svcs):
+            self.assertIs(delay_calc._is_parameter_name, fn_scoped)
+            self.assertIsNot(delay_calc._is_parameter_name, compat_ipn_before)
+            delay_calc._is_parameter_name = fn_override
+            self.assertIs(scoped_svcs.is_parameter_name, fn_override)
+            self.assertIs(delay_memo._COMPAT_ELAB_SERVICES.is_parameter_name, compat_ipn_before)
+        self.assertIs(delay_calc._is_parameter_name, delay_memo._COMPAT_ELAB_SERVICES.is_parameter_name)
+
         # --hotspot emits [HOTSPOT] labels for all wrapped targets.
         with tempfile.TemporaryDirectory(prefix="lde_a1b_hs_") as td:
             sv_path = os.path.join(td, "hs.sv")
@@ -322,6 +340,28 @@ class WaveA1bGatesTest(unittest.TestCase):
             else:
                 reg = {n for mn, n in fo4_state.EXTERNAL_STATE_REGISTRY.keys() if mn == mname}
                 self.assertEqual(sorted(mut - reg), [], f"Unregistered containers in {mname}")
+
+        # A1b-NOTE-8: catches changing _BIG_MUX_LOGGED or any other container to preserve_across_runs.
+        fo4_preserved = sorted(
+            n for n, s in fo4_state.STATE_REGISTRY.items() if s.lifecycle == "preserve_across_runs"
+        )
+        ext_preserved = sorted(
+            (m, n) for (m, n), s in fo4_state.EXTERNAL_STATE_REGISTRY.items() if s.lifecycle == "preserve_across_runs"
+        )
+        self.assertEqual(fo4_preserved, [])
+        self.assertEqual(
+            ext_preserved,
+            [
+                ("ast_decl", "_R3_ATOM_DIMS"),
+                ("const_eval", "_SV_BUILTIN_WIDTHS"),
+                ("const_eval", "_W31_CEVAL_BIN"),
+                ("delay_scc_prep", "_AGG_SELFTEST_NOT_OUTSIDE"),
+                ("delay_scc_prep", "_AGG_SELFTEST_OUTSIDE"),
+                ("delay_scc_prep", "_AGG_SELFTEST_SIG"),
+                ("delay_w31", "_W30_OPS"),
+                ("hierarchy", "_DEEPFIND_BRANCH"),
+            ],
+        )
 
         # 2. Exact object identity with _REGISTRY and all 7 external aliases.
         fo4_state.reset_global_state()
@@ -737,7 +777,13 @@ class WaveA1bGatesTest(unittest.TestCase):
             cw_a3, _ = _run_case("cc_a3", "top_a", sv_a, ["--cache", cfile_a2])
             self.assertEqual(cw_a1, cw_a3, "cache cold A1 vs warm A3 report mismatch")
             fo4_state.reset_global_state()
-            self.assertEqual(_diff_snaps(_snap_all(), clean_snap), [], "post-cache reset mismatch")
+            # A1b-NOTE-7: _DEEPFIND_BRANCH/_DEEPFIND_CENSUS retain warmed types across runs,
+            # so test_04 run alone starts cold and ends warm with zeroed per-run counters.
+            preserved_df = {("hierarchy", "_DEEPFIND_BRANCH"), ("hierarchy", "_DEEPFIND_CENSUS")}
+            post_diffs = [d for d in _diff_snaps(_snap_all(), clean_snap) if d[0] not in preserved_df]
+            self.assertEqual(post_diffs, [], "post-cache reset mismatch")
+            self.assertGreater(len(hierarchy._DEEPFIND_BRANCH), 0)
+            self.assertTrue(all((c[1], c[2]) == (0, 0) for c in hierarchy._DEEPFIND_CENSUS.values()))
 
     def test_05_part_c_exception_safe_scopes_and_partial_enter_rollback(self):
         import ast
