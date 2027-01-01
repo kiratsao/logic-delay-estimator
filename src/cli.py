@@ -4,22 +4,6 @@ import sys as _sys
 import types as _types
 from types import MappingProxyType as _MappingProxyType
 
-import cli_elab
-import cli_support
-
-from cli_elab import (
-    _FLIST_ARG_OPTS, _TRUNC_ROOTS_ON, _ab_find_child_inst, _ab_find_hier_insts,
-    _ab_find_parents, _ab_iter_modules, _ab_prepare, _ab_select_target, _ab_sentinel_params,
-    _ab_verify_and_report, _b1_closure_files, _build_single_unit_compilation,
-    _build_single_unit_tree, _compile_single_unit_tree, _fail_on_error_diags, _flist_collect,
-    _flist_resolve, _hier_children, _hier_resolve, _hier_scope_of, _load_pyslang,
-    _pyslang_version_str,
-)
-from cli_support import (
-    _CACHE_BYPASS_KNOBS, _WalkTraceSink, _build_arg_parser, _build_filtered_report,
-    _cache_bypass_reason, _is_terminal_signal, _near_miss_candidates, _path_text,
-    _resolve_featab_key, _walk_tag, _walk_tag_seed, _walk_trace_dump, _write_filtered_report,
-)
 import sys
 import os
 import gc
@@ -74,6 +58,22 @@ from ast_extract import (
     _psig_of_body, _reachable_visit_key, _scan_bare_ifgen, extract_function_decls,
     extract_param_types, extract_param_values, _census_scan_wrapper_params,
     parse_module_interface, walk_json_for_assignments,
+)
+import cli_elab
+import cli_support
+
+from cli_elab import (
+    _FLIST_ARG_OPTS, _TRUNC_ROOTS_ON, _ab_find_child_inst, _ab_find_hier_insts,
+    _ab_find_parents, _ab_iter_modules, _ab_prepare, _ab_select_target, _ab_sentinel_params,
+    _ab_verify_and_report, _b1_closure_files, _build_single_unit_compilation,
+    _build_single_unit_tree, _compile_single_unit_tree, _fail_on_error_diags, _flist_collect,
+    _flist_resolve, _hier_children, _hier_resolve, _hier_scope_of, _load_pyslang,
+    _pyslang_version_str,
+)
+from cli_support import (
+    _CACHE_BYPASS_KNOBS, _WalkTraceSink, _build_arg_parser, _build_filtered_report,
+    _cache_bypass_reason, _is_terminal_signal, _near_miss_candidates, _path_text,
+    _resolve_featab_key, _walk_tag, _walk_tag_seed, _walk_trace_dump, _write_filtered_report,
 )
 
 __all__ = ['_build_arg_parser', 'main']
