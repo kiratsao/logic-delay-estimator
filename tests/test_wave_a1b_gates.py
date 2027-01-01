@@ -320,11 +320,11 @@ class WaveA1bGatesTest(unittest.TestCase):
         import hierarchy
 
         py_mods = sorted(f[:-3] for f in os.listdir(src_dir) if f.endswith(".py"))
-        self.assertEqual(len(py_mods), 33)
+        self.assertEqual(len(py_mods), 34)
         for mname in py_mods:
             importlib.import_module(mname)
 
-        # 1. Exact coverage and zero unregistered mutable globals across all 33 modules.
+        # 1. Exact coverage and zero unregistered mutable globals across all 34 modules.
         self.assertEqual(len(fo4_state.STATE_REGISTRY), 270)
         self.assertEqual(len(fo4_state.EXTERNAL_STATE_REGISTRY), 78)
         self.assertIn(("const_eval", "_SV_BUILTIN_WIDTHS"), fo4_state.EXTERNAL_STATE_REGISTRY)
