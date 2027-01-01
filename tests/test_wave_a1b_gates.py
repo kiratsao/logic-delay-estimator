@@ -730,7 +730,8 @@ class WaveA1bGatesTest(unittest.TestCase):
         self.assertEqual(fo4_state._LOOP_JUMP_STACK, [])
         self.assertEqual(fo4_state._FOR_LOOP_DEPTH, [0])
 
-        # 5. Static AST check: zero manual push/pop/inc/dec remain in ast_walk.py on the 13 scope globals.
+        # 5. Static AST check: zero manual push/pop/inc/dec remain in ast_walk.py on the 13 scope globals,
+        # and zero empty CompositeScope() calls remain anywhere in ast_walk.py.
         scoped = {
             "_GEN_SCOPE_STACK", "_ENCL_TYPEDEF_STACK", "_LOOP_LOCAL_FRAMES",
             "_LOOP_JUMP_STACK", "_LOOP_ACC_FLAGS_STACK", "_PROC_DIRTY_KEYS_STACK",
@@ -741,6 +742,7 @@ class WaveA1bGatesTest(unittest.TestCase):
         with open(aw_path, "r", encoding="ascii") as fh:
             aw_tree = ast.parse(fh.read(), filename=aw_path)
         leftovers = []
+        empty_comp_calls = []
         for node in ast.walk(aw_tree):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr in ("append", "pop", "add", "discard")):
@@ -753,7 +755,50 @@ class WaveA1bGatesTest(unittest.TestCase):
                 nm = val.attr if isinstance(val, ast.Attribute) else (val.id if isinstance(val, ast.Name) else None)
                 if nm in scoped:
                     leftovers.append((node.lineno, nm, type(node.op).__name__))
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "CompositeScope" and not node.args and not node.keywords):
+                empty_comp_calls.append(node.lineno)
         self.assertEqual(leftovers, [], f"Manual scope ops left in ast_walk.py: {leftovers}")
+        self.assertEqual(empty_comp_calls, [], f"Empty CompositeScope() calls left in ast_walk.py: {empty_comp_calls}")
+
+        # 5b. NOOP_SCOPE contract and zero per-statement/iteration CompositeScope allocation check.
+        self.assertEqual(fo4_state.NOOP_SCOPE.__slots__, ())
+        with fo4_state.NOOP_SCOPE as val:
+            self.assertIsNone(val)
+        self.assertIs(fo4_state.NOOP_SCOPE.__exit__(None, None, None), False)
+
+        fo4_state.reset_global_state()
+        stmts = "\n".join(f"    w[{k}] = a[{k % 4}] ^ b[{(k + 1) % 4}];" for k in range(32))
+        gen_sv = (
+            "module m_perf(input logic [3:0] a, b, output logic [31:0] w, "
+            "output logic [15:0] y, g);\n"
+            "  always_comb begin\n"
+            f"{stmts}\n"
+            "    for (int i = 0; i < 16; i = i + 1) y[i] = a[i % 4];\n"
+            "  end\n"
+            "  genvar gi;\n"
+            "  generate\n"
+            "    for (gi = 0; gi < 16; gi = gi + 1) begin : gen_b\n"
+            "      assign g[gi] = b[gi % 4];\n"
+            "    end\n"
+            "  endgenerate\n"
+            "endmodule\n"
+        )
+        perf_json = json.loads(pyslang.syntax.SyntaxTree.fromText(gen_sv).root.to_json())
+        orig_comp = fo4_state.CompositeScope
+        comp_count = [0]
+
+        class _CountingCompositeScope(orig_comp):
+            def __init__(self, *steps):
+                comp_count[0] += 1
+                super().__init__(*steps)
+
+        with mock.patch.object(fo4_state, "CompositeScope", _CountingCompositeScope):
+            ast_walk.walk_json_for_assignments(perf_json, {}, [], {}, {})
+        self.assertLessEqual(
+            comp_count[0], 2,
+            f"Expected <= 2 CompositeScope allocations, got {comp_count[0]}",
+        )
 
         # 6. Registry and shard-capturable invariants stay untouched (ignoring delay_width's _OP_LABELS constant if loaded).
         self.assertEqual(len(fo4_state.STATE_REGISTRY), 270)
@@ -762,5 +807,3 @@ class WaveA1bGatesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-

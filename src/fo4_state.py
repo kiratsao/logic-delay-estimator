@@ -161,6 +161,7 @@ class _StateRegistry:
 
 _REGISTRY = _StateRegistry()
 STATE_REGISTRY = MappingProxyType(_REGISTRY._specs)
+# Populated lazily as each external module executes external_state_var() at import time.
 EXTERNAL_STATE_REGISTRY = MappingProxyType(_REGISTRY._ext_specs)
 state_var = _REGISTRY.define
 external_state_var = _REGISTRY.define_external
@@ -276,6 +277,20 @@ class ListClearScope:
             self._target[:] = self._saved
             self._saved = None
         return False
+
+
+class _NoopScope:
+    """Zero-allocation no-op context manager for conditional scope fallbacks."""
+    __slots__ = ()
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+NOOP_SCOPE = _NoopScope()
 
 
 class CompositeScope:
