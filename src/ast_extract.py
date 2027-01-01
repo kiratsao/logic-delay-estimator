@@ -464,10 +464,6 @@ class _FacadeModule(_types.ModuleType):
         if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
             delattr(owner, name)
             deleted = True
-        for sub in _SUBMODULES:
-            if name in sub.__dict__:
-                delattr(sub, name)
-                deleted = True
         if name in self.__dict__:
             super().__delattr__(name)
             deleted = True

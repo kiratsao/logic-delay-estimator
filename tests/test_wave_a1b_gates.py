@@ -3,6 +3,7 @@
 
 import glob
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -87,16 +88,35 @@ class WaveA1bGatesTest(unittest.TestCase):
             delattr(delay_calc, "_W31_CEVAL_BIN")
         self.assertIs(const_eval._W31_CEVAL_BIN, orig_ceval)
 
+        # A1b-NOTE-3: del then reassign through facade preserves non-owner submodule bindings.
+        import delay_walk
+
+        orig_a_on = delay_calc._W31_A_ON
+        try:
+            del delay_calc._W31_A_ON
+            self.assertFalse(hasattr(delay_calc, "_W31_A_ON"))
+            delay_calc._W31_A_ON = orig_a_on
+            self.assertIs(delay_calc._W31_A_ON, orig_a_on)
+            self.assertIs(delay_w31._W31_A_ON, orig_a_on)
+            self.assertIs(delay_walk._W31_A_ON, orig_a_on)
+        finally:
+            delay_calc._W31_A_ON = orig_a_on
+
     def test_03_part_s_services_protocol_runctx_and_hotspot_parity(self):
         import ast
+        import contextlib
+        import io
+        import logging
         from unittest import mock
 
         src_dir = os.path.join(ROOT, "src")
         if src_dir not in sys.path:
             sys.path.insert(0, src_dir)
+        import cli
         import delay_calc
         import delay_memo
         import fo4_state
+        import hierarchy
 
         hook_names = (
             "_is_parameter_name",
@@ -118,14 +138,6 @@ class WaveA1bGatesTest(unittest.TestCase):
             [],
             "set_elab_services must not use global rebinding",
         )
-        with open(os.path.join(src_dir, "cli.py"), "r", encoding="utf-8") as fh:
-            cli_tree = ast.parse(fh.read())
-        cli_set_calls = [
-            n.lineno
-            for n in ast.walk(cli_tree)
-            if isinstance(n, ast.Attribute) and n.attr == "set_elab_services"
-        ]
-        self.assertEqual(cli_set_calls, [], f"cli.py still calls set_elab_services at {cli_set_calls}")
 
         # Explicit RunCtx.services isolates custom services and restores _ACTIVE_SERVICES on exception.
         orig_compat_gbw = delay_memo._COMPAT_ELAB_SERVICES.get_bit_width_from_elaborator
@@ -179,6 +191,81 @@ class WaveA1bGatesTest(unittest.TestCase):
         finally:
             delay_calc._is_parameter_name, delay_calc.get_bit_width_from_elaborator, delay_calc._inst_params_svc = saved
         self.assertIs(delay_calc.get_bit_width_from_elaborator, saved[1])
+
+        def _run_cli_inproc(argv):
+            root_logger = logging.getLogger()
+            orig_handlers = list(root_logger.handlers)
+            orig_level = root_logger.level
+            orig_argv = sys.argv
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            rc = 0
+            try:
+                sys.argv = ["lde"] + list(argv)
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    try:
+                        cli.main()
+                    except SystemExit as exc:
+                        rc = 0 if exc.code is None else exc.code
+            finally:
+                sys.argv = orig_argv
+                for h in list(root_logger.handlers):
+                    if h not in orig_handlers:
+                        root_logger.removeHandler(h)
+                        h.close()
+                root_logger.setLevel(orig_level)
+            self.assertEqual(rc, 0, (out_buf.getvalue(), err_buf.getvalue()))
+
+        # A1b-KEEP-2 Repro 1 & Repro 2: CLI installs services onto the shared compat bundle.
+        t05_path = os.path.join(ROOT, "tests", "rtl", "t05_packed_struct.sv")
+        with tempfile.TemporaryDirectory(prefix="lde_a1b_k2_") as td:
+            rpt1 = os.path.join(td, "r1.json")
+            rpt2 = os.path.join(td, "r2.json")
+            orig_ctd = cli.calculate_tree_delay
+            orig_ipn = hierarchy._is_parameter_name
+            hits = [0]
+            wrapped_once = [False]
+
+            def _stub_ipn(*args, **kwargs):
+                hits[0] += 1
+                return orig_ipn(*args, **kwargs)
+
+            def _wrap_ctd(*args, **kwargs):
+                if not wrapped_once[0]:
+                    wrapped_once[0] = True
+                    delay_calc._is_parameter_name = _stub_ipn
+                return orig_ctd(*args, **kwargs)
+
+            cli.calculate_tree_delay = _wrap_ctd
+            try:
+                _run_cli_inproc(["--top", "t05_packed_struct", "--no-report", "--format", "json", "-o", rpt1, t05_path])
+            finally:
+                cli.calculate_tree_delay = orig_ctd
+                delay_calc._is_parameter_name = orig_ipn
+
+            self.assertGreaterEqual(hits[0], 20, f"Expected stub hits during CLI run, got {hits[0]}")
+            self.assertIs(delay_calc.get_bit_width_from_elaborator, hierarchy.get_bit_width_from_elaborator)
+            self.assertIs(delay_calc._lazy_splice_for, hierarchy._lazy_splice_for)
+            self.assertIs(delay_calc._inst_params_svc, hierarchy._inst_params)
+            self.assertIs(delay_calc._inst_all_params_svc, hierarchy._inst_all_params)
+
+            # Repro 2: spy on delay_calc.set_elab_services and call RunCtx without services= post-run.
+            with mock.patch.object(delay_calc, "set_elab_services", wraps=delay_calc.set_elab_services) as spy:
+                _run_cli_inproc(["--top", "t05_packed_struct", "--no-report", "--format", "json", "-o", rpt2, t05_path])
+            self.assertEqual(spy.call_count, 1)
+
+            post_ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {})
+            fo4_state._TAINT_STACK.append([set(), set(), False, 0])
+            try:
+                delay_val = delay_calc.calculate_tree_delay(
+                    {"kind": "UnaryPrefixExpression", "operatorToken": {"text": "|"},
+                     "operand": {"kind": "IdentifierName", "identifier": {"text": "top.a"}}},
+                    post_ctx,
+                )
+            finally:
+                fo4_state._TAINT_STACK.pop()
+            self.assertIsInstance(delay_val, tuple)
+            self.assertIsInstance(delay_val[0], (int, float))
 
         # --hotspot emits [HOTSPOT] labels for all wrapped targets.
         with tempfile.TemporaryDirectory(prefix="lde_a1b_hs_") as td:
@@ -237,6 +324,7 @@ class WaveA1bGatesTest(unittest.TestCase):
                 self.assertEqual(sorted(mut - reg), [], f"Unregistered containers in {mname}")
 
         # 2. Exact object identity with _REGISTRY and all 7 external aliases.
+        fo4_state.reset_global_state()
         reg = fo4_state._REGISTRY
         for name in fo4_state.STATE_REGISTRY:
             self.assertIs(getattr(fo4_state, name), reg.get_object(name), name)
@@ -395,44 +483,148 @@ class WaveA1bGatesTest(unittest.TestCase):
                     snap[key] = _snap_val(val)
             return snap
 
-        # Verify reset_global_state() restores all 348 containers cleanly after mutations.
+        # Verify reset_global_state() restores all clear_per_run/reset_per_run containers cleanly
+        # while preserving hierarchy._DEEPFIND_BRANCH memo entries and zeroing _DEEPFIND_CENSUS counters.
         fo4_state.reset_global_state()
         clean_snap = _snap_all()
-        fo4_state._W27["conservative"] = 5
-        fo4_state._W27_COST["rejects"] = 9
-        fo4_state._W27_DIFF_SAMPLES.append(("d",))
-        fo4_state._W27_LIVE[0] = 2
-        fo4_state._W27_UNWOUND[0] = 3
-        fo4_state._W27_REROUTE[0] = 4
-        fo4_state._AGG_SELFTEST_DONE[0] = True
+
+        def _dirty_container(obj):
+            if isinstance(obj, dict):
+                if not obj:
+                    obj["__a1b_dirty__"] = 1
+                else:
+                    k0 = next(iter(obj))
+                    v0 = obj[k0]
+                    if isinstance(v0, bool):
+                        obj[k0] = not v0
+                    elif isinstance(v0, (int, float)):
+                        obj[k0] = v0 + 777
+                    elif isinstance(v0, (list, dict)):
+                        _dirty_container(v0)
+                    elif isinstance(v0, set):
+                        v0.add("__a1b_dirty__")
+                    else:
+                        obj["__a1b_dirty__"] = 1
+            elif isinstance(obj, set):
+                obj.add("__a1b_dirty__")
+            elif isinstance(obj, list):
+                if not obj:
+                    obj.append("__a1b_dirty__")
+                else:
+                    v0 = obj[0]
+                    if isinstance(v0, bool):
+                        obj[0] = not v0
+                    elif isinstance(v0, (int, float)):
+                        obj[0] = v0 + 7
+                    elif v0 is None or isinstance(v0, str):
+                        obj[0] = "__a1b_dirty__"
+                    elif isinstance(v0, (list, dict)):
+                        _dirty_container(v0)
+                    else:
+                        obj.append("__a1b_dirty__")
+
+        skip_generic = set(fo4_state._REGISTRY._ext_aliases) | {
+            ("cli_support", "_WALK_TRACE_FH"),
+            ("cli_support", "_WALK_TRACE"),
+            ("delay_memo", "_ACTIVE_SERVICES"),
+            ("delay_memo", "_PERF2B_TERM"),
+            ("hierarchy", "_DEEPFIND_CENSUS"),
+            ("fo4_state", "_W19_DECL_LEAVES"),
+        }
+        class _DummyDF:
+            pass
+
+        dirtied_count = 0
+        for name, spec in fo4_state.STATE_REGISTRY.items():
+            key = ("fo4_state", name)
+            if key in skip_generic or spec.lifecycle not in ("clear_per_run", "reset_per_run"):
+                continue
+            _dirty_container(getattr(fo4_state, name))
+            dirtied_count += 1
+        for (mname, name), spec in fo4_state.EXTERNAL_STATE_REGISTRY.items():
+            key = (mname, name)
+            if key in skip_generic or spec.lifecycle not in ("clear_per_run", "reset_per_run"):
+                continue
+            _dirty_container(getattr(sys.modules[mname], name))
+            dirtied_count += 1
+        self.assertGreater(dirtied_count, 250)
+
         fo4_state._W19_DECL_LEAVES = {"sig"}
-        ast_loops._W31_SYM_BODIES.add(123)
-        ast_loops._W31_INJECTED.append({"p"})
-        cli_support._WALK_TAG[int] = "x"
-        cli_support._WALK_TAG_MISS[0] = 7
         cli_support._WALK_TRACE.written = 9
-        delay_memo._M2_CNT["id_entries"] = 11
-        delay_memo._M3C["lookups"] = 13
         delay_memo._M3_COL["A"]["bogus"] = 1
         delay_memo._M3_STORE["A"][0] = 99
         delay_memo._PERF2B_TERM[0] = 3
         delay_memo._PERF2B_TERM[2].update(b"dirty")
-        delay_w31._W31_RAN["uncap"] = True
-        delay_w31._W31_LP_KEYS.add("k")
-        delay_w31._W31_UM_KEYS.add("u")
-        delay_w31._W31B_KEYS.add("b")
-        delay_w31._W31C_MUTE[0] = 1
-        hierarchy._DEEPFIND_BRANCH[int] = [1, 2, 3]
-        hierarchy._DEEPFIND_CENSUS[int] = [1, 2, 3]
-        fo4_state.reset_global_state()
-        self.assertEqual(_snap_all(), clean_snap)
-        self.assertIsNone(fo4_state._W19_DECL_LEAVES)
-        self.assertEqual(cli_support._WALK_TRACE.written, 0)
-        self.assertIn("A", delay_memo._M3_COL)
-        self.assertNotIn("bogus", delay_memo._M3_COL["A"])
-        self.assertEqual(delay_memo._M3_STORE["A"][0], 0)
-        self.assertEqual(delay_memo._M2_CNT["id_entries"], 0)
-        self.assertEqual(delay_memo._M3C["lookups"], 0)
+        delay_memo._ACTIVE_SERVICES[0] = delay_memo.ElabServices()
+        dummy_cell = [0, 11, 22]
+        hierarchy._DEEPFIND_BRANCH[_DummyDF] = dummy_cell
+        hierarchy._DEEPFIND_CENSUS[_DummyDF] = dummy_cell
+        try:
+            fo4_state.reset_global_state()
+            # A1b-KEEP-1: memo entry persists while per-run counters are zeroed.
+            self.assertIn(_DummyDF, hierarchy._DEEPFIND_BRANCH)
+            self.assertIn(_DummyDF, hierarchy._DEEPFIND_CENSUS)
+            self.assertEqual((dummy_cell[1], dummy_cell[2]), (0, 0))
+            hierarchy._DEEPFIND_BRANCH.pop(_DummyDF, None)
+            hierarchy._DEEPFIND_CENSUS.pop(_DummyDF, None)
+            self.assertEqual(_snap_all(), clean_snap)
+            self.assertIsNone(fo4_state._W19_DECL_LEAVES)
+            self.assertEqual(cli_support._WALK_TRACE.written, 0)
+            self.assertIn("A", delay_memo._M3_COL)
+            self.assertNotIn("bogus", delay_memo._M3_COL["A"])
+            self.assertEqual(delay_memo._M3_STORE["A"][0], 0)
+            self.assertEqual(delay_memo._M2_CNT["id_entries"], 0)
+            self.assertEqual(delay_memo._M3C["lookups"], 0)
+            self.assertIs(delay_memo._ACTIVE_SERVICES[0], delay_memo._COMPAT_ELAB_SERVICES)
+        finally:
+            hierarchy._DEEPFIND_BRANCH.pop(_DummyDF, None)
+            hierarchy._DEEPFIND_CENSUS.pop(_DummyDF, None)
+
+        # A1b-KEEP-1 exact 3-run in-process regression: run 1 reads 5 live kinds, runs 2 & 3 read 0.
+        t05_path = os.path.join(ROOT, "tests", "rtl", "t05_packed_struct.sv")
+        df_script = (
+            "import contextlib, io, json, logging, os, sys, tempfile\n"
+            f"sys.path.insert(0, {src_dir!r})\n"
+            "import cli\n"
+            f"sv = {t05_path!r}\n"
+            "lines = []\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    for idx in range(3):\n"
+            "        rpt = os.path.join(td, f'r{idx}.json')\n"
+            "        rl = logging.getLogger(); oh = list(rl.handlers); ol = rl.level\n"
+            "        ob, eb = io.StringIO(), io.StringIO()\n"
+            "        sys.argv = ['lde', '--top', 't05_packed_struct', '--no-report', '--format', 'json', '-o', rpt, sv]\n"
+            "        rc = 0\n"
+            "        try:\n"
+            "            with contextlib.redirect_stdout(ob), contextlib.redirect_stderr(eb):\n"
+            "                try:\n"
+            "                    cli.main()\n"
+            "                except SystemExit as e:\n"
+            "                    rc = 0 if e.code is None else e.code\n"
+            "        finally:\n"
+            "            for h in list(rl.handlers):\n"
+            "                if h not in oh:\n"
+            "                    rl.removeHandler(h); h.close()\n"
+            "            rl.setLevel(ol)\n"
+            "        assert rc == 0, (idx, rc, ob.getvalue(), eb.getvalue())\n"
+            "        prof = [ln for ln in (ob.getvalue() + '\\n' + eb.getvalue()).splitlines() if '[PROFILE] Deep-find member types:' in ln]\n"
+            "        assert len(prof) == 1, prof\n"
+            "        lines.append(prof[0])\n"
+            "print(json.dumps(lines))\n"
+        )
+        df_proc = subprocess.run(
+            util.python_cmd("-c", df_script),
+            cwd=ROOT,
+            env=util.base_python_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(df_proc.returncode, 0, (df_proc.stdout, df_proc.stderr))
+        import json as _json
+        df_lines = _json.loads(df_proc.stdout)
+        self.assertIn("24 member(s) in 5 type(s), 5 live kind read(s)", df_lines[0])
+        self.assertIn("24 member(s) in 5 type(s), 0 live kind read(s)", df_lines[1])
+        self.assertIn("24 member(s) in 5 type(s), 0 live kind read(s)", df_lines[2])
 
         # 6. In-process A-B-A parity: default, --workers 2, and --cache (warm & cold-vs-warm).
         def _run_inproc(argv):
@@ -799,6 +991,51 @@ class WaveA1bGatesTest(unittest.TestCase):
             comp_count[0], 2,
             f"Expected <= 2 CompositeScope allocations, got {comp_count[0]}",
         )
+
+        # 5c. A1b-NOTE-4: verify DepthScope(_COND_ELSE_DEPTH) and _PROC_DIRTY_KEYS_STACK parent merge.
+        import ast_subst
+
+        cond_sv = (
+            "module m_cond(input logic s, a, b, output logic y);\n"
+            "  always_comb begin\n"
+            "    if (s) y = a;\n"
+            "    else y = b;\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        cond_json = json.loads(pyslang.syntax.SyntaxTree.fromText(cond_sv).root.to_json())
+        depths = []
+        orig_reg = ast_subst.register_assignment
+
+        def _rec_reg(*args, **kwargs):
+            depths.append(fo4_state._COND_ELSE_DEPTH[0])
+            return orig_reg(*args, **kwargs)
+
+        fo4_state.reset_global_state()
+        with mock.patch.object(ast_subst, "register_assignment", _rec_reg):
+            ast_walk.walk_json_for_assignments(cond_json, {}, [], {}, {})
+        self.assertIn(0, depths, f"Expected then-arm depth 0 in {depths}")
+        self.assertIn(1, depths, f"Expected else-arm depth 1 in {depths}")
+        self.assertEqual(fo4_state._COND_ELSE_DEPTH, [0])
+
+        dirty_sv = (
+            "module m_dirty(input logic a, b, c, output logic y);\n"
+            "  logic t;\n"
+            "  always_comb begin\n"
+            "    t = a;\n"
+            "    if (t) y = b;\n"
+            "    else y = c;\n"
+            "    t = b;\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        dirty_json = json.loads(pyslang.syntax.SyntaxTree.fromText(dirty_sv).root.to_json())
+        parent_dirty = set()
+        fo4_state.reset_global_state()
+        with fo4_state.StackFrameScope(fo4_state._PROC_DIRTY_KEYS_STACK, parent_dirty):
+            ast_walk.walk_json_for_assignments(dirty_json, {}, [], {}, {})
+        self.assertTrue({"t", "y"}.issubset(parent_dirty), f"Expected {{'t','y'}} merged, got {parent_dirty}")
+        self.assertEqual(fo4_state._PROC_DIRTY_KEYS_STACK, [])
 
         # 6. Registry and shard-capturable invariants stay untouched (ignoring delay_width's _OP_LABELS constant if loaded).
         self.assertEqual(len(fo4_state.STATE_REGISTRY), 270)

@@ -662,7 +662,7 @@ class _FacadeModule(_types.ModuleType):
     def __getattr__(self, name):
         svc_field = _LEGACY_SVC_ATTRS.get(name)
         if svc_field is not None:
-            return getattr(delay_memo._COMPAT_ELAB_SERVICES, svc_field)
+            return getattr(delay_memo._ACTIVE_SERVICES[0], svc_field)
         owner = _OWNER_MAP.get(name)
         if owner is not None:
             return getattr(owner, name)
@@ -674,7 +674,7 @@ class _FacadeModule(_types.ModuleType):
             return
         svc_field = _LEGACY_SVC_ATTRS.get(name)
         if svc_field is not None:
-            setattr(delay_memo._COMPAT_ELAB_SERVICES, svc_field, value)
+            setattr(delay_memo._ACTIVE_SERVICES[0], svc_field, value)
             return
         owner = _OWNER_MAP.get(name)
         if owner is not None and owner in _SUBMODULES:
@@ -691,17 +691,13 @@ class _FacadeModule(_types.ModuleType):
             return
         svc_field = _LEGACY_SVC_ATTRS.get(name)
         if svc_field is not None:
-            delattr(delay_memo._COMPAT_ELAB_SERVICES, svc_field)
+            delattr(delay_memo._ACTIVE_SERVICES[0], svc_field)
             return
         deleted = False
         owner = _OWNER_MAP.get(name)
         if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
             delattr(owner, name)
             deleted = True
-        for sub in _SUBMODULES:
-            if name in sub.__dict__:
-                delattr(sub, name)
-                deleted = True
         if name in self.__dict__:
             super().__delattr__(name)
             deleted = True

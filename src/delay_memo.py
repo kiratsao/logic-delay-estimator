@@ -58,20 +58,24 @@ _ACTIVE_SERVICES = fo4_state.external_state_var("delay_memo", "_ACTIVE_SERVICES"
 class _ServicesScope:
     """Exception-safe scope binding an ElabServices bundle onto _ACTIVE_SERVICES."""
 
-    __slots__ = ("_svcs", "_prev")
+    __slots__ = ("_svcs", "_prev", "_entered")
 
     def __init__(self, svcs):
         self._svcs = svcs
         self._prev = None
+        self._entered = False
 
     def __enter__(self):
         self._prev = _ACTIVE_SERVICES[0]
         if self._svcs is not None:
             _ACTIVE_SERVICES[0] = self._svcs
+        self._entered = True
         return _ACTIVE_SERVICES[0]
 
     def __exit__(self, exc_type, exc, tb):
-        _ACTIVE_SERVICES[0] = self._prev
+        if self._entered:
+            self._entered = False
+            _ACTIVE_SERVICES[0] = self._prev
         return False
 
 
@@ -82,6 +86,7 @@ def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_pa
     _COMPAT_ELAB_SERVICES.lazy_splice_for = lazy_splice_for
     _COMPAT_ELAB_SERVICES.inst_params = inst_params
     _COMPAT_ELAB_SERVICES.inst_all_params = inst_all_params
+    return _COMPAT_ELAB_SERVICES
 
 
 class RunCtx:

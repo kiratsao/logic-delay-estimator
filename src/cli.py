@@ -3262,13 +3262,14 @@ def _main_impl():
     # _is_parameter_name / get_bit_width_from_elaborator is captured and its
     # [HOTSPOT] labels still fire. Then bundle the invariant delay-phase state; the
     # per-root current_path (seed) is set on the ctx just before each call.
-    _elab_services = delay_memo.ElabServices(
-        is_parameter_name=hierarchy._is_parameter_name,
-        get_bit_width_from_elaborator=hierarchy.get_bit_width_from_elaborator,
-        lazy_splice_for=hierarchy._lazy_splice_for,
-        inst_params=hierarchy._inst_params,
-        inst_all_params=hierarchy._inst_all_params,
+    delay_calc.set_elab_services(
+        hierarchy._is_parameter_name,
+        hierarchy.get_bit_width_from_elaborator,
+        hierarchy._lazy_splice_for,
+        hierarchy._inst_params,
+        hierarchy._inst_all_params,
     )
+    _elab_services = delay_memo._COMPAT_ELAB_SERVICES
     delay_calc._w31_reset(global_signal_map, elab_inst_map, services=_elab_services)       # W31-UNDER
     if not delay_calc._W31_OFF:
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "
@@ -6149,10 +6150,6 @@ class _FacadeModule(_types.ModuleType):
         if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
             delattr(owner, name)
             deleted = True
-        for sub in _SUBMODULES:
-            if name in sub.__dict__:
-                delattr(sub, name)
-                deleted = True
         if name in self.__dict__:
             super().__delattr__(name)
             deleted = True

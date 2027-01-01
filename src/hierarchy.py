@@ -1383,8 +1383,15 @@ def _deepfind_branch_from_kind(mkind):
 # designs never run the cascade at all; a build missing a class just takes the
 # one-per-type miss. Every cell also carries the census the [PROFILE] line
 # prints, so the classification is never mute on real RTL.
-_DEEPFIND_BRANCH = fo4_state.external_state_var("hierarchy", "_DEEPFIND_BRANCH", dict, "clear_per_run", "worker_private", "frontend")    # type -> the census cell below (the memo)
-_DEEPFIND_CENSUS = fo4_state.external_state_var("hierarchy", "_DEEPFIND_CENSUS", dict, "clear_per_run", "worker_private", "frontend")    # type -> [branch, members classified, live kind reads]
+_DEEPFIND_BRANCH = fo4_state.external_state_var(
+    "hierarchy", "_DEEPFIND_BRANCH", dict,
+    "preserve_across_runs", "worker_private", "frontend",
+)    # type -> the census cell below (the memo)
+_DEEPFIND_CENSUS = fo4_state.external_state_var(
+    "hierarchy", "_DEEPFIND_CENSUS", dict,
+    "reset_per_run", "worker_private", "frontend",
+    reset_fn=lambda _v: deepfind_census_reset(),
+)    # type -> [branch, members classified, live kind reads]
 # LDE_DEEPFIND_NODISPATCH=1 never populates the memo, so every member is
 # classified by the live cascade -- the A/B side of the standing neutrality
 # gate (scripts/perf_c1b_deepfind_tests.py).
