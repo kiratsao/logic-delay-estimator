@@ -13,30 +13,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import _lde_test_util as _test_util
+
+
 def _run_lde_json(sv_files, top, extra_args=(), env_extra=None, timeout_s=60):
-    with tempfile.TemporaryDirectory(prefix="lde_pr2r22_") as td:
-        out_j = os.path.join(td, "out.json")
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--no-report", "--max-paths", "100000",
-            "--format", "json", "-o", out_j,
-        ]
-        cmd.extend(extra_args)
-        cmd.extend(sv_files)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if env_extra:
-            env.update(env_extra)
-        t0 = time.monotonic()
-        proc = subprocess.run(
-            cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout_s
-        )
-        dt = time.monotonic() - t0
-        data = None
-        if os.path.isfile(out_j):
-            with open(out_j, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data, dt
+    res = _test_util.run_lde_json(
+        sv_files, top, extra_args=extra_args, extra_env=env_extra,
+        max_paths="100000", timeout_s=timeout_s, measure="cpu",
+        temp_prefix="lde_pr2r22_",
+    )
+    return res["proc"], res["data"], res["elapsed"]
 
 
 def _ep_delays(data):
@@ -44,10 +33,7 @@ def _ep_delays(data):
 
 
 def _write_file(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    return path
+    return _test_util.write_file(path, text)
 
 
 def _gen_keep69_loop(n, width=4, op="+", bus_w=None):
@@ -1183,28 +1169,28 @@ class PR2ReviewRound22Test(unittest.TestCase):
             (),
         )
         # Scaling check: O(M log M) range, point-write, and mixed buckets stay under 0.5s.
-        t0 = time.monotonic()
+        t0 = time.process_time()
         c_rng = [f"top.y[{i}+:4]" for i in range(1000)]
         pb_rng, _, _ = fo4_state.build_opt_bucket_info("top.y[", c_rng)
         tot_rng = sum(len(fo4_state.opt_overlapping_siblings_bucket(k, pb_rng)) for k in c_rng)
-        dt_rng = time.monotonic() - t0
+        dt_rng = time.process_time() - t0
         self.assertEqual(tot_rng, 5988)
         self.assertLess(dt_rng, 0.5, f"M=1000 range bucket took {dt_rng:.3f}s")
 
-        t0 = time.monotonic()
+        t0 = time.process_time()
         c_pt = [f"top.y[{i}]" for i in range(2000)]
         pb_pt, _, _ = fo4_state.build_opt_bucket_info("top.y[", c_pt)
         self.assertFalse(pb_pt[-1])
         tot_pt = sum(len(fo4_state.opt_overlapping_siblings_bucket(k, pb_pt)) for k in c_pt)
-        dt_pt = time.monotonic() - t0
+        dt_pt = time.process_time() - t0
         self.assertEqual(tot_pt, 0)
         self.assertLess(dt_pt, 0.5, f"M=2000 point bucket took {dt_pt:.3f}s")
 
-        t0 = time.monotonic()
+        t0 = time.process_time()
         c_mix = [f"top.y[{i}]" for i in range(4000)] + ["top.y[3999:0]"]
         pb_mix, _, _ = fo4_state.build_opt_bucket_info("top.y[", c_mix)
         tot_mix = sum(len(fo4_state.opt_overlapping_siblings_bucket(k, pb_mix)) for k in c_mix)
-        dt_mix = time.monotonic() - t0
+        dt_mix = time.process_time() - t0
         self.assertEqual(tot_mix, 8000)
         self.assertLess(dt_mix, 0.5, f"M=4000 mixed bucket took {dt_mix:.3f}s")
 

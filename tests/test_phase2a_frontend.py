@@ -11,10 +11,14 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
+TESTS = os.path.dirname(os.path.abspath(__file__))
 LDE = os.path.join(SRC, "lde.py")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
+if TESTS not in sys.path:
+    sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util  # noqa: E402
 import const_eval  # noqa: E402
 import pyslang  # noqa: E402
 import type_algebra  # noqa: E402
@@ -56,33 +60,16 @@ def _sv_expr_json(expr_text):
 def _run_lde(sv_text, top, extra_args=()):
     """Write sv_text to temp dir, run lde.py --format json, return (proc, json_dict_or_none)."""
     with tempfile.TemporaryDirectory(prefix=f"lde_p2a_{top}_") as tmpdir:
-        sv_path = os.path.join(tmpdir, f"{top}.sv")
-        out_json = os.path.join(tmpdir, f"{top}.json")
-        with open(sv_path, "w", encoding="utf-8") as fh:
-            fh.write(sv_text)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        cmd = [
-            sys.executable,
-            "-B",
-            LDE,
-            "--top",
+        sv_path = _test_util.write_file(os.path.join(tmpdir, f"{top}.sv"), sv_text)
+        res = _test_util.run_lde_json(
+            [sv_path],
             top,
-            "--terminal-only",
-            "--no-report",
-            "--format",
-            "json",
-            "-o",
-            out_json,
-            *extra_args,
-            sv_path,
-        ]
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-        data = None
-        if proc.returncode == 0 and os.path.isfile(out_json):
-            with open(out_json, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        return proc, data
+            extra_args=extra_args,
+            terminal_only=True,
+            require_rc_zero=True,
+            temp_prefix=f"lde_p2a_out_{top}_",
+        )
+        return res["proc"], res["data"]
 
 
 class Phase2AFrontendTest(unittest.TestCase):
@@ -343,6 +330,7 @@ class Phase2AFrontendTest(unittest.TestCase):
         or_count = sum(1 for st in data["paths"][0]["stages"] if st["operator"] == "Or")
         self.assertEqual(or_count, 3, f"Expected 3 tree Or levels for W=8, got {or_count}")
 
+    @unittest.skipIf(_test_util.is_fast_profile(), "yosys equiv skipped in fast profile")
     @unittest.skipUnless(shutil.which("yosys"), "yosys not installed")
     def test_05_yosys_formal_equiv_multi_style(self):
         sv_gold = (
@@ -374,6 +362,7 @@ class Phase2AFrontendTest(unittest.TestCase):
             proc = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"Yosys equiv failed:\n{proc.stdout}\n{proc.stderr}")
 
+    @unittest.skipIf(_test_util.is_fast_profile(), "verilator crosscheck skipped in fast profile")
     @unittest.skipUnless(shutil.which("verilator"), "verilator not installed")
     def test_06_verilator_2state_semantic_crosscheck(self):
         sv_dut = (
@@ -409,35 +398,17 @@ class Phase2AFrontendTest(unittest.TestCase):
             '  return 0;\n'
             '}\n'
         )
-        with tempfile.TemporaryDirectory(prefix="lde_veril_") as tmpdir:
-            sv_path = os.path.join(tmpdir, "sv_sem_chk.sv")
-            tb_path = os.path.join(tmpdir, "tb.cpp")
-            with open(sv_path, "w", encoding="utf-8") as fh:
-                fh.write(sv_dut)
-            with open(tb_path, "w", encoding="utf-8") as fh:
-                fh.write(cpp_tb)
-            obj_dir = os.path.join(tmpdir, "obj")
-            build = subprocess.run(
-                [
-                    "verilator",
-                    "--cc",
-                    "--exe",
-                    "--build",
-                    "-j",
-                    "0",
-                    "-Wall",
-                    "--Mdir",
-                    obj_dir,
-                    sv_path,
-                    tb_path,
-                ],
-                capture_output=True,
-                text=True,
-            )
+        build, sim = _test_util.run_verilator_cached(
+            sv_dut,
+            "sv_sem_chk",
+            cpp_tb,
+            ["-Wall"],
+            is_path=False,
+        )
+        if build is not None:
             self.assertEqual(build.returncode, 0, f"Verilator build failed:\n{build.stdout}\n{build.stderr}")
-            sim = subprocess.run([os.path.join(obj_dir, "Vsv_sem_chk")], capture_output=True, text=True)
-            self.assertEqual(sim.returncode, 0, f"Verilator sim failed rc={sim.returncode}:\n{sim.stdout}\n{sim.stderr}")
-            self.assertIn("VERILATOR_2STATE_OK", sim.stdout)
+        self.assertEqual(sim.returncode, 0, f"Verilator sim failed rc={sim.returncode}:\n{sim.stdout}\n{sim.stderr}")
+        self.assertIn("VERILATOR_2STATE_OK", sim.stdout)
 
     def test_07_verifier_round1_keep_regressions(self):
         import ast_extract
@@ -462,7 +433,7 @@ class Phase2AFrontendTest(unittest.TestCase):
             "assert len(vals) == 32 and len(set(vals)) == 32, f'Got {len(set(vals))}/{len(vals)}: {vals[:8]}'\n"
             "print('ECC_DISTINCT_OK')\n"
         )
-        pr = subprocess.run([sys.executable, "-B", "-c", probe_code], cwd=ROOT, capture_output=True, text=True)
+        pr = subprocess.run(_test_util.python_cmd("-c", probe_code), cwd=ROOT, env=_test_util.base_python_env(), capture_output=True, text=True)
         self.assertEqual(pr.returncode, 0, pr.stdout + pr.stderr)
         self.assertIn("ECC_DISTINCT_OK", pr.stdout)
 

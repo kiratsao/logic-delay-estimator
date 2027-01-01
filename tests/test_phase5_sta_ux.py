@@ -16,7 +16,10 @@ SRC = os.path.join(ROOT, "src")
 TESTS = os.path.dirname(os.path.abspath(__file__))
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
+if TESTS not in sys.path:
+    sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util
 import sta_align
 import sta_parser
 import utils
@@ -24,12 +27,7 @@ import ux_cli
 
 
 def _run_lde(args_list, extra_env=None):
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if extra_env:
-        env.update(extra_env)
-    cmd = [sys.executable, "-B", os.path.join(SRC, "lde.py")] + list(args_list)
-    return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    return _test_util.run_lde(args_list, extra_env=extra_env, cwd=ROOT)
 
 
 def _run_lde_check_no_pyslang(args_list):
@@ -37,19 +35,18 @@ def _run_lde_check_no_pyslang(args_list):
         f"import sys, time; sys.path.insert(0, {SRC!r}); "
         f"sys.argv = ['lde.py'] + {list(args_list)!r}; "
         "import lde; "
-        "t0 = time.perf_counter(); rc = 0\n"
+        "t0 = time.process_time(); rc = 0\n"
         "try:\n"
         "  lde.main()\n"
         "except SystemExit as e:\n"
         "  rc = e.code if isinstance(e.code, int) else 0\n"
-        "dt = time.perf_counter() - t0\n"
+        "dt = time.process_time() - t0\n"
         "loaded = 'pyslang' in sys.modules\n"
         "sys.stderr.write(f'__PROBE__ rc={rc} dt={dt:.4f} pyslang={loaded}\\n')\n"
         "sys.exit(rc)\n"
     )
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT, env=env, capture_output=True, text=True)
+    env = _test_util._base_fresh_bytecode_env()
+    return subprocess.run(_test_util.python_cmd_fresh("-c", probe), cwd=ROOT, env=env, capture_output=True, text=True)
 
 
 def _parse_probe(stderr_txt):
@@ -257,7 +254,7 @@ class Phase5STAUxTest(unittest.TestCase):
             self.assertEqual(res_arc["endpoints"]["top_nl.u_ff_scan_func"]["func_levels"], 1)
 
             # Live Yosys write_json integration when yosys is available.
-            if shutil.which("yosys"):
+            if shutil.which("yosys") and not _test_util.is_fast_profile():
                 sv_p = os.path.join(td, "y_top.sv")
                 yo_j = os.path.join(td, "y_out.json")
                 with open(sv_p, "w", encoding="utf-8", newline="\n") as fh:

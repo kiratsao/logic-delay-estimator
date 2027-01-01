@@ -503,25 +503,21 @@ def run_t0_gates():
 
 
 def _verilator_sim_hash(sv_path, module_name, tb_code, td):
-    tb_path = os.path.join(td, f"tb_{module_name}.cpp")
-    with open(tb_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(tb_code)
-    obj_dir = os.path.join(td, f"obj_{module_name}")
-    cmd = [
-        "verilator", "--cc", "--exe", "--build", "-j", "1",
-        "-Wno-fatal", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "-Wno-WIDTHTRUNC", "-Wno-WIDTHEXPAND",
-        "--Mdir", obj_dir,
-        "--top-module", module_name,
-        sv_path, tb_path,
-    ]
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"Verilator build failed for {module_name}: {p.stderr.strip()}")
-    exe = os.path.join(obj_dir, f"V{module_name}")
-    rp = subprocess.run([exe], capture_output=True, text=True)
-    if rp.returncode != 0:
-        raise RuntimeError(f"Verilator sim failed for {module_name}: {rp.stderr.strip()}")
-    return rp.stdout.strip()
+    import _lde_test_util as _test_util
+
+    del td  # kept for caller signature compatibility
+    build_flags = (
+        "-Wno-fatal", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL",
+        "-Wno-WIDTHTRUNC", "-Wno-WIDTHEXPAND", "--top-module", module_name,
+    )
+    build, sim = _test_util.run_verilator_cached(
+        sv_path, module_name, tb_code, build_flags, is_path=True,
+    )
+    if build is not None and build.returncode != 0:
+        raise RuntimeError(f"Verilator build failed for {module_name}: {build.stderr.strip()}")
+    if sim.returncode != 0:
+        raise RuntimeError(f"Verilator sim failed for {module_name}: {sim.stderr.strip()}")
+    return sim.stdout.strip()
 
 
 def _max_comb(paths):
@@ -1041,8 +1037,12 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--truth-dir", default=DEFAULT_TRUTH_DIR)
     ap.add_argument("--build-truth", action="store_true")
+    ap.add_argument("--no-verilator-cache", action="store_true",
+                    help="Bypass content-addressed Verilator simulation binary cache.")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    if args.no_verilator_cache:
+        os.environ["LDE_VERILATOR_NO_CACHE"] = "1"
 
     if args.build_truth:
         res = build_truth_cache(args.truth_dir)

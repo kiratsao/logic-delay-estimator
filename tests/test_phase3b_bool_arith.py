@@ -17,6 +17,7 @@ if SRC not in sys.path:
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util  # noqa: E402
 import bool_opt  # noqa: E402
 import comb_models  # noqa: E402
 import type_algebra  # noqa: E402
@@ -30,6 +31,8 @@ from test_phase3a_comb import (  # noqa: E402
 
 
 def _run_yosys_equiv(gold_v, alt_v, gold_top="ref_m", alt_top="alt_m"):
+    if _test_util.is_fast_profile():
+        return
     yosys = shutil.which("yosys")
     if not yosys:
         return
@@ -270,7 +273,8 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        self.assertIn("QM_OK", _run_verilator_tb(sim_sv, "tb_qm", cpp_tb))
+        if not _test_util.is_fast_profile():
+            self.assertIn("QM_OK", _run_verilator_tb(sim_sv, "tb_qm", cpp_tb))
 
     def test_04_onehot_decode_or_and_en_counterexample(self):
         sv = """
@@ -366,7 +370,8 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        self.assertIn("OH_OK", _run_verilator_tb(sim_sv, "tb_oh", cpp_tb))
+        if not _test_util.is_fast_profile():
+            self.assertIn("OH_OK", _run_verilator_tb(sim_sv, "tb_oh", cpp_tb))
 
     def test_05_overflow_safe_arith_and_verilator(self):
         sv = """
@@ -500,7 +505,8 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-        self.assertIn("ARITH_OK", _run_verilator_tb(sim_sv, "tb_arith", cpp_tb))
+        if not _test_util.is_fast_profile():
+            self.assertIn("ARITH_OK", _run_verilator_tb(sim_sv, "tb_arith", cpp_tb))
 
     def test_06_wave3a_deferrals_d1_d4_d9(self):
         # D1: declared 1-bit wires `logic a, b;` now satisfy Rule 2 mutual exclusion (~a vs a && b).
@@ -1608,7 +1614,7 @@ endmodule
                 "assert res['pv_pkg_lv'] == (True, False), res\n"
                 "assert res['P_SAFE_PKG'] == (False, True), res\n"
             ) % (SRC, out_json, sv_path)
-            sp = subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT, capture_output=True, text=True)
+            sp = subprocess.run(_test_util.python_cmd("-c", probe), cwd=ROOT, env=_test_util.base_python_env(), capture_output=True, text=True)
             self.assertEqual(sp.returncode, 0, sp.stdout + sp.stderr)
 
     def test_15_verifier_round12_keep_regressions(self):
@@ -1716,7 +1722,7 @@ endmodule
                 "    assert res[k] == (True, False), (k, res)\n"
                 "assert res['state'] == (False, True), res\n"
             ) % (SRC, out_json, sv_path)
-            sp = subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT, capture_output=True, text=True)
+            sp = subprocess.run(_test_util.python_cmd("-c", probe), cwd=ROOT, env=_test_util.base_python_env(), capture_output=True, text=True)
             self.assertEqual(sp.returncode, 0, sp.stdout + sp.stderr)
 
     def test_16_verifier_round13_keep_regressions(self):
@@ -1847,7 +1853,7 @@ endmodule
                 "for k in %r:\n"
                 "    assert res[k] == (True, False), (k, res)\n"
             ) % (SRC, keys_iter, out_json, sv_path, keys_iter)
-            sp = subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT, capture_output=True, text=True)
+            sp = subprocess.run(_test_util.python_cmd("-c", probe), cwd=ROOT, env=_test_util.base_python_env(), capture_output=True, text=True)
             self.assertEqual(sp.returncode, 0, sp.stdout + sp.stderr)
 
         sv_item_safe = """
@@ -1896,31 +1902,22 @@ endmodule
                 "assert res['item'] == (False, True), res\n"
                 "assert res['pv_exp'] == (True, False), res\n"
             ) % (SRC, out_json, sv_path)
-            sp = subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT, capture_output=True, text=True)
+            sp = subprocess.run(_test_util.python_cmd("-c", probe), cwd=ROOT, env=_test_util.base_python_env(), capture_output=True, text=True)
             self.assertEqual(sp.returncode, 0, sp.stdout + sp.stderr)
 
 
 def _run_lde_with_env(sv_text, top, extra_env):
-    import json
     with tempfile.TemporaryDirectory(prefix=f"lde_p3b_{top}_") as tmpdir:
-        sv_path = os.path.join(tmpdir, f"{top}.sv")
-        out_json = os.path.join(tmpdir, f"{top}.json")
-        with open(sv_path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(sv_text)
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env.update(extra_env)
-        cmd = [
-            sys.executable, "-B", os.path.join(SRC, "lde.py"),
-            "--top", top, "--terminal-only", "--no-report",
-            "--format", "json", "-o", out_json, sv_path,
-        ]
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
-        payload = None
-        if proc.returncode == 0 and os.path.isfile(out_json):
-            with open(out_json, "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
-        return proc, payload
+        sv_path = _test_util.write_file(os.path.join(tmpdir, f"{top}.sv"), sv_text)
+        res = _test_util.run_lde_json(
+            [sv_path],
+            top,
+            extra_env=extra_env,
+            terminal_only=True,
+            require_rc_zero=True,
+            temp_prefix=f"lde_p3b_out_{top}_",
+        )
+        return res["proc"], res["data"]
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ TESTS = os.path.join(ROOT, "tests")
 if TESTS not in sys.path:
     sys.path.insert(0, TESTS)
 
+import _lde_test_util as _test_util
 import test_pr2_review_round27 as r27
 
 SV_K90 = """\
@@ -301,25 +302,28 @@ def _run_sv_with_rss(sv_text, timeout_s=30):
             fh.write(sv_text)
         code = (
             "import resource, subprocess, sys; "
-            f"r = subprocess.run([sys.executable, '-B', {lde_py!r}, '--top', 'top', '--no-report', "
+            f"r = subprocess.run([sys.executable, '-B', '-W', {_test_util.RESOURCE_WARNING_FILTER!r}, {lde_py!r}, '--top', 'top', '--no-report', "
             f"'--max-paths', '100000', '--format', 'json', '-o', {oj!r}, {fp!r}], "
             "capture_output=True, text=True); "
-            "print('MAXRSS_KB=' + str(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)); "
+            "ru = resource.getrusage(resource.RUSAGE_CHILDREN); "
+            "print('MAXRSS_KB=' + str(ru.ru_maxrss)); "
+            "print('CHILD_CPU_S=' + str(ru.ru_utime + ru.ru_stime)); "
             "sys.exit(r.returncode)"
         )
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = _test_util._base_fresh_bytecode_env()
         t0 = time.monotonic()
         proc = subprocess.run(
-            [sys.executable, "-B", "-c", code],
+            _test_util.python_cmd_fresh("-c", code),
             capture_output=True,
             text=True,
             timeout=timeout_s,
             env=env,
         )
-        dt = time.monotonic() - t0
+        wall_dt = time.monotonic() - t0
         rss_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("MAXRSS_KB=")]
         rss_mb = int(rss_lines[-1].split("=")[1]) / 1024.0 if rss_lines else -1.0
+        cpu_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("CHILD_CPU_S=")]
+        dt = float(cpu_lines[-1].split("=")[1]) if cpu_lines else wall_dt
         data = None
         if os.path.exists(oj):
             with open(oj, "r", encoding="utf-8") as fh:

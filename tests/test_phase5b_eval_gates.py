@@ -15,6 +15,7 @@ for _p in (SRC, TESTS):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import _lde_test_util as _test_util
 import eval_harness
 import sv_generators
 import ux_cli
@@ -29,6 +30,7 @@ class Phase5BEvalGatesTest(unittest.TestCase):
         raw_json = ux_cli._json_dumps_strict(res)
         self.assertEqual(json.loads(raw_json)["tier"], "T0")
 
+    @unittest.skipIf(_test_util.is_fast_profile(), "yosys/verilator 5-style equiv skipped in fast profile")
     def test_02_t1_five_style_equivalence_yosys_verilator(self):
         details, failures = eval_harness._check_five_styles()
         self.assertEqual(failures, [], f"5-style failures: {failures}")
@@ -59,6 +61,7 @@ class Phase5BEvalGatesTest(unittest.TestCase):
         self.assertTrue(eval_harness._mux_log_scaling_ok(details["wide_onehot_mux"]))
         self.assertTrue(eval_harness._chain_linear_scaling_ok(details["serial_carry_chain"]))
 
+    @unittest.skipIf(_test_util.is_fast_profile(), "verilator fuzzer crosscheck skipped in fast profile")
     def test_05_t1_seed_isolated_fuzzer_verilator_crosscheck(self):
         s1 = sv_generators.gen_random_sv_expr_module(seed=20261, count=10, module_name="fuzz_a")
         s2 = sv_generators.gen_random_sv_expr_module(seed=20262, count=10, module_name="fuzz_a")
@@ -121,16 +124,17 @@ class Phase5BEvalGatesTest(unittest.TestCase):
             self.assertNotEqual(bad_ps, fam["style_packed_struct"])
             with open(ps_bad_p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(bad_ps)
-            for cand, expect_rc in ((ps_p, 0), (ps_bad_p, 1)):
-                ys_cmd = (
-                    f"read_verilog -sv {ref_p}; hierarchy -check -top style_assign; proc; flatten; opt; design -stash gold; "
-                    f"read_verilog -sv {cand}; hierarchy -check -top style_packed_struct; proc; flatten; opt; "
-                    "design -copy-from gold -as style_assign style_assign; "
-                    "equiv_make style_assign style_packed_struct equiv; "
-                    "prep -top equiv; async2sync; equiv_simple; equiv_induct; equiv_status -assert"
-                )
-                yp = subprocess.run(["yosys", "-q", "-p", ys_cmd], capture_output=True, text=True)
-                self.assertEqual(yp.returncode, expect_rc, yp.stderr)
+            if not _test_util.is_fast_profile():
+                for cand, expect_rc in ((ps_p, 0), (ps_bad_p, 1)):
+                    ys_cmd = (
+                        f"read_verilog -sv {ref_p}; hierarchy -check -top style_assign; proc; flatten; opt; design -stash gold; "
+                        f"read_verilog -sv {cand}; hierarchy -check -top style_packed_struct; proc; flatten; opt; "
+                        "design -copy-from gold -as style_assign style_assign; "
+                        "equiv_make style_assign style_packed_struct equiv; "
+                        "prep -top equiv; async2sync; equiv_simple; equiv_induct; equiv_status -assert"
+                    )
+                    yp = subprocess.run(["yosys", "-q", "-p", ys_cmd], capture_output=True, text=True)
+                    self.assertEqual(yp.returncode, expect_rc, yp.stderr)
 
             # NOTE-1: duplicate manifest entry (bogus then real) must fail closed.
             tcopy = os.path.join(td, "truth")

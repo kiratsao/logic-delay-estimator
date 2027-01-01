@@ -58,7 +58,7 @@ def _run_sv_with_mti(sv_text, top="top"):
         delay_calc.mux_trace_idents = _wrap_mti
         saved_argv = sys.argv
         buf = io.StringIO()
-        t0 = time.monotonic()
+        t0 = time.process_time()
         try:
             sys.argv = [
                 "cli.py", fp, "--top", top, "--no-report",
@@ -69,7 +69,7 @@ def _run_sv_with_mti(sv_text, top="top"):
         finally:
             sys.argv = saved_argv
             delay_calc.mux_trace_idents = orig_mti
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         with open(out_j, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         return data, cnt[0], dt

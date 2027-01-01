@@ -12,6 +12,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
+import _lde_test_util as _test_util  # noqa: E402
 from manifest import GOLDEN_CASES  # noqa: E402
 
 LDE = os.path.join(ROOT, "src", "lde.py")
@@ -19,7 +20,7 @@ GOLDEN_DIR = os.path.join(ROOT, "tests", "golden")
 
 
 def run_case(case, json_path, report_dir=None, extra_args=None, env=None):
-    cmd = [sys.executable, "-B", LDE, "--top", case["top"]]
+    cmd = ["--top", case["top"]]
     if case.get("terminal_only", True):
         cmd.append("--terminal-only")
     cmd.extend(["--max-paths", "200", "--format", "json", "-o", json_path])
@@ -31,23 +32,17 @@ def run_case(case, json_path, report_dir=None, extra_args=None, env=None):
     if extra_args:
         cmd.extend(extra_args)
     cmd.extend(case["files"])
-    run_env = os.environ.copy()
-    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if env:
-        run_env.update(env)
-    return subprocess.run(cmd, cwd=ROOT, env=run_env, capture_output=True, text=True)
+    return _test_util.run_lde(cmd, extra_env=env, cwd=ROOT)
 
 
 def run_rpt(case, report_dir):
-    cmd = [sys.executable, "-B", LDE, "--top", case["top"]]
+    cmd = ["--top", case["top"]]
     if case.get("terminal_only", True):
         cmd.append("--terminal-only")
     cmd.extend(["--max-paths", "200", "--report-dir", report_dir])
     cmd.extend(case.get("args", []))
     cmd.extend(case["files"])
-    run_env = os.environ.copy()
-    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return subprocess.run(cmd, cwd=ROOT, env=run_env, capture_output=True, text=True)
+    return _test_util.run_lde(cmd, cwd=ROOT)
 
 
 def rpt_body_sha256(report_dir):

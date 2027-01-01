@@ -13,6 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 LDE = os.path.join(SRC, "lde.py")
 sys.path.insert(0, os.path.join(ROOT, "tests"))
+import _lde_test_util as _test_util  # noqa: E402
 from freeze_goldens import GOLDEN_DIR, run_case  # noqa: E402
 from manifest import GOLDEN_CASES  # noqa: E402
 
@@ -61,8 +62,9 @@ class DeterminismTest(unittest.TestCase):
                     f"    cli.main()\n"
                 )
                 proc = subprocess.run(
-                    [sys.executable, "-B", "-c", script],
+                    _test_util.python_cmd("-c", script),
                     cwd=ROOT,
+                    env=_test_util.base_python_env(),
                     capture_output=True,
                     text=True,
                 )
@@ -127,19 +129,17 @@ class DeterminismTest(unittest.TestCase):
                 s1 = os.path.join(tmpdir, "s1.json")
                 s2 = os.path.join(tmpdir, "s2.json")
                 merged = os.path.join(tmpdir, "merged.json")
-                env = os.environ.copy()
-                env["PYTHONDONTWRITEBYTECODE"] = "1"
-                base = [sys.executable, "-B", LDE, "--top", case["top"], "--terminal-only", "--no-report"]
+                base = ["--top", case["top"], "--terminal-only", "--no-report"]
                 for idx, spath in ((1, s1), (2, s2)):
                     cmd = base + ["--shard", f"{idx}/2", "--shard-out", spath] + case["files"]
-                    p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+                    p = _test_util.run_lde(cmd, cwd=ROOT)
                     self.assertEqual(p.returncode, 0, f"{cid} shard {idx}/2 failed:\n{p.stderr[-1500:]}")
                 mcmd = (
                     base
                     + ["--max-paths", "200", "--format", "json", "-o", merged, "--shard-merge", f"{s1},{s2}"]
                     + case["files"]
                 )
-                pm = subprocess.run(mcmd, cwd=ROOT, env=env, capture_output=True, text=True)
+                pm = _test_util.run_lde(mcmd, cwd=ROOT)
                 self.assertEqual(pm.returncode, 0, f"{cid} shard-merge failed:\n{pm.stderr[-1500:]}")
                 self.assertEqual(
                     _read_bytes(merged),
