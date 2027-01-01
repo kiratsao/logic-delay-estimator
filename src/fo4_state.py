@@ -3162,11 +3162,11 @@ STATE_REGISTRY = MappingProxyType({
 })
 
 EXTERNAL_STATE_REGISTRY = MappingProxyType({
-    ('ast_extract', '_GEN_NOBLOCK_QUIET'): StateSpec('_GEN_NOBLOCK_QUIET', 'reset_per_run', 'transient_scaffold', 'frontend'),
-    ('ast_extract', '_GEN_NOBLOCK_TREES'): StateSpec('_GEN_NOBLOCK_TREES', 'reset_per_run', 'transient_scaffold', 'frontend'),
-    ('ast_extract', '_R3_ATOM_DIMS'): StateSpec('_R3_ATOM_DIMS', 'clear_per_run', 'transient_scaffold', 'frontend'),
-    ('ast_extract', '_W31_INJECTED'): StateSpec('_W31_INJECTED', 'clear_per_run', 'transient_scaffold', 'frontend'),
-    ('ast_extract', '_W31_SYM_BODIES'): StateSpec('_W31_SYM_BODIES', 'clear_per_run', 'worker_private', 'frontend'),
+    ('ast_loops', '_GEN_NOBLOCK_QUIET'): StateSpec('_GEN_NOBLOCK_QUIET', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    ('ast_loops', '_GEN_NOBLOCK_TREES'): StateSpec('_GEN_NOBLOCK_TREES', 'reset_per_run', 'transient_scaffold', 'frontend'),
+    ('ast_decl', '_R3_ATOM_DIMS'): StateSpec('_R3_ATOM_DIMS', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    ('ast_loops', '_W31_INJECTED'): StateSpec('_W31_INJECTED', 'clear_per_run', 'transient_scaffold', 'frontend'),
+    ('ast_loops', '_W31_SYM_BODIES'): StateSpec('_W31_SYM_BODIES', 'clear_per_run', 'worker_private', 'frontend'),
     ('cli', '_MOCK_FILE'): StateSpec('_MOCK_FILE', 'reset_per_run', 'transient_scaffold', 'cross_phase'),
     ('cli', '_WALK_TAG'): StateSpec('_WALK_TAG', 'reset_per_run', 'transient_scaffold', 'frontend'),
     ('cli', '_WALK_TAG_MISS'): StateSpec('_WALK_TAG_MISS', 'reset_per_run', 'transient_scaffold', 'frontend'),
