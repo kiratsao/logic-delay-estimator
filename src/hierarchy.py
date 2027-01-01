@@ -1080,18 +1080,22 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                         fo4_state._PARAM_SYM_KEYS.add(ext_path)
 
                                 if is_input:
-                                    global_map[internal_path] = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": ext_path}}}
+                                    global_map[internal_path] = synth_ir.PortCrossing(
+                                        provenance=synth_ir.Provenance.PORT_INPUT,
+                                        port_name=port_name,
+                                        expr={"kind": "IdentifierName", "identifier": {"text": ext_path}},
+                                    )
                                     # W21-FSPROBE: inline node -> cold note.
                                     if fo4_state._FANOUT_DUMP is not None:
                                         fo4_state._fanout_note(
                                             ext_path, current_path,
                                             f"<conn {child_path}.{port_name}>")
                                 else:
-                                    global_map[ext_path] = {
-                                        "kind": "PortCrossing",
-                                        "port_name": port_name,
-                                        "expr": {"kind": "IdentifierName", "identifier": {"text": internal_path}}
-                                    }
+                                    global_map[ext_path] = synth_ir.PortCrossing(
+                                        provenance=synth_ir.Provenance.PORT_OUTPUT,
+                                        port_name=port_name,
+                                        expr={"kind": "IdentifierName", "identifier": {"text": internal_path}},
+                                    )
                                     # W21-FSPROBE: inline node -> cold note.
                                     if fo4_state._FANOUT_DUMP is not None:
                                         fo4_state._fanout_note(
@@ -1146,7 +1150,16 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                     f"<conn {child_path}.{port_name}>"),
                         count_reads=(direction == "input"))
 
-                    crossing_node = {"kind": "PortCrossing", "port_name": port_name, "expr": prefixed_expr}
+                    _pc_prov = (
+                        synth_ir.Provenance.PORT_INPUT
+                        if direction == "input"
+                        else (synth_ir.Provenance.PORT_INOUT if direction == "inout" else synth_ir.Provenance.PORT_OUTPUT)
+                    )
+                    crossing_node = synth_ir.PortCrossing(
+                        provenance=_pc_prov,
+                        port_name=port_name,
+                        expr=prefixed_expr,
+                    )
                     if direction == "input":
                         for _fsn in _collect_folded_select_signals(expr_ast):
                             if '[' in _fsn:
@@ -1165,7 +1178,11 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                     and (parent_wire in _conn_ast_psym
                                          or fo4_state.bracket_uses_any_ident(parent_wire, _conn_stripped))):
                                 fo4_state._PARAM_SYM_KEYS.add(parent_wire_path)
-                            rhs_json = {"kind": "PortCrossing", "port_name": port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": child_port_path}}}
+                            rhs_json = synth_ir.PortCrossing(
+                                provenance=_pc_prov,
+                                port_name=port_name,
+                                expr={"kind": "IdentifierName", "identifier": {"text": child_port_path}},
+                            )
                             register_assignment(parent_wire_path, rhs_json, global_map)
                             # W21-FSPROBE: inline node -> cold note.
                             if fo4_state._FANOUT_DUMP is not None:
@@ -1179,7 +1196,11 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                             parent_wire_path = f"{current_path}.{child_port_name}"
                             child_port_path = f"{child_path}.{child_port_name}"
                             if direction == "input":
-                                rhs_json = {"kind": "PortCrossing", "port_name": child_port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": parent_wire_path}}}
+                                rhs_json = synth_ir.PortCrossing(
+                                    provenance=synth_ir.Provenance.PORT_INPUT,
+                                    port_name=child_port_name,
+                                    expr={"kind": "IdentifierName", "identifier": {"text": parent_wire_path}},
+                                )
                                 global_map[child_port_path] = rhs_json
                                 # W21-FSPROBE: inline node -> cold note.
                                 if fo4_state._FANOUT_DUMP is not None:
@@ -1187,7 +1208,16 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
                                         parent_wire_path, current_path,
                                         f"<conn {child_path}.{child_port_name}>")
                             else:
-                                rhs_json = {"kind": "PortCrossing", "port_name": child_port_name, "expr": {"kind": "IdentifierName", "identifier": {"text": child_port_path}}}
+                                _wc_prov = (
+                                    synth_ir.Provenance.PORT_INOUT
+                                    if direction == "inout"
+                                    else synth_ir.Provenance.PORT_OUTPUT
+                                )
+                                rhs_json = synth_ir.PortCrossing(
+                                    provenance=_wc_prov,
+                                    port_name=child_port_name,
+                                    expr={"kind": "IdentifierName", "identifier": {"text": child_port_path}},
+                                )
                                 register_assignment(parent_wire_path, rhs_json, global_map)
                                 # W21-FSPROBE: inline node -> cold note.
                                 if fo4_state._FANOUT_DUMP is not None:

@@ -1751,16 +1751,16 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
                 sub_brk = [fk for fk in fields if fk.startswith(p_brk)]
                 base_e = new_left.get("base_expr")
                 if sub_dot and not m_sels and not sub_brk:
-                    sub_isr = {
-                        "kind": "InlinedStructReturn",
-                        "base": f"{new_left.get('base', '')}.{m_tag}",
-                        "fields": sub_dot,
-                    }
-                    if isinstance(base_e, dict):
+                    sub_isr = synth_ir.InlinedStructReturn(
+                        provenance=synth_ir.Provenance.SUBST_STRUCT,
+                        base=f"{new_left.get('base', '')}.{m_tag}",
+                        fields=sub_dot,
+                    )
+                    if isinstance(base_e, synth_ir.AST_NODE_TYPES):
                         sub_isr["base_expr"] = _project_dotted_member(base_e, m_tag, share_refs)
                     out_sub = _copy_dunders(new_left, sub_isr)
                     if out_sub is sub_isr:
-                        out_sub = dict(sub_isr)
+                        out_sub = synth_ir.shallow_copy(sub_isr)
                     out_sub.pop("__decl_width", None)
                     out_sub.pop("__decl_type", None)
                     out_sub.pop("__decl_is_union", None)
@@ -1774,7 +1774,7 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
                     return out_sub
                 if not sub_dot and not sub_brk:
                     if not (_is_union and fields):
-                        if isinstance(base_e, dict):
+                        if isinstance(base_e, synth_ir.AST_NODE_TYPES):
                             return _copy_dunders(
                                 new_left,
                                 _apply_member_to_expr(
@@ -2208,7 +2208,11 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
             sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
             for sk in dot_keys
         }
-        isr = {"kind": "InlinedStructReturn", "base": key, "fields": fields}
+        isr = synth_ir.InlinedStructReturn(
+            provenance=synth_ir.Provenance.SUBST_STRUCT,
+            base=key,
+            fields=fields,
+        )
         if isinstance(val, synth_ir.AST_NODE_TYPES) and not val.get("__uninit_decl"):
             isr["base_expr"] = val if share_refs else copy.deepcopy(val)
         res = _copy_dunders(val, isr)
@@ -2759,7 +2763,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
                                 for sk in dot_subs
                             }
-                            res_isr = _copy_dunders(p_val, {"kind": "InlinedStructReturn", "base": full_key, "fields": fields})
+                            res_isr = _copy_dunders(
+                                p_val,
+                                synth_ir.InlinedStructReturn(
+                                    provenance=synth_ir.Provenance.SUBST_STRUCT,
+                                    base=full_key,
+                                    fields=fields,
+                                ),
+                            )
                             if full_key.startswith(p_nm + "."):
                                 _rel = full_key[len(p_nm) + 1:]
                                 _rm = _r3_member_decl_meta(p_val.get("__decl_type"), _rel)
@@ -2990,7 +3001,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
                                 for sk in dot_subs
                             }
-                            return _copy_dunders(val, {"kind": "InlinedStructReturn", "base": full_cand, "fields": fields})
+                            return _copy_dunders(
+                                val,
+                                synth_ir.InlinedStructReturn(
+                                    provenance=synth_ir.Provenance.SUBST_STRUCT,
+                                    base=full_cand,
+                                    fields=fields,
+                                ),
+                            )
                         if dot_subs or brk_subs:
                             arms = [
                                 var_map[sk] if share_refs else copy.deepcopy(var_map[sk])

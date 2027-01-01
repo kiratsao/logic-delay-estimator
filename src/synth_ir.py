@@ -3,6 +3,7 @@
 Pure Python standard library only; zero internal imports and zero mutable module globals.
 """
 
+import copy as _pycopy
 from enum import Enum
 import hashlib
 from reprlib import recursive_repr
@@ -256,6 +257,22 @@ class SynthNode:
                     setattr(dup, field_map[k], v)
                 else:
                     raise KeyError(f"{cls.__name__} has no declared field {k!r}")
+        return dup
+
+    def __copy__(self):
+        return self.copy()
+
+    def __deepcopy__(self, memo):
+        cls = type(self)
+        dup = cls.__new__(cls)
+        memo[id(self)] = dup
+        dup.provenance = self.provenance
+        for slot in self._ALL_SLOTS:
+            val = getattr(self, slot)
+            if val is _UNSET:
+                setattr(dup, slot, _UNSET)
+            else:
+                setattr(dup, slot, _pycopy.deepcopy(val, memo))
         return dup
 
     def rename(self, transform_node, transform_str=None):

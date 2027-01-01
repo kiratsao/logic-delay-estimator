@@ -3183,7 +3183,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         ops = node.get("operands", []) or []
         n = len(ops)
         lhs_ref = node.get("lhs_ref", {})
-        lhs_name = extract_single_name(lhs_ref) if isinstance(lhs_ref, dict) else ""
+        lhs_name = extract_single_name(lhs_ref) if isinstance(lhs_ref, synth_ir.AST_NODE_TYPES) else ""
         width = _svcs.get_bit_width_from_elaborator(elaborator_inst_map, lhs_name) if lhs_name else 1
         if width <= 1:
             # W-2 (ruled): the accumulator's DECLARED width via the R3
@@ -3220,7 +3220,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                 worst_d, worst_st = d, st
                 if delay_memo._M3_ON: _m3w = delay_memo._m3_kid()
         for _gc in (node.get("guard_conds") or ()):
-            if isinstance(_gc, dict):
+            if isinstance(_gc, synth_ir.AST_NODE_TYPES):
                 _gd, _gst = calculate_tree_delay(_gc, ctx, _depth + 1)
                 if delay_memo._M3_ON: _m3ix.append(delay_memo._m3_kid())
                 if (_gd > worst_d
@@ -4081,17 +4081,19 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                     _mg["remodeled"] += 1
                     if _row is not None and _row not in _mg["remodel_sites"]                             and len(_mg["remodel_sites"]) < 10:
                         _mg["remodel_sites"].append(_row)
-                    _synth = {"kind": "ArtificialPopcount",
-                              "operands": _terms,
-                              "acc_op": _acc_op,
-                              "lhs_ref": {"kind": "IdentifierName",
-                                          "identifier": {"text": _full_lhs or _own}}}
+                    _synth = synth_ir.ArtificialPopcount(
+                        provenance=synth_ir.Provenance.ACC_REMODEL,
+                        operands=_terms,
+                        acc_op=_acc_op,
+                        lhs_ref={"kind": "IdentifierName",
+                                 "identifier": {"text": _full_lhs or _own}},
+                    )
                     if node.get("__no_csa") or _carried_dep:
-                        _synth["no_csa"] = True
+                        _synth.no_csa = True
                     if node.get("__serial_acc"):
-                        _synth["serial_acc"] = True
+                        _synth.serial_acc = True
                     if node.get("__loop_jump_conds"):
-                        _synth["guard_conds"] = list(node["__loop_jump_conds"])
+                        _synth.guard_conds = list(node["__loop_jump_conds"])
                     if _mt: _mt("accum-tree:" + _acc_op, None, None)
                     if delay_memo._M3_ON:
                         return delay_memo._m3_new_kid_union(_calc_hp(_synth, _depth + 1))

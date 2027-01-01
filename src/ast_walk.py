@@ -2099,14 +2099,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         "beyond the cap DROPPED (under-count)"
                                         % fo4_state._UNROLL_CAP)
                     if terms:
-                        synth = {
-                            "kind": "ArtificialPopcount",
-                            "lhs_ref": {"kind": "IdentifierName",
-                                        "identifier": {"text": acc}},
-                            "operands": terms,
-                        }
+                        synth = synth_ir.ArtificialPopcount(
+                            provenance=synth_ir.Provenance.LOOP_POPCOUNT,
+                            lhs_ref={"kind": "IdentifierName",
+                                     "identifier": {"text": acc}},
+                            operands=terms,
+                        )
                         if _pop_site:
-                            synth["__capped"] = _pop_site
+                            synth.capped = _pop_site
                         ast_subst._mark_proc_dirty(acc)
                         local_map[acc] = synth
                         return

@@ -2888,7 +2888,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                     _tpl_data = None
                     if (not _tpl_is_struct_ret
                             and _tpl_budget[2] is None
-                            and isinstance(_tpl_subst_ret, dict)
+                            and isinstance(_tpl_subst_ret, synth_ir.AST_NODE_TYPES)
                             and _tpl_subst_ret.get("kind") != "InlinedStructReturn"):
                         _tpl_inlined_ret = inline_calls_in_tree(
                             _tpl_subst_ret, func_map,
@@ -2914,10 +2914,10 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                                 _tb["expr"] = _tbe_new
                             _tpl_inlined_bindings.append(_tb)
                         if (_tpl_budget[2] is None
-                                and isinstance(_tpl_inlined_ret, dict)
+                                and isinstance(_tpl_inlined_ret, synth_ir.AST_NODE_TYPES)
                                 and _tpl_inlined_ret.get("kind") != "InlinedStructReturn"):
                             _wrapped = _wrap_ssa_graph(_tpl_inlined_ret, _tpl_inlined_bindings)
-                            if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
+                            if isinstance(_wrapped, synth_ir.AST_NODE_TYPES) and _wrapped.get("kind") == "ArtificialSeqGraph":
                                 _tpl_inner_bindings = tuple(_wrapped.get("bindings") or ())
                                 _tpl_result = _wrapped.get("result")
                             else:
@@ -3076,9 +3076,13 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _slot_memo=_wrap_slot_memo,
                     )
         if _fields:
-            _isr = {"kind": "InlinedStructReturn", "base": _ret_base, "fields": _fields}
+            _isr = synth_ir.InlinedStructReturn(
+                provenance=synth_ir.Provenance.FN_STRUCT_RETURN,
+                base=_ret_base,
+                fields=_fields,
+            )
             _bv = local_vars.get(_ret_base)
-            if (isinstance(_bv, dict) and not _bv.get("__uninit_decl")
+            if (isinstance(_bv, synth_ir.AST_NODE_TYPES) and not _bv.get("__uninit_decl")
                     and _bv.get("kind") not in ("IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression")):
                 _isr["base_expr"] = _wrap_ssa_graph(
                     inline_calls_in_tree(
@@ -3091,7 +3095,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                     _ssa_bindings,
                     _slot_memo=_wrap_slot_memo,
                 )
-            if isinstance(_bv, dict):
+            if isinstance(_bv, synth_ir.AST_NODE_TYPES):
                 _isr = ast_subst._copy_dunders(_bv, _isr)
             return _isr
 
