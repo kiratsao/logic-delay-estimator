@@ -65,6 +65,7 @@ MODULES = (
     "test_wave0_infra",
     "test_wave_a1b_gates",
     "test_wave_a1c_gates",
+    "test_wave_a1e_gates",
 )
 
 PART1_MODULES = MODULES[:9]
@@ -111,27 +112,48 @@ _PRIORITY_ORDER = (
 _PRIORITY_RANK = {m: i for i, m in enumerate(_PRIORITY_ORDER)}
 
 
-def _terminate_proc_group(proc):
-    if proc.poll() is not None:
-        return
+def _terminate_proc_group(proc, term_grace_s=5.0):
     if os.name == "posix":
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            proc.terminate()
-        try:
-            proc.wait(timeout=5.0)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        proc.wait(timeout=5.0)
+        pgid = proc.pid
+
+        def _pgrp_alive():
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+            return True
+
+        if proc.poll() is None or _pgrp_alive():
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                if proc.poll() is None:
+                    proc.terminate()
+            deadline = time.monotonic() + term_grace_s
+            while time.monotonic() < deadline:
+                if proc.poll() is not None and not _pgrp_alive():
+                    return
+                time.sleep(0.05)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                if proc.poll() is None:
+                    proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
     else:
-        proc.kill()
-        proc.wait(timeout=5.0)
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def _run_one_module(mod_name, env, timeout_s):
@@ -154,7 +176,16 @@ def _run_one_module(mod_name, env, timeout_s):
     except subprocess.TimeoutExpired:
         timed_out = True
         _terminate_proc_group(proc)
-        stdout, stderr = proc.communicate()
+        try:
+            stdout, stderr = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            stdout, stderr = "", ""
     elapsed = time.monotonic() - t0
     if timed_out:
         return {
@@ -233,7 +264,10 @@ def main(argv=None):
 
     with tempfile.TemporaryDirectory(prefix="lde_pycache_") as pycache_dir:
         worker_env = util.base_python_env(
-            extra_env={util.PROFILE_ENV: args.profile},
+            extra_env={
+                util.PROFILE_ENV: args.profile,
+                util.GATE_JOBS_ENV: str(args.jobs),
+            },
             pycache_prefix=pycache_dir,
         )
         worker_env.pop(util.ZYGOTE_SOCK_ENV, None)

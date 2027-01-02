@@ -216,20 +216,140 @@ class TestWave0Infra(unittest.TestCase):
                         f"{argv} produced identical hash values across runs: {all_hashes}",
                     )
 
-                if sys.platform.startswith("linux"):
-                    proc_on, records_on = _run_driver(["--jobs", "2", "--profile", "fast", "--zygote"])
-                    self.assertIn("zygote=on", proc_on.stdout, proc_on.stdout)
-                    self.assertFalse(
-                        os.path.exists(inherited_marker),
-                        "fast --zygote reached inherited zygote instead of starting its own",
-                    )
-                    for rec in records_on:
-                        self.assertTrue(rec["can_zygote"], rec)
-                        self.assertTrue(rec["zygote_sock"], rec)
-                        self.assertNotEqual(rec["zygote_sock"], inherited_zygote.sock_path, rec)
             finally:
                 if inherited_zygote is not None:
                     inherited_zygote.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux fork-only")
+    def test_01b_zygote_positive_wiring(self):
+        import importlib.util
+
+        if importlib.util.find_spec("pyslang") is None:
+            self.skipTest("pyslang not installed")
+        with tempfile.TemporaryDirectory(prefix="ldew0_k1b_") as td:
+            src_dir = os.path.join(td, "src")
+            pc_dir = os.path.join(td, "pc")
+            log_dir = os.path.join(td, "logs")
+            os.makedirs(src_dir, exist_ok=True)
+            os.makedirs(pc_dir, exist_ok=True)
+            os.makedirs(log_dir, exist_ok=True)
+            inherited_marker = os.path.join(td, "inherited_hit")
+            for mod_name in ("_w0_probe_a", "_w0_probe_b"):
+                util.write_file(
+                    os.path.join(td, f"{mod_name}.py"),
+                    _PROBE_MODULE_TEMPLATE.format(
+                        tests_dir=TESTS_DIR,
+                        root=ROOT,
+                        mod_name=mod_name,
+                    ),
+                )
+            util.write_file(
+                os.path.join(src_dir, "lde.py"),
+                "import os\n"
+                "def main():\n"
+                "    with open(os.environ['LDE_TEST_INHERITED_MARKER'], 'a', encoding='utf-8') as fh:\n"
+                "        fh.write('INHERITED_HIT\\n')\n",
+            )
+            util.write_file(os.path.join(src_dir, "cli.py"), "def main():\n    pass\n")
+            util.write_file(os.path.join(src_dir, "ux_cli.py"), "")
+            stub_env = util.base_python_env(pycache_prefix=pc_dir)
+            stub_env.pop("PYTHONHASHSEED", None)
+            stub_env.pop(util.NO_ZYGOTE_ENV, None)
+            stub_env.pop(util.ZYGOTE_SOCK_ENV, None)
+            stub_env.pop(util.ZYGOTE_ENV_SIG_ENV, None)
+            prev_pp = stub_env.get("PYTHONPATH", "")
+            stub_env["PYTHONPATH"] = td + os.pathsep + prev_pp if prev_pp else td
+            stub_env["LDE_TEST_W0_PROBE_LOG_DIR"] = log_dir
+            stub_env["LDE_TEST_INHERITED_MARKER"] = inherited_marker
+
+            inherited_zygote = util.ZygoteServer(
+                pycache_prefix=pc_dir, base_env=stub_env, src_dir=src_dir
+            )
+            try:
+                self.assertTrue(inherited_zygote.start(), "inherited stub zygote failed to start")
+                driver_env = stub_env.copy()
+                driver_env[util.ZYGOTE_SOCK_ENV] = inherited_zygote.sock_path
+                driver_env[util.ZYGOTE_ENV_SIG_ENV] = inherited_zygote.env_sig
+                proc_on = subprocess.run(
+                    util.python_cmd_fresh(
+                        "-c", _DRIVER_CODE, TESTS_DIR, "--jobs", "2", "--profile", "fast", "--zygote"
+                    ),
+                    cwd=ROOT,
+                    env=driver_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(proc_on.returncode, 0, (proc_on.stdout, proc_on.stderr))
+                self.assertIn("zygote=on", proc_on.stdout, proc_on.stdout)
+                self.assertFalse(
+                    os.path.exists(inherited_marker),
+                    "fast --zygote reached inherited zygote instead of starting its own",
+                )
+                for fn in ("_w0_probe_a.json", "_w0_probe_b.json"):
+                    with open(os.path.join(log_dir, fn), "r", encoding="utf-8") as fh:
+                        rec = json.load(fh)
+                    self.assertTrue(rec["can_zygote"], rec)
+                    self.assertTrue(rec["zygote_sock"], rec)
+                    self.assertNotEqual(rec["zygote_sock"], inherited_zygote.sock_path, rec)
+            finally:
+                inherited_zygote.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux fork-only")
+    def test_01c_zygote_startup_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="ldew0_k1c_") as td:
+            broken_src = os.path.join(td, "broken_src")
+            log_dir = os.path.join(td, "logs")
+            os.makedirs(broken_src, exist_ok=True)
+            os.makedirs(log_dir, exist_ok=True)
+            for mod_name in ("_w0_probe_a", "_w0_probe_b"):
+                util.write_file(
+                    os.path.join(td, f"{mod_name}.py"),
+                    _PROBE_MODULE_TEMPLATE.format(
+                        tests_dir=TESTS_DIR,
+                        root=ROOT,
+                        mod_name=mod_name,
+                    ),
+                )
+            util.write_file(
+                os.path.join(broken_src, "lde.py"),
+                "raise ImportError('simulated missing pyslang')\n",
+            )
+            driver_code = (
+                "import sys\n"
+                "tests_dir, broken_src = sys.argv[1], sys.argv[2]\n"
+                "if tests_dir not in sys.path:\n"
+                "    sys.path.insert(0, tests_dir)\n"
+                "import _lde_test_util as u\n"
+                "import run_all_gates as rag\n"
+                "orig = u.ZygoteServer\n"
+                "class _BrokenZygote(orig):\n"
+                "    def __init__(self, pycache_prefix, base_env=None, src_dir=None):\n"
+                "        super().__init__(pycache_prefix, base_env=base_env, src_dir=broken_src)\n"
+                "u.ZygoteServer = _BrokenZygote\n"
+                "rag.MODULES = ('_w0_probe_a', '_w0_probe_b')\n"
+                "raise SystemExit(rag.main(['--jobs', '2', '--profile', 'fast', '--zygote']))\n"
+            )
+            env = util.base_python_env()
+            prev_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = td + os.pathsep + prev_pp if prev_pp else td
+            env["LDE_TEST_W0_PROBE_LOG_DIR"] = log_dir
+            proc = subprocess.run(
+                util.python_cmd_fresh("-c", driver_code, TESTS_DIR, broken_src),
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertIn("zygote=off", proc.stdout, proc.stdout)
+            for fn in ("_w0_probe_a.json", "_w0_probe_b.json"):
+                with open(os.path.join(log_dir, fn), "r", encoding="utf-8") as fh:
+                    rec = json.load(fh)
+                self.assertFalse(rec["can_zygote"], rec)
+                self.assertEqual(rec["no_zygote"], "1", rec)
+                self.assertIsNone(rec["zygote_sock"], rec)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux fork-only")
     def test_02_w0_keep2_zygote_child_crash_not_retried(self):
