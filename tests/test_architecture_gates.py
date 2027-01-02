@@ -2,12 +2,14 @@
 """Phase 1 architecture, state-registry, knob, hygiene, and pyslang probe gates."""
 
 import ast
+from collections import Counter, UserDict, UserList, defaultdict, deque
 import importlib
 import os
 import random
 import re
 import subprocess
 import sys
+from types import MappingProxyType
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,6 +59,285 @@ LAYER_MAP = {
 VALID_LIFECYCLES = {"reset_per_run", "clear_per_run", "preserve_across_runs", "env_config"}
 VALID_ROLES = {"shared_readonly", "worker_private", "transient_scaffold", "shard_merged"}
 VALID_PHASES = {"frontend", "delay_walk", "postprocess", "cross_phase"}
+
+DEFAULT_MAX_FILE_LOC = 4000
+WHOLE_TREE_MAX_LOC = 62564
+LEGACY_FILE_LOC_RATCHET = {
+    "ast_walk": 4225,
+    "cli": 6164,
+    "delay_walk": 7380,
+    "delay_width": 4201,
+}
+
+DEFAULT_MAX_FUNC_LOC = 400
+LEGACY_FUNC_LOC_RATCHET = {
+    ("ast_decl", "extract_decl_widths"): 532,
+    ("ast_inline", "_process_stmt_inline"): 1257,
+    ("ast_inline", "inline_function_call"): 604,
+    ("ast_subst", "_substitute_idents"): 751,
+    ("ast_walk", "_walk_const_for_item"): 1228,
+    ("ast_walk", "walk_json_for_assignments"): 1995,
+    ("cli", "_main_impl"): 5716,
+    ("delay_scc_prep", "_opt_dense_scc_info"): 589,
+    ("delay_walk", "_calculate_tree_delay_impl"): 4477,
+    ("delay_walk", "_solve_dense_scc"): 592,
+    ("delay_width", "_node_width"): 530,
+    ("hierarchy", "build_hybrid_hierarchy"): 846,
+    ("hierarchy", "get_bit_width_from_elaborator"): 532,
+}
+
+CONCERN_OWNERSHIP = {
+    "runtime_knobs": ("knobs", 0, ("KnobKind", "KnobSpec", "KNOB_REGISTRY", "semantic_fingerprint")),
+    "report_diff_cli": ("compare_outputs", 0, ("extract_report_blocks", "main")),
+    "sta_report_parsing": ("sta_parser", 0, ("STAParseError", "STAStage", "STAPath", "STAReport")),
+    "typed_synth_ir": ("synth_ir", 0, ("Provenance", "SynthNode", "SynthVisitor", "canonical_semantic_key")),
+    "sta_endpoint_alignment": ("sta_align", 0, ("normalize_endpoint_segments", "bus_stem", "dedup_by_bus_stem")),
+    "central_state_registry": ("fo4_state", 0, ("StateSpec", "STATE_REGISTRY", "EXTERNAL_STATE_REGISTRY", "state_var", "external_state_var", "StackFrameScope")),
+    "shared_ast_and_stage_utils": ("utils", 0, ("setup_logger", "get_safe", "get_base_name", "extract_signals")),
+    "constant_expression_eval": ("const_eval", 1, ("is_unsized_fill_one", "_eval_const_int", "_w31_ceval")),
+    "sv_type_and_interval_algebra": ("type_algebra", 1, ("Signedness", "Interval", "_combine_operand_signedness")),
+    "ast_decl_and_param_extraction": ("ast_decl", 1, ("extract_decl_widths", "extract_param_types", "extract_param_values")),
+    "ast_generate_and_ident_substitution": ("ast_subst", 1, ("_has_loop_generate", "_gen_subst_locals", "_substitute_idents")),
+    "ast_loop_and_block_analysis": ("ast_loops", 1, ("_eval_block_lps_unroll", "_collect_proc_block_info")),
+    "ast_function_inlining": ("ast_inline", 1, ("inline_function_call", "_process_stmt_inline")),
+    "ast_procedural_assignment_walk": ("ast_walk", 1, ("walk_json_for_assignments", "_walk_const_for_item")),
+    "ast_extract_facade": ("ast_extract", 1, ("_FacadeModule", "_SUBMODULES")),
+    "boolean_gf2_optimization": ("bool_opt", 2, ("flatten_gf2_xor", "_canonical_leaf_key")),
+    "combinational_operator_models": ("comb_models", 2, ("dadda_levels", "_eval_safe_const_int")),
+    "delay_memo_and_run_context": ("delay_memo", 2, ("ElabServicesProtocol", "ElabServices", "RunCtx", "DepSet")),
+    "delay_width_and_slice_projection": ("delay_width", 2, ("_node_width", "_fold_literal_int")),
+    "delay_w31_dynamic_select_tables": ("delay_w31", 2, ("_w31_reset", "_w31_tag", "_w31_dsm_store")),
+    "delay_scc_prep_and_mux_census": ("delay_scc_prep", 2, ("_opt_dense_scc_info", "_big_mux_census")),
+    "delay_tree_walk_and_scc_solver": ("delay_walk", 2, ("_calculate_tree_delay_impl", "_solve_dense_scc")),
+    "delay_calc_facade": ("delay_calc", 2, ("_FacadeModule", "_SUBMODULES")),
+    "cache_provenance_contract": ("cache_contract", 3, ("ProvenanceKey", "build_provenance_key", "compute_source_tree_sha256")),
+    "parallel_fork_worker_pool": ("parallel_fork", 3, ("ForkUnsafeError", "ParallelWorkerError", "is_fork_safe")),
+    "persistent_cache_storage": ("cache_store", 3, ("CacheCorruptError", "_encode_json_bytes", "_decode_json_bytes")),
+    "incremental_signal_digest_and_deps": ("incremental", 3, ("digest_ast_node", "compute_signal_digests", "extract_rhs_deps")),
+    "hybrid_hierarchy_elaboration": ("hierarchy", 4, ("RecursiveInstantiationError", "build_hybrid_hierarchy", "get_bit_width_from_elaborator")),
+    "report_formatting_and_hashes": ("reporting", 4, ("_report_sources_summary", "_write_report_file")),
+    "ux_json_and_cli_formatting": ("ux_cli", 4, ("_json_dumps_strict", "_emit_output")),
+    "cli_pyslang_compilation_helpers": ("cli_elab", 4, ("_load_pyslang", "_flist_resolve", "_compile_single_unit_tree")),
+    "cli_arg_and_path_support": ("cli_support", 4, ("_build_arg_parser", "_cache_bypass_reason")),
+    "cli_main_orchestrator_facade": ("cli", 4, ("main", "_main_impl", "_FacadeModule")),
+    "lde_thin_entrypoint": ("lde", 4, ("main",)),
+}
+
+ALLOWED_HOTSPOT_CROSS_MOD_WRITES = frozenset({
+    ("cli", "_main_impl", "delay_calc", "_node_width"),
+    ("cli", "_main_impl", "delay_calc", "_node_is_const_subtree"),
+    ("cli", "_main_impl", "delay_calc", "_operand_snippet"),
+    ("cli", "_main_impl", "hierarchy", "_is_parameter_name"),
+    ("cli", "_main_impl", "hierarchy", "get_bit_width_from_elaborator"),
+    ("cli", "_main_impl", "utils", "extract_signals"),
+    ("cli", "_main_impl", "delay_calc", "extract_signals"),
+    ("cli", "_main_impl", "ast_extract", "extract_signals"),
+    ("cli", "_main_impl", "hierarchy", "extract_signals"),
+})
+
+ALLOWED_CROSS_MOD_GETATTR_PRIV = frozenset({
+    ("incremental", "fo4_state", "_W19_DECL_LEAVES"),
+})
+
+LEGACY_CROSS_FAMILY_PRIVATE_CALLS = {
+    ("ast_decl", "fo4_state"): frozenset(["_census_record_ref"]),
+    ("ast_loops", "fo4_state"): frozenset(["_census_record_ref"]),
+    ("ast_subst", "fo4_state"): frozenset(["_lit_bracket_range_ext"]),
+    ("ast_walk", "fo4_state"): frozenset(["_lit_bracket_range_ext"]),
+    ("cli", "ast_extract"): frozenset(["_active_stripped_params", "_apply_param_decl_type", "_collect_enum_member_names", "_collect_module_local_nonparam_names"]),
+    ("cli", "delay_calc"): frozenset(["_m23_memo_reset", "_m2_region_line", "_m2_reset", "_m3_lines", "_m3_reset", "_perf2b_line", "_perf2b_reset", "_w31_book_arm", "_w31_close_terminal", "_w31_reset"]),
+    ("cli", "fo4_state"): frozenset(["_shard_apply", "_shard_dec", "_shard_delta", "_shard_enc", "_shard_snapshot", "_w22_counters_str", "_w27_agree_line", "_w27_cost_line"]),
+    ("cli", "hierarchy"): frozenset(["_deepfind_seed"]),
+    ("cli", "incremental"): frozenset(["_TrackingSignalMap", "_dyn_pair_is_dirty"]),
+    ("cli_support", "delay_calc"): frozenset(["_p1_is_ff_q"]),
+    ("delay_memo", "fo4_state"): frozenset(["_reset_in_place"]),
+    ("delay_scc_prep", "fo4_state"): frozenset(["_lit_bracket_range_ext"]),
+    ("delay_walk", "fo4_state"): frozenset(["_GlobalTimeout", "_SignalTimeout", "_w22_heartbeat_check"]),
+    ("delay_width", "fo4_state"): frozenset(["_census_bump_unattributable", "_census_mark_overlay", "_census_record_ref", "_census_record_ref_node"]),
+    ("hierarchy", "fo4_state"): frozenset(["_census_mark_overlay", "_census_record_ref", "_fanout_note", "_w22_width_poll"]),
+}
+
+LEGACY_CROSS_FAMILY_PRIVATE_IMPORTS = {
+    ("ast_decl", "const_eval"): frozenset(["_eval_const_int", "_extract_invocation_args", "_extract_sys_name", "_r3_eval", "_r3_expr_text"]),
+    ("ast_decl", "utils"): frozenset(["_psig_warn_once", "_syntax_text"]),
+    ("ast_extract", "const_eval"): frozenset(["_eval_const_int", "_extract_invocation_args", "_extract_sys_name", "_r3_eval", "_r3_expr_text", "_sv_parse_lit", "_trunc_div"]),
+    ("ast_extract", "utils"): frozenset(["_canonical_ast", "_psig_warn_once", "_selector_idx_text", "_syntax_text"]),
+    ("ast_inline", "const_eval"): frozenset(["_eval_const_int", "_extract_invocation_args", "_extract_sys_name"]),
+    ("ast_inline", "utils"): frozenset(["_canonical_ast", "_psig_warn_once"]),
+    ("ast_loops", "const_eval"): frozenset(["_eval_const_int", "_extract_invocation_args", "_extract_sys_name", "_trunc_div"]),
+    ("ast_loops", "utils"): frozenset(["_syntax_text"]),
+    ("ast_subst", "const_eval"): frozenset(["_eval_const_int", "_sv_parse_lit"]),
+    ("ast_subst", "utils"): frozenset(["_canonical_ast", "_selector_idx_text"]),
+    ("ast_walk", "const_eval"): frozenset(["_eval_const_int"]),
+    ("ast_walk", "utils"): frozenset(["_psig_warn_once", "_syntax_text"]),
+    ("bool_opt", "const_eval"): frozenset(["_unwrap_prop_seq_expr"]),
+    ("bool_opt", "utils"): frozenset(["_canonical_ast"]),
+    ("cli", "ast_extract"): frozenset(["_census_scan_wrapper_params", "_has_loop_generate", "_has_param_for_loop", "_int_params_of_body", "_psig_of_body", "_reachable_visit_key", "_scan_bare_ifgen"]),
+    ("cli", "const_eval"): frozenset(["_eval_const_int", "_r3_eval", "_r3_expr_text"]),
+    ("cli", "delay_calc"): frozenset(["_hotspot_wrap", "_operand_snippet", "_r3_chain", "_w19_decl_leaf_blocklist"]),
+    ("cli", "hierarchy"): frozenset(["_build_global_param_leaves"]),
+    ("cli", "reporting"): frozenset(["_report_sources_summary", "_w31_cover_rows", "_w31_gen_bound_consumed", "_write_report_file"]),
+    ("cli", "utils"): frozenset(["_build_path_records", "_make_stage", "_materialize_stages", "_print_path_block", "_psig_warn_once", "_psig_warn_summary"]),
+    ("cli_elab", "ast_extract"): frozenset(["_reachable_visit_key"]),
+    ("cli_support", "reporting"): frozenset(["_write_report_file"]),
+    ("cli_support", "utils"): frozenset(["_build_path_records", "_print_path_block"]),
+    ("comb_models", "const_eval"): frozenset(["_eval_const_int", "_unwrap_prop_seq_expr"]),
+    ("delay_calc", "comb_models"): frozenset(["_eval_safe_const_int"]),
+    ("delay_calc", "const_eval"): frozenset(["_W31_CEVAL_TOK", "_eval_const_int", "_extract_invocation_args", "_extract_sys_name", "_r3_eval", "_r3_expr_text", "_unwrap_prop_seq_expr", "_w31_ceval"]),
+    ("delay_calc", "utils"): frozenset(["_canonical_ast", "_log2_ceil", "_make_stage", "_materialize_stages", "_normalize_brackets", "_syntax_text"]),
+    ("delay_memo", "utils"): frozenset(["_log2_ceil"]),
+    ("delay_scc_prep", "const_eval"): frozenset(["_eval_const_int", "_unwrap_prop_seq_expr"]),
+    ("delay_scc_prep", "utils"): frozenset(["_canonical_ast", "_make_stage", "_normalize_brackets"]),
+    ("delay_w31", "const_eval"): frozenset(["_eval_const_int", "_w31_ceval"]),
+    ("delay_w31", "utils"): frozenset(["_canonical_ast", "_log2_ceil", "_make_stage", "_normalize_brackets", "_syntax_text"]),
+    ("delay_walk", "const_eval"): frozenset(["_eval_const_int", "_extract_invocation_args", "_extract_sys_name", "_unwrap_prop_seq_expr"]),
+    ("delay_walk", "utils"): frozenset(["_canonical_ast", "_log2_ceil", "_make_stage", "_materialize_stages", "_normalize_brackets"]),
+    ("delay_width", "comb_models"): frozenset(["_eval_safe_const_int"]),
+    ("delay_width", "const_eval"): frozenset(["_eval_const_int", "_extract_sys_name", "_r3_eval", "_r3_expr_text", "_unwrap_prop_seq_expr"]),
+    ("delay_width", "utils"): frozenset(["_normalize_brackets"]),
+    ("hierarchy", "ast_extract"): frozenset(["_collect_folded_select_signals", "_collect_select_ident_signals", "_fold_const_selects", "_int_params_of_body", "_psig_of_body_memo", "_r3_eval", "_reachable_visit_key", "_resolve_module_const_map", "_resolve_module_for_bodies", "_resolve_module_signals", "_strip_shadow"]),
+    ("hierarchy", "const_eval"): frozenset(["_eval_const_int"]),
+    ("hierarchy", "utils"): frozenset(["_psig_warn_once"]),
+    ("type_algebra", "const_eval"): frozenset(["_eval_const_int", "_extract_invocation_args", "_extract_sys_name", "_unwrap_prop_seq_expr"]),
+}
+
+LEGACY_INTRA_FAMILY_PRIVATE_CALL_BUDGET = {
+    ("ast_inline", "ast_decl"): 10,
+    ("ast_inline", "ast_loops"): 13,
+    ("ast_inline", "ast_subst"): 22,
+    ("ast_loops", "ast_decl"): 13,
+    ("ast_loops", "ast_subst"): 7,
+    ("ast_subst", "ast_decl"): 18,
+    ("ast_walk", "ast_decl"): 20,
+    ("ast_walk", "ast_inline"): 5,
+    ("ast_walk", "ast_loops"): 38,
+    ("ast_walk", "ast_subst"): 27,
+    ("cli", "cli_elab"): 11,
+    ("cli", "cli_support"): 10,
+    ("cli_support", "cli_elab"): 1,
+    ("delay_scc_prep", "delay_width"): 7,
+    ("delay_w31", "delay_memo"): 2,
+    ("delay_w31", "delay_width"): 8,
+    ("delay_walk", "delay_memo"): 29,
+    ("delay_walk", "delay_scc_prep"): 29,
+    ("delay_walk", "delay_w31"): 38,
+    ("delay_walk", "delay_width"): 54,
+    ("delay_width", "delay_memo"): 2,
+}
+
+LEGACY_INTRA_FAMILY_PRIVATE_IMPORT_BUDGET = {
+    ("ast_extract", "ast_decl"): 55,
+    ("ast_extract", "ast_inline"): 48,
+    ("ast_extract", "ast_loops"): 72,
+    ("ast_extract", "ast_subst"): 93,
+    ("ast_extract", "ast_walk"): 19,
+    ("cli", "cli_elab"): 22,
+    ("cli", "cli_support"): 13,
+    ("delay_calc", "delay_memo"): 80,
+    ("delay_calc", "delay_scc_prep"): 42,
+    ("delay_calc", "delay_w31"): 83,
+    ("delay_calc", "delay_walk"): 29,
+    ("delay_calc", "delay_width"): 132,
+}
+
+_MUTABLE_CONSTRUCTOR_NAMES = frozenset({
+    "dict",
+    "list",
+    "set",
+    "defaultdict",
+    "OrderedDict",
+    "Counter",
+    "deque",
+    "bytearray",
+    "UserDict",
+    "UserList",
+})
+
+_MUTATING_DICT_METHODS = frozenset({"update", "pop", "clear", "setdefault", "popitem"})
+
+
+def _module_family(modname):
+    if modname.startswith("ast_"):
+        return "ast"
+    if modname.startswith("delay_"):
+        return "delay"
+    if modname == "cli" or modname.startswith("cli_"):
+        return "cli"
+    return modname
+
+
+def _is_private_name(name):
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _iter_target_nodes(target):
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_target_nodes(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_target_nodes(target.value)
+    else:
+        yield target
+
+
+def _iter_target_names(target):
+    for node in _iter_target_nodes(target):
+        if isinstance(node, ast.Name):
+            yield node.id
+
+
+def _iter_module_level_stmts(stmts):
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+            yield from _iter_module_level_stmts(stmt.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+        elif isinstance(stmt, ast.Try):
+            yield from _iter_module_level_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_module_level_stmts(handler.body)
+            yield from _iter_module_level_stmts(stmt.orelse)
+            yield from _iter_module_level_stmts(stmt.finalbody)
+
+
+def _expr_is_bare_mutable_container(node):
+    if isinstance(node, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)):
+        return True
+    if isinstance(node, ast.Call):
+        fn = node.func
+        name = None
+        if isinstance(fn, ast.Name):
+            name = fn.id
+        elif isinstance(fn, ast.Attribute):
+            name = fn.attr
+        if name in _MUTABLE_CONSTRUCTOR_NAMES:
+            return True
+    return False
+
+
+def _collect_internal_mod_aliases(tree, all_mods):
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                base = alias.name.split(".")[0]
+                if base in all_mods:
+                    aliases[alias.asname or base] = base
+        elif isinstance(node, ast.ImportFrom) and node.module == "src":
+            for alias in node.names:
+                if alias.name in all_mods:
+                    aliases[alias.asname or alias.name] = alias.name
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+                tgt_mod = aliases[node.value.id]
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in aliases:
+                        aliases[tgt.id] = tgt_mod
+                        changed = True
+    return aliases
 
 
 def _iter_internal_imports(tree, all_mods):
@@ -181,7 +462,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_decl", "ast_subst", "ast_loops", "ast_inline", "ast_walk", "ast_extract", "bool_opt", "cache_contract", "cache_store", "cli_elab", "cli_support", "cli", "comb_models", "delay_memo", "delay_width", "delay_w31", "delay_scc_prep", "delay_walk", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "synth_ir", "utils", "ux_cli", "compare_outputs"):
+        for modname in sorted(set(LAYER_MAP.keys()) - {"fo4_state"}):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -336,6 +617,458 @@ class ArchitectureGatesTest(unittest.TestCase):
         self.assertEqual(int(u_arr.type.elementType.bitWidth), 8)
         self.assertTrue(hasattr(pyslang.syntax, "ScopedNameSyntax"))
         self.assertTrue(hasattr(pyslang.syntax.SyntaxKind, "ScopedName"))
+
+    def test_07_loc_caps_whole_tree_ratchet_and_ownership_table(self):
+        py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
+        all_mods = {f[:-3] for f in py_files}
+        self.assertEqual(
+            all_mods,
+            set(LAYER_MAP.keys()),
+            f"Unmapped or missing src modules: diff={all_mods ^ set(LAYER_MAP.keys())}",
+        )
+
+        self.assertTrue(
+            set(LEGACY_FILE_LOC_RATCHET.keys()) <= all_mods,
+            f"Unknown modules in LEGACY_FILE_LOC_RATCHET: {set(LEGACY_FILE_LOC_RATCHET.keys()) - all_mods}",
+        )
+
+        total_loc = 0
+        file_violations = []
+        func_violations = []
+        seen_legacy_funcs = {}
+        top_defs_by_mod = {}
+
+        for mod in sorted(all_mods):
+            src_path = os.path.join(SRC, f"{mod}.py")
+            with open(src_path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+            loc = text.count("\n")
+            self.assertEqual(loc, len(text.splitlines()), f"{mod}.py: line count mismatch")
+            total_loc += loc
+
+            if mod in LEGACY_FILE_LOC_RATCHET:
+                cap = LEGACY_FILE_LOC_RATCHET[mod]
+                if cap <= DEFAULT_MAX_FILE_LOC:
+                    file_violations.append(
+                        f"{mod}.py: legacy ratchet {cap} <= default {DEFAULT_MAX_FILE_LOC}; remove waiver"
+                    )
+                if loc > cap:
+                    file_violations.append(f"{mod}.py: LOC {loc} exceeds legacy ratchet {cap}")
+                elif loc <= DEFAULT_MAX_FILE_LOC:
+                    file_violations.append(
+                        f"{mod}.py: LOC {loc} <= default {DEFAULT_MAX_FILE_LOC}; remove stale waiver"
+                    )
+            elif loc > DEFAULT_MAX_FILE_LOC:
+                file_violations.append(f"{mod}.py: LOC {loc} exceeds cap {DEFAULT_MAX_FILE_LOC}")
+
+            tree = ast.parse(text, filename=src_path)
+            top_syms = set()
+            for stmt in tree.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    top_syms.add(stmt.name)
+                elif isinstance(stmt, ast.Assign):
+                    for tgt in stmt.targets:
+                        top_syms.update(_iter_target_names(tgt))
+                elif isinstance(stmt, ast.AnnAssign):
+                    top_syms.update(_iter_target_names(stmt.target))
+            top_defs_by_mod[mod] = top_syms
+
+            def _walk_funcs(node, prefix):
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        qn = f"{prefix}.{child.name}" if prefix else child.name
+                        fn_loc = child.end_lineno - child.lineno + 1
+                        key = (mod, qn)
+                        if key in LEGACY_FUNC_LOC_RATCHET:
+                            fcap = LEGACY_FUNC_LOC_RATCHET[key]
+                            prev = seen_legacy_funcs.get(key, 0)
+                            if fn_loc > prev:
+                                seen_legacy_funcs[key] = fn_loc
+                            if fn_loc > fcap:
+                                func_violations.append(
+                                    f"{mod}.{qn}: LOC {fn_loc} exceeds legacy ratchet {fcap}"
+                                )
+                        elif fn_loc > DEFAULT_MAX_FUNC_LOC:
+                            func_violations.append(
+                                f"{mod}.{qn}: LOC {fn_loc} exceeds cap {DEFAULT_MAX_FUNC_LOC}"
+                            )
+                        _walk_funcs(child, qn)
+                    elif isinstance(child, ast.ClassDef):
+                        qn = f"{prefix}.{child.name}" if prefix else child.name
+                        _walk_funcs(child, qn)
+                    else:
+                        _walk_funcs(child, prefix)
+
+            _walk_funcs(tree, "")
+
+        self.assertEqual(file_violations, [], "File LOC violations:\n" + "\n".join(file_violations))
+        self.assertEqual(func_violations, [], "Function LOC violations:\n" + "\n".join(func_violations))
+
+        stale_func_waivers = []
+        for key, fcap in sorted(LEGACY_FUNC_LOC_RATCHET.items()):
+            if fcap <= DEFAULT_MAX_FUNC_LOC:
+                stale_func_waivers.append(f"{key}: ratchet {fcap} <= default {DEFAULT_MAX_FUNC_LOC}")
+            elif key not in seen_legacy_funcs:
+                stale_func_waivers.append(f"{key}: function missing from AST")
+            elif seen_legacy_funcs[key] <= DEFAULT_MAX_FUNC_LOC:
+                stale_func_waivers.append(
+                    f"{key}: LOC {seen_legacy_funcs[key]} <= default {DEFAULT_MAX_FUNC_LOC}"
+                )
+        self.assertEqual(
+            stale_func_waivers,
+            [],
+            "Stale legacy function LOC waivers:\n" + "\n".join(stale_func_waivers),
+        )
+
+        self.assertLessEqual(
+            total_loc,
+            WHOLE_TREE_MAX_LOC,
+            f"Whole-tree src LOC {total_loc} exceeds ratchet {WHOLE_TREE_MAX_LOC}",
+        )
+
+        self.assertEqual(
+            len(CONCERN_OWNERSHIP),
+            len(all_mods),
+            f"CONCERN_OWNERSHIP count {len(CONCERN_OWNERSHIP)} != module count {len(all_mods)}",
+        )
+        mapped_mods = [entry[0] for entry in CONCERN_OWNERSHIP.values()]
+        self.assertEqual(
+            len(mapped_mods),
+            len(set(mapped_mods)),
+            "Duplicate modules assigned in CONCERN_OWNERSHIP",
+        )
+        self.assertEqual(
+            set(mapped_mods),
+            all_mods,
+            f"CONCERN_OWNERSHIP mismatch: diff={set(mapped_mods) ^ all_mods}",
+        )
+        ownership_errors = []
+        for concern, (mod, expected_layer, anchors) in sorted(CONCERN_OWNERSHIP.items()):
+            if LAYER_MAP[mod][0] != expected_layer:
+                ownership_errors.append(
+                    f"{concern}: {mod} layer {LAYER_MAP[mod][0]} != expected {expected_layer}"
+                )
+            if not anchors:
+                ownership_errors.append(f"{concern}: {mod} has empty anchor symbols")
+                continue
+            for sym in anchors:
+                if sym not in top_defs_by_mod[mod]:
+                    ownership_errors.append(f"{concern}: {mod} missing anchor symbol {sym!r}")
+        self.assertEqual(
+            ownership_errors,
+            [],
+            "CONCERN_OWNERSHIP violations:\n" + "\n".join(ownership_errors),
+        )
+
+    def test_08_ban_cross_module_private_calls_and_global_writes(self):
+        all_mods = {f[:-3] for f in os.listdir(SRC) if f.endswith(".py")}
+        observed_writes = []
+        forbidden_writes = []
+        forbidden_dynamic_getattr = []
+        obs_getattr_priv = set()
+        obs_cross_calls = defaultdict(set)
+        obs_intra_calls = defaultdict(set)
+        obs_cross_imports = defaultdict(set)
+        obs_intra_imports = defaultdict(set)
+
+        def _is_mod_dict_expr(expr, aliases, self_mod):
+            if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
+                if isinstance(expr.value, ast.Name) and expr.value.id in aliases:
+                    tgt = aliases[expr.value.id]
+                    if tgt != self_mod:
+                        return tgt
+            elif (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id == "vars"
+                and expr.args
+                and isinstance(expr.args[0], ast.Name)
+                and expr.args[0].id in aliases
+            ):
+                tgt = aliases[expr.args[0].id]
+                if tgt != self_mod:
+                    return tgt
+            return None
+
+        for mod in sorted(all_mods):
+            src_path = os.path.join(SRC, f"{mod}.py")
+            with open(src_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=src_path)
+            mod_aliases = _collect_internal_mod_aliases(tree, all_mods)
+            mod_fam = _module_family(mod)
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    tgt_mod = node.module.split(".")[0]
+                    if tgt_mod in all_mods and tgt_mod != mod:
+                        for alias in node.names:
+                            if _is_private_name(alias.name):
+                                if _module_family(tgt_mod) == mod_fam:
+                                    obs_intra_imports[(mod, tgt_mod)].add(alias.name)
+                                else:
+                                    obs_cross_imports[(mod, tgt_mod)].add(alias.name)
+
+            def _walk(node, stack):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    stack = stack + [node.name]
+                fqn = ".".join(stack) or "<module>"
+
+                if isinstance(node, ast.Assign):
+                    for raw_t in node.targets:
+                        for t in _iter_target_nodes(raw_t):
+                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
+                                tgt_mod = mod_aliases[t.value.id]
+                                if tgt_mod != mod:
+                                    observed_writes.append((mod, fqn, tgt_mod, t.attr))
+                            elif isinstance(t, ast.Subscript):
+                                tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, mod)
+                                if tgt_mod is not None:
+                                    forbidden_writes.append(
+                                        f"{mod}.py:{node.lineno}: dict subscript write to {tgt_mod}"
+                                    )
+                elif isinstance(node, ast.AugAssign):
+                    t = node.target
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
+                        tgt_mod = mod_aliases[t.value.id]
+                        if tgt_mod != mod:
+                            observed_writes.append((mod, fqn, tgt_mod, t.attr))
+                    elif isinstance(t, ast.Subscript):
+                        tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, mod)
+                        if tgt_mod is not None:
+                            forbidden_writes.append(
+                                f"{mod}.py:{node.lineno}: dict subscript augassign to {tgt_mod}"
+                            )
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    t = node.target
+                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
+                        tgt_mod = mod_aliases[t.value.id]
+                        if tgt_mod != mod:
+                            observed_writes.append((mod, fqn, tgt_mod, t.attr))
+                elif isinstance(node, ast.Delete):
+                    for raw_t in node.targets:
+                        for t in _iter_target_nodes(raw_t):
+                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
+                                tgt_mod = mod_aliases[t.value.id]
+                                if tgt_mod != mod:
+                                    forbidden_writes.append(
+                                        f"{mod}.py:{node.lineno}: del {tgt_mod}.{t.attr}"
+                                    )
+                            elif isinstance(t, ast.Subscript):
+                                tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, mod)
+                                if tgt_mod is not None:
+                                    forbidden_writes.append(
+                                        f"{mod}.py:{node.lineno}: del dict entry on {tgt_mod}"
+                                    )
+                elif isinstance(node, ast.Call):
+                    fn = node.func
+                    if isinstance(fn, ast.Attribute):
+                        if isinstance(fn.value, ast.Name) and fn.value.id in mod_aliases:
+                            tgt_mod = mod_aliases[fn.value.id]
+                            if tgt_mod != mod and _is_private_name(fn.attr):
+                                if _module_family(tgt_mod) == mod_fam:
+                                    obs_intra_calls[(mod, tgt_mod)].add(fn.attr)
+                                else:
+                                    obs_cross_calls[(mod, tgt_mod)].add(fn.attr)
+                        if fn.attr in _MUTATING_DICT_METHODS:
+                            tgt_mod = _is_mod_dict_expr(fn.value, mod_aliases, mod)
+                            if tgt_mod is not None:
+                                forbidden_writes.append(
+                                    f"{mod}.py:{node.lineno}: dict.{fn.attr} mutation on {tgt_mod}"
+                                )
+                    elif isinstance(fn, ast.Name):
+                        if fn.id in ("setattr", "delattr") and node.args:
+                            arg0 = node.args[0]
+                            if isinstance(arg0, ast.Name) and arg0.id in mod_aliases:
+                                tgt_mod = mod_aliases[arg0.id]
+                                if tgt_mod != mod:
+                                    forbidden_writes.append(
+                                        f"{mod}.py:{node.lineno}: {fn.id}({tgt_mod}, ...)"
+                                    )
+                        elif fn.id == "getattr" and len(node.args) >= 2:
+                            arg0, arg1 = node.args[0], node.args[1]
+                            if isinstance(arg0, ast.Name) and arg0.id in mod_aliases:
+                                tgt_mod = mod_aliases[arg0.id]
+                                if tgt_mod != mod:
+                                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                                        if _is_private_name(arg1.value):
+                                            obs_getattr_priv.add((mod, tgt_mod, arg1.value))
+                                    else:
+                                        forbidden_dynamic_getattr.append(
+                                            f"{mod}.py:{node.lineno}: dynamic getattr({tgt_mod}, ...)"
+                                        )
+
+                for child in ast.iter_child_nodes(node):
+                    _walk(child, stack)
+
+            _walk(tree, [])
+
+        self.assertEqual(
+            forbidden_writes,
+            [],
+            "Forbidden cross-module global mutations:\n" + "\n".join(forbidden_writes),
+        )
+        self.assertEqual(
+            Counter(observed_writes),
+            Counter({k: 1 for k in ALLOWED_HOTSPOT_CROSS_MOD_WRITES}),
+            f"Cross-module global writes mismatch: observed={Counter(observed_writes)}",
+        )
+        self.assertEqual(
+            forbidden_dynamic_getattr,
+            [],
+            "Forbidden dynamic getattr on internal modules:\n" + "\n".join(forbidden_dynamic_getattr),
+        )
+        self.assertEqual(
+            obs_getattr_priv,
+            ALLOWED_CROSS_MOD_GETATTR_PRIV,
+            f"Cross-module private getattr mismatch: observed={sorted(obs_getattr_priv)}",
+        )
+        self.assertEqual(
+            dict(obs_cross_calls),
+            LEGACY_CROSS_FAMILY_PRIVATE_CALLS,
+            "Cross-family private calls diverged from frozen allowlist",
+        )
+        self.assertEqual(
+            dict(obs_cross_imports),
+            LEGACY_CROSS_FAMILY_PRIVATE_IMPORTS,
+            "Cross-family private imports diverged from frozen allowlist",
+        )
+        self.assertEqual(
+            set(obs_intra_calls.keys()),
+            set(LEGACY_INTRA_FAMILY_PRIVATE_CALL_BUDGET.keys()),
+            f"Intra-family private call pairs changed: diff={set(obs_intra_calls.keys()) ^ set(LEGACY_INTRA_FAMILY_PRIVATE_CALL_BUDGET.keys())}",
+        )
+        intra_call_over = [
+            f"{pair}: {len(obs_intra_calls[pair])} > {LEGACY_INTRA_FAMILY_PRIVATE_CALL_BUDGET[pair]}"
+            for pair in sorted(obs_intra_calls)
+            if len(obs_intra_calls[pair]) > LEGACY_INTRA_FAMILY_PRIVATE_CALL_BUDGET[pair]
+        ]
+        self.assertEqual(
+            intra_call_over,
+            [],
+            "Intra-family private call budgets exceeded:\n" + "\n".join(intra_call_over),
+        )
+        self.assertEqual(
+            set(obs_intra_imports.keys()),
+            set(LEGACY_INTRA_FAMILY_PRIVATE_IMPORT_BUDGET.keys()),
+            f"Intra-family private import pairs changed: diff={set(obs_intra_imports.keys()) ^ set(LEGACY_INTRA_FAMILY_PRIVATE_IMPORT_BUDGET.keys())}",
+        )
+        intra_import_over = [
+            f"{pair}: {len(obs_intra_imports[pair])} > {LEGACY_INTRA_FAMILY_PRIVATE_IMPORT_BUDGET[pair]}"
+            for pair in sorted(obs_intra_imports)
+            if len(obs_intra_imports[pair]) > LEGACY_INTRA_FAMILY_PRIVATE_IMPORT_BUDGET[pair]
+        ]
+        self.assertEqual(
+            intra_import_over,
+            [],
+            "Intra-family private import budgets exceeded:\n" + "\n".join(intra_import_over),
+        )
+
+    def test_09_ast_mutable_container_globals_factory_only(self):
+        import fo4_state
+
+        self.assertIsInstance(fo4_state.STATE_REGISTRY, MappingProxyType)
+        self.assertIsInstance(fo4_state.EXTERNAL_STATE_REGISTRY, MappingProxyType)
+
+        all_mods = sorted(LAYER_MAP.keys())
+        ast_bare_violations = []
+        factory_owner_violations = []
+        ast_factory_fo4 = set()
+        ast_factory_ext = set()
+
+        for modname in all_mods:
+            src_path = os.path.join(SRC, f"{modname}.py")
+            with open(src_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=src_path)
+            for stmt in _iter_module_level_stmts(tree.body):
+                val = None
+                names = []
+                if isinstance(stmt, ast.Assign):
+                    val = stmt.value
+                    for tgt in stmt.targets:
+                        names.extend(_iter_target_names(tgt))
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                    val = stmt.value
+                    names.extend(_iter_target_names(stmt.target))
+                if val is None or not names:
+                    continue
+                if any(nm != "__all__" for nm in names) and _expr_is_bare_mutable_container(val):
+                    ast_bare_violations.append(
+                        f"{modname}.py:{stmt.lineno}: bare mutable container global {names}"
+                    )
+                if isinstance(val, ast.Call):
+                    fn = val.func
+                    fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else None)
+                    if fname == "state_var":
+                        if modname != "fo4_state":
+                            factory_owner_violations.append(
+                                f"{modname}.py:{stmt.lineno}: state_var used outside fo4_state"
+                            )
+                        else:
+                            ast_factory_fo4.update(names)
+                    elif fname == "external_state_var":
+                        if modname == "fo4_state":
+                            factory_owner_violations.append(
+                                f"{modname}.py:{stmt.lineno}: external_state_var used inside fo4_state"
+                            )
+                        else:
+                            for nm in names:
+                                ast_factory_ext.add((modname, nm))
+
+        imported_mods = {modname: importlib.import_module(modname) for modname in all_mods}
+
+        self.assertEqual(
+            ast_bare_violations,
+            [],
+            "Bare mutable container globals found via AST:\n" + "\n".join(ast_bare_violations),
+        )
+        self.assertEqual(
+            factory_owner_violations,
+            [],
+            "Factory ownership violations:\n" + "\n".join(factory_owner_violations),
+        )
+        self.assertEqual(
+            ast_factory_fo4,
+            set(fo4_state.STATE_REGISTRY.keys()),
+            f"fo4_state AST factory vs STATE_REGISTRY mismatch: diff={ast_factory_fo4 ^ set(fo4_state.STATE_REGISTRY.keys())}",
+        )
+        self.assertEqual(
+            ast_factory_ext,
+            set(fo4_state.EXTERNAL_STATE_REGISTRY.keys()),
+            f"external AST factory vs EXTERNAL_STATE_REGISTRY mismatch: diff={ast_factory_ext ^ set(fo4_state.EXTERNAL_STATE_REGISTRY.keys())}",
+        )
+
+        factory_id_owners = {}
+        for nm in ast_factory_fo4:
+            if hasattr(fo4_state, nm):
+                factory_id_owners.setdefault(id(getattr(fo4_state, nm)), set()).add("fo4_state")
+        for mn, nm in ast_factory_ext:
+            mod_obj = imported_mods[mn]
+            if hasattr(mod_obj, nm):
+                factory_id_owners.setdefault(id(getattr(mod_obj, nm)), set()).add(mn)
+
+        mut_rt_types = (dict, list, set, deque, bytearray, UserDict, UserList)
+        rt_violations = []
+        for modname in all_mods:
+            mod_obj = imported_mods[modname]
+            for name in dir(mod_obj):
+                if name.startswith("__"):
+                    continue
+                val = getattr(mod_obj, name)
+                if not isinstance(val, mut_rt_types):
+                    continue
+                if modname == "fo4_state":
+                    if name not in ast_factory_fo4:
+                        rt_violations.append(f"fo4_state.{name} ({type(val).__name__})")
+                elif (modname, name) not in ast_factory_ext:
+                    owners = factory_id_owners.get(id(val), set())
+                    if not (owners and any(owner != modname for owner in owners)):
+                        rt_violations.append(f"{modname}.{name} ({type(val).__name__})")
+        self.assertEqual(
+            rt_violations,
+            [],
+            "Runtime mutable container globals not created via registry factory:\n"
+            + "\n".join(rt_violations),
+        )
 
 
 if __name__ == "__main__":
