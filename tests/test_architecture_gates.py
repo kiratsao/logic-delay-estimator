@@ -253,7 +253,19 @@ _MUTABLE_CONSTRUCTOR_NAMES = frozenset({
     "UserList",
 })
 
-_MUTATING_DICT_METHODS = frozenset({"update", "pop", "clear", "setdefault", "popitem"})
+_MUTATING_DICT_METHODS = frozenset({
+    "update",
+    "pop",
+    "clear",
+    "setdefault",
+    "popitem",
+    "__setitem__",
+    "__delitem__",
+    "__ior__",
+})
+
+_TRY_NODES = tuple(t for t in (ast.Try, getattr(ast, "TryStar", None)) if t is not None)
+_MATCH_NODE = getattr(ast, "Match", None)
 
 
 def _module_family(modname):
@@ -268,6 +280,28 @@ def _module_family(modname):
 
 def _is_private_name(name):
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _resolve_internal_mod(dotted, all_mods):
+    parts = dotted.split(".")
+    if parts[0] in all_mods:
+        return parts[0]
+    if parts[0] == "src" and len(parts) >= 2 and parts[1] in all_mods:
+        return parts[1]
+    return None
+
+
+def _resolve_mod_expr(expr, mod_aliases, all_mods):
+    if isinstance(expr, ast.Name) and expr.id in mod_aliases:
+        return mod_aliases[expr.id]
+    if (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "src"
+        and expr.attr in all_mods
+    ):
+        return expr.attr
+    return None
 
 
 def _iter_target_nodes(target):
@@ -289,20 +323,27 @@ def _iter_target_names(target):
 def _iter_module_level_stmts(stmts):
     for stmt in stmts:
         yield stmt
-        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
             yield from _iter_module_level_stmts(stmt.body)
             yield from _iter_module_level_stmts(stmt.orelse)
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_module_level_stmts(stmt.body)
+        elif isinstance(stmt, _TRY_NODES):
             yield from _iter_module_level_stmts(stmt.body)
             for handler in stmt.handlers:
                 yield from _iter_module_level_stmts(handler.body)
             yield from _iter_module_level_stmts(stmt.orelse)
             yield from _iter_module_level_stmts(stmt.finalbody)
+        elif _MATCH_NODE is not None and isinstance(stmt, _MATCH_NODE):
+            for case in stmt.cases:
+                yield from _iter_module_level_stmts(case.body)
 
 
 def _expr_is_bare_mutable_container(node):
     if isinstance(node, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)):
         return True
+    if isinstance(node, ast.Tuple):
+        return any(_expr_is_bare_mutable_container(elt) for elt in node.elts)
     if isinstance(node, ast.Call):
         fn = node.func
         name = None
@@ -320,9 +361,13 @@ def _collect_internal_mod_aliases(tree, all_mods):
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                base = alias.name.split(".")[0]
-                if base in all_mods:
-                    aliases[alias.asname or base] = base
+                tgt = _resolve_internal_mod(alias.name, all_mods)
+                if tgt is None:
+                    continue
+                if alias.asname:
+                    aliases[alias.asname] = tgt
+                elif alias.name.split(".")[0] in all_mods:
+                    aliases[tgt] = tgt
         elif isinstance(node, ast.ImportFrom) and node.module == "src":
             for alias in node.names:
                 if alias.name in all_mods:
@@ -331,13 +376,63 @@ def _collect_internal_mod_aliases(tree, all_mods):
     while changed:
         changed = False
         for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in aliases:
-                tgt_mod = aliases[node.value.id]
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id not in aliases:
-                        aliases[tgt.id] = tgt_mod
-                        changed = True
+            if isinstance(node, ast.Assign):
+                tgt_mod = _resolve_mod_expr(node.value, aliases, all_mods)
+                if tgt_mod is not None:
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id not in aliases:
+                            aliases[tgt.id] = tgt_mod
+                            changed = True
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                tgt_mod = _resolve_mod_expr(node.value, aliases, all_mods)
+                if tgt_mod is not None and isinstance(node.target, ast.Name) and node.target.id not in aliases:
+                    aliases[node.target.id] = tgt_mod
+                    changed = True
     return aliases
+
+
+def _collect_mod_dict_aliases(tree, mod_aliases, all_mods, self_mod):
+    def _direct_dict_owner(expr):
+        if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
+            tgt = _resolve_mod_expr(expr.value, mod_aliases, all_mods)
+            if tgt is not None and tgt != self_mod:
+                return tgt
+        elif (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "vars"
+            and expr.args
+        ):
+            tgt = _resolve_mod_expr(expr.args[0], mod_aliases, all_mods)
+            if tgt is not None and tgt != self_mod:
+                return tgt
+        return None
+
+    dict_aliases = {}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            val = None
+            targets = []
+            if isinstance(node, ast.Assign):
+                val = node.value
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                val = node.value
+                targets = [node.target]
+            if val is None:
+                continue
+            tgt_mod = _direct_dict_owner(val)
+            if tgt_mod is None and isinstance(val, ast.Name) and val.id in dict_aliases:
+                tgt_mod = dict_aliases[val.id]
+            if tgt_mod is not None:
+                for raw_t in targets:
+                    for t in _iter_target_nodes(raw_t):
+                        if isinstance(t, ast.Name) and t.id not in dict_aliases:
+                            dict_aliases[t.id] = tgt_mod
+                            changed = True
+    return dict_aliases
 
 
 def _iter_internal_imports(tree, all_mods):
@@ -347,13 +442,18 @@ def _iter_internal_imports(tree, all_mods):
         is_top = id(node) in top_ids
         if isinstance(node, ast.Import):
             for alias in node.names:
-                mod = alias.name.split(".")[0]
-                if mod in all_mods:
+                mod = _resolve_internal_mod(alias.name, all_mods)
+                if mod is not None:
                     yield node.lineno, mod, is_top
         elif isinstance(node, ast.ImportFrom) and node.module:
-            mod = node.module.split(".")[0]
-            if mod in all_mods:
-                yield node.lineno, mod, is_top
+            if node.module == "src":
+                for alias in node.names:
+                    if alias.name in all_mods:
+                        yield node.lineno, alias.name, is_top
+            else:
+                mod = _resolve_internal_mod(node.module, all_mods)
+                if mod is not None:
+                    yield node.lineno, mod, is_top
 
 
 class ArchitectureGatesTest(unittest.TestCase):
@@ -771,22 +871,21 @@ class ArchitectureGatesTest(unittest.TestCase):
         obs_cross_imports = defaultdict(set)
         obs_intra_imports = defaultdict(set)
 
-        def _is_mod_dict_expr(expr, aliases, self_mod):
+        def _is_mod_dict_expr(expr, aliases, d_aliases, self_mod):
+            if isinstance(expr, ast.Name) and expr.id in d_aliases:
+                return d_aliases[expr.id]
             if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
-                if isinstance(expr.value, ast.Name) and expr.value.id in aliases:
-                    tgt = aliases[expr.value.id]
-                    if tgt != self_mod:
-                        return tgt
+                tgt = _resolve_mod_expr(expr.value, aliases, all_mods)
+                if tgt is not None and tgt != self_mod:
+                    return tgt
             elif (
                 isinstance(expr, ast.Call)
                 and isinstance(expr.func, ast.Name)
                 and expr.func.id == "vars"
                 and expr.args
-                and isinstance(expr.args[0], ast.Name)
-                and expr.args[0].id in aliases
             ):
-                tgt = aliases[expr.args[0].id]
-                if tgt != self_mod:
+                tgt = _resolve_mod_expr(expr.args[0], aliases, all_mods)
+                if tgt is not None and tgt != self_mod:
                     return tgt
             return None
 
@@ -795,18 +894,32 @@ class ArchitectureGatesTest(unittest.TestCase):
             with open(src_path, "r", encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), filename=src_path)
             mod_aliases = _collect_internal_mod_aliases(tree, all_mods)
+            dict_aliases = _collect_mod_dict_aliases(tree, mod_aliases, all_mods, mod)
             mod_fam = _module_family(mod)
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.module:
-                    tgt_mod = node.module.split(".")[0]
-                    if tgt_mod in all_mods and tgt_mod != mod:
+                    tgt_mod = _resolve_internal_mod(node.module, all_mods)
+                    if tgt_mod is not None and tgt_mod != mod:
                         for alias in node.names:
                             if _is_private_name(alias.name):
                                 if _module_family(tgt_mod) == mod_fam:
                                     obs_intra_imports[(mod, tgt_mod)].add(alias.name)
                                 else:
                                     obs_cross_imports[(mod, tgt_mod)].add(alias.name)
+
+            def _scan_write_target(raw_t, lineno, fqn, label):
+                for t in _iter_target_nodes(raw_t):
+                    if isinstance(t, ast.Attribute):
+                        tgt_mod = _resolve_mod_expr(t.value, mod_aliases, all_mods)
+                        if tgt_mod is not None and tgt_mod != mod:
+                            observed_writes.append((mod, fqn, tgt_mod, t.attr))
+                    elif isinstance(t, ast.Subscript):
+                        tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, dict_aliases, mod)
+                        if tgt_mod is not None:
+                            forbidden_writes.append(
+                                f"{mod}.py:{lineno}: {label} dict subscript write to {tgt_mod}"
+                            )
 
             def _walk(node, stack):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -815,46 +928,28 @@ class ArchitectureGatesTest(unittest.TestCase):
 
                 if isinstance(node, ast.Assign):
                     for raw_t in node.targets:
-                        for t in _iter_target_nodes(raw_t):
-                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
-                                tgt_mod = mod_aliases[t.value.id]
-                                if tgt_mod != mod:
-                                    observed_writes.append((mod, fqn, tgt_mod, t.attr))
-                            elif isinstance(t, ast.Subscript):
-                                tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, mod)
-                                if tgt_mod is not None:
-                                    forbidden_writes.append(
-                                        f"{mod}.py:{node.lineno}: dict subscript write to {tgt_mod}"
-                                    )
+                        _scan_write_target(raw_t, node.lineno, fqn, "assign")
                 elif isinstance(node, ast.AugAssign):
-                    t = node.target
-                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
-                        tgt_mod = mod_aliases[t.value.id]
-                        if tgt_mod != mod:
-                            observed_writes.append((mod, fqn, tgt_mod, t.attr))
-                    elif isinstance(t, ast.Subscript):
-                        tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, mod)
-                        if tgt_mod is not None:
-                            forbidden_writes.append(
-                                f"{mod}.py:{node.lineno}: dict subscript augassign to {tgt_mod}"
-                            )
+                    _scan_write_target(node.target, node.lineno, fqn, "augassign")
                 elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                    t = node.target
-                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
-                        tgt_mod = mod_aliases[t.value.id]
-                        if tgt_mod != mod:
-                            observed_writes.append((mod, fqn, tgt_mod, t.attr))
+                    _scan_write_target(node.target, node.lineno, fqn, "annassign")
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    _scan_write_target(node.target, node.lineno, fqn, "for-target")
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if item.optional_vars is not None:
+                            _scan_write_target(item.optional_vars, node.lineno, fqn, "with-target")
                 elif isinstance(node, ast.Delete):
                     for raw_t in node.targets:
                         for t in _iter_target_nodes(raw_t):
-                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in mod_aliases:
-                                tgt_mod = mod_aliases[t.value.id]
-                                if tgt_mod != mod:
+                            if isinstance(t, ast.Attribute):
+                                tgt_mod = _resolve_mod_expr(t.value, mod_aliases, all_mods)
+                                if tgt_mod is not None and tgt_mod != mod:
                                     forbidden_writes.append(
                                         f"{mod}.py:{node.lineno}: del {tgt_mod}.{t.attr}"
                                     )
                             elif isinstance(t, ast.Subscript):
-                                tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, mod)
+                                tgt_mod = _is_mod_dict_expr(t.value, mod_aliases, dict_aliases, mod)
                                 if tgt_mod is not None:
                                     forbidden_writes.append(
                                         f"{mod}.py:{node.lineno}: del dict entry on {tgt_mod}"
@@ -862,40 +957,41 @@ class ArchitectureGatesTest(unittest.TestCase):
                 elif isinstance(node, ast.Call):
                     fn = node.func
                     if isinstance(fn, ast.Attribute):
-                        if isinstance(fn.value, ast.Name) and fn.value.id in mod_aliases:
-                            tgt_mod = mod_aliases[fn.value.id]
-                            if tgt_mod != mod and _is_private_name(fn.attr):
+                        tgt_mod = _resolve_mod_expr(fn.value, mod_aliases, all_mods)
+                        if tgt_mod is not None and tgt_mod != mod:
+                            if fn.attr in ("__setattr__", "__delattr__"):
+                                forbidden_writes.append(
+                                    f"{mod}.py:{node.lineno}: {tgt_mod}.{fn.attr}(...)"
+                                )
+                            elif _is_private_name(fn.attr):
                                 if _module_family(tgt_mod) == mod_fam:
                                     obs_intra_calls[(mod, tgt_mod)].add(fn.attr)
                                 else:
                                     obs_cross_calls[(mod, tgt_mod)].add(fn.attr)
                         if fn.attr in _MUTATING_DICT_METHODS:
-                            tgt_mod = _is_mod_dict_expr(fn.value, mod_aliases, mod)
+                            tgt_mod = _is_mod_dict_expr(fn.value, mod_aliases, dict_aliases, mod)
                             if tgt_mod is not None:
                                 forbidden_writes.append(
                                     f"{mod}.py:{node.lineno}: dict.{fn.attr} mutation on {tgt_mod}"
                                 )
                     elif isinstance(fn, ast.Name):
                         if fn.id in ("setattr", "delattr") and node.args:
-                            arg0 = node.args[0]
-                            if isinstance(arg0, ast.Name) and arg0.id in mod_aliases:
-                                tgt_mod = mod_aliases[arg0.id]
-                                if tgt_mod != mod:
-                                    forbidden_writes.append(
-                                        f"{mod}.py:{node.lineno}: {fn.id}({tgt_mod}, ...)"
-                                    )
+                            tgt_mod = _resolve_mod_expr(node.args[0], mod_aliases, all_mods)
+                            if tgt_mod is not None and tgt_mod != mod:
+                                forbidden_writes.append(
+                                    f"{mod}.py:{node.lineno}: {fn.id}({tgt_mod}, ...)"
+                                )
                         elif fn.id == "getattr" and len(node.args) >= 2:
-                            arg0, arg1 = node.args[0], node.args[1]
-                            if isinstance(arg0, ast.Name) and arg0.id in mod_aliases:
-                                tgt_mod = mod_aliases[arg0.id]
-                                if tgt_mod != mod:
-                                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
-                                        if _is_private_name(arg1.value):
-                                            obs_getattr_priv.add((mod, tgt_mod, arg1.value))
-                                    else:
-                                        forbidden_dynamic_getattr.append(
-                                            f"{mod}.py:{node.lineno}: dynamic getattr({tgt_mod}, ...)"
-                                        )
+                            tgt_mod = _resolve_mod_expr(node.args[0], mod_aliases, all_mods)
+                            arg1 = node.args[1]
+                            if tgt_mod is not None and tgt_mod != mod:
+                                if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                                    if _is_private_name(arg1.value):
+                                        obs_getattr_priv.add((mod, tgt_mod, arg1.value))
+                                else:
+                                    forbidden_dynamic_getattr.append(
+                                        f"{mod}.py:{node.lineno}: dynamic getattr({tgt_mod}, ...)"
+                                    )
 
                 for child in ast.iter_child_nodes(node):
                     _walk(child, stack)
@@ -1037,21 +1133,22 @@ class ArchitectureGatesTest(unittest.TestCase):
             f"external AST factory vs EXTERNAL_STATE_REGISTRY mismatch: diff={ast_factory_ext ^ set(fo4_state.EXTERNAL_STATE_REGISTRY.keys())}",
         )
 
+        mut_rt_types = (dict, list, set, deque, bytearray, UserDict, UserList)
         factory_id_owners = {}
         for nm in ast_factory_fo4:
-            if hasattr(fo4_state, nm):
-                factory_id_owners.setdefault(id(getattr(fo4_state, nm)), set()).add("fo4_state")
+            reg_obj = fo4_state._REGISTRY.get_object(nm)
+            if isinstance(reg_obj, mut_rt_types):
+                factory_id_owners.setdefault(id(reg_obj), set()).add("fo4_state")
         for mn, nm in ast_factory_ext:
-            mod_obj = imported_mods[mn]
-            if hasattr(mod_obj, nm):
-                factory_id_owners.setdefault(id(getattr(mod_obj, nm)), set()).add(mn)
+            reg_obj = fo4_state._REGISTRY.get_external_object(mn, nm)
+            if isinstance(reg_obj, mut_rt_types):
+                factory_id_owners.setdefault(id(reg_obj), set()).add(mn)
 
-        mut_rt_types = (dict, list, set, deque, bytearray, UserDict, UserList)
         rt_violations = []
         for modname in all_mods:
             mod_obj = imported_mods[modname]
             for name in dir(mod_obj):
-                if name.startswith("__"):
+                if name in ("__builtins__", "__all__"):
                     continue
                 val = getattr(mod_obj, name)
                 if not isinstance(val, mut_rt_types):
@@ -1059,7 +1156,19 @@ class ArchitectureGatesTest(unittest.TestCase):
                 if modname == "fo4_state":
                     if name not in ast_factory_fo4:
                         rt_violations.append(f"fo4_state.{name} ({type(val).__name__})")
-                elif (modname, name) not in ast_factory_ext:
+                    else:
+                        reg_obj = fo4_state._REGISTRY.get_object(name)
+                        if isinstance(reg_obj, mut_rt_types) and val is not reg_obj:
+                            rt_violations.append(
+                                f"fo4_state.{name} rebound away from registry object"
+                            )
+                elif (modname, name) in ast_factory_ext:
+                    reg_obj = fo4_state._REGISTRY.get_external_object(modname, name)
+                    if isinstance(reg_obj, mut_rt_types) and val is not reg_obj:
+                        rt_violations.append(
+                            f"{modname}.{name} rebound away from registry object"
+                        )
+                else:
                     owners = factory_id_owners.get(id(val), set())
                     if not (owners and any(owner != modname for owner in owners)):
                         rt_violations.append(f"{modname}.{name} ({type(val).__name__})")
