@@ -1156,7 +1156,7 @@ def _memo_lookup_armed(memo_dict, key, entries, current_path, _depth):
                 fo4_state._W22["o1_depth_span_rejects"] += 1
                 continue
             if taint:
-                fo4_state._CAPPED_TAINT |= taint
+                fo4_state._CAPPED_TAINT.update(taint)
             if _stack:
                 _frame = _stack[-1]
                 if taint:
@@ -1586,7 +1586,7 @@ def _memo_lookup(memo_dict, key, current_path, _depth):
                 fo4_state._W22["o1_depth_span_rejects"] += 1
                 continue
             if taint:
-                fo4_state._CAPPED_TAINT |= taint
+                fo4_state._CAPPED_TAINT.update(taint)
             if _stack:
                 _frame = _stack[-1]
                 if taint:
@@ -2087,6 +2087,3 @@ def _is_const_only(stages):
         if st.get("operator", "") not in _cops:
             return False
     return True
-
-
-fo4_state._CONST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$")

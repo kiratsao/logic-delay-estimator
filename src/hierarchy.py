@@ -1346,8 +1346,6 @@ def build_hybrid_hierarchy(current_path, ast_mod_type, module_map, port_map, ins
             else:
                 build_hybrid_hierarchy(child_path, child_type, module_map, port_map, inst_map, global_map, elab_inst_map, elab_child_body, visited, logger, prune_substrings, child_psig_body, _type_chain | {ast_mod_type})
 
-fo4_state._BRACKET_TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z_0-9.]*')
-
 
 def get_elab_child(elaborator_body, child_name):
     if not elaborator_body: return None
@@ -3323,8 +3321,6 @@ def get_bit_width_from_elaborator(elaborator_inst_map, absolute_path):
     fo4_state._BIT_WIDTH_CACHE[absolute_path] = 1
     return 1
 
-fo4_state._BRACKET_RE = re.compile(r'\[([^\[\]]*)\]')
-
 
 def _find_in_elab_recursive(body, sig_name, depth=0, depth_limit=8):
     """Search `body.find(sig_name)` and, on miss, recurse into any member that
@@ -3403,9 +3399,7 @@ def _find_in_elab_recursive(body, sig_name, depth=0, depth_limit=8):
 # `LocalParameterDeclaration` was in this set while it held JSON kind strings
 # and never matched a node: pyslang 11.0.0 has no such kind -- a localparam is
 # a ParameterDeclaration whose keyword is LocalParamKeyword.
-fo4_state._PARAM_DECL_KINDS = frozenset((
-    "ParameterDeclaration", "TypeParameterDeclaration",
-))
+# Single-sourced in fo4_state.
 
 
 

@@ -2073,7 +2073,7 @@ def _w30_agg_get(key, cp, depth):
             if depth + span > maxd:
                 continue
             if taint:
-                fo4_state._CAPPED_TAINT |= taint
+                fo4_state._CAPPED_TAINT.update(taint)
             if _W31_E_ON:
                 _w31_tag(delay_memo._W30_MARK)
             if stack:

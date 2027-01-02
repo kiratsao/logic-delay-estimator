@@ -178,7 +178,8 @@ class SynthNode:
         for k, s in _META_ITEMS:
             if k not in seen:
                 items.append((k, s))
-        assert len(items) <= 63, f"{cls.__name__} exceeds 63-slot _order packing limit"
+        if len(items) > 63:
+            raise ValueError(f"{cls.__name__} exceeds 63-slot _order packing limit ({len(items)} > 63)")
         cls._FIELD_MAP = MappingProxyType(dict(items))
         cls._SLOT_TO_KEY = MappingProxyType({s: k for k, s in items})
         cls._ALL_SLOTS = tuple(s for _k, s in items)
@@ -964,14 +965,6 @@ AST_CONTAINER_TYPES = (dict, SynthNode, list)
 AST_SEQ_TYPES = (dict, SynthNode, list, tuple)
 
 
-def is_ast_node(obj):
-    return isinstance(obj, AST_NODE_TYPES)
-
-
-def is_synth_node(obj):
-    return isinstance(obj, SynthNode)
-
-
 def node_kind(obj):
     if type(obj) is dict:
         return obj.get("kind", "")
@@ -1213,8 +1206,6 @@ __all__ = [
     "AST_NODE_TYPES",
     "AST_CONTAINER_TYPES",
     "AST_SEQ_TYPES",
-    "is_ast_node",
-    "is_synth_node",
     "node_kind",
     "shallow_copy",
     "with_fields",

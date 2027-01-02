@@ -1068,7 +1068,7 @@ def _w19_decl_leaf_blocklist():
         # blocklist -- a same-named param must never inherit a foreign
         # enum's base width (measured over-bill above SV truth).
         bl.update(fo4_state._W19_PARAM_LEAVES)
-        fo4_state._W19_DECL_LEAVES = bl
+        fo4_state.set_w19_decl_leaves(bl)
     return bl
 
 
@@ -3217,16 +3217,6 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     return result
 
 
-fo4_state._OP_LABELS = {
-    "+": "Add", "-": "Sub", "*": "Mul", "/": "Div", "%": "Mod",
-    "&": "And", "|": "Or", "^": "Xor", "~^": "Xnor", "^~": "Xnor", "~": "Not",
-    "&&": "LogAnd", "||": "LogOr", "!": "LogNot",
-    "<": "Lt", ">": "Gt", "<=": "Le", ">=": "Ge", "==": "Eq", "!=": "Ne",
-    "<<": "Shl", ">>": "Shr", "<<<": "Sla", ">>>": "Sra",
-    "?": "Mux2:1",
-}
-
-
 def _is_inst_boundary(inst_path):
     """True iff `inst_path` resolves to an elaborated module instance body."""
     elab = fo4_state._R3_ELABMAP[0]
@@ -3985,16 +3975,7 @@ def _op_label(op):
 
 # Leaf kinds that carry a name extract_single_name resolves directly. Compound
 # rendering must NOT touch these -- their display stays byte-identical.
-fo4_state._LEAF_NAME_KINDS = frozenset((
-    "IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
-    "ElementSelectExpression", "ElementSelect", "ScopedName",
-))
-
-
-fo4_state._SNIPPET_MAX_CDEPTH = 2     # binary/ternary nesting beyond this -> "(...)"
-
-
-fo4_state._SNIPPET_MAX_LEN = 64       # hard cap on a compound render; longer -> truncated
+# Single-sourced in fo4_state.
 
 
 def _with_signal(stages, signal):
@@ -4131,12 +4112,6 @@ def _restore_w4_lhs_tok(ctx, frame):
         ctx.current_path.add(prev)
 
 
-fo4_state._DELAY_MAX_DEPTH = 500
-
-
-fo4_state._CONST_OPS = ("Const/Param", "Empty")
-
-
 # Cooperative timeout state. Set by main(); read inside calculate_tree_delay
 # via a counter-throttled check (every fo4_state._ABORT_CHECK_PERIOD recursive entries).
 # Using lists so module-level mutation is cheap and doesn't need `global`.
@@ -4166,17 +4141,6 @@ def _hotspot_wrap(label, fn):
                     ctx = f" path={args[1][:80]!r}"
                 _log.warning(f"[HOTSPOT] {label}: {elapsed:.3f}s{ctx}")
     return _wrapped
-
-
-fo4_state._BINOP_TEXTS = (
-    "+", "-", "*", "/", "%",
-    "<<", ">>", "<<<", ">>>",
-    "&", "|", "^", "~^", "^~",
-    "&&", "||",
-    "==", "!=", "===", "!==", "==?", "!=?",
-    "<", "<=", ">", ">=",
-    "**",
-)
 
 
 # Cache for _node_is_const_subtree. Keyed by id(node) -- AST dicts are persistent

@@ -74,7 +74,6 @@ def get_base_name(n):
 # ---------------------------------------------------------
 # Indestructible Struct, Array, Cast & Parenthesis Engine
 # ---------------------------------------------------------
-fo4_state._NAME_MAX_DEPTH = 50
 
 
 def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
@@ -725,9 +724,7 @@ def _syntax_text(n):
 
 # SV literal forms that would otherwise tokenize as identifiers ("1'b1" ->
 # "b1"): based literals (sized or not) and unbased-unsized ('0/'1/'x/'z).
-fo4_state._SV_LITERAL_RE = re.compile(
-    r"\d*\s*'\s*[sS]?[bBoOdDhH]\s*[0-9a-fA-FxXzZ_?]+|'[01xXzZ]")
-fo4_state._IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+# Single-sourced in fo4_state.
 
 
 
