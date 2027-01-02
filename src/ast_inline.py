@@ -388,13 +388,13 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
                     expr=_sv,
                 ))
                 _ssa_bindings.append(_bind_rec)
-                _slot = ast_subst._copy_dunders(_sv, {
-                    "kind": "ArtificialSsaSlot",
-                    "slot_tag": synth_ir.ArtificialTag(
+                _slot = ast_subst._copy_dunders(_sv, synth_ir.ArtificialSsaSlot(
+                    provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+                    slot_tag=synth_ir.ArtificialTag(
                         provenance=synth_ir.Provenance.SYNTH_TAG,
                         text=_sid,
                     ),
-                })
+                ))
                 _nonfold_ids[id(_slot)] = _slot
                 _no_inv_ids[id(_slot)] = _slot
                 _dag_budget[4][id(_slot)] = (_slot, 0, 0)
@@ -693,13 +693,13 @@ def _maybe_checkpoint_ssa(node, dag_budget, ssa_bindings, nonfold_ids=None, no_i
         expr=node,
     ))
     ssa_bindings.append(bind_rec)
-    slot = ast_subst._copy_dunders(node, {
-        "kind": "ArtificialSsaSlot",
-        "slot_tag": synth_ir.ArtificialTag(
+    slot = ast_subst._copy_dunders(node, synth_ir.ArtificialSsaSlot(
+        provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+        slot_tag=synth_ir.ArtificialTag(
             provenance=synth_ir.Provenance.SYNTH_TAG,
             text=sid,
         ),
-    })
+    ))
     if nonfold_ids is not None:
         nonfold_ids[id(slot)] = slot
     if no_inv_ids is not None:
@@ -776,11 +776,11 @@ def _wrap_ssa_graph(expr, ssa_bindings, _slot_memo=None):
     ordered = [b for b in ssa_bindings if (b.get("slot_tag") or {}).get("text", "") in keep]
     if not ordered:
         return expr
-    return ast_subst._copy_dunders(expr, {
-        "kind": "ArtificialSeqGraph",
-        "bindings": ordered,
-        "result": expr,
-    })
+    return ast_subst._copy_dunders(expr, synth_ir.ArtificialSeqGraph(
+        provenance=synth_ir.Provenance.SSA_GRAPH,
+        bindings=ordered,
+        result=expr,
+    ))
 
 
 def _cached_dag_depth(node, dag_budget):
@@ -2844,14 +2844,14 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _tag = f"__fnarg_{_tpl_uid}_{_j}"
                         _wj = _decl_meta[_f][0]
                         _arg_spec.append((_f, _tag, _wj))
-                        _slot_d = {
-                            "kind": "ArtificialSsaSlot",
-                            "slot_tag": {"kind": "Identifier", "text": _tag},
-                            "__decl_width": _wj,
-                        }
+                        _slot_d = synth_ir.ArtificialSsaSlot(
+                            provenance=synth_ir.Provenance.SSA_ARG_BIND,
+                            slot_tag={"kind": "Identifier", "text": _tag},
+                            decl_width=_wj,
+                        )
                         _ft_info = ast_decl._param_decl_type_info(_formal_types.get(_f), _def_base_cm)
                         if _ft_info is not None:
-                            _slot_d["__decl_signed"] = bool(_ft_info[1])
+                            _slot_d.decl_signed = bool(_ft_info[1])
                         _tpl_local_vars[_f] = _slot_d
                     _tpl_budget = _make_dag_budget()
                     _tpl_ssa_bindings = []
@@ -2973,13 +2973,13 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                     ]
                     _all_bindings = _arg_bindings + list(_tpl_inner_bindings)
                     if _all_bindings:
-                        _out_sg = {
-                            "kind": "ArtificialSeqGraph",
-                            "bindings": _all_bindings,
-                            "result": _tpl_result,
-                        }
+                        _out_sg = synth_ir.ArtificialSeqGraph(
+                            provenance=synth_ir.Provenance.SSA_GRAPH,
+                            bindings=_all_bindings,
+                            result=_tpl_result,
+                        )
                     else:
-                        _out_sg = dict(_tpl_result)
+                        _out_sg = synth_ir.shallow_copy(_tpl_result)
                     for _dk, _dv in _ret_dunders.items():
                         _out_sg[_dk] = _dv
                     if _dag_budget[2] is None and _dag_budget_account(_out_sg, _dag_budget):

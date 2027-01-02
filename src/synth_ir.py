@@ -575,6 +575,8 @@ class ArtificialSeqGraph(SynthNode):
     _PRIMARY = (
         ("bindings", "bindings"),
         ("result", "result"),
+        ("__mux_width", "mux_width"),
+        ("__array_dims", "array_dims"),
     )
     __slots__ = tuple(slot for _k, slot in _PRIMARY) + _META_SLOTS
     _FIELD_MAP = _build_field_map(_PRIMARY)
