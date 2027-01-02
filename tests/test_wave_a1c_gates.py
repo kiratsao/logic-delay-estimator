@@ -983,6 +983,10 @@ class WaveA1cGatesTest(unittest.TestCase):
             operands=[_ident("a_sig"), _ident("b_sig")],
         )
         self.assertIsNotNone(fo4_state._shard_diff_value({"k": [m_diff]}, {"k": [m2]})[1])
+        # A1c-NOTE-3: non-SynthNode scalars match Python == while list vs tuple stays distinct.
+        self.assertTrue(fo4_state._shard_values_equal(True, 1))
+        self.assertTrue(fo4_state._shard_values_equal({"k": [True]}, {"k": [1]}))
+        self.assertFalse(fo4_state._shard_values_equal([1], (1,)))
         # End-to-end 2D array range-slice design under --workers 2.
         sv_2d = (
             "module top(\n"
@@ -1312,6 +1316,84 @@ class WaveA1cGatesTest(unittest.TestCase):
             operands=[_ident("a")],
         )
         self.assertEqual(list(pop_aw.keys()), ["kind", "lhs_ref", "operands"])
+
+        # A1c-NOTE-7 / A1c-NOTE-8: update()/with_fields(), setdefault(), repr(),
+        # assignment to _UNSET, and explicit 63-slot ValueError guard (even under -O).
+        es_upd = synth_ir.ArtificialExprSelect(
+            provenance=synth_ir.Provenance.EXPR_SELECT,
+            expr=_ident("u"),
+            selectors=[_ident("i")],
+        )
+        es_upd.update({"__decl_width": 8, "__mux_width": 3, "__array_dims": (2,)})
+        self.assertEqual(
+            list(es_upd.keys()),
+            ["kind", "expr", "selectors", "__decl_width", "__mux_width", "__array_dims"],
+        )
+        es_wf = synth_ir.with_fields(
+            synth_ir.ArtificialExprSelect(
+                provenance=synth_ir.Provenance.EXPR_SELECT,
+                expr=_ident("u"),
+                selectors=[_ident("i")],
+            ),
+            {"__decl_width": 8, "__mux_width": 3, "__array_dims": (2,)},
+        )
+        self.assertEqual(
+            list(es_wf.keys()),
+            ["kind", "expr", "selectors", "__decl_width", "__mux_width", "__array_dims"],
+        )
+        es_sd = synth_ir.ArtificialExprSelect(
+            provenance=synth_ir.Provenance.EXPR_SELECT,
+            expr=_ident("s"),
+            selectors=[_ident("j")],
+        )
+        self.assertEqual(es_sd.setdefault("__decl_width", 8), 8)
+        self.assertEqual(es_sd.setdefault("__mux_width", 4), 4)
+        self.assertEqual(es_sd.setdefault("__decl_width", 99), 8)
+        self.assertEqual(
+            list(es_sd.keys()),
+            ["kind", "expr", "selectors", "__decl_width", "__mux_width"],
+        )
+        es_rep = repr(es_upd)
+        self.assertLess(es_rep.index("__decl_width="), es_rep.index("__mux_width="))
+        self.assertLess(es_rep.index("__mux_width="), es_rep.index("__array_dims="))
+        es_upd["__decl_width"] = synth_ir._UNSET
+        self.assertNotIn("__decl_width", es_upd)
+        self.assertEqual(
+            list(es_upd.keys()),
+            ["kind", "expr", "selectors", "__mux_width", "__array_dims"],
+        )
+        es_upd["__decl_width"] = 16
+        self.assertEqual(
+            list(es_upd.keys()),
+            ["kind", "expr", "selectors", "__mux_width", "__array_dims", "__decl_width"],
+        )
+        # 63-slot limit: 50 primary + 16 meta = 66 > 63 must raise ValueError even under -O.
+        many_primary = tuple((f"f{i}", f"f{i}") for i in range(50))
+        with self.assertRaises(ValueError):
+            type(
+                "_TooManySlots",
+                (synth_ir.SynthNode,),
+                {
+                    "kind": "_TooManySlots",
+                    "_PRIMARY": many_primary,
+                    "__slots__": synth_ir._raw_slots(many_primary),
+                },
+            )
+        opt_probe = (
+            "import sys; sys.path.insert(0, %r); import synth_ir\n"
+            "p = tuple((f'f{i}', f'f{i}') for i in range(50))\n"
+            "try:\n"
+            "    type('_TooManyOpt', (synth_ir.SynthNode,), {'kind': '_TooManyOpt', '_PRIMARY': p, '__slots__': synth_ir._raw_slots(p)})\n"
+            "except ValueError:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        ) % (SRC,)
+        opt_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        opt_res = subprocess.run(
+            [sys.executable, "-O", "-B", "-c", opt_probe],
+            cwd=ROOT, env=opt_env, capture_output=True, text=True,
+        )
+        self.assertEqual(opt_res.returncode, 0, opt_res.stdout + opt_res.stderr)
 
         # 3. End-to-end k3.sv repro from PR #6 Round 1 review (8298726612).
         k3_sv = (

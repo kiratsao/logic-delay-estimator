@@ -2693,16 +2693,11 @@ def _shard_values_equal(a, b):
                 return False
             bits ^= lb
         return True
-    if type(a) is not type(b):
-        if (isinstance(a, (int, float)) and isinstance(b, (int, float))
-                and not isinstance(a, bool) and not isinstance(b, bool)):
-            return a == b
-        return False
-    if isinstance(a, list):
+    if type(a) is list and type(b) is list:
         return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, tuple):
+    if type(a) is tuple and type(b) is tuple:
         return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict):
+    if type(a) is dict and type(b) is dict:
         if len(a) != len(b) or a.keys() != b.keys():
             return False
         return all(_shard_values_equal(v, b[k]) for k, v in a.items())
