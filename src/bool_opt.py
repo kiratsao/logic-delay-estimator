@@ -166,9 +166,9 @@ def _shallow_leaf_sig(leaf):
         nm = ident.get("text", "") if isinstance(ident, dict) else ""
         sels = n.get("selectors")
         if isinstance(sels, list):
-            if len(sels) == 1 and isinstance(sels[0], dict):
+            if len(sels) == 1 and isinstance(sels[0], synth_ir.AST_NODE_TYPES):
                 sel = sels[0].get("selector")
-                ex = _unparen(sel.get("expr") if isinstance(sel, dict) else sels[0].get("expr"))
+                ex = _unparen(sel.get("expr") if isinstance(sel, synth_ir.AST_NODE_TYPES) else sels[0].get("expr"))
                 if isinstance(ex, dict) and ex.get("kind") == "IntegerLiteralExpression":
                     lit = ex.get("literal")
                     if isinstance(lit, dict):

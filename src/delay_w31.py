@@ -568,19 +568,19 @@ def _w31_parked_scan(gmap, em):
                             _raw_sels = n.get("selectors")
                             if (not sym2 and isinstance(_raw_sels, list)
                                     and len(_raw_sels) == 1
-                                    and isinstance(_raw_sels[0], dict)
+                                    and isinstance(_raw_sels[0], synth_ir.AST_NODE_TYPES)
                                     and _raw_sels[0].get("kind") == "ElementSelect"):
                                 _es_sel = _raw_sels[0].get("selector")
-                                if (isinstance(_es_sel, dict)
+                                if (isinstance(_es_sel, synth_ir.AST_NODE_TYPES)
                                         and _es_sel.get("kind") == "BitSelect"
-                                        and isinstance(_es_sel.get("expr"), dict)
+                                        and isinstance(_es_sel.get("expr"), synth_ir.AST_NODE_TYPES)
                                         and _es_sel["expr"].get("kind") == "IntegerLiteralExpression"):
                                     local_hit[nid] = False
                                     dead_ids.add(nid)
                                     val_stack.append(False)
                                     continue
                             sels = [x for x in (_raw_sels or ())
-                                    if isinstance(x, dict)]
+                                    if isinstance(x, synth_ir.AST_NODE_TYPES)]
                             nm = extract_single_name(n) or ""
                             if nm and nm not in gmap:
                                 base = nm.split('[')[0]
@@ -773,14 +773,14 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                             local_deep = 1
                         for key in ("selectors", "select"):
                             v = cur.get(key)
-                            if isinstance(v, (dict, list)):
+                            if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                                 if (isinstance(v, list) and len(v) == 1
-                                        and isinstance(v[0], dict)
+                                        and isinstance(v[0], synth_ir.AST_NODE_TYPES)
                                         and v[0].get("kind") == "ElementSelect"):
                                     _es_s = v[0].get("selector")
-                                    if (isinstance(_es_s, dict)
+                                    if (isinstance(_es_s, synth_ir.AST_NODE_TYPES)
                                             and _es_s.get("kind") == "BitSelect"
-                                            and isinstance(_es_s.get("expr"), dict)
+                                            and isinstance(_es_s.get("expr"), synth_ir.AST_NODE_TYPES)
                                             and _es_s["expr"].get("kind") == "IntegerLiteralExpression"):
                                         if 1 > local_deep:
                                             local_deep = 1
@@ -1885,7 +1885,7 @@ def _w30_unparen_n(n):
 
 def _w30_opof(n):
     """The binary operator token of `n` ('' if `n` is not binary)."""
-    if not isinstance(n, dict) or not n.get("left") or not n.get("right"):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or not n.get("left") or not n.get("right"):
         return ""
     return get_text_safe(n.get("operatorToken", {})) or n.get("operator", "")
 
@@ -1893,7 +1893,7 @@ def _w30_opof(n):
 def _w30_is_self(o, base, kp):
     """`o` is literally base[kp]: one bit-select by a decimal literal (plain
     dict reads -- no hotspot-wrapped helper)."""
-    if not isinstance(o, dict) or o.get("kind") != "IdentifierSelectName":
+    if not isinstance(o, synth_ir.AST_NODE_TYPES) or o.get("kind") != "IdentifierSelectName":
         return False
     idt = o.get("identifier")
     if not isinstance(idt, dict) or idt.get("text") != base:
@@ -1957,7 +1957,7 @@ def _w30_link(node, op, base, k):
     if ls == rs:
         return "shape" if ls else None
     sn, lf = (l, r) if ls else (r, l)
-    if op != "^" and isinstance(lf, dict) and (
+    if op != "^" and isinstance(lf, synth_ir.AST_NODE_TYPES) and (
             get_text_safe(lf.get("operatorToken", {}))
             or lf.get("operator", "")) == op:
         return "shape"

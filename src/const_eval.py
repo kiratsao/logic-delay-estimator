@@ -187,7 +187,7 @@ _SAFE_UNSIGNED_LEAF_KINDS = frozenset({
 def eval_safe_unsigned_leaf_int(node, const_map=None):
     """Evaluate non-negative unsigned leaf const int; fail closed on compound/signed/cast/'1."""
     n = _unwrap_prop_seq_expr(node)
-    if not isinstance(n, dict) or n.get("kind", "") not in _SAFE_UNSIGNED_LEAF_KINDS:
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind", "") not in _SAFE_UNSIGNED_LEAF_KINDS:
         return None
     if contains_unsized_fill_one(n) or contains_cast_expression(n) or contains_signed_syntax(n):
         return None
@@ -198,7 +198,7 @@ def eval_safe_unsigned_leaf_int(node, const_map=None):
 def is_safe_zero_leaf(node, const_map=None):
     """True iff node is literal '0 or a safe unsigned leaf const equal to 0."""
     n = _unwrap_prop_seq_expr(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return False
     if n.get("kind") == "UnbasedUnsizedLiteralExpression":
         lit = n.get("literal")
@@ -208,7 +208,7 @@ def is_safe_zero_leaf(node, const_map=None):
 
 def _extract_sys_name(node):
     """Return system function text (e.g. '$clog2') if node is a SystemName."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return ""
     k = node.get("kind", "")
     if k == "SystemName":
@@ -224,12 +224,12 @@ def _extract_sys_name(node):
 def _extract_invocation_args(node):
     """Return list of unwrapped ordered argument expr dicts from InvocationExpression."""
     args_node = node.get("arguments")
-    if not isinstance(args_node, dict):
+    if not isinstance(args_node, synth_ir.AST_NODE_TYPES):
         return []
     params = args_node.get("parameters") or []
     out = []
     for p in params:
-        if not isinstance(p, dict):
+        if not isinstance(p, synth_ir.AST_NODE_TYPES):
             continue
         pk = p.get("kind", "")
         if pk in ("Comma", "CommaToken", "OpenParenthesisToken", "CloseParenthesisToken"):
@@ -244,7 +244,7 @@ def _extract_invocation_args(node):
 def _extract_bits_target_name(arg):
     """Extract identifier or scoped name text for `$bits(name)` lookups."""
     n = _unwrap_prop_seq_expr(arg)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return ""
     k = n.get("kind", "")
     if k == "IdentifierName":
@@ -399,13 +399,13 @@ def _r3_expr_text(node):
     'text' fields in order, trivia skipped)."""
     out = []
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             for k, v in n.items():
                 if k == "trivia":
                     continue
                 if k == "text" and isinstance(v, str):
                     out.append(v)
-                elif isinstance(v, (dict, list)):
+                elif isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     walk(v)
         elif isinstance(n, list):
             for it in n:
@@ -556,7 +556,7 @@ def _eval_const_sysfunc(node, const_map=None):
 def _is_explicitly_unsigned_const_node(node):
     """True if AST node is provably unsigned under IEEE 1800-2017."""
     n = _unwrap_prop_seq_expr(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return False
     k = n.get("kind", "")
     if k == "IntegerVectorExpression":
@@ -585,7 +585,7 @@ def _is_explicitly_unsigned_const_node(node):
         return (_is_explicitly_unsigned_const_node(n.get("left"))
                 or _is_explicitly_unsigned_const_node(n.get("right")))
     operand = n.get("operand")
-    if isinstance(operand, dict) and n.get("left") is None and n.get("right") is None:
+    if isinstance(operand, synth_ir.AST_NODE_TYPES) and n.get("left") is None and n.get("right") is None:
         op_tok = n.get("operatorToken", {})
         op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if op_text in ("!", "|", "&", "^", "~|", "~&", "~^", "^~"):
@@ -595,7 +595,7 @@ def _is_explicitly_unsigned_const_node(node):
         return False
     left = n.get("left")
     right = n.get("right")
-    if isinstance(left, dict) and isinstance(right, dict):
+    if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         op_tok = n.get("operatorToken", {})
         op_text = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if k == "PowerExpression" and not op_text:
@@ -613,7 +613,7 @@ def _is_explicitly_unsigned_const_node(node):
 def _sized_literal_width(node):
     """Return bit width (1..1024) for a sized based literal node, else None."""
     n = _unwrap_prop_seq_expr(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     k = n.get("kind", "")
     size_text = ""
@@ -653,10 +653,10 @@ def _eval_const_expr_select(node, const_map=None, param_types=None, _memo=None):
     if not isinstance(es, dict) or es.get("kind") != "ElementSelect":
         return None
     sel = es.get("selector")
-    if not isinstance(sel, dict):
+    if not isinstance(sel, synth_ir.AST_NODE_TYPES):
         return None
     base_expr = node.get("expr")
-    if not isinstance(base_expr, dict) or base_expr.get("__uninit_decl"):
+    if not isinstance(base_expr, synth_ir.AST_NODE_TYPES) or base_expr.get("__uninit_decl"):
         return None
     base_info = _sv_self_info(base_expr, const_map, param_types or {})
     if base_info is not None and base_info[0] is not None:
@@ -757,8 +757,8 @@ def _eval_const_int(node, const_map=None, _memo=None):
         if isinstance(sep, dict) and (sep.get("kind") == "DoubleColon" or sep.get("text") == "::"):
             l_node = _unwrap_prop_seq_expr(node.get("left"))
             r_node = _unwrap_prop_seq_expr(node.get("right"))
-            if (isinstance(l_node, dict) and l_node.get("kind") == "IdentifierName"
-                    and isinstance(r_node, dict) and r_node.get("kind") == "IdentifierName"):
+            if (isinstance(l_node, synth_ir.AST_NODE_TYPES) and l_node.get("kind") == "IdentifierName"
+                    and isinstance(r_node, synth_ir.AST_NODE_TYPES) and r_node.get("kind") == "IdentifierName"):
                 l_nm = get_text_safe(l_node.get("identifier", {}))
                 r_nm = get_text_safe(r_node.get("identifier", {}))
                 if l_nm and r_nm:
@@ -768,7 +768,7 @@ def _eval_const_int(node, const_map=None, _memo=None):
         left = node.get("left")
         inner = node.get("expression") or node.get("expr") or node.get("right") or {}
         val = _eval_const_int(inner, const_map, _memo=_memo)
-        if val is None or not isinstance(left, dict):
+        if val is None or not isinstance(left, synth_ir.AST_NODE_TYPES):
             return _done(None)
         lk = left.get("kind", "")
         builtin_widths = {
@@ -832,7 +832,7 @@ def _eval_const_int(node, const_map=None, _memo=None):
         return _done(res)
     if k == "ConditionalPredicate":
         conds = node.get("conditions") or []
-        if len(conds) == 1 and isinstance(conds[0], dict):
+        if len(conds) == 1 and isinstance(conds[0], synth_ir.AST_NODE_TYPES):
             c0 = conds[0]
             if c0.get("kind") not in ("", "ConditionalPattern"):
                 return _done(None)
@@ -1027,7 +1027,7 @@ def _const_node_explicit_width(node, const_map=None):
         return _const_node_explicit_width(n.get("inner") or n.get("expression") or n.get("expr"), const_map)
     if k == "CastExpression":
         left = n.get("left")
-        if isinstance(left, dict):
+        if isinstance(left, synth_ir.AST_NODE_TYPES):
             lk = left.get("kind", "")
             _bw_map = {"IntType": 32, "IntegerType": 32, "ShortIntType": 16, "LongIntType": 64, "ByteType": 8}
             if lk in _bw_map and not left.get("dimensions"):
@@ -1236,7 +1236,7 @@ def _sv_self_info(n, const_map, ptypes):
         return _sv_self_info(n.get("expression") or n.get("expr"), const_map, ptypes)
     if k == "ConditionalPredicate":
         conds = n.get("conditions") or []
-        if len(conds) == 1 and isinstance(conds[0], dict):
+        if len(conds) == 1 and isinstance(conds[0], synth_ir.AST_NODE_TYPES):
             c0 = conds[0]
             if c0.get("kind") not in ("", "ConditionalPattern"):
                 return None
@@ -1261,8 +1261,8 @@ def _sv_self_info(n, const_map, ptypes):
         if isinstance(sep, dict) and (sep.get("kind") == "DoubleColon" or sep.get("text") == "::"):
             l_node = _unwrap_prop_seq_expr(n.get("left"))
             r_node = _unwrap_prop_seq_expr(n.get("right"))
-            if (isinstance(l_node, dict) and l_node.get("kind") == "IdentifierName"
-                    and isinstance(r_node, dict) and r_node.get("kind") == "IdentifierName"):
+            if (isinstance(l_node, synth_ir.AST_NODE_TYPES) and l_node.get("kind") == "IdentifierName"
+                    and isinstance(r_node, synth_ir.AST_NODE_TYPES) and r_node.get("kind") == "IdentifierName"):
                 l_nm = get_text_safe(l_node.get("identifier", {}))
                 r_nm = get_text_safe(r_node.get("identifier", {}))
                 if l_nm and r_nm and _lookup_pkg_qual_param(f"{l_nm}::{r_nm}", const_map) is not None:
@@ -1271,7 +1271,7 @@ def _sv_self_info(n, const_map, ptypes):
     if k == "CastExpression":
         left = n.get("left")
         inner = n.get("expression") or n.get("expr") or n.get("right")
-        if not isinstance(left, dict) or not isinstance(inner, dict):
+        if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(inner, synth_ir.AST_NODE_TYPES):
             return None
         lk = left.get("kind", "")
         if lk in _SV_BUILTIN_WIDTHS:
@@ -1388,7 +1388,7 @@ def eval_const_sv_cond(node, const_map=None, param_types=None):
             return _eval_ctx(n.get("expression") or n.get("expr"), ctx_w, ctx_s)
         if k == "ConditionalPredicate":
             conds = n.get("conditions") or []
-            if len(conds) == 1 and isinstance(conds[0], dict):
+            if len(conds) == 1 and isinstance(conds[0], synth_ir.AST_NODE_TYPES):
                 c0 = conds[0]
                 if c0.get("kind") not in ("", "ConditionalPattern"):
                     return None

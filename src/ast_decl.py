@@ -2,6 +2,7 @@
 
 import re
 import fo4_state
+import synth_ir
 from utils import _psig_warn_once, _syntax_text, get_base_name, get_text_safe
 from const_eval import (
     _eval_const_int, _extract_invocation_args, _extract_sys_name, _r3_eval, _r3_expr_text,
@@ -11,12 +12,12 @@ from const_eval import (
 def _collect_enum_member_names(type_node):
     """Collect enumerator constant names from EnumType (including nested in structs/unions)."""
     names = set()
-    if not isinstance(type_node, dict):
+    if not isinstance(type_node, synth_ir.AST_NODE_TYPES):
         return names
     stack = [type_node]
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         ck = cur.get("kind", "")
         if ck == "EnumType":
@@ -27,9 +28,9 @@ def _collect_enum_member_names(type_node):
                         names.add(nm)
         elif ck in ("StructType", "UnionType", "StructUnionType"):
             for sm in (cur.get("members") or ()):
-                if isinstance(sm, dict):
+                if isinstance(sm, synth_ir.AST_NODE_TYPES):
                     sty = sm.get("type")
-                    if isinstance(sty, dict):
+                    if isinstance(sty, synth_ir.AST_NODE_TYPES):
                         stack.append(sty)
     return names
 
@@ -37,13 +38,13 @@ def _collect_enum_member_names(type_node):
 def _collect_pkg_import_names(node):
     """Collect imported item names (or '*' for unknown wildcard) from PackageImportDeclaration."""
     names = set()
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return names
     for item in (node.get("items") or ()):
         if not isinstance(item, dict) or item.get("kind") != "PackageImportItem":
             continue
         it = item.get("item")
-        if isinstance(it, dict):
+        if isinstance(it, synth_ir.AST_NODE_TYPES):
             if it.get("kind") == "Star" or get_text_safe(it) == "*":
                 pkg_nm = get_text_safe(item.get("package"))
                 pkg_syms = fo4_state._PKG_EXPORT_NAMES.get(pkg_nm) if pkg_nm else None
@@ -62,7 +63,7 @@ def _gen_direct_decl_names(members):
     """Return direct declaration and enum-member names introduced in `members`."""
     names = set()
     for m in (members if isinstance(members, list) else ()):
-        if not isinstance(m, dict):
+        if not isinstance(m, synth_ir.AST_NODE_TYPES):
             continue
         mk = m.get("kind", "")
         if mk in ("DataDeclaration", "NetDeclaration"):
@@ -130,7 +131,7 @@ _ONE_BIT_LOGICAL_KINDS = frozenset((
 
 def _fast_plain_lit_info(node):
     """Return (val, width, is_signed) for plain decimal or <w>'d/<w>'sd literals without full SV eval."""
-    if not isinstance(node, dict) or node.get("__uninit_decl"):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES) or node.get("__uninit_decl"):
         return None
     k = node.get("kind", "")
     if k == "IntegerLiteralExpression":
@@ -189,7 +190,7 @@ def _strip_shadow(mapping, names):
 def _direct_block_decl_names(stmt):
     """Return direct declaration and enum-member names from a block statement."""
     names = set()
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return names
     sk = stmt.get("kind", "")
     decls = None
@@ -227,14 +228,14 @@ def _param_unresolved_reason(init):
         return f"sysfunc:{m.group(0)}"
     if "::" in txt:
         return "package-scoped-ref"
-    if isinstance(init, dict) and init.get("kind") == "InvocationExpression":
+    if isinstance(init, synth_ir.AST_NODE_TYPES) and init.get("kind") == "InvocationExpression":
         return "function-call"
     return "unresolvable-expression"
 
 
 def _param_decl_type_info(type_node, const_map=None):
     """Return (bit_width, is_signed) for a parameter/localparam/int scalar type node, else None."""
-    if not isinstance(type_node, dict):
+    if not isinstance(type_node, synth_ir.AST_NODE_TYPES):
         return None
     tk = type_node.get("kind", "")
     dims = type_node.get("dimensions") or []
@@ -261,7 +262,7 @@ def _param_decl_type_info(type_node, const_map=None):
         is_signed = (stxt == "signed")
         if not dims:
             bw = 1
-        elif len(dims) == 1 and isinstance(dims[0], dict):
+        elif len(dims) == 1 and isinstance(dims[0], synth_ir.AST_NODE_TYPES):
             spec = dims[0].get("specifier")
             sel = spec.get("selector") if isinstance(spec, dict) and spec.get("kind") == "RangeDimensionSpecifier" else None
             if not isinstance(sel, dict) or sel.get("kind") != "SimpleRangeSelect":
@@ -283,7 +284,7 @@ def _apply_param_decl_type(val, type_node, const_map=None):
     """Apply IEEE 1800-2017 sec. 6.20.2 declared parameter type truncation, else fail closed (None)."""
     if val is None:
         return None
-    if not isinstance(type_node, dict):
+    if not isinstance(type_node, synth_ir.AST_NODE_TYPES):
         return val
     tk = type_node.get("kind", "")
     dims = type_node.get("dimensions") or []
@@ -317,13 +318,13 @@ def extract_param_types(mod_json, const_map=None):
     ))
 
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k in _skip:
                 return
             if k == "ParameterDeclarationStatement":
                 pd = n.get("parameter")
-                if isinstance(pd, dict):
+                if isinstance(pd, synth_ir.AST_NODE_TYPES):
                     walk(pd)
                 return
             if k == "ParameterDeclaration":
@@ -331,12 +332,12 @@ def extract_param_types(mod_json, const_map=None):
                 kw = get_text_safe(n.get("keyword", "")).strip().lower()
                 tinfo = _param_decl_type_info(ptype, const_map)
                 is_implicit = (
-                    isinstance(ptype, dict)
+                    isinstance(ptype, synth_ir.AST_NODE_TYPES)
                     and ptype.get("kind") == "ImplicitType"
                     and not (ptype.get("dimensions") or [])
                 )
                 for d in n.get("declarators") or []:
-                    if not isinstance(d, dict):
+                    if not isinstance(d, synth_ir.AST_NODE_TYPES):
                         continue
                     nm = get_text_safe(d.get("name"))
                     if not nm:
@@ -346,17 +347,17 @@ def extract_param_types(mod_json, const_map=None):
                         init = d.get("initializer")
                         if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                             init = init.get("expr")
-                        if isinstance(init, dict):
+                        if isinstance(init, synth_ir.AST_NODE_TYPES):
                             dt = infer_const_expr_type(init, const_map, out)
                     if dt is not None:
                         out[nm] = dt
                 return
             for kk, v in n.items():
-                if kk != "trivia" and isinstance(v, (dict, list)):
+                if kk != "trivia" and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     walk(v)
         elif isinstance(n, list):
             for it in n:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     walk(it)
 
     walk(mod_json)
@@ -366,12 +367,12 @@ def extract_param_types(mod_json, const_map=None):
 def _collect_module_local_nonparam_names(mod_json):
     """Collect direct non-parameter declaration names in a ModuleDeclaration JSON."""
     names = set()
-    if not isinstance(mod_json, dict):
+    if not isinstance(mod_json, synth_ir.AST_NODE_TYPES):
         return names
     hdr = mod_json.get("header")
-    if isinstance(hdr, dict):
+    if isinstance(hdr, synth_ir.AST_NODE_TYPES):
         plist = hdr.get("ports")
-        if isinstance(plist, dict):
+        if isinstance(plist, synth_ir.AST_NODE_TYPES):
             pk = plist.get("kind", "")
             for p in (plist.get("ports") or ()):
                 if not isinstance(p, dict) or p.get("kind") == "Comma":
@@ -380,19 +381,19 @@ def _collect_module_local_nonparam_names(mod_json):
                 if pk == "AnsiPortList":
                     if ppk in ("ImplicitAnsiPort", "ExplicitAnsiPort", "InterfacePort"):
                         dcl = p.get("declarator")
-                        nm = get_text_safe(dcl.get("name")) if isinstance(dcl, dict) else ""
+                        nm = get_text_safe(dcl.get("name")) if isinstance(dcl, synth_ir.AST_NODE_TYPES) else ""
                         if not nm:
                             nm = get_text_safe(p.get("name"))
                         if nm:
                             names.add(nm)
                 elif pk == "NonAnsiPortList":
                     ex = p.get("expr") if ppk == "NonAnsiPort" else p
-                    if isinstance(ex, dict):
+                    if isinstance(ex, synth_ir.AST_NODE_TYPES):
                         nm = get_text_safe(ex.get("identifier") if ex.get("kind") == "IdentifierName" else ex.get("name"))
                         if nm:
                             names.add(nm)
     for m in (mod_json.get("members") or ()):
-        if not isinstance(m, dict):
+        if not isinstance(m, synth_ir.AST_NODE_TYPES):
             continue
         mk = m.get("kind", "")
         if mk in ("DataDeclaration", "NetDeclaration", "PortDeclaration", "GenvarDeclaration"):
@@ -425,23 +426,23 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
     if scope_defaults:
         _own_decl_names = set()
         def _collect_own_names(n):
-            if isinstance(n, dict):
+            if isinstance(n, synth_ir.AST_NODE_TYPES):
                 kind = n.get("kind", "")
                 if kind in _PARAM_WALK_SKIP_KINDS:
                     return
                 if "Parameter" in kind and "Declaration" in kind:
                     for d in n.get("declarators", []) or []:
-                        if isinstance(d, dict):
+                        if isinstance(d, synth_ir.AST_NODE_TYPES):
                             nm = get_text_safe(d.get("name"))
                             if nm:
                                 _own_decl_names.add(nm)
                     return
                 for kk, v in n.items():
-                    if kk != "trivia" and isinstance(v, (dict, list)):
+                    if kk != "trivia" and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         _collect_own_names(v)
             elif isinstance(n, list):
                 for i in n:
-                    if isinstance(i, (dict, list)):
+                    if isinstance(i, synth_ir.AST_CONTAINER_TYPES):
                         _collect_own_names(i)
         _collect_own_names(mod_json)
         eval_env = {k: v for k, v in scope_defaults.items() if k not in _own_decl_names}
@@ -449,20 +450,20 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
     else:
         eval_env = params
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             kind = n.get("kind", "")
             if kind in _PARAM_WALK_SKIP_KINDS:
                 return
             if "Parameter" in kind and "Declaration" in kind:
                 for d in n.get("declarators", []) or []:
-                    if isinstance(d, dict):
+                    if isinstance(d, synth_ir.AST_NODE_TYPES):
                         nm = get_text_safe(d.get("name"))
                         if nm in override_keys or nm in _skip:
                             continue
                         init = d.get("initializer")
                         if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                             init = init.get("expr", {})
-                        if nm and isinstance(init, dict):
+                        if nm and isinstance(init, synth_ir.AST_NODE_TYPES):
                             val = _apply_param_decl_type(_eval_const_int(init, eval_env), n.get("type"), eval_env)
                             if val is not None:
                                 params[nm] = val
@@ -504,11 +505,11 @@ def extract_param_values(mod_json, overrides=None, skip_keys=None, scope_default
                                     _pu_rec["events"] += 1
                 return
             for kk, v in n.items():
-                if kk != "trivia" and isinstance(v, (dict, list)):
+                if kk != "trivia" and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     walk(v)
         elif isinstance(n, list):
             for i in n:
-                if isinstance(i, (dict, list)):
+                if isinstance(i, synth_ir.AST_CONTAINER_TYPES):
                     walk(i)
     walk(mod_json)
     return params
@@ -546,15 +547,15 @@ def _census_scan_wrapper_params(mod_json, kind, header_pmap):
 
     def scan_wrapper(wrapper):
         def walk(n):
-            if isinstance(n, dict):
+            if isinstance(n, synth_ir.AST_NODE_TYPES):
                 if n.get("kind") == "ParameterDeclaration":
                     for d in n.get("declarators", []) or []:
-                        if isinstance(d, dict):
+                        if isinstance(d, synth_ir.AST_NODE_TYPES):
                             nm = get_text_safe(d.get("name"))
                             init = d.get("initializer")
                             if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                                 init = init.get("expr", {})
-                            if nm and isinstance(init, dict):
+                            if nm and isinstance(init, synth_ir.AST_NODE_TYPES):
                                 val = _eval_const_int(init, local)
                                 if val is not None:
                                     local[nm] = val
@@ -577,7 +578,7 @@ def _census_scan_wrapper_params(mod_json, kind, header_pmap):
         walk(wrapper)
 
     def find_wrappers(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "ParameterDeclarationStatement":
                 scan_wrapper(n)
                 return
@@ -589,13 +590,13 @@ def _census_scan_wrapper_params(mod_json, kind, header_pmap):
 
 def _named_type_packed_selectors(type_node):
     """Return packed selector AST nodes embedded inside a NamedType's IdentifierSelectName."""
-    if not isinstance(type_node, dict) or type_node.get("kind") != "NamedType":
+    if not isinstance(type_node, synth_ir.AST_NODE_TYPES) or type_node.get("kind") != "NamedType":
         return []
     nm = type_node.get("name")
-    while isinstance(nm, dict) and nm.get("kind") in ("ScopedName", "ClassScopedName"):
+    while isinstance(nm, synth_ir.AST_NODE_TYPES) and nm.get("kind") in ("ScopedName", "ClassScopedName"):
         nm = nm.get("right")
-    if isinstance(nm, dict) and nm.get("kind") == "IdentifierSelectName":
-        return [s for s in (nm.get("selectors") or ()) if isinstance(s, dict)]
+    if isinstance(nm, synth_ir.AST_NODE_TYPES) and nm.get("kind") == "IdentifierSelectName":
+        return [s for s in (nm.get("selectors") or ()) if isinstance(s, synth_ir.AST_NODE_TYPES)]
     return []
 
 
@@ -617,7 +618,7 @@ def _extract_step_value(step_node, loop_var, const_map=None):
     indexed/struct step target (unsupported; falls through to None below,
     same as any other unrecognised form) must not silently inflate that
     pinned count."""
-    if not isinstance(step_node, dict):
+    if not isinstance(step_node, synth_ir.AST_NODE_TYPES):
         return None
     sk = step_node.get("kind", "")
     if sk in ("PostincrementExpression", "UnaryPreincrementExpression"):
@@ -634,7 +635,7 @@ def _extract_step_value(step_node, loop_var, const_map=None):
         if get_base_name(step_node.get("left", {})) != loop_var:
             return None
         rhs = step_node.get("right", {})
-        if not isinstance(rhs, dict): return None
+        if not isinstance(rhs, synth_ir.AST_NODE_TYPES): return None
         rk = rhs.get("kind", "")
         if rk not in ("AddExpression", "SubtractExpression"): return None
         if get_base_name(rhs.get("left", {})) != loop_var: return None
@@ -660,7 +661,7 @@ def _extract_loop_step(steps_field, loop_var, const_map=None):
         return 1, "empty-step"
     items = steps_field if isinstance(steps_field, list) else [steps_field]
     for it in items:
-        if isinstance(it, dict):
+        if isinstance(it, synth_ir.AST_NODE_TYPES):
             v = _extract_step_value(it, loop_var, const_map)
             if v is not None:
                 return (v, None) if v != 0 else (0, "step-zero")
@@ -730,19 +731,19 @@ def _w31_scope_lps(members):
     declares DIRECTLY (a `parameter` there is a localparam), in order."""
     out = []
     for m in members if isinstance(members, list) else ():
-        if not isinstance(m, dict) or m.get("kind") != "ParameterDeclarationStatement":
+        if not isinstance(m, synth_ir.AST_NODE_TYPES) or m.get("kind") != "ParameterDeclarationStatement":
             continue
         pd = m.get("parameter")
         if not isinstance(pd, dict) or pd.get("kind") != "ParameterDeclaration":
             continue
         for d in pd.get("declarators", []) or []:
-            if not isinstance(d, dict):
+            if not isinstance(d, synth_ir.AST_NODE_TYPES):
                 continue
             nm = get_text_safe(d.get("name"))
             init = d.get("initializer")
             if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                 init = init.get("expr", {})
-            if nm and isinstance(init, dict):
+            if nm and isinstance(init, synth_ir.AST_NODE_TYPES):
                 out.append((nm, init))
     return out
 
@@ -751,20 +752,20 @@ def _w31_scope_lps_typed(members):
     """[(name, initializer expr, type_node), ...] for generate-scope localparams."""
     out = []
     for m in members if isinstance(members, list) else ():
-        if not isinstance(m, dict) or m.get("kind") != "ParameterDeclarationStatement":
+        if not isinstance(m, synth_ir.AST_NODE_TYPES) or m.get("kind") != "ParameterDeclarationStatement":
             continue
         pd = m.get("parameter")
         if not isinstance(pd, dict) or pd.get("kind") != "ParameterDeclaration":
             continue
         ptype = pd.get("type")
         for d in pd.get("declarators", []) or []:
-            if not isinstance(d, dict):
+            if not isinstance(d, synth_ir.AST_NODE_TYPES):
                 continue
             nm = get_text_safe(d.get("name"))
             init = d.get("initializer")
             if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                 init = init.get("expr", {})
-            if nm and isinstance(init, dict):
+            if nm and isinstance(init, synth_ir.AST_NODE_TYPES):
                 out.append((nm, init, ptype))
     return out
 
@@ -787,7 +788,7 @@ def _w31_eval_lps(lps, cm, out_types=None, param_types=None):
         vals[nm] = v
         cm[nm] = v
         tinfo = _param_decl_type_info(ptype, cm)
-        if (tinfo is None and isinstance(ptype, dict)
+        if (tinfo is None and isinstance(ptype, synth_ir.AST_NODE_TYPES)
                 and ptype.get("kind") == "ImplicitType"
                 and not (ptype.get("dimensions") or [])):
             tinfo = infer_const_expr_type(init, cm, pt)
@@ -839,7 +840,7 @@ def _extract_genvar_bounds(node, const_map=None, record_census=True):
     stop = node.get("stopExpr", {})
     bound = None
     cmp_op = None
-    if isinstance(stop, dict):
+    if isinstance(stop, synth_ir.AST_NODE_TYPES):
         sk = stop.get("kind", "")
         if "LessThanEqual" in sk: cmp_op = "<="
         elif "Less" in sk: cmp_op = "<"
@@ -905,7 +906,7 @@ def _loop_body_decl_names(body_json):
     # unroll frame collects its locals.
     out = set()
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k == "ForLoopStatement":
                 return  # inner loop's unroll frame handles its own locals
@@ -951,17 +952,17 @@ def _unwrap_prop_seq(node):
     expression -- left alone (it cannot be a function actual anyway).
     """
     for _ in range(2):
-        if not isinstance(node, dict):
+        if not isinstance(node, synth_ir.AST_NODE_TYPES):
             return node
         k = node.get("kind")
         if k == "SimplePropertyExpr":
             inner = node.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 node = inner
                 continue
         elif k == "SimpleSequenceExpr" and not node.get("repetition"):
             inner = node.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 node = inner
                 continue
         break
@@ -970,12 +971,12 @@ def _unwrap_prop_seq(node):
 
 def _genblock_label(block):
     """Begin-block label of a GenerateBlock (e.g. 'gen_or'). '' if anonymous."""
-    if not isinstance(block, dict):
+    if not isinstance(block, synth_ir.AST_NODE_TYPES):
         return ""
     bn = block.get("beginName")
-    if isinstance(bn, dict):
+    if isinstance(bn, synth_ir.AST_NODE_TYPES):
         nm = bn.get("name")
-        if isinstance(nm, dict):
+        if isinstance(nm, synth_ir.AST_NODE_TYPES):
             txt = (nm.get("text", "") or "").strip()
             if txt.startswith("\\"):
                 txt = txt[1:]
@@ -1009,7 +1010,7 @@ def _r3_dims_of(type_node, pmap, expr_flag=None, mod_name=None):
     _dim_sels = []
     for d in (type_node or {}).get("dimensions", []) or []:
         _dim_sels.append(((d.get("specifier") or {}).get("selector")) or {})
-    if isinstance(type_node, dict) and type_node.get("kind") == "NamedType":
+    if isinstance(type_node, synth_ir.AST_NODE_TYPES) and type_node.get("kind") == "NamedType":
         for s in _named_type_packed_selectors(type_node):
             _dim_sels.append((s.get("selector") if s.get("kind") == "ElementSelect" else s) or {})
     for sel in _dim_sels:
@@ -1036,25 +1037,25 @@ def _r3_dims_of(type_node, pmap, expr_flag=None, mod_name=None):
 def _r3_type_name(type_node):
     """LAST identifier text of a NamedType's name (handles pkg::t scoped
     names and skips packed selector bounds), else None."""
-    if not isinstance(type_node, dict) or type_node.get("kind") != "NamedType":
+    if not isinstance(type_node, synth_ir.AST_NODE_TYPES) or type_node.get("kind") != "NamedType":
         return None
     nm = type_node.get("name")
-    while isinstance(nm, dict) and nm.get("kind") in ("ScopedName", "ClassScopedName"):
+    while isinstance(nm, synth_ir.AST_NODE_TYPES) and nm.get("kind") in ("ScopedName", "ClassScopedName"):
         nm = nm.get("right")
-    if isinstance(nm, dict) and nm.get("kind") in ("IdentifierName", "IdentifierSelectName"):
+    if isinstance(nm, synth_ir.AST_NODE_TYPES) and nm.get("kind") in ("IdentifierName", "IdentifierSelectName"):
         ident = nm.get("identifier")
         if isinstance(ident, dict) and ident.get("text"):
             return ident["text"]
     last = [None]
 
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "Identifier" and n.get("text"):
                 last[0] = n["text"]
             for k, v in n.items():
                 if k == "selectors":
                     continue
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     walk(v)
         elif isinstance(n, list):
             for it in n:
@@ -1078,11 +1079,11 @@ def _w19_collect_param_leaves(mod_json):
     Enum MEMBERS are not ParameterDeclarations, so genuine members are
     unaffected."""
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             kind = n.get("kind", "")
             if "Parameter" in kind and "Declaration" in kind:
                 for d in n.get("declarators", []) or []:
-                    if isinstance(d, dict):
+                    if isinstance(d, synth_ir.AST_NODE_TYPES):
                         nm = get_text_safe(d.get("name"))
                         if nm:
                             fo4_state._W19_PARAM_LEAVES.add(nm)
@@ -1105,7 +1106,7 @@ def _extract_pkg_import_pairs(items):
                 continue
             pkg = get_text_safe(pit.get("package"))
             item_n = pit.get("item")
-            if not isinstance(item_n, dict) or not pkg:
+            if not isinstance(item_n, synth_ir.AST_NODE_TYPES) or not pkg:
                 continue
             nm = "*" if (item_n.get("kind") == "Star" or get_text_safe(item_n) == "*") else get_text_safe(item_n)
             if nm:
@@ -1175,7 +1176,7 @@ def _r3_types_equiv(a, b, types_tab, pkg_tab, depth=0):
         return False
     if a == b:
         return True
-    if not isinstance(a, dict) or not isinstance(b, dict):
+    if not isinstance(a, synth_ir.AST_NODE_TYPES) or not isinstance(b, synth_ir.AST_NODE_TYPES):
         return False
     ka, kb = a.get("k"), b.get("k")
     if ka != kb or ka == "conflict":
@@ -1184,8 +1185,8 @@ def _r3_types_equiv(a, b, types_tab, pkg_tab, depth=0):
         return False
 
     def _lk(tn):
-        ent = types_tab.get(tn) if isinstance(types_tab, dict) else None
-        if ent is None and isinstance(pkg_tab, dict):
+        ent = types_tab.get(tn) if isinstance(types_tab, synth_ir.AST_NODE_TYPES) else None
+        if ent is None and isinstance(pkg_tab, synth_ir.AST_NODE_TYPES):
             ent = pkg_tab.get(tn)
         return ent
 
@@ -1227,28 +1228,28 @@ _R3_TYPE_NODE_KINDS = frozenset((
 
 def _is_unqual_named_type(ty):
     """True iff `ty` is an unqualified NamedType (not pkg::t)."""
-    if not isinstance(ty, dict) or ty.get("kind") != "NamedType":
+    if not isinstance(ty, synth_ir.AST_NODE_TYPES) or ty.get("kind") != "NamedType":
         return False
     nm = ty.get("name")
-    return not (isinstance(nm, dict) and nm.get("kind") in ("ScopedName", "ClassScopedName"))
+    return not (isinstance(nm, synth_ir.AST_NODE_TYPES) and nm.get("kind") in ("ScopedName", "ClassScopedName"))
 
 
 def _has_bits_call(node):
     """Fast iterative check for any `$bits` invocation inside `node`."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return False
     stack = [node]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind") == "InvocationExpression" and _extract_sys_name(cur.get("left")) == "$bits":
                 return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -1300,8 +1301,8 @@ def _eval_r3_type_name_bits(tname, mod_types, pkg_types, depth=0):
     """Look up `tname` in mod_types then pkg_types and return its packed bit-width."""
     if depth > 8 or not tname:
         return None
-    ent = mod_types.get(tname) if isinstance(mod_types, dict) else None
-    if ent is None and isinstance(pkg_types, dict):
+    ent = mod_types.get(tname) if isinstance(mod_types, synth_ir.AST_NODE_TYPES) else None
+    if ent is None and isinstance(pkg_types, synth_ir.AST_NODE_TYPES):
         ent = pkg_types.get(tname)
     return _eval_r3_type_entry_bits(ent, mod_types, pkg_types, depth + 1)
 
@@ -1338,10 +1339,10 @@ def _eval_r3_decl_entry_shape(entry, mod_types, pkg_types, depth=0):
     while cur is not None:
         if depth > 8:
             return None
-        ent = mod_types.get(cur) if isinstance(mod_types, dict) else None
-        if ent is None and isinstance(pkg_types, dict):
+        ent = mod_types.get(cur) if isinstance(mod_types, synth_ir.AST_NODE_TYPES) else None
+        if ent is None and isinstance(pkg_types, synth_ir.AST_NODE_TYPES):
             ent = pkg_types.get(cur)
-        if not isinstance(ent, dict) or ent.get("upd"):
+        if not isinstance(ent, synth_ir.AST_NODE_TYPES) or ent.get("upd"):
             return None
         k = ent.get("k")
         if k == "alias":
@@ -1372,7 +1373,7 @@ def _eval_r3_decl_entry_shape(entry, mod_types, pkg_types, depth=0):
 
 def _eval_type_node_bits_readonly(ty, cur_pm, cur_types, mod_types, pkg_types, depth=0):
     """Evaluate packed bit-width of an AST type node without mutating global tables."""
-    if depth > 8 or not isinstance(ty, dict):
+    if depth > 8 or not isinstance(ty, synth_ir.AST_NODE_TYPES):
         return None
     k = ty.get("kind", "")
     if k in _R3_ATOM_DIMS:
@@ -1390,7 +1391,7 @@ def _eval_type_node_bits_readonly(ty, cur_pm, cur_types, mod_types, pkg_types, d
         tkey = (cur_types.get(raw_tn, raw_tn) if _is_unqual_named_type(ty) and cur_types else raw_tn)
         tw = (
             _eval_r3_type_entry_bits(tkey, mod_types, pkg_types, depth + 1)
-            if isinstance(tkey, dict)
+            if isinstance(tkey, synth_ir.AST_NODE_TYPES)
             else _eval_r3_type_name_bits(tkey, mod_types, pkg_types, depth + 1)
         )
         if tw is None:
@@ -1402,7 +1403,7 @@ def _eval_type_node_bits_readonly(ty, cur_pm, cur_types, mod_types, pkg_types, d
     if k in ("StructType", "UnionType"):
         total, mx = 0, 0
         for m in ty.get("members", []) or []:
-            if not isinstance(m, dict) or m.get("kind") != "StructUnionMember":
+            if not isinstance(m, synth_ir.AST_NODE_TYPES) or m.get("kind") != "StructUnionMember":
                 continue
             mw = _eval_type_node_bits_readonly(
                 m.get("type"), cur_pm, cur_types, mod_types, pkg_types, depth + 1
@@ -1410,7 +1411,7 @@ def _eval_type_node_bits_readonly(ty, cur_pm, cur_types, mod_types, pkg_types, d
             if mw is None:
                 return None
             for dcl in m.get("declarators", []) or []:
-                if not isinstance(dcl, dict):
+                if not isinstance(dcl, synth_ir.AST_NODE_TYPES):
                     continue
                 if dcl.get("dimensions"):
                     return None
@@ -1453,12 +1454,12 @@ def _eval_bits_call_in_scope(arg_node, cur_pm, cur_types, mod_types, pkg_types,
                              mod_decls=None, mod_name=""):
     """Evaluate `$bits(arg_node)` using lexical typedefs, module/package types, and decls."""
     arg = _unwrap_prop_seq(arg_node)
-    while isinstance(arg, dict) and arg.get("kind") == "ParenthesizedExpression":
+    while isinstance(arg, synth_ir.AST_NODE_TYPES) and arg.get("kind") == "ParenthesizedExpression":
         nxt = arg.get("expression") or arg.get("expr")
-        if not isinstance(nxt, dict):
+        if not isinstance(nxt, synth_ir.AST_NODE_TYPES):
             break
         arg = _unwrap_prop_seq(nxt)
-    if not isinstance(arg, dict):
+    if not isinstance(arg, synth_ir.AST_NODE_TYPES):
         return None
     ak = arg.get("kind", "")
     if ak == "IdentifierName":
@@ -1467,18 +1468,18 @@ def _eval_bits_call_in_scope(arg_node, cur_pm, cur_types, mod_types, pkg_types,
             return None
         if cur_types and nm in cur_types:
             tkey = cur_types[nm]
-            if isinstance(tkey, dict):
+            if isinstance(tkey, synth_ir.AST_NODE_TYPES):
                 return _eval_r3_type_entry_bits(tkey, mod_types, pkg_types)
             return _eval_r3_type_name_bits(tkey, mod_types, pkg_types)
-        if isinstance(mod_types, dict) and nm in mod_types:
+        if isinstance(mod_types, synth_ir.AST_NODE_TYPES) and nm in mod_types:
             tw = _eval_r3_type_name_bits(nm, mod_types, pkg_types)
             if tw is not None:
                 return tw
-        if isinstance(pkg_types, dict) and nm in pkg_types:
+        if isinstance(pkg_types, synth_ir.AST_NODE_TYPES) and nm in pkg_types:
             tw = _eval_r3_type_name_bits(nm, mod_types, pkg_types)
             if tw is not None:
                 return tw
-        if isinstance(mod_decls, dict) and nm in mod_decls:
+        if isinstance(mod_decls, synth_ir.AST_NODE_TYPES) and nm in mod_decls:
             return _eval_r3_decl_entry_bits(mod_decls[nm], mod_types, pkg_types)
         return None
     if ak == "ScopedName":
@@ -1486,10 +1487,10 @@ def _eval_bits_call_in_scope(arg_node, cur_pm, cur_types, mod_types, pkg_types,
         left_nm = get_text_safe(arg.get("left"))
         if not tn:
             return None
-        if left_nm and mod_name and left_nm == mod_name and isinstance(mod_types, dict) and tn in mod_types:
+        if left_nm and mod_name and left_nm == mod_name and isinstance(mod_types, synth_ir.AST_NODE_TYPES) and tn in mod_types:
             return _eval_r3_type_name_bits(tn, mod_types, pkg_types)
         return _eval_r3_type_entry_bits(
-            pkg_types.get(tn) if isinstance(pkg_types, dict) else None, mod_types, pkg_types
+            pkg_types.get(tn) if isinstance(pkg_types, synth_ir.AST_NODE_TYPES) else None, mod_types, pkg_types
         )
     if ak in _R3_TYPE_NODE_KINDS or ak in _R3_ATOM_DIMS:
         return _eval_type_node_bits_readonly(arg, cur_pm, cur_types, mod_types, pkg_types)
@@ -1503,7 +1504,7 @@ def _subst_bits_in_expr(expr_node, cur_pm, cur_types, mod_types, pkg_types,
         return expr_node
 
     def _rw(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "InvocationExpression" and _extract_sys_name(n.get("left")) == "$bits":
                 args = _extract_invocation_args(n)
                 if len(args) == 1:
@@ -1517,7 +1518,7 @@ def _subst_bits_in_expr(expr_node, cur_pm, cur_types, mod_types, pkg_types,
             changed = False
             out = {}
             for k, v in n.items():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     nv = _rw(v)
                     if nv is not v:
                         changed = True
@@ -1529,7 +1530,7 @@ def _subst_bits_in_expr(expr_node, cur_pm, cur_types, mod_types, pkg_types,
             changed = False
             out = []
             for it in n:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     nit = _rw(it)
                     if nit is not it:
                         changed = True
@@ -1584,19 +1585,19 @@ def _eval_block_lps_with_bits(typed_lps, block_typedefs, cm, out_types=None, par
     lps_list = list(typed_lps or ())
     tds_list = list(block_typedefs or ())
     loc_pm = dict(cm or {})
-    cm_clean = dict(cm) if isinstance(cm, dict) else cm
+    cm_clean = dict(cm) if isinstance(cm, synth_ir.AST_NODE_TYPES) else cm
     loc_types = _resolve_lexical_typedef_map(mod_types, pkg_types)
     for tn, _ty, _tupd in tds_list:
         loc_types[tn] = {"k": "conflict"}
     for tn in loc_types:
         loc_pm.pop(f"__bits__{tn}", None)
-        if isinstance(cm_clean, dict):
+        if isinstance(cm_clean, synth_ir.AST_NODE_TYPES):
             cm_clean.pop(f"__bits__{tn}", None)
     for entry in lps_list:
         _lnm = entry[0]
         loc_pm.pop(_lnm, None)
         loc_pm.pop(f"__bits__{_lnm}", None)
-        if isinstance(cm_clean, dict):
+        if isinstance(cm_clean, synth_ir.AST_NODE_TYPES):
             cm_clean.pop(_lnm, None)
             cm_clean.pop(f"__bits__{_lnm}", None)
     rw_map = {}
@@ -1643,7 +1644,7 @@ def _collect_block_typedefs(items):
         if isinstance(it, dict) and it.get("kind") == "TypedefDeclaration":
             tn = ((it.get("name") or {}).get("text")) or ""
             ty = it.get("type")
-            if tn and isinstance(ty, dict):
+            if tn and isinstance(ty, synth_ir.AST_NODE_TYPES):
                 out.append((tn, ty, len(it.get("dimensions") or [])))
     return out
 
@@ -1661,7 +1662,7 @@ def _block_typedef_bits_map(tds, cm):
         if tupd:
             continue
         ent = td_map.get(tn)
-        if isinstance(ent, dict) and ent.get("k") == "alias" and ent.get("base") is None:
+        if isinstance(ent, synth_ir.AST_NODE_TYPES) and ent.get("k") == "alias" and ent.get("base") is None:
             dims = ent.get("dims")
             if dims and len(dims) == 1 and isinstance(dims[0], int) and dims[0] > 0:
                 out[f"__bits__{tn}"] = dims[0]
@@ -1707,28 +1708,28 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
     )
 
     def _collect_top_decls(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             nk = n.get("kind", "")
             if nk in _NESTED_PARAM_SCOPES:
                 return
             if nk == "ParameterDeclaration":
                 for d in n.get("declarators", []) or []:
-                    if not isinstance(d, dict):
+                    if not isinstance(d, synth_ir.AST_NODE_TYPES):
                         continue
                     nm = ((d.get("name") or {}).get("text")) or ""
                     init = d.get("initializer")
-                    if isinstance(init, dict) \
+                    if isinstance(init, synth_ir.AST_NODE_TYPES) \
                             and init.get("kind") == "EqualsValueClause":
                         init = init.get("expr")
-                    if nm and isinstance(init, dict):
+                    if nm and isinstance(init, synth_ir.AST_NODE_TYPES):
                         _pend.append((nm, init, n.get("type")))
                 return
             if nk == "TypedefDeclaration":
                 tn = ((n.get("name") or {}).get("text")) or ""
-                if tn and isinstance(n.get("type"), dict):
+                if tn and isinstance(n.get("type"), synth_ir.AST_NODE_TYPES):
                     _top_tds.append((tn, n.get("type"), len(n.get("dimensions") or [])))
             for v in n.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     _collect_top_decls(v)
         elif isinstance(n, list):
             for it in n:
@@ -1764,7 +1765,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
             (dims, updims, tname, mod_name))
 
     def _entry_has_none_dims(ent):
-        if not isinstance(ent, dict):
+        if not isinstance(ent, synth_ir.AST_NODE_TYPES):
             return False
         if "dims" in ent and ent["dims"] is None:
             return True
@@ -1812,7 +1813,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
         if k in ("StructType", "UnionType"):
             members = {}
             for m in ty.get("members", []) or []:
-                if not (isinstance(m, dict)
+                if not (isinstance(m, synth_ir.AST_NODE_TYPES)
                         and m.get("kind") == "StructUnionMember"):
                     continue
                 mdims, mtname = typeref(m.get("type"),
@@ -1945,7 +1946,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
         local_tds = []
         own_names = set()
         for it in (items or ()):
-            if not isinstance(it, dict):
+            if not isinstance(it, synth_ir.AST_NODE_TYPES):
                 continue
             ik = it.get("kind", "")
             if ik == "PackageImportDeclaration":
@@ -1953,14 +1954,14 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                 continue
             if ik == "TypedefDeclaration":
                 tn = ((it.get("name") or {}).get("text")) or ""
-                if tn and isinstance(it.get("type"), dict):
+                if tn and isinstance(it.get("type"), synth_ir.AST_NODE_TYPES):
                     local_tds.append((tn, it.get("type"), len(it.get("dimensions") or [])))
                 continue
             pd = it.get("parameter") if ik == "ParameterDeclarationStatement" else it
             if isinstance(pd, dict) and pd.get("kind") == "ParameterDeclaration":
                 pd_ty = pd.get("type")
                 for d in (pd.get("declarators") or ()):
-                    if not isinstance(d, dict):
+                    if not isinstance(d, synth_ir.AST_NODE_TYPES):
                         continue
                     nm = ((d.get("name") or {}).get("text")) or ""
                     if not nm:
@@ -1969,7 +1970,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                     init = d.get("initializer")
                     if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                         init = init.get("expr")
-                    if isinstance(init, dict):
+                    if isinstance(init, synth_ir.AST_NODE_TYPES):
                         local_pds.append((nm, init, pd_ty))
         if not imp_vals and not imp_shadow and not local_pds and not local_tds:
             return cur_pm, cur_types, {}
@@ -2029,7 +2030,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
             cur_pm = pm2
         if cur_types is None:
             cur_types = _top_types
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k == "LoopGenerate":
                 _gv, _ginit, _gbnd, _gcmp, _gstep, _greason = _extract_genvar_bounds(
@@ -2046,7 +2047,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         _gn += 1
                     if len(_gvals) > 64:
                         _gvals = [_gvals[0], _gvals[-1]]
-                    if _gvals and isinstance(n.get("block"), dict):
+                    if _gvals and isinstance(n.get("block"), synth_ir.AST_NODE_TYPES):
                         for _iv in _gvals:
                             _gpm = dict(cur_pm)
                             _gpm[_gv] = _iv
@@ -2060,7 +2061,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                 )
                 _merge_nested_derived(loc_der)
                 for v in n.values():
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         walk(v, loc_pm, loc_types, sub_bid)
                 return
             if k == "SequentialBlockStatement":
@@ -2071,7 +2072,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                 )
                 _merge_nested_derived(loc_der)
                 for v in n.values():
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         walk(v, loc_pm, loc_types, sub_bid)
                 return
             if k in ("FunctionDeclaration", "TaskDeclaration"):
@@ -2082,7 +2083,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                 )
                 _merge_nested_derived(loc_der)
                 for fk, fv in n.items():
-                    if isinstance(fv, (dict, list)):
+                    if isinstance(fv, synth_ir.AST_CONTAINER_TYPES):
                         if fk == "items":
                             walk(fv, loc_pm, loc_types, sub_bid)
                         else:
@@ -2129,7 +2130,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
             elif k == "AnsiPortList":
                 prev_ty = None
                 for port in n.get("ports", []) or []:
-                    if not isinstance(port, dict):
+                    if not isinstance(port, synth_ir.AST_NODE_TYPES):
                         continue
                     pk = port.get("kind", "")
                     if pk == "Comma":
@@ -2144,7 +2145,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         has_dir = bool(get_text_safe(hdr.get("direction")))
                         has_net = bool(get_text_safe(hdr.get("netType")))
                         has_var = bool(get_text_safe(hdr.get("varKeyword")))
-                        is_implicit = (isinstance(orig_ty, dict)
+                        is_implicit = (isinstance(orig_ty, synth_ir.AST_NODE_TYPES)
                                        and orig_ty.get("kind") == "ImplicitType")
                         has_implicit_qual = (is_implicit
                                              and bool(orig_ty.get("dimensions")
@@ -2171,7 +2172,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                         nm = ((dcl.get("name") or {}).get("text")) or ""
                         upd = len((dcl.get("dimensions") or []))
                         record_decl(nm, dims, upd, tname, _ef[0])
-                        if not inherited and isinstance(orig_ty, dict):
+                        if not inherited and isinstance(orig_ty, synth_ir.AST_NODE_TYPES):
                             walk(orig_ty, cur_pm, cur_types, blk_id)
                     elif pk in ("ExplicitAnsiPort", "InterfacePort"):
                         prev_ty = None
@@ -2191,7 +2192,7 @@ def extract_decl_widths(mod_json, mod_name, pmap, use_pkg_params=True):
                                   len(n.get("dimensions") or []),
                                   cur_pm=cur_pm, cur_types=cur_types, blk_id=blk_id)
             for v in n.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     walk(v, cur_pm, cur_types, blk_id)
         elif isinstance(n, list):
             for it in n:
@@ -2213,10 +2214,10 @@ def parse_module_interface(mod_json, port_dict, inst_list):
     Mutates its out-params; returns None."""
     header = mod_json.get("header", {})
     ports = header.get("ports", {})
-    if isinstance(ports, dict) and ports.get("kind") == "AnsiPortList":
+    if isinstance(ports, synth_ir.AST_NODE_TYPES) and ports.get("kind") == "AnsiPortList":
         prev_dir = None
         for port in ports.get("ports", []):
-            if isinstance(port, dict) and port.get("kind") in ["ImplicitAnsiPort", "ExplicitAnsiPort", "InterfacePort"]:
+            if isinstance(port, synth_ir.AST_NODE_TYPES) and port.get("kind") in ["ImplicitAnsiPort", "ExplicitAnsiPort", "InterfacePort"]:
                 pk = port.get("kind")
                 port_header = port.get("header", {})
                 raw_dir = get_text_safe(port_header.get("direction"))
@@ -2254,7 +2255,7 @@ def parse_module_interface(mod_json, port_dict, inst_list):
         if not isinstance(members, list):
             return
         for item in members:
-            if isinstance(item, dict) and item.get("kind") in (
+            if isinstance(item, synth_ir.AST_NODE_TYPES) and item.get("kind") in (
                 "LoopGenerate", "IfGenerate", "CaseGenerate", "GenerateBlock",
             ):
                 ord_ref[0] += 1
@@ -2265,7 +2266,7 @@ def parse_module_interface(mod_json, port_dict, inst_list):
     def walk_body(node, in_gen=False, gen_shadow=frozenset(), gen_path=(), ord_ref=None, arm_ref=None):
         if ord_ref is None:
             ord_ref = [0]
-        if isinstance(node, dict):
+        if isinstance(node, synth_ir.AST_NODE_TYPES):
             kind = node.get("kind", "")
             # Track generate-construct ancestry: instances under a loop/if/case
             # generate are composed LAZILY (deferred to first trace touch, see
@@ -2286,7 +2287,7 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                 if arm_ref is None:
                     arm_ref = [0]
                 _blk = node.get("block")
-                if isinstance(_blk, dict):
+                if isinstance(_blk, synth_ir.AST_NODE_TYPES):
                     if _blk.get("kind") in ("IfGenerate", "CaseGenerate"):
                         walk_body(_blk, True, gen_shadow, gen_path, ord_ref, arm_ref)
                     else:
@@ -2294,9 +2295,9 @@ def parse_module_interface(mod_json, port_dict, inst_list):
                         arm_ref[0] += 1
                         _walk_gen_branch(_blk, "blk", _genblock_label(_blk), ord_ref[0], _aidx, True, gen_shadow, gen_path)
                 _ec = node.get("elseClause")
-                if isinstance(_ec, dict):
+                if isinstance(_ec, synth_ir.AST_NODE_TYPES):
                     _inner = _ec.get("clause") if _ec.get("kind") == "ElseClause" else _ec
-                    if isinstance(_inner, dict):
+                    if isinstance(_inner, synth_ir.AST_NODE_TYPES):
                         if _inner.get("kind") in ("IfGenerate", "CaseGenerate"):
                             walk_body(_inner, True, gen_shadow, gen_path, ord_ref, arm_ref)
                         else:
@@ -2307,14 +2308,14 @@ def parse_module_interface(mod_json, port_dict, inst_list):
             if kind == "CaseGenerate":
                 if arm_ref is None:
                     arm_ref = [0]
-                _cg_items = [it for it in (node.get("items") or ()) if isinstance(it, dict)]
+                _cg_items = [it for it in (node.get("items") or ()) if isinstance(it, synth_ir.AST_NODE_TYPES)]
                 _ordered_items = (
                     [it for it in _cg_items if it.get("kind") != "DefaultCaseItem"]
                     + [it for it in _cg_items if it.get("kind") == "DefaultCaseItem"]
                 )
                 for _it in _ordered_items:
                     _cl = _it.get("clause") or _it.get("block") or _it.get("statement")
-                    if isinstance(_cl, dict):
+                    if isinstance(_cl, synth_ir.AST_NODE_TYPES):
                         if _cl.get("kind") in ("IfGenerate", "CaseGenerate"):
                             walk_body(_cl, True, gen_shadow, gen_path, ord_ref, arm_ref)
                         else:

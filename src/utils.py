@@ -331,7 +331,7 @@ def _first_signal_name(node, _depth=0, _visited=None):
 
 
 def extract_single_name(node):
-    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "IdentifierName":
         ident = node.get("identifier")
         return ident.get("text", "") if isinstance(ident, dict) else ""
     return _first_signal_name(node)
@@ -710,7 +710,7 @@ def _psig_warn_summary(logger):
 
 def _syntax_text(n):
     """Concatenated token text of a syntax-JSON subtree (trivia excluded)."""
-    if isinstance(n, dict):
+    if isinstance(n, synth_ir.AST_NODE_TYPES):
         t = n.get("text")
         return (t if isinstance(t, str) else "") + "".join(
             _syntax_text(v) for k, v in n.items() if k != "trivia")

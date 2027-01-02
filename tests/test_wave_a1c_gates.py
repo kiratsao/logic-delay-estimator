@@ -341,6 +341,21 @@ class WaveA1cGatesTest(unittest.TestCase):
         self.assertEqual(dt, dd)
         self.assertEqual(st_t, st_d)
 
+        # 5. Regression: register_assignment must accept all Family 1 SynthNode classes.
+        # Mutation caught: register_assignment checking isinstance(rhs_json, dict)
+        # silently drops PortCrossing, ArtificialPopcount, and InlinedStructReturn.
+        import ast_subst
+        tmp_map = {}
+        ast_subst.register_assignment("sig_pop", samples[0], tmp_map)
+        ast_subst.register_assignment("sig_pc", typed_pc, tmp_map)
+        ast_subst.register_assignment("sig_sr", samples[2], tmp_map)
+        self.assertIs(tmp_map.get("sig_pop"), samples[0])
+        self.assertIs(tmp_map.get("sig_pc"), typed_pc)
+        self.assertTrue(
+            any(k == "sig_sr" or k.startswith("sig_sr.") for k in tmp_map),
+            f"InlinedStructReturn dropped by register_assignment: {sorted(tmp_map)}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

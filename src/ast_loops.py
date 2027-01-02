@@ -80,7 +80,7 @@ def _collect_proc_block_info(node):
     stack = [(node, False)]
     while stack:
         cur, in_loop = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k in ast_subst._SUBST_LEAF_KINDS or "text" in cur:
                 continue
@@ -92,11 +92,11 @@ def _collect_proc_block_info(node):
             weight = 2 if in_loop else 1
             if k in ("ExpressionStatement", "VoidCastedCallStatement"):
                 inner = cur.get("expr")
-                while isinstance(inner, dict) and inner.get("kind") in (
+                while isinstance(inner, synth_ir.AST_NODE_TYPES) and inner.get("kind") in (
                     "ParenthesizedExpression", "VoidCastExpression",
                 ):
                     inner = inner.get("expression") or inner.get("expr") or inner.get("right")
-                if isinstance(inner, dict):
+                if isinstance(inner, synth_ir.AST_NODE_TYPES):
                     ik = inner.get("kind", "")
                     if ik == "InvocationExpression":
                         if not _extract_sys_name(inner.get("left")):
@@ -107,9 +107,9 @@ def _collect_proc_block_info(node):
             if k == "InvocationExpression":
                 if not _extract_sys_name(cur.get("left")):
                     for _arg in _extract_invocation_args(cur):
-                        if isinstance(_arg, dict) and _arg.get("kind") == "NamedArgument":
+                        if isinstance(_arg, synth_ir.AST_NODE_TYPES) and _arg.get("kind") == "NamedArgument":
                             _arg = _arg.get("expr")
-                        if isinstance(_arg, dict):
+                        if isinstance(_arg, synth_ir.AST_NODE_TYPES):
                             for _bn in _collect_all_idents(_arg):
                                 if _bn:
                                     counts[_bn] = counts.get(_bn, 0) + 2
@@ -124,30 +124,30 @@ def _collect_proc_block_info(node):
                     or k in ast_subst._COMPOUND_ASSIGN_OPS):
                 for bn in ast_subst._lhs_written_bases(cur.get("left")):
                     counts[bn] = counts.get(bn, 0) + weight
-                if isinstance(cur.get("right"), (dict, list)):
+                if isinstance(cur.get("right"), synth_ir.AST_CONTAINER_TYPES):
                     stack.append((cur["right"], in_loop))
                 continue
             if k == "DataDeclaration":
                 for d in cur.get("declarators") or ():
-                    if not isinstance(d, dict) or d.get("kind") not in ("Declarator", "VariableDeclarator"):
+                    if not isinstance(d, synth_ir.AST_NODE_TYPES) or d.get("kind") not in ("Declarator", "VariableDeclarator"):
                         continue
                     if d.get("initializer") is not None:
                         bn = ast_subst._scalar_base_name(get_text_safe(d.get("name")))
                         if bn:
                             counts[bn] = counts.get(bn, 0) + weight
                         init = d.get("initializer")
-                        if isinstance(init, (dict, list)):
+                        if isinstance(init, synth_ir.AST_CONTAINER_TYPES):
                             stack.append((init, in_loop))
                 continue
             child_loop = in_loop or (k in _loop_kinds)
             for kk, v in cur.items():
                 if kk in ("kind", "attributes", "type") or kk in ast_subst._SUBST_SKIP_KEYS:
                     continue
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append((v, child_loop))
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append((it, in_loop))
     return {bn for bn, c in counts.items() if c >= 2}, has_task_call, needs_proc_const
 
@@ -177,7 +177,7 @@ def _loop_body_lhs_names(body_json, limit=256):
     seen = set()
     def walk(n):
         if len(out) >= limit: return
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k in ("AssignmentExpression", "NonblockingAssignmentExpression") or k in ast_subst._COMPOUND_ASSIGN_OPS:
                 for nm in extract_signals(n.get("left", {})):
@@ -271,13 +271,13 @@ def _w31_shadows(node, names):
     stack = [node]
     while stack:
         n = stack.pop()
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "GenerateBlock" and any(
                     nm in names for nm, _i in ast_decl._w31_scope_lps(n.get("members"))):
                 return True
-            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+            stack.extend(v for v in n.values() if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
         elif isinstance(n, list):
-            stack.extend(v for v in n if isinstance(v, (dict, list)))
+            stack.extend(v for v in n if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
     return False
 
 
@@ -287,13 +287,13 @@ def _w31_subst(node, subst, lpn, local_names=frozenset(), nonfold_ids=None, cow=
     scope that redeclares a substituted localparam (a name of `lpn`) or a
     generate-local signal (`local_names`), that name keeps the scope's own
     declaration."""
-    if cow and target_ids is not None and isinstance(node, dict) and id(node) not in target_ids:
+    if cow and target_ids is not None and isinstance(node, synth_ir.AST_NODE_TYPES) and id(node) not in target_ids:
         return node
     if isinstance(node, list):
         if cow:
             out_l = None
             for idx, i in enumerate(node):
-                if isinstance(i, (dict, list)):
+                if isinstance(i, synth_ir.AST_CONTAINER_TYPES):
                     ni = _w31_subst(i, subst, lpn, local_names, nonfold_ids=nonfold_ids, cow=True, target_ids=target_ids)
                     if ni is not i:
                         if out_l is None:
@@ -304,7 +304,7 @@ def _w31_subst(node, subst, lpn, local_names=frozenset(), nonfold_ids=None, cow=
                 elif out_l is not None:
                     out_l.append(i)
             return node if out_l is None else out_l
-        return [_w31_subst(i, subst, lpn, local_names, nonfold_ids=nonfold_ids, cow=False) if isinstance(i, (dict, list)) else i
+        return [_w31_subst(i, subst, lpn, local_names, nonfold_ids=nonfold_ids, cow=False) if isinstance(i, synth_ir.AST_CONTAINER_TYPES) else i
                 for i in node]
     if has_lp_shadow is None:
         has_lp_shadow = bool(lpn and _w31_shadows(node, lpn))
@@ -353,17 +353,17 @@ def _w31_needs_lps(members, lps, const_map):
     stack = [members]
     while stack:
         n = stack.pop()
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "LoopGenerate":
                 stop = n.get("stopExpr")
-                right = stop.get("right") if isinstance(stop, dict) else None
+                right = stop.get("right") if isinstance(stop, synth_ir.AST_NODE_TYPES) else None
                 for e in (right, n.get("initialExpr")):
-                    if (isinstance(e, dict) and _eval_const_int(e, const_map) is None
+                    if (isinstance(e, synth_ir.AST_NODE_TYPES) and _eval_const_int(e, const_map) is None
                             and set(_W31_IDENT_TXT.findall(_syntax_text(e))) & names):
                         return True
-            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+            stack.extend(v for v in n.values() if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
         elif isinstance(n, list):
-            stack.extend(v for v in n if isinstance(v, (dict, list)))
+            stack.extend(v for v in n if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
     return False
 
 
@@ -440,8 +440,8 @@ def _w31_bound_unresolved(json_node, gv):
     not resolve (module, genvar, the bound's text, the walk -- per-psig or
     per-def -- and file:line; cli.py prints the consumed ones)."""
     mod = ast_decl._cur_module_name()
-    stop = json_node.get("stopExpr", {}) if isinstance(json_node, dict) else {}
-    btxt = _syntax_text(stop.get("right") if isinstance(stop, dict) else None)
+    stop = json_node.get("stopExpr", {}) if isinstance(json_node, synth_ir.AST_NODE_TYPES) else {}
+    btxt = _syntax_text(stop.get("right") if isinstance(stop, synth_ir.AST_NODE_TYPES) else None)
     key = (mod, gv or "?", btxt)
     rec = fo4_state._DIAG_GEN_BOUND.get(key)
     if rec is None:
@@ -501,12 +501,12 @@ def _warn_loopform_unrecognised(kind_name, loop_var, stmt, reason, step_field="s
     says so explicitly instead of the generic, and here inaccurate,
     'symbolic walk')."""
     mod = ast_decl._cur_module_name()
-    stop = stmt.get("stopExpr", {}) if isinstance(stmt, dict) else {}
-    cmp_kind = stop.get("kind", "?") if isinstance(stop, dict) else "?"
-    raw_steps = stmt.get(step_field) if isinstance(stmt, dict) else None
+    stop = stmt.get("stopExpr", {}) if isinstance(stmt, synth_ir.AST_NODE_TYPES) else {}
+    cmp_kind = stop.get("kind", "?") if isinstance(stop, synth_ir.AST_NODE_TYPES) else "?"
+    raw_steps = stmt.get(step_field) if isinstance(stmt, synth_ir.AST_NODE_TYPES) else None
     if isinstance(raw_steps, list):
-        step_kind = ",".join(s.get("kind", "?") for s in raw_steps if isinstance(s, dict)) or "-"
-    elif isinstance(raw_steps, dict):
+        step_kind = ",".join(s.get("kind", "?") for s in raw_steps if isinstance(s, synth_ir.AST_NODE_TYPES)) or "-"
+    elif isinstance(raw_steps, synth_ir.AST_NODE_TYPES):
         step_kind = raw_steps.get("kind", "?")
     else:
         step_kind = "-"
@@ -581,13 +581,13 @@ def _extract_for_bounds(stmt, const_map=None, record_census=True):
     references (typically module parameters)."""
     loop_var, init_val = None, None
     for ini in stmt.get("initializers", []) or []:
-        if not isinstance(ini, dict): continue
+        if not isinstance(ini, synth_ir.AST_NODE_TYPES): continue
         ik = ini.get("kind", "")
         if ik == "ForVariableDeclaration":
             decl = ini.get("declarator") or ini.get("declarators")
-            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, dict) else []
+            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, synth_ir.AST_NODE_TYPES) else []
             for d in decls:
-                if isinstance(d, dict):
+                if isinstance(d, synth_ir.AST_NODE_TYPES):
                     loop_var = get_text_safe(d.get("name"))
                     ival = d.get("initializer")
                     if isinstance(ival, dict) and ival.get("kind") == "EqualsValueClause":
@@ -601,7 +601,7 @@ def _extract_for_bounds(stmt, const_map=None, record_census=True):
     stop = stmt.get("stopExpr", {})
     bound = None
     cmp_op = None
-    if isinstance(stop, dict):
+    if isinstance(stop, synth_ir.AST_NODE_TYPES):
         sk = stop.get("kind", "")
         if "LessThanEqual" in sk: cmp_op = "<="
         elif "Less" in sk: cmp_op = "<"
@@ -631,22 +631,22 @@ def _extract_for_bounds(stmt, const_map=None, record_census=True):
 
 def _stmt_writes_var(node, var_name):
     """True iff AST subtree `node` mutates identifier `var_name` (assign, compound-assign, ++/--)."""
-    if not isinstance(node, (dict, list)) or not var_name:
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES) or not var_name:
         return False
     stack = [node]
     while stack:
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         ck = cur.get("kind", "")
         if ck in ("AssignmentExpression", "NonblockingAssignmentExpression") or ck in ast_subst._COMPOUND_ASSIGN_OPS:
             lhs = cur.get("left")
-            if isinstance(lhs, dict):
+            if isinstance(lhs, synth_ir.AST_NODE_TYPES):
                 base_nm = ast_subst._scalar_base_name(extract_single_name(lhs))
                 if base_nm == var_name or any(ast_subst._scalar_base_name(s) == var_name for s in extract_signals(lhs)):
                     return True
@@ -655,10 +655,10 @@ def _stmt_writes_var(node, var_name):
             "PostdecrementExpression", "UnaryPredecrementExpression",
         ):
             op = cur.get("operand")
-            if isinstance(op, dict) and get_base_name(op) == var_name:
+            if isinstance(op, synth_ir.AST_NODE_TYPES) and get_base_name(op) == var_name:
                 return True
         for kk, vv in cur.items():
-            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     return False
 
@@ -724,7 +724,7 @@ def _snapshot_mux_for_ssa(root, _memo=None):
                 for _k, v in reversed(items):
                     frames.append((0, v))
             else:
-                items = [(i, v) for i, v in enumerate(cur) if isinstance(v, (dict, list))]
+                items = [(i, v) for i, v in enumerate(cur) if isinstance(v, synth_ir.AST_CONTAINER_TYPES)]
                 frames.append((1, (cid, cur, items, False)))
                 for _i, v in reversed(items):
                     frames.append((0, v))
@@ -772,7 +772,7 @@ def _snapshot_mux_for_ssa(root, _memo=None):
 
 def _extract_while_step(step_node, loop_var, const_map=None):
     """Extract an additive, multiplicative, shift, or division step tuple (op, k) for `loop_var`."""
-    if not isinstance(step_node, dict):
+    if not isinstance(step_node, synth_ir.AST_NODE_TYPES):
         return None
     add_v = ast_decl._extract_step_value(step_node, loop_var, const_map)
     if add_v is not None:
@@ -781,12 +781,12 @@ def _extract_while_step(step_node, loop_var, const_map=None):
     if get_base_name(step_node.get("left", {})) != loop_var:
         return None
     rhs = step_node.get("right")
-    while isinstance(rhs, dict) and rhs.get("kind") == "ParenthesizedExpression":
+    while isinstance(rhs, synth_ir.AST_NODE_TYPES) and rhs.get("kind") == "ParenthesizedExpression":
         nxt = rhs.get("expression") or rhs.get("expr")
-        if not isinstance(nxt, dict):
+        if not isinstance(nxt, synth_ir.AST_NODE_TYPES):
             break
         rhs = nxt
-    if not isinstance(rhs, dict):
+    if not isinstance(rhs, synth_ir.AST_NODE_TYPES):
         return None
     if sk == "MultiplyAssignmentExpression":
         k = _eval_const_int(rhs, const_map)
@@ -804,17 +804,17 @@ def _extract_while_step(step_node, loop_var, const_map=None):
         rk = rhs.get("kind", "")
         rleft = rhs.get("left")
         rright = rhs.get("right")
-        while isinstance(rleft, dict) and rleft.get("kind") == "ParenthesizedExpression":
+        while isinstance(rleft, synth_ir.AST_NODE_TYPES) and rleft.get("kind") == "ParenthesizedExpression":
             nxt = rleft.get("expression") or rleft.get("expr")
-            if not isinstance(nxt, dict):
+            if not isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 break
             rleft = nxt
-        while isinstance(rright, dict) and rright.get("kind") == "ParenthesizedExpression":
+        while isinstance(rright, synth_ir.AST_NODE_TYPES) and rright.get("kind") == "ParenthesizedExpression":
             nxt = rright.get("expression") or rright.get("expr")
-            if not isinstance(nxt, dict):
+            if not isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 break
             rright = nxt
-        if not isinstance(rleft, dict) or not isinstance(rright, dict):
+        if not isinstance(rleft, synth_ir.AST_NODE_TYPES) or not isinstance(rright, synth_ir.AST_NODE_TYPES):
             return None
         if rk == "AddExpression" and get_base_name(rright) == loop_var:
             k = _eval_const_int(rleft, const_map)
@@ -922,15 +922,15 @@ def _while_step_reaches_bound(step, init_val, bound, cmp_op):
 
 def _extract_while_bounds(stmt, init_lookup, const_map=None, record_census=True, is_do_while=False):
     """Extract (loop_var, init_val, bound, cmp_op, step, step_idx, reason) for a bounded while/do-while loop."""
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return (None, None, None, None, None, None, None)
     cond = stmt.get("expr")
-    while isinstance(cond, dict) and cond.get("kind") == "ParenthesizedExpression":
+    while isinstance(cond, synth_ir.AST_NODE_TYPES) and cond.get("kind") == "ParenthesizedExpression":
         nxt = cond.get("expression") or cond.get("expr")
-        if not isinstance(nxt, dict):
+        if not isinstance(nxt, synth_ir.AST_NODE_TYPES):
             break
         cond = nxt
-    if not isinstance(cond, dict):
+    if not isinstance(cond, synth_ir.AST_NODE_TYPES):
         return (None, None, None, None, None, None, None)
     ck = cond.get("kind", "")
     cmp_op = None
@@ -948,17 +948,17 @@ def _extract_while_bounds(stmt, init_lookup, const_map=None, record_census=True,
         return (None, None, None, None, None, None, None)
     left = cond.get("left")
     right = cond.get("right")
-    while isinstance(left, dict) and left.get("kind") == "ParenthesizedExpression":
+    while isinstance(left, synth_ir.AST_NODE_TYPES) and left.get("kind") == "ParenthesizedExpression":
         left = left.get("expression") or left.get("expr")
-    while isinstance(right, dict) and right.get("kind") == "ParenthesizedExpression":
+    while isinstance(right, synth_ir.AST_NODE_TYPES) and right.get("kind") == "ParenthesizedExpression":
         right = right.get("expression") or right.get("expr")
     _flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "!=": "!="}
-    loop_var = get_base_name(left) if isinstance(left, dict) else None
+    loop_var = get_base_name(left) if isinstance(left, synth_ir.AST_NODE_TYPES) else None
     if loop_var and _eval_const_int(left, const_map) is not None and _eval_const_int(right, const_map) is None:
         loop_var = None
     bound_node = right
     if not loop_var:
-        r_var = get_base_name(right) if isinstance(right, dict) else None
+        r_var = get_base_name(right) if isinstance(right, synth_ir.AST_NODE_TYPES) else None
         if r_var and _eval_const_int(left, const_map) is not None:
             loop_var = r_var
             bound_node = left
@@ -974,14 +974,14 @@ def _extract_while_bounds(stmt, init_lookup, const_map=None, record_census=True,
     if init_val is None or not isinstance(init_val, int) or isinstance(init_val, bool):
         return (loop_var, None, bound, cmp_op, None, None, None)
     body = stmt.get("statement", {})
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return (loop_var, init_val, bound, cmp_op, None, None, None)
     items = body.get("items") or () if body.get("kind") == "SequentialBlockStatement" else (body,)
     step_hits = []
     for idx, it in enumerate(items):
-        if not isinstance(it, dict):
+        if not isinstance(it, synth_ir.AST_NODE_TYPES):
             continue
-        if it.get("kind") == "ExpressionStatement" and isinstance(it.get("expr"), dict):
+        if it.get("kind") == "ExpressionStatement" and isinstance(it.get("expr"), synth_ir.AST_NODE_TYPES):
             ex = it["expr"]
             if _stmt_writes_var(ex, loop_var):
                 sv = _extract_while_step(ex, loop_var, const_map)
@@ -1008,7 +1008,7 @@ def _extract_while_bounds(stmt, init_lookup, const_map=None, record_census=True,
 
 def _build_while_iter_stmt(body, loop_var, i_val, step, step_idx, lv_type=None):
     """Build one unrolled while/do-while iteration substituting loop_var before/after step_idx."""
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return body
     lit_before = ast_decl._typed_int_literal_node(i_val, lv_type)
     next_i = _advance_while_step(i_val, step)
@@ -1057,7 +1057,7 @@ _WHILE_SSA_BLOCKER_KINDS = frozenset((
 
 def _jump_stmt_kind(stmt):
     """Return 'brk', 'cont', or None for a direct break/continue jump statement."""
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return None
     ck = stmt.get("kind", "")
     if ck == "BreakStatement":
@@ -1087,11 +1087,11 @@ _WHILE_FB_HARD_BLOCKER_KINDS = frozenset((
 
 def _unwrap_while_expr(node):
     cur = node
-    while isinstance(cur, dict):
+    while isinstance(cur, synth_ir.AST_NODE_TYPES):
         cur = ast_decl._unwrap_prop_seq(cur)
-        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+        if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ParenthesizedExpression":
             nxt = cur.get("expression") or cur.get("expr")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 cur = nxt
                 continue
         break
@@ -1101,12 +1101,12 @@ def _unwrap_while_expr(node):
 def _invert_while_exit_cond(cond_node):
     """Invert a simple exit guard from `if (<exit>) break;` into a while condition."""
     cur = _unwrap_while_expr(cond_node)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return None
     ck = cur.get("kind", "")
     if ck == "UnaryLogicalNotExpression":
         opnd = cur.get("operand") or cur.get("expr")
-        return _unwrap_while_expr(opnd) if isinstance(opnd, dict) else None
+        return _unwrap_while_expr(opnd) if isinstance(opnd, synth_ir.AST_NODE_TYPES) else None
     inv_map = {
         "GreaterThanEqualExpression": ("LessThanExpression", "<"),
         "GreaterThanExpression": ("LessThanEqualExpression", "<="),
@@ -1120,7 +1120,7 @@ def _invert_while_exit_cond(cond_node):
     inv_kind, inv_txt = inv
     left = cur.get("left")
     right = cur.get("right")
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
         return None
     return {
         "kind": inv_kind,
@@ -1132,15 +1132,15 @@ def _invert_while_exit_cond(cond_node):
 
 def _is_pure_break_stmt(st):
     cur = st
-    while isinstance(cur, dict) and cur.get("kind") == "SequentialBlockStatement":
+    while isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "SequentialBlockStatement":
         non_empty = [
             it for it in (cur.get("items") or ())
-            if isinstance(it, dict) and it.get("kind") != "EmptyStatement"
+            if isinstance(it, synth_ir.AST_NODE_TYPES) and it.get("kind") != "EmptyStatement"
         ]
         if len(non_empty) != 1:
             return False
         cur = non_empty[0]
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return False
     ck = cur.get("kind", "")
     if ck == "BreakStatement":
@@ -1154,12 +1154,12 @@ def _is_pure_break_stmt(st):
 
 def _extract_while1_leading_break(body):
     """For `while (1) begin if (exit_cond) break; ... end`, return (idx, exit_cond, stripped_body)."""
-    if not isinstance(body, dict) or body.get("kind") != "SequentialBlockStatement":
+    if not isinstance(body, synth_ir.AST_NODE_TYPES) or body.get("kind") != "SequentialBlockStatement":
         return (None, None, None)
     items = body.get("items") or ()
     first_idx = None
     for idx, it in enumerate(items):
-        if not isinstance(it, dict):
+        if not isinstance(it, synth_ir.AST_NODE_TYPES):
             continue
         if it.get("kind", "") in _WHILE_DECL_ONLY_KINDS:
             continue
@@ -1173,13 +1173,13 @@ def _extract_while1_leading_break(body):
     if not _is_pure_break_stmt(head.get("statement")):
         return (None, None, None)
     conds = (head.get("predicate") or {}).get("conditions") or ()
-    if len(conds) != 1 or not isinstance(conds[0], dict):
+    if len(conds) != 1 or not isinstance(conds[0], synth_ir.AST_NODE_TYPES):
         return (None, None, None)
     exit_cond = conds[0].get("expr")
-    if not isinstance(exit_cond, dict):
+    if not isinstance(exit_cond, synth_ir.AST_NODE_TYPES):
         return (None, None, None)
     for idx, it in enumerate(items):
-        if idx == first_idx or not isinstance(it, dict):
+        if idx == first_idx or not isinstance(it, synth_ir.AST_NODE_TYPES):
             continue
         if _stmt_jump_kinds(it):
             return (None, None, None)
@@ -1193,13 +1193,13 @@ def _extract_while1_leading_break(body):
 def _collect_while_break_conds(body):
     """Collect guard expressions from direct `if (cond) break/continue;` statements in `body`."""
     out = []
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return out
     stack = [body]
     seen = set()
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1211,32 +1211,32 @@ def _collect_while_break_conds(body):
         if ck == "ConditionalStatement":
             if _stmt_jump_kinds(cur.get("statement")) or _stmt_jump_kinds(cur.get("elseClause")):
                 for c in ((cur.get("predicate") or {}).get("conditions") or ()):
-                    if isinstance(c, dict) and isinstance(c.get("expr"), dict):
+                    if isinstance(c, synth_ir.AST_NODE_TYPES) and isinstance(c.get("expr"), synth_ir.AST_NODE_TYPES):
                         out.append(c["expr"])
-            if isinstance(cur.get("statement"), dict):
+            if isinstance(cur.get("statement"), synth_ir.AST_NODE_TYPES):
                 stack.append(cur["statement"])
-            if isinstance(cur.get("elseClause"), dict):
+            if isinstance(cur.get("elseClause"), synth_ir.AST_NODE_TYPES):
                 stack.append(cur["elseClause"])
         elif ck == "ElseClause":
             inner = cur.get("clause") or cur.get("statement")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 stack.append(inner)
         elif ck == "SequentialBlockStatement":
             for it in (cur.get("items") or ()):
-                if isinstance(it, dict):
+                if isinstance(it, synth_ir.AST_NODE_TYPES):
                     stack.append(it)
         elif ck == "CaseStatement":
             for it in (cur.get("items") or ()):
-                if isinstance(it, dict):
+                if isinstance(it, synth_ir.AST_NODE_TYPES):
                     b = it.get("clause") or it.get("statement") or it.get("body")
-                    if isinstance(b, dict):
+                    if isinstance(b, synth_ir.AST_NODE_TYPES):
                         stack.append(b)
     return out
 
 
 def _body_has_fb_hard_blocker(body):
     """True iff `body` has nonblocking assigns, return, or task-call statements."""
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return True
     stack = [body]
     seen = set()
@@ -1244,10 +1244,10 @@ def _body_has_fb_hard_blocker(body):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1260,21 +1260,21 @@ def _body_has_fb_hard_blocker(body):
             return True
         if ck == "ExpressionStatement":
             ex = cur.get("expr")
-            if isinstance(ex, dict) and ex.get("kind") == "InvocationExpression":
+            if isinstance(ex, synth_ir.AST_NODE_TYPES) and ex.get("kind") == "InvocationExpression":
                 return True
         for kk, vv in cur.items():
-            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     return False
 
 
 def _strip_jumps_for_fb(body):
     """Shallow-copy `body` replacing direct break/continue jumps with EmptyStatement."""
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return body
 
     def _rw(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             nk = n.get("kind", "")
             if nk in _LOOP_STMT_KINDS or nk == "FunctionDeclaration":
                 return n
@@ -1291,7 +1291,7 @@ def _strip_jumps_for_fb(body):
             for k, v in n.items():
                 if k in ("trivia", "operatorToken", "identifier", "literal"):
                     out[k] = v
-                elif isinstance(v, (dict, list)):
+                elif isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     nv = _rw(v)
                     if nv is not v:
                         changed = True
@@ -1303,7 +1303,7 @@ def _strip_jumps_for_fb(body):
             changed = False
             out = []
             for it in n:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     nit = _rw(it)
                     if nit is not it:
                         changed = True
@@ -1319,7 +1319,7 @@ def _strip_jumps_for_fb(body):
 def _collect_selector_idents(body):
     """Collect identifier names referenced inside array/part-select expressions in `body`."""
     out = set()
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return out
     stack = [body]
     seen = set()
@@ -1327,10 +1327,10 @@ def _collect_selector_idents(body):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1341,18 +1341,18 @@ def _collect_selector_idents(body):
             continue
         if ck in ("IdentifierSelectName", "ArtificialExprSelect"):
             for sel in (cur.get("selectors") or ()):
-                if isinstance(sel, dict):
+                if isinstance(sel, synth_ir.AST_NODE_TYPES):
                     out.update(_collect_all_idents(sel))
             continue
         if ck in ("ElementSelectExpression", "ElementSelect"):
             sel = cur.get("select") or cur.get("selector")
-            if isinstance(sel, dict):
+            if isinstance(sel, synth_ir.AST_NODE_TYPES):
                 out.update(_collect_all_idents(sel))
         if ck in ("SimpleRangeSelect", "RangeSelect", "AscendingRangeSelect", "DescendingRangeSelect"):
             out.update(_collect_all_idents(cur))
             continue
         for kk, vv in cur.items():
-            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     return out
 
@@ -1360,7 +1360,7 @@ def _collect_selector_idents(body):
 def _static_bound_bitwidth(expr, const_map=None):
     """Return statically known bit-width of a loop-bound signal/slice expression, or None."""
     cur = _unwrap_while_expr(expr)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return None
     ck = cur.get("kind", "")
     sels = None
@@ -1368,12 +1368,12 @@ def _static_bound_bitwidth(expr, const_map=None):
         sels = cur.get("selectors") or ()
     elif ck == "ElementSelectExpression":
         s = cur.get("select") or cur.get("selector")
-        sels = (s,) if isinstance(s, dict) else ()
+        sels = (s,) if isinstance(s, synth_ir.AST_NODE_TYPES) else ()
     if sels:
         last = sels[-1]
-        if isinstance(last, dict):
+        if isinstance(last, synth_ir.AST_NODE_TYPES):
             inner = last.get("selector", last) if last.get("kind") == "ElementSelect" else last
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 ik = inner.get("kind", "")
                 if ik in ("SimpleRangeSelect", "RangeSelect"):
                     l = _eval_const_int(inner.get("left"), const_map)
@@ -1405,7 +1405,7 @@ def _static_bound_bitwidth(expr, const_map=None):
 
 def _body_has_nested_loop(body):
     """True iff `body` contains a nested procedural loop statement."""
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return False
     stack = [body]
     seen = set()
@@ -1413,10 +1413,10 @@ def _body_has_nested_loop(body):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1429,7 +1429,7 @@ def _body_has_nested_loop(body):
                   "ForeachLoopStatement", "ForeverStatement"):
             return True
         for kk, vv in cur.items():
-            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     return False
 
@@ -1438,15 +1438,15 @@ def _extract_bound_expr(wcond, wl_cm=None, is_repeat=False):
     if is_repeat:
         return wcond
     cur = _unwrap_while_expr(wcond)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return None
     ck = cur.get("kind", "")
     if "Less" in ck or "Greater" in ck or "Inequality" in ck:
         left = _unwrap_while_expr(cur.get("left"))
         right = _unwrap_while_expr(cur.get("right"))
-        if isinstance(left, dict) and left.get("kind") == "IdentifierName" and _eval_const_int(right, wl_cm) is None:
+        if isinstance(left, synth_ir.AST_NODE_TYPES) and left.get("kind") == "IdentifierName" and _eval_const_int(right, wl_cm) is None:
             return right
-        if isinstance(right, dict) and right.get("kind") == "IdentifierName" and _eval_const_int(left, wl_cm) is None:
+        if isinstance(right, synth_ir.AST_NODE_TYPES) and right.get("kind") == "IdentifierName" and _eval_const_int(left, wl_cm) is None:
             return left
     return None
 
@@ -1466,11 +1466,11 @@ def _unresolved_loop_fb_iters(wcond, lbody, wl_cm=None, is_repeat=False):
 
 def _strip_var_writes(stmt, var):
     """Shallow-copy `stmt` replacing direct ExpressionStatement writes to `var` with EmptyStatement."""
-    if not isinstance(stmt, dict) or not var:
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES) or not var:
         return stmt
 
     def _is_var_write_expr(ex):
-        if not isinstance(ex, dict):
+        if not isinstance(ex, synth_ir.AST_NODE_TYPES):
             return False
         ek = ex.get("kind", "")
         if (ek in ("AssignmentExpression", "NonblockingAssignmentExpression")
@@ -1481,7 +1481,7 @@ def _strip_var_writes(stmt, var):
         return False
 
     def _rw(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             nk = n.get("kind", "")
             if nk in _LOOP_STMT_KINDS or nk == "FunctionDeclaration":
                 return n
@@ -1492,7 +1492,7 @@ def _strip_var_writes(stmt, var):
             for k, v in n.items():
                 if k in ("trivia", "operatorToken", "identifier", "literal"):
                     out[k] = v
-                elif isinstance(v, (dict, list)):
+                elif isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     nv = _rw(v)
                     if nv is not v:
                         changed = True
@@ -1504,7 +1504,7 @@ def _strip_var_writes(stmt, var):
             changed = False
             out = []
             for it in n:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     nit = _rw(it)
                     if nit is not it:
                         changed = True
@@ -1519,7 +1519,7 @@ def _strip_var_writes(stmt, var):
 
 def _stmt_must_step_var(stmt, var):
     """True iff every non-breaking control-flow path through `stmt` steps `var`."""
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return False
     sk = stmt.get("kind", "")
     if sk == "SequentialBlockStatement":
@@ -1529,11 +1529,11 @@ def _stmt_must_step_var(stmt, var):
         return _stmt_must_step_var(inner, var)
     if sk == "ExpressionStatement":
         ex = stmt.get("expr")
-        return isinstance(ex, dict) and _stmt_writes_var(ex, var)
+        return isinstance(ex, synth_ir.AST_NODE_TYPES) and _stmt_writes_var(ex, var)
     if sk == "ConditionalStatement":
         t_st = stmt.get("statement")
         e_st = stmt.get("elseClause")
-        if not isinstance(e_st, dict):
+        if not isinstance(e_st, synth_ir.AST_NODE_TYPES):
             return False
         e_inner = (e_st.get("clause") or e_st.get("statement")) if e_st.get("kind") == "ElseClause" else e_st
         t_ok = _stmt_must_step_var(t_st, var) or _is_pure_break_stmt(t_st)
@@ -1544,7 +1544,7 @@ def _stmt_must_step_var(stmt, var):
         has_def = False
         any_step = False
         for it in items:
-            if not isinstance(it, dict):
+            if not isinstance(it, synth_ir.AST_NODE_TYPES):
                 return False
             if it.get("kind") == "DefaultCaseItem":
                 has_def = True
@@ -1566,7 +1566,7 @@ def _extract_while_bounded_multistep(stmt, init_lookup, const_map=None, is_do_wh
     if wrsn != "unrecognised-step" or wlv is None or winit is None or wbnd is None or wcmp is None:
         return None
     body = stmt.get("statement", {})
-    if not isinstance(body, dict) or not _stmt_must_step_var(body, wlv):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES) or not _stmt_must_step_var(body, wlv):
         return None
     steps = []
     stack = [body]
@@ -1575,10 +1575,10 @@ def _extract_while_bounded_multistep(stmt, init_lookup, const_map=None, is_do_wh
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1608,7 +1608,7 @@ def _extract_while_bounded_multistep(stmt, init_lookup, const_map=None, is_do_wh
             steps.append(sv)
             continue
         for kk, vv in cur.items():
-            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     if not steps:
         return None
@@ -1628,7 +1628,7 @@ def _extract_while_bounded_multistep(stmt, init_lookup, const_map=None, is_do_wh
 
 def _stmt_can_use_while_ssa(body):
     """Iterative check: True iff loop body is safe for loop-carried SSA unrolling."""
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return False
     stack = [body]
     seen = set()
@@ -1636,10 +1636,10 @@ def _stmt_can_use_while_ssa(body):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1654,10 +1654,10 @@ def _stmt_can_use_while_ssa(body):
             return False
         if ck == "ExpressionStatement":
             ex = cur.get("expr")
-            if isinstance(ex, dict) and ex.get("kind") == "InvocationExpression":
+            if isinstance(ex, synth_ir.AST_NODE_TYPES) and ex.get("kind") == "InvocationExpression":
                 return False
         for kk, vv in cur.items():
-            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+            if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     return True
 
@@ -1698,13 +1698,13 @@ _LOOP_STMT_KINDS = frozenset((
 
 def _stmt_jump_kinds(stmt):
     """Return subset of {'continue', 'break'} reachable in stmt without entering nested loops."""
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return set()
     found = set()
     stack = [stmt]
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         ck = cur.get("kind", "")
         if ck in _LOOP_STMT_KINDS:
@@ -1723,29 +1723,29 @@ def _stmt_jump_kinds(stmt):
             continue
         if ck == "SequentialBlockStatement":
             for it in (cur.get("items") or ()):
-                if isinstance(it, dict):
+                if isinstance(it, synth_ir.AST_NODE_TYPES):
                     stack.append(it)
         elif ck == "ConditionalStatement":
-            if isinstance(cur.get("statement"), dict):
+            if isinstance(cur.get("statement"), synth_ir.AST_NODE_TYPES):
                 stack.append(cur["statement"])
-            if isinstance(cur.get("elseClause"), dict):
+            if isinstance(cur.get("elseClause"), synth_ir.AST_NODE_TYPES):
                 stack.append(cur["elseClause"])
         elif ck == "ElseClause":
             inner = cur.get("clause") or cur.get("statement")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 stack.append(inner)
         elif ck == "CaseStatement":
             for it in (cur.get("items") or ()):
-                if isinstance(it, dict):
+                if isinstance(it, synth_ir.AST_NODE_TYPES):
                     body = it.get("clause") or it.get("statement") or it.get("body")
-                    if isinstance(body, dict):
+                    if isinstance(body, synth_ir.AST_NODE_TYPES):
                         stack.append(body)
     return found
 
 
 def _extract_jump_preds(stmt, eff_cm, eff_pt):
     """Return (cont_preds, brk_preds) for runtime ConditionalStatement/CaseStatement loop jumps."""
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return ((), ())
     cont_preds = []
     brk_preds = []
@@ -1753,12 +1753,12 @@ def _extract_jump_preds(stmt, eff_cm, eff_pt):
     seen_b = set()
 
     def _emit(expr, jumps):
-        if not isinstance(expr, dict) or not jumps:
+        if not isinstance(expr, synth_ir.AST_NODE_TYPES) or not jumps:
             return
         if _eval_const_int(expr, eff_cm) is not None:
             return
         fe = ast_subst._fold_const_selects(expr, eff_cm, eff_pt)
-        if not isinstance(fe, dict):
+        if not isinstance(fe, synth_ir.AST_NODE_TYPES):
             return
         fid = id(fe)
         if "continue" in jumps and fid not in seen_c:
@@ -1769,7 +1769,7 @@ def _extract_jump_preds(stmt, eff_cm, eff_pt):
             brk_preds.append(fe)
 
     def _walk(node):
-        if not isinstance(node, dict):
+        if not isinstance(node, synth_ir.AST_NODE_TYPES):
             return
         nk = node.get("kind", "")
         if nk in _LOOP_STMT_KINDS or nk == "FunctionDeclaration":
@@ -1805,14 +1805,14 @@ def _extract_jump_preds(stmt, eff_cm, eff_pt):
             sel = node.get("expr") or node.get("expression")
             kw = ((node.get("caseKeyword") or {}).get("text", "") or "").strip().lower()
             items = node.get("items") or ()
-            if kw == "case" and not node.get("matchesOrInside") and isinstance(sel, dict):
+            if kw == "case" and not node.get("matchesOrInside") and isinstance(sel, synth_ir.AST_NODE_TYPES):
                 sel_cv = _eval_const_int(sel, eff_cm)
                 if sel_cv is not None and sel_cv >= 0:
                     default_body = None
                     matched_body = None
                     all_const = True
                     for it in items:
-                        if not isinstance(it, dict):
+                        if not isinstance(it, synth_ir.AST_NODE_TYPES):
                             continue
                         body = it.get("clause") or it.get("statement") or it.get("body")
                         if it.get("kind") == "DefaultCaseItem":
@@ -1842,7 +1842,7 @@ def _extract_jump_preds(stmt, eff_cm, eff_pt):
             case_jumps = set()
             default_jumps = set()
             for it in items:
-                if not isinstance(it, dict):
+                if not isinstance(it, synth_ir.AST_NODE_TYPES):
                     continue
                 is_def = it.get("kind") == "DefaultCaseItem"
                 body = it.get("clause") or it.get("statement") or it.get("body")
@@ -1890,7 +1890,7 @@ def _analyze_loop_body_accum(body_stmt):
     stack = [body_stmt]
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         ck = cur.get("kind", "")
         if ck == "FunctionDeclaration":
@@ -1900,34 +1900,34 @@ def _analyze_loop_body_accum(body_stmt):
             continue
         if ck == "ConditionalStatement":
             p = _extract_predicate_expr(cur.get("predicate"))
-            if isinstance(p, dict):
+            if isinstance(p, synth_ir.AST_NODE_TYPES):
                 cond_exprs.append(p)
-            if isinstance(cur.get("statement"), dict):
+            if isinstance(cur.get("statement"), synth_ir.AST_NODE_TYPES):
                 stack.append(cur["statement"])
-            if isinstance(cur.get("elseClause"), dict):
+            if isinstance(cur.get("elseClause"), synth_ir.AST_NODE_TYPES):
                 stack.append(cur["elseClause"])
             continue
         if ck == "CaseStatement":
             sel = cur.get("expr") or cur.get("expression")
-            if isinstance(sel, dict):
+            if isinstance(sel, synth_ir.AST_NODE_TYPES):
                 cond_exprs.append(sel)
             for it in (cur.get("items") or ()):
-                if isinstance(it, dict):
+                if isinstance(it, synth_ir.AST_NODE_TYPES):
                     body = it.get("clause") or it.get("statement") or it.get("body")
-                    if isinstance(body, dict):
+                    if isinstance(body, synth_ir.AST_NODE_TYPES):
                         stack.append(body)
             continue
         if ck == "ExpressionStatement":
             ex = cur.get("expr")
-            if isinstance(ex, dict):
+            if isinstance(ex, synth_ir.AST_NODE_TYPES):
                 stack.append(ex)
             continue
         for v in cur.values():
-            if isinstance(v, dict):
+            if isinstance(v, synth_ir.AST_NODE_TYPES):
                 stack.append(v)
             elif isinstance(v, list):
                 for it in v:
-                    if isinstance(it, dict):
+                    if isinstance(it, synth_ir.AST_NODE_TYPES):
                         stack.append(it)
 
     def _lhs_base_name(lhs_node):
@@ -1940,7 +1940,7 @@ def _analyze_loop_body_accum(body_stmt):
         sk = stmt.get("kind", "")
         lhs = stmt.get("left")
         rhs = stmt.get("right")
-        if not isinstance(lhs, dict) or not isinstance(rhs, dict):
+        if not isinstance(lhs, synth_ir.AST_NODE_TYPES) or not isinstance(rhs, synth_ir.AST_NODE_TYPES):
             return ("", "", None)
         lbase = _lhs_base_name(lhs)
         if not lbase:
@@ -1951,25 +1951,25 @@ def _analyze_loop_body_accum(body_stmt):
                 return (lbase, bop, rhs)
             return ("", "", None)
         ru = ast_decl._unwrap_prop_seq(rhs)
-        while isinstance(ru, dict) and ru.get("kind") == "ParenthesizedExpression":
+        while isinstance(ru, synth_ir.AST_NODE_TYPES) and ru.get("kind") == "ParenthesizedExpression":
             nxt = ru.get("expression") or ru.get("expr")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 ru = ast_decl._unwrap_prop_seq(nxt)
             else:
                 break
-        if isinstance(ru, dict) and ru.get("kind") in _ACC_BINOP_KINDS:
+        if isinstance(ru, synth_ir.AST_NODE_TYPES) and ru.get("kind") in _ACC_BINOP_KINDS:
             ot = ru.get("operatorToken")
             bop = ((ot.get("text", "") if isinstance(ot, dict) else "") or (ru.get("operator", "") or "")).strip()
             if bop in ("+", "-", "*", "|", "&", "^"):
                 for sd, ot_k in (("left", "right"), ("right", "left")):
                     sn = ast_decl._unwrap_prop_seq(ru.get(sd))
-                    while isinstance(sn, dict) and sn.get("kind") == "ParenthesizedExpression":
+                    while isinstance(sn, synth_ir.AST_NODE_TYPES) and sn.get("kind") == "ParenthesizedExpression":
                         nxt = sn.get("expression") or sn.get("expr")
-                        if isinstance(nxt, dict):
+                        if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                             sn = ast_decl._unwrap_prop_seq(nxt)
                         else:
                             break
-                    if (isinstance(sn, dict)
+                    if (isinstance(sn, synth_ir.AST_NODE_TYPES)
                             and sn.get("kind") in ("IdentifierName", "MemberAccessExpression", "ScopedName")
                             and _lhs_base_name(sn) == lbase):
                         return (lbase, bop, ru.get(ot_k))
@@ -2000,12 +2000,12 @@ def _analyze_loop_body_accum(body_stmt):
             else:
                 read_nodes = [st.get("right")]
             lhs_n = st.get("left")
-            if isinstance(lhs_n, dict) and lhs_n.get("selectors"):
+            if isinstance(lhs_n, synth_ir.AST_NODE_TYPES) and lhs_n.get("selectors"):
                 for sel in lhs_n["selectors"]:
-                    if isinstance(sel, dict):
+                    if isinstance(sel, synth_ir.AST_NODE_TYPES):
                         read_nodes.append(sel)
             for rn in read_nodes:
-                if not isinstance(rn, dict):
+                if not isinstance(rn, synth_ir.AST_NODE_TYPES):
                     continue
                 for r in _collect_all_idents(rn):
                     rb = r.split("[", 1)[0].split(".", 1)[0]
@@ -2026,35 +2026,35 @@ def _detect_popcount_for(stmt):
     The body may be wrapped in SequentialBlockStatement / ExpressionStatement;
     we strip those. Pattern is matched on a SINGLE conditional inside the loop."""
     body = stmt.get("statement", {})
-    if not isinstance(body, dict): return None
+    if not isinstance(body, synth_ir.AST_NODE_TYPES): return None
     # unwrap SequentialBlockStatement with one statement
     if body.get("kind") == "SequentialBlockStatement":
-        items = [it for it in body.get("items", []) or [] if isinstance(it, dict)]
+        items = [it for it in body.get("items", []) or [] if isinstance(it, synth_ir.AST_NODE_TYPES)]
         if len(items) != 1: return None
         body = items[0]
     if body.get("kind") != "ConditionalStatement": return None
 
     pred = body.get("predicate", {})
     pred_expr = None
-    if isinstance(pred, dict):
+    if isinstance(pred, synth_ir.AST_NODE_TYPES):
         if pred.get("kind") == "ConditionalPredicate":
             conds = pred.get("conditions", []) or []
-            if not conds or not isinstance(conds[0], dict): return None
+            if not conds or not isinstance(conds[0], synth_ir.AST_NODE_TYPES): return None
             pred_expr = conds[0].get("expr")
         else:
             pred_expr = pred
-    if not isinstance(pred_expr, dict): return None
+    if not isinstance(pred_expr, synth_ir.AST_NODE_TYPES): return None
     if _has_side_effect_expr(pred_expr): return None
 
     then_stmt = body.get("statement", {})
-    if not isinstance(then_stmt, dict): return None
+    if not isinstance(then_stmt, synth_ir.AST_NODE_TYPES): return None
     if then_stmt.get("kind") == "SequentialBlockStatement":
-        items = [it for it in then_stmt.get("items", []) or [] if isinstance(it, dict)]
+        items = [it for it in then_stmt.get("items", []) or [] if isinstance(it, synth_ir.AST_NODE_TYPES)]
         if len(items) != 1: return None
         then_stmt = items[0]
     if then_stmt.get("kind") == "ExpressionStatement":
         then_stmt = then_stmt.get("expr", {})
-    if not isinstance(then_stmt, dict): return None
+    if not isinstance(then_stmt, synth_ir.AST_NODE_TYPES): return None
     if then_stmt.get("kind") != "AssignmentExpression": return None
 
     lhs = then_stmt.get("left", {})
@@ -2064,7 +2064,7 @@ def _detect_popcount_for(stmt):
     _acc_base = ast_subst._scalar_base_name(lhs_name)
     if _acc_base and _acc_base in _collect_all_idents(pred_expr):
         return None
-    if not isinstance(rhs, dict) or rhs.get("kind") != "AddExpression": return None
+    if not isinstance(rhs, synth_ir.AST_NODE_TYPES) or rhs.get("kind") != "AddExpression": return None
 
     rhs_l = rhs.get("left", {}); rhs_r = rhs.get("right", {})
     l_name = extract_single_name(rhs_l)
@@ -2079,7 +2079,7 @@ def _detect_popcount_for(stmt):
         return None
 
     # also reject elseClause -- pattern requires a bare 'if' (no else)
-    if isinstance(body.get("elseClause"), dict):
+    if isinstance(body.get("elseClause"), synth_ir.AST_NODE_TYPES):
         return None
 
     return {"acc_name": lhs_name, "pred_template": pred_expr, "const_val": const_val}
@@ -2087,16 +2087,16 @@ def _detect_popcount_for(stmt):
 
 def _unwrap_parens_expr(node):
     cur = node
-    while isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+    while isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ParenthesizedExpression":
         inner = cur.get("expression") or cur.get("expr")
-        if not isinstance(inner, dict):
+        if not isinstance(inner, synth_ir.AST_NODE_TYPES):
             break
         cur = inner
     return cur
 
 
 def _is_bare_const_int(node, target_val, const_map=None):
-    if not isinstance(node, dict) or node.get("kind") == "ArtificialMux":
+    if not isinstance(node, synth_ir.AST_NODE_TYPES) or node.get("kind") == "ArtificialMux":
         return False
     if extract_signals(node) or _has_side_effect_expr(node):
         return False
@@ -2104,7 +2104,7 @@ def _is_bare_const_int(node, target_val, const_map=None):
 
 
 def _is_bare_any_const_int(node, const_map=None):
-    if not isinstance(node, dict) or node.get("kind") == "ArtificialMux":
+    if not isinstance(node, synth_ir.AST_NODE_TYPES) or node.get("kind") == "ArtificialMux":
         return False
     if extract_signals(node) or _has_side_effect_expr(node):
         return False
@@ -2112,14 +2112,14 @@ def _is_bare_any_const_int(node, const_map=None):
 
 
 def _strict_bare_ident(node):
-    if not isinstance(node, dict) or node.get("kind") != "IdentifierName":
+    if not isinstance(node, synth_ir.AST_NODE_TYPES) or node.get("kind") != "IdentifierName":
         return ""
     return get_text_safe(node.get("identifier", ""))
 
 
 def _bare_ident_name(node):
     cur = _unwrap_parens_expr(node)
-    if not isinstance(cur, dict) or cur.get("kind") != "IdentifierName":
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES) or cur.get("kind") != "IdentifierName":
         return ""
     return get_text_safe(cur.get("identifier", ""))
 
@@ -2127,7 +2127,7 @@ def _bare_ident_name(node):
 def _extract_logical_zero_ident(node, const_map=None):
     """Return bare identifier name iff node is `!flag` or `flag == 0` / `0 == flag`."""
     cur = _unwrap_parens_expr(node)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return ""
     ck = cur.get("kind", "")
     op_tok = cur.get("operatorToken", {})
@@ -2148,7 +2148,7 @@ def _extract_logical_zero_ident(node, const_map=None):
 
 def _flatten_logical_and(node):
     cur = _unwrap_parens_expr(node)
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return []
     ck = cur.get("kind", "")
     op_tok = cur.get("operatorToken", {})
@@ -2156,7 +2156,7 @@ def _flatten_logical_and(node):
     if ck == "LogicalAndExpression" or (ck == "BinaryExpression" and op_txt == "&&"):
         left = cur.get("left")
         right = cur.get("right")
-        if isinstance(left, dict) and isinstance(right, dict):
+        if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
             return _flatten_logical_and(left) + _flatten_logical_and(right)
     return [cur]
 
@@ -2184,15 +2184,15 @@ def _contains_ast_kind(root, target_kinds):
         if cid in visited:
             continue
         visited.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind", "") in target_kinds:
                 return True
             for vv in cur.values():
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -2210,7 +2210,7 @@ def _collect_all_idents(root):
         if cid in visited:
             continue
         visited.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             ck = cur.get("kind", "")
             if ck in ast_subst._SUBST_LEAF_KINDS or "text" in cur:
                 continue
@@ -2225,13 +2225,13 @@ def _collect_all_idents(root):
             for kk, vv in cur.items():
                 if kk in ast_subst._SUBST_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
-    for sig in extract_signals(root) if isinstance(root, dict) else ():
+    for sig in extract_signals(root) if isinstance(root, synth_ir.AST_NODE_TYPES) else ():
         base = sig.split("[", 1)[0].split(".", 1)[0]
         if base:
             out.add(base)
@@ -2250,7 +2250,7 @@ def _ast_mentions_any_ident(root, target_set):
         if cid in visited:
             continue
         visited.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             ck = cur.get("kind", "")
             if ck in ast_subst._SUBST_LEAF_KINDS or not ck or "text" in cur:
                 continue
@@ -2265,11 +2265,11 @@ def _ast_mentions_any_ident(root, target_set):
             for kk, vv in cur.items():
                 if kk in ast_subst._SUBST_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -2295,7 +2295,7 @@ def _has_side_effect_expr(root):
         if cid in visited:
             continue
         visited.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             ck = cur.get("kind", "")
             if not ck or ck == "IdentifierName" or ck in ast_subst._SUBST_LEAF_KINDS or "text" in cur:
                 continue
@@ -2304,22 +2304,22 @@ def _has_side_effect_expr(root):
             for kk, vv in cur.items():
                 if kk in ast_subst._SUBST_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
 
 def _extract_single_plain_predicate(pred):
     """Return bare expr only for a single plain ConditionalPattern (rejects &&& / matches)."""
-    if not isinstance(pred, dict):
+    if not isinstance(pred, synth_ir.AST_NODE_TYPES):
         return None
     if pred.get("kind") == "ConditionalPredicate":
         conds = pred.get("conditions") or []
-        if len(conds) != 1 or not isinstance(conds[0], dict):
+        if len(conds) != 1 or not isinstance(conds[0], synth_ir.AST_NODE_TYPES):
             return None
         c0 = conds[0]
         if c0.get("kind") != "ConditionalPattern":
@@ -2327,7 +2327,7 @@ def _extract_single_plain_predicate(pred):
         if c0.get("matchesClause") is not None or not (set(c0.keys()) <= {"kind", "expr"}):
             return None
         inner = c0.get("expr")
-        return inner if isinstance(inner, dict) else None
+        return inner if isinstance(inner, synth_ir.AST_NODE_TYPES) else None
     return pred
 
 
@@ -2347,7 +2347,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
     # KEEP-2 & NOTE-2: strictly validate for-loop header (single init, single non-empty step,
     # and stopExpr.left == bare loop_var, with no side-effecting expressions in header).
     inits = stmt.get("initializers")
-    if not isinstance(inits, list) or len(inits) != 1 or not isinstance(inits[0], dict):
+    if not isinstance(inits, list) or len(inits) != 1 or not isinstance(inits[0], synth_ir.AST_NODE_TYPES):
         return None
     init0 = inits[0]
     ik0 = init0.get("kind", "")
@@ -2368,7 +2368,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         decl0 = init0.get("declarator")
         if decl0 is None and isinstance(init0.get("declarators"), list):
             decl0 = init0["declarators"][0]
-        if not isinstance(decl0, dict) or get_text_safe(decl0.get("name", "")) != loop_var:
+        if not isinstance(decl0, synth_ir.AST_NODE_TYPES) or get_text_safe(decl0.get("name", "")) != loop_var:
             return None
         ival = decl0.get("initializer")
         if _has_side_effect_expr(ival):
@@ -2380,7 +2380,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         return None
 
     stop_expr = stmt.get("stopExpr")
-    if not isinstance(stop_expr, dict):
+    if not isinstance(stop_expr, synth_ir.AST_NODE_TYPES):
         return None
     if stop_expr.get("kind") not in (
         "LessThanExpression",
@@ -2398,7 +2398,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         return None
 
     steps = stmt.get("steps")
-    if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict):
+    if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], synth_ir.AST_NODE_TYPES):
         return None
     step0 = steps[0]
     sk0 = step0.get("kind", "")
@@ -2423,7 +2423,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         if _strict_bare_ident(step0.get("left")) != loop_var:
             return None
         rhs = step0.get("right")
-        if not isinstance(rhs, dict) or rhs.get("kind") not in ("AddExpression", "SubtractExpression"):
+        if not isinstance(rhs, synth_ir.AST_NODE_TYPES) or rhs.get("kind") not in ("AddExpression", "SubtractExpression"):
             return None
         if _strict_bare_ident(rhs.get("left")) != loop_var:
             return None
@@ -2435,7 +2435,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         return None
 
     body = stmt.get("statement", {})
-    if not isinstance(body, dict):
+    if not isinstance(body, synth_ir.AST_NODE_TYPES):
         return None
     forbidden_body_kinds = frozenset((
         "BreakStatement", "ContinueStatement", "ReturnStatement",
@@ -2447,20 +2447,20 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
 
     def _unwrap_single_stmt(node):
         cur = node
-        while isinstance(cur, dict) and cur.get("kind") == "SequentialBlockStatement":
-            items = [it for it in (cur.get("items") or []) if isinstance(it, dict)]
+        while isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "SequentialBlockStatement":
+            items = [it for it in (cur.get("items") or []) if isinstance(it, synth_ir.AST_NODE_TYPES)]
             if len(items) != 1:
                 return None
             cur = items[0]
-        return cur if isinstance(cur, dict) else None
+        return cur if isinstance(cur, synth_ir.AST_NODE_TYPES) else None
 
     outer_cond = _unwrap_single_stmt(body)
     if outer_cond is None or outer_cond.get("kind") != "ConditionalStatement":
         return None
-    if isinstance(outer_cond.get("elseClause"), dict):
+    if isinstance(outer_cond.get("elseClause"), synth_ir.AST_NODE_TYPES):
         return None
     outer_pred = _extract_single_plain_predicate(outer_cond.get("predicate"))
-    if not isinstance(outer_pred, dict) or _has_side_effect_expr(outer_pred):
+    if not isinstance(outer_pred, synth_ir.AST_NODE_TYPES) or _has_side_effect_expr(outer_pred):
         return None
 
     candidates = []
@@ -2482,9 +2482,9 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         inner_cond = _unwrap_single_stmt(outer_cond.get("statement"))
         if (inner_cond is not None
                 and inner_cond.get("kind") == "ConditionalStatement"
-                and not isinstance(inner_cond.get("elseClause"), dict)):
+                and not isinstance(inner_cond.get("elseClause"), synth_ir.AST_NODE_TYPES)):
             inner_p = _extract_single_plain_predicate(inner_cond.get("predicate"))
-            if isinstance(inner_p, dict):
+            if isinstance(inner_p, synth_ir.AST_NODE_TYPES):
                 candidates.append((outer_flag, inner_p, inner_cond.get("statement")))
 
     if not candidates:
@@ -2495,13 +2495,13 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         active_idents.update(_collect_all_idents(ac))
 
     def _collect_assigns(bnode):
-        if not isinstance(bnode, dict):
+        if not isinstance(bnode, synth_ir.AST_NODE_TYPES):
             return None
         bk = bnode.get("kind", "")
         if bk == "ExpressionStatement":
             raw_items = [bnode]
         elif bk == "SequentialBlockStatement":
-            raw_items = [it for it in (bnode.get("items") or []) if isinstance(it, dict)]
+            raw_items = [it for it in (bnode.get("items") or []) if isinstance(it, synth_ir.AST_NODE_TYPES)]
         else:
             return None
         if not raw_items:
@@ -2511,7 +2511,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
             if it.get("kind") != "ExpressionStatement":
                 return None
             ex = it.get("expr")
-            if not isinstance(ex, dict) or ex.get("kind") != "AssignmentExpression":
+            if not isinstance(ex, synth_ir.AST_NODE_TYPES) or ex.get("kind") != "AssignmentExpression":
                 return None
             op_tok = ex.get("operatorToken", {})
             op_txt = (op_tok.get("text", "") if isinstance(op_tok, dict) else "").strip()
@@ -2519,13 +2519,13 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
                 return None
             lhs = ex.get("left")
             rhs = ex.get("right")
-            if not isinstance(lhs, dict) or not isinstance(rhs, dict):
+            if not isinstance(lhs, synth_ir.AST_NODE_TYPES) or not isinstance(rhs, synth_ir.AST_NODE_TYPES):
                 return None
             out.append((lhs, rhs))
         return out
 
     def _lhs_selector_nodes(lhs_node):
-        if not isinstance(lhs_node, dict):
+        if not isinstance(lhs_node, synth_ir.AST_NODE_TYPES):
             return []
         if lhs_node.get("kind") == "IdentifierName":
             return []
@@ -2533,7 +2533,7 @@ def _detect_sticky_first_hit_for(stmt, local_map, loop_var, active_conds=None, c
         for kk, vv in lhs_node.items():
             if kk in ("kind", "identifier", "operator", "operatorToken", "type", "attributes"):
                 continue
-            if isinstance(vv, (dict, list)):
+            if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 sels.append(vv)
         return sels
 
@@ -2620,12 +2620,12 @@ def _extract_predicate_expr(pred):
     `predicate` field. Slang wraps it in a `ConditionalPredicate` whose
     `conditions[0].expr` carries the actual test; bare expressions are
     returned untouched. Returns None when neither shape matches."""
-    if not isinstance(pred, dict): return None
+    if not isinstance(pred, synth_ir.AST_NODE_TYPES): return None
     if pred.get("kind") == "ConditionalPredicate":
         conds = pred.get("conditions", []) or []
-        if conds and isinstance(conds[0], dict):
+        if conds and isinstance(conds[0], synth_ir.AST_NODE_TYPES):
             inner = conds[0].get("expr") or conds[0]
-            return inner if isinstance(inner, dict) else None
+            return inner if isinstance(inner, synth_ir.AST_NODE_TYPES) else None
         return None
     return pred
 

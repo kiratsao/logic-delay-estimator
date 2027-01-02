@@ -3457,15 +3457,15 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
         stack = [expr_json]
         while stack:
             cur = stack.pop()
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 if is_unsized_fill_one(cur):
                     return True
                 for v in cur.values():
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(v)
             elif isinstance(cur, list):
                 for it in cur:
-                    if isinstance(it, (dict, list)):
+                    if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(it)
         return False
 
@@ -3475,18 +3475,18 @@ def _param_leaf_lookup_table(out, dump_genvars: bool = False):
         stack = [expr_json]
         while stack:
             cur = stack.pop()
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 tok = cur.get("identifier")
                 if isinstance(tok, dict):
                     txt = (tok.get("text") or "").strip()
                     if txt and txt in names:
                         return True
                 for v in cur.values():
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(v)
             elif isinstance(cur, list):
                 for it in cur:
-                    if isinstance(it, (dict, list)):
+                    if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(it)
         return False
 
