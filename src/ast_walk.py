@@ -2034,9 +2034,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             selects = []
             if isinstance(case_expr, synth_ir.AST_NODE_TYPES): selects.append(case_expr)
             selects.extend(extra_select_signals)
-            case_mux = {"kind": "ArtificialMux", "branches": rhses,
-                        "selects": selects, "is_case": True,
-                        "case_qualifier": case_qualifier}
+            case_mux = synth_ir.ArtificialMux(
+                provenance=synth_ir.Provenance.CASE_STMT,
+                branches=rhses,
+                selects=selects,
+                is_case=True,
+                case_qualifier=case_qualifier,
+            )
             provably_all_arms = has_default and bool(arm_records) and all(lv in au for _, au in arm_records)
             if not provably_all_arms and ('[' in lv or '.' in lv):
                 with fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH):

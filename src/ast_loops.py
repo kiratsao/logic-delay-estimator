@@ -741,7 +741,15 @@ def _snapshot_mux_for_ssa(root, _memo=None):
             any_chg = any(chg for _nv, chg in child_res)
             if is_dict:
                 is_mux = cur.get("kind") == "ArtificialMux"
-                if is_mux or any_chg:
+                if is_mux and isinstance(cur, synth_ir.ArtificialMux):
+                    nd = cur.copy(deep_lists=True)
+                    for (k, _ov), (nv, chg) in zip(items, child_res):
+                        if chg:
+                            nd[k] = nv
+                    if not hit_cycle:
+                        nd.snap_frozen = True
+                    res = (nd, True)
+                elif is_mux or any_chg:
                     nd = synth_ir.shallow_copy(cur)
                     for (k, _ov), (nv, chg) in zip(items, child_res):
                         if chg:

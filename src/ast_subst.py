@@ -3558,16 +3558,19 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
             ex = local_map[name]
             if isinstance(ex, synth_ir.AST_NODE_TYPES) and ex.get("kind") == "ArtificialMux":
                 if ex.get("__snap_frozen"):
-                    ex = synth_ir.shallow_copy(ex)
-                    ex["branches"] = list(ex.get("branches") or ())
-                    ex["selects"] = list(ex.get("selects") or ())
-                    if "branch_origins" in ex:
-                        ex["branch_origins"] = list(ex["branch_origins"])
-                    if "__loop_jump_conds" in ex:
-                        ex["__loop_jump_conds"] = list(ex["__loop_jump_conds"])
-                    if "__seq_non_else" in ex:
-                        ex["__seq_non_else"] = list(ex["__seq_non_else"])
-                    ex.pop("__snap_frozen", None)
+                    if isinstance(ex, synth_ir.ArtificialMux):
+                        ex = ex.unfreeze_copy()
+                    else:
+                        ex = synth_ir.shallow_copy(ex)
+                        ex["branches"] = list(ex.get("branches") or ())
+                        ex["selects"] = list(ex.get("selects") or ())
+                        if "branch_origins" in ex:
+                            ex["branch_origins"] = list(ex["branch_origins"])
+                        if "__loop_jump_conds" in ex:
+                            ex["__loop_jump_conds"] = list(ex["__loop_jump_conds"])
+                        if "__seq_non_else" in ex:
+                            ex["__seq_non_else"] = list(ex["__seq_non_else"])
+                        ex.pop("__snap_frozen", None)
                     local_map[name] = ex
                 ex["branches"].append(node)
                 ex.setdefault("branch_origins", ["stmt"] * (len(ex["branches"]) - 1)).append(origin)
@@ -3592,34 +3595,34 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                 _trace_act = "append-branch"
                 _stamp_key = True
             else:
-                _new_pm = {
-                    "kind": "ArtificialMux",
-                    "branches": [ex, node],
-                    "selects": list(_eff_conds or ()),
+                _new_pm = synth_ir.ArtificialMux(
+                    provenance=synth_ir.Provenance.PROMOTE_MUX,
+                    branches=[ex, node],
+                    selects=list(_eff_conds or ()),
                     # First branch (the previously-stored value) had its own
                     # origin, which we don't track here -- mark it "stmt" so
                     # the for-loop-one-hot check sees only iteration-origin
                     # branches BEYOND the implicit init.
-                    "branch_origins": ["stmt", origin],
-                    "compound_op": compound_op,
-                }
+                    branch_origins=["stmt", origin],
+                    compound_op=compound_op,
+                )
                 if (origin == "stmt" and fo4_state._COND_ELSE_DEPTH[0] == 0
                         and not compound_op and ('[' in name or '.' in name)):
-                    _new_pm["__seq_non_else"] = [1]
+                    _new_pm.seq_non_else = [1]
                 local_map[name] = _new_pm
                 _trace_act = "promote-to-mux"
                 _stamp_key = True
         else:
             if _eff_conds:
-                _new_mux = {
-                    "kind": "ArtificialMux",
-                    "branches": [node],
-                    "selects": list(_eff_conds),
-                    "branch_origins": [origin],
-                    "compound_op": compound_op,
-                }
+                _new_mux = synth_ir.ArtificialMux(
+                    provenance=synth_ir.Provenance.COND_BRANCH,
+                    branches=[node],
+                    selects=list(_eff_conds),
+                    branch_origins=[origin],
+                    compound_op=compound_op,
+                )
                 if _is_range_slice_with_parent_in_map(name, local_map):
-                    _new_mux["__opt_implicit_hold"] = True
+                    _new_mux.opt_implicit_hold = True
                 local_map[name] = _new_mux
                 _trace_act = "new-conditional"
                 _stamp_key = True
@@ -3792,16 +3795,19 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                             _ex_k = local_map.get(_sig_key)
                             if isinstance(_ex_k, synth_ir.AST_NODE_TYPES) and _ex_k.get("__opt_implicit_hold"):
                                 if _ex_k.get("__snap_frozen"):
-                                    _ex_k = synth_ir.shallow_copy(_ex_k)
-                                    _ex_k["branches"] = list(_ex_k.get("branches") or ())
-                                    _ex_k["selects"] = list(_ex_k.get("selects") or ())
-                                    if "branch_origins" in _ex_k:
-                                        _ex_k["branch_origins"] = list(_ex_k["branch_origins"])
-                                    if "__loop_jump_conds" in _ex_k:
-                                        _ex_k["__loop_jump_conds"] = list(_ex_k["__loop_jump_conds"])
-                                    if "__seq_non_else" in _ex_k:
-                                        _ex_k["__seq_non_else"] = list(_ex_k["__seq_non_else"])
-                                    _ex_k.pop("__snap_frozen", None)
+                                    if isinstance(_ex_k, synth_ir.ArtificialMux):
+                                        _ex_k = _ex_k.unfreeze_copy()
+                                    else:
+                                        _ex_k = synth_ir.shallow_copy(_ex_k)
+                                        _ex_k["branches"] = list(_ex_k.get("branches") or ())
+                                        _ex_k["selects"] = list(_ex_k.get("selects") or ())
+                                        if "branch_origins" in _ex_k:
+                                            _ex_k["branch_origins"] = list(_ex_k["branch_origins"])
+                                        if "__loop_jump_conds" in _ex_k:
+                                            _ex_k["__loop_jump_conds"] = list(_ex_k["__loop_jump_conds"])
+                                        if "__seq_non_else" in _ex_k:
+                                            _ex_k["__seq_non_else"] = list(_ex_k["__seq_non_else"])
+                                        _ex_k.pop("__snap_frozen", None)
                                     _mark_proc_dirty(_sig_key)
                                     local_map[_sig_key] = _ex_k
                                 _ex_k["__opt_hold_parent"] = _parent_name
