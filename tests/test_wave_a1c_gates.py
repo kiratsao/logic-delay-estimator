@@ -1138,5 +1138,214 @@ class WaveA1cGatesTest(unittest.TestCase):
         fo4_state.reset_global_state()
 
 
+    def test_07_keep1_slot_table_insertion_order_and_k3_repro(self):
+        # Mutation caught: reverting SynthNode._order insertion-order tracking
+        # (A1c-KEEP-1), changing any class's declared slot set or order (e.g.
+        # dropping __array_dims from ArtificialCoverMax), miscomputing a bitmask
+        # in any specialized get() fast path, reordering ArtificialPopcount
+        # fields, or regressing k3.sv [SEL-MISS] printed key order.
+        import pickle
+        import subprocess
+        import tempfile
+        import fo4_state
+        import synth_ir
+
+        meta_keys = (
+            "__capped",
+            "__decl_width",
+            "__decl_type",
+            "__decl_is_union",
+            "__decl_dims",
+            "__decl_elem_type",
+            "__decl_signed",
+            "__uninit_decl",
+            "__w31lp",
+            "__w31um",
+            "__snap_frozen",
+            "__orig_src",
+            "__folded_sym",
+            "__compound_op",
+            "__concat_lhs",
+            "__multi_write",
+        )
+        expected_table = (
+            (synth_ir.ArtificialPopcount, ("operands", "acc_op", "lhs_ref", "no_csa", "serial_acc", "guard_conds") + meta_keys),
+            (synth_ir.PortCrossing, ("port_name", "expr") + meta_keys),
+            (synth_ir.InlinedStructReturn, ("base", "fields", "base_expr") + meta_keys),
+            (synth_ir.ArtificialExprSelect, ("expr", "selectors", "slot_tag", "__mux_width", "__array_dims") + meta_keys),
+            (synth_ir.ArtificialExprMember, ("expr", "member_tag", "selectors", "__mux_width", "__array_dims") + meta_keys),
+            (synth_ir.ArtificialDynWriteSel, ("expr", "selectors", "target_base", "__mux_width", "__dyn_elem_decode") + meta_keys),
+            (synth_ir.ArtificialCoverMax, ("arms", "loop_conds", "slot_tag", "__mux_width", "__array_dims") + meta_keys),
+            (synth_ir.ArtificialMux, (
+                "branches", "selects", "branch_origins", "is_case", "case_qualifier",
+                "compound_op", "operands", "__opt_implicit_hold", "__opt_hold_parent",
+                "__opt_is_hold_parent", "__seq_non_else", "__loop_jump_conds",
+                "__no_csa", "__serial_acc", "__reassigned_select", "__key",
+                "__trace_key", "__trace_mod", "__trace_psig", "__mux_width",
+                "__array_dims",
+            ) + meta_keys),
+            (synth_ir.ArtificialTag, ("text",) + meta_keys),
+            (synth_ir.ArtificialSsaBind, ("slot_tag", "expr") + meta_keys),
+            (synth_ir.ArtificialSsaSlot, ("slot_tag",) + meta_keys),
+            (synth_ir.ArtificialSeqGraph, ("bindings", "result", "__mux_width", "__array_dims") + meta_keys),
+        )
+        self.assertEqual(
+            {cls.kind for cls, _ks in expected_table},
+            set(synth_ir.SYNTH_CLASS_BY_KIND.keys()),
+        )
+
+        # 1. Exact slot set/order table + specialized get() exhaustive set/unset check.
+        sentinel = object()
+        for cls, exp_keys in expected_table:
+            self.assertEqual(tuple(cls._FIELD_MAP.keys()), exp_keys, cls.__name__)
+            empty = cls(provenance=synth_ir.Provenance.UNKNOWN)
+            self.assertEqual(empty.get("kind", sentinel), cls.kind, cls.__name__)
+            self.assertIs(empty.get("__unknown_key", sentinel), sentinel, cls.__name__)
+            for k in exp_keys:
+                self.assertIs(empty.get(k, sentinel), sentinel, (cls.__name__, k))
+                self.assertNotIn(k, empty, (cls.__name__, k))
+                val = f"v_{k}"
+                inst = cls(provenance=synth_ir.Provenance.UNKNOWN)
+                inst[k] = val
+                self.assertEqual(inst.get(k, sentinel), val, (cls.__name__, k))
+                self.assertIn(k, inst, (cls.__name__, k))
+                self.assertEqual(inst[k], val, (cls.__name__, k))
+                self.assertEqual(list(inst.keys()), ["kind", k], (cls.__name__, k))
+                self.assertIs(inst.get("__unknown_key", sentinel), sentinel, (cls.__name__, k))
+                for other in exp_keys:
+                    if other != k:
+                        self.assertIs(inst.get(other, sentinel), sentinel, (cls.__name__, k, other))
+                        self.assertNotIn(other, inst, (cls.__name__, k, other))
+
+        # 2. Late-stamped keys preserve insertion order on ArtificialExprSelect & ArtificialCoverMax.
+        es = synth_ir.ArtificialExprSelect(
+            provenance=synth_ir.Provenance.EXPR_SELECT,
+            expr=_ident("v"),
+            selectors=[_ident("idx")],
+        )
+        es["__decl_width"] = 8
+        es["__mux_width"] = 3
+        es["__array_dims"] = (4,)
+        exp_es = ["kind", "expr", "selectors", "__decl_width", "__mux_width", "__array_dims"]
+        self.assertEqual(list(es.keys()), exp_es)
+        self.assertEqual(list(iter(es)), exp_es)
+        self.assertEqual([k for k, _v in es.items()], exp_es)
+        self.assertEqual(es.values(), ["ArtificialExprSelect", es["expr"], es["selectors"], 8, 3, (4,)])
+
+        # _SlotProp descriptor assignment and deletion keep _order synchronized.
+        es.orig_src = "p0"
+        self.assertEqual(list(es.keys()), exp_es + ["__orig_src"])
+        self.assertEqual(es.orig_src, "p0")
+        del es.orig_src
+        self.assertEqual(list(es.keys()), exp_es)
+        self.assertIs(es.orig_src, synth_ir._UNSET)
+
+        cm = synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=[_ident("a")],
+        )
+        cm["__decl_width"] = 4
+        cm["__mux_width"] = 4
+        cm["__array_dims"] = (2,)
+        self.assertEqual(
+            list(cm.keys()),
+            ["kind", "arms", "__decl_width", "__mux_width", "__array_dims"],
+        )
+
+        # Overwrite keeps position; del/pop + re-insert moves to end; unfreeze_copy drops __snap_frozen only.
+        es["__decl_width"] = 16
+        self.assertEqual(list(es.keys()), exp_es)
+        del es["__decl_width"]
+        es["__decl_width"] = 32
+        self.assertEqual(
+            list(es.keys()),
+            ["kind", "expr", "selectors", "__mux_width", "__array_dims", "__decl_width"],
+        )
+        popped = es.pop("__mux_width")
+        self.assertEqual(popped, 3)
+        es["__mux_width"] = 5
+        self.assertEqual(
+            list(es.keys()),
+            ["kind", "expr", "selectors", "__array_dims", "__decl_width", "__mux_width"],
+        )
+
+        mux = synth_ir.ArtificialMux(
+            provenance=synth_ir.Provenance.COND_BRANCH,
+            branches=[_ident("a")],
+            selects=[_ident("s")],
+        )
+        mux["__decl_width"] = 8
+        mux["__snap_frozen"] = True
+        mux["__mux_width"] = 8
+        mux_uf = mux.unfreeze_copy()
+        self.assertEqual(
+            list(mux_uf.keys()),
+            ["kind", "branches", "selects", "__decl_width", "__mux_width"],
+        )
+
+        # copy, deep_lists, overrides, deepcopy, pickle 0..5, shard codec, from_dict/to_dict preserve order.
+        for dup in (
+            es.copy(),
+            es.copy(deep_lists=True),
+            copy.deepcopy(es),
+            fo4_state._shard_dec(fo4_state._shard_enc(es)),
+            synth_ir.from_dict(es.to_dict()),
+        ):
+            self.assertEqual(list(dup.keys()), list(es.keys()))
+        es_ov = es.copy(__orig_src="src0", __decl_width=64)
+        self.assertEqual(list(es_ov.keys()), list(es.keys()) + ["__orig_src"])
+        for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+            rt = pickle.loads(pickle.dumps(es, protocol=proto))
+            self.assertEqual(list(rt.keys()), list(es.keys()), proto)
+
+        # ArtificialPopcount preserves constructor literal insertion order.
+        pop_dw = synth_ir.ArtificialPopcount(
+            provenance=synth_ir.Provenance.ACC_REMODEL,
+            operands=[_ident("a")],
+            acc_op="+",
+            lhs_ref=_ident("s"),
+        )
+        self.assertEqual(list(pop_dw.keys()), ["kind", "operands", "acc_op", "lhs_ref"])
+        pop_aw = synth_ir.ArtificialPopcount(
+            provenance=synth_ir.Provenance.LOOP_POPCOUNT,
+            lhs_ref=_ident("s"),
+            operands=[_ident("a")],
+        )
+        self.assertEqual(list(pop_aw.keys()), ["kind", "lhs_ref", "operands"])
+
+        # 3. End-to-end k3.sv repro from PR #6 Round 1 review (8298726612).
+        k3_sv = (
+            "module top(input logic [7:0] a, input logic [1:0] s, input logic [2:0] p0, p1, output logic y);\n"
+            "  function automatic logic f(input logic [7:0] v, input logic [1:0] t, input logic [2:0] q0, q1);\n"
+            "    logic [3:0][2:0] lut;\n"
+            "    lut[0] = q0; lut[1] = q1; lut[2] = q0 ^ q1; lut[3] = q0;\n"
+            "    f = v[lut[t]];\n"
+            "  endfunction\n"
+            "  assign y = f(a, s, p0, p1);\n"
+            "endmodule\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="lde_a1c_k3_") as td:
+            sv_path = os.path.join(td, "k3.sv")
+            out_path = os.path.join(td, "o.json")
+            with open(sv_path, "w", encoding="ascii", newline="\n") as fh:
+                fh.write(k3_sv)
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run(
+                [sys.executable, "-B", os.path.join(SRC, "lde.py"),
+                 "-v", "--no-report", "--top", "top", "--max-paths", "100000",
+                 "--format", "json", "-o", out_path, sv_path],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, combined)
+            sel_lines = [ln for ln in combined.splitlines() if "[SEL-MISS]" in ln]
+            exp_needle = "kind='ArtificialExprSelect' keys=['kind', 'expr', 'selectors', '__decl_width', '__mux_width', '__array_dims']"
+            es_lines = [ln for ln in sel_lines if "ArtificialExprSelect" in ln]
+            self.assertEqual(len(es_lines), 3, sel_lines)
+            for ln in es_lines:
+                self.assertIn(exp_needle, ln, ln)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

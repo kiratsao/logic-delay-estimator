@@ -6,6 +6,7 @@ Pure Python standard library only; zero internal imports and zero mutable module
 import copy as _pycopy
 from enum import Enum
 import hashlib
+from operator import attrgetter as _attrgetter
 from reprlib import recursive_repr
 from types import MappingProxyType
 
@@ -68,15 +69,28 @@ def _raw_slots(primary_items):
     return tuple("_s_" + slot for _k, slot in primary_items) + _META_RAW_SLOTS
 
 
+def _order_remove(order, idx1):
+    out = 0
+    shift = 0
+    while order:
+        cur = order & 63
+        if cur != idx1:
+            out |= cur << shift
+            shift += 6
+        order >>= 6
+    return out
+
+
 class _SlotProp:
-    """Descriptor exposing _s_<slot> while keeping SynthNode._present in sync."""
+    """Descriptor exposing _s_<slot> while keeping _present and _order in sync."""
 
-    __slots__ = ("_get", "_set", "_bit")
+    __slots__ = ("_get", "_set", "_bit", "_idx")
 
-    def __init__(self, getter, setter, bit):
+    def __init__(self, getter, setter, bit, idx):
         self._get = getter
         self._set = setter
         self._bit = bit
+        self._idx = idx
 
     def __get__(self, obj, objtype=None):
         if obj is None:
@@ -87,14 +101,20 @@ class _SlotProp:
 
     def __set__(self, obj, val):
         if val is _UNSET:
-            obj._present &= ~self._bit
+            if obj._present & self._bit:
+                obj._present &= ~self._bit
+                obj._order = _order_remove(obj._order, self._idx)
             self._set(obj, None)
         else:
             self._set(obj, val)
-            obj._present |= self._bit
+            if not (obj._present & self._bit):
+                obj._order |= self._idx << (obj._present.bit_count() * 6)
+                obj._present |= self._bit
 
     def __delete__(self, obj):
-        obj._present &= ~self._bit
+        if obj._present & self._bit:
+            obj._present &= ~self._bit
+            obj._order = _order_remove(obj._order, self._idx)
         self._set(obj, None)
 
 
@@ -110,9 +130,18 @@ def _clone_child_for_rename(val, transform_node):
 
 
 class SynthNode:
-    """Base class for slotted synthetic IR nodes (never subclasses dict)."""
+    """Base class for slotted synthetic IR nodes (never subclasses dict).
 
-    __slots__ = ("provenance", "_present")
+    Supported mapping subset (preserves exact insertion order via packed 6-bit
+    _order): __getitem__, get, __setitem__, __delitem__, pop, setdefault,
+    __contains__, __iter__, keys, items, values, __len__, __bool__,
+    update(mapping), and copy. keys()/items()/values() return snapshot lists,
+    not live views. Equality (==/!=) is identity-based and __hash__ is None.
+    Undeclared keys raise KeyError. Unsupported dict operations (|, reversed,
+    json.dumps, popitem, clear, update(**kw)) raise TypeError/AttributeError.
+    """
+
+    __slots__ = ("provenance", "_present", "_order")
     __hash__ = None
 
     kind = ""
@@ -124,12 +153,16 @@ class SynthNode:
     _DICT_SLOTS = ()
     _STRING_REF_SLOTS = ()
     _KEY_GET = MappingProxyType({})
+    _KEY_GET_FN = {}.get
     _KEY_SET = MappingProxyType({})
+    _KEY_SET_FN = {}.get
     _KW_SET = MappingProxyType({})
-    _BIT_ITEMS = MappingProxyType({})
-    _BIT_KEYS = MappingProxyType({})
+    _KW_SET_FN = {}.get
+    _IDX_KEYS = ()
+    _IDX_ITEMS = ()
+    _IDX_RAW = ()
+    _IDX_COPY = ()
     _BIT_RAW = MappingProxyType({})
-    _BIT_COPY = MappingProxyType({})
     _CHILD_MASK = 0
     _BIT_CHILD = MappingProxyType({})
     _STR_REF_MASK = 0
@@ -145,6 +178,7 @@ class SynthNode:
         for k, s in _META_ITEMS:
             if k not in seen:
                 items.append((k, s))
+        assert len(items) <= 63, f"{cls.__name__} exceeds 63-slot _order packing limit"
         cls._FIELD_MAP = MappingProxyType(dict(items))
         cls._SLOT_TO_KEY = MappingProxyType({s: k for k, s in items})
         cls._ALL_SLOTS = tuple(s for _k, s in items)
@@ -157,68 +191,88 @@ class SynthNode:
         key_get = {}
         key_set = {}
         kw_set = {}
-        bit_items = {}
-        bit_keys = {}
         bit_raw = {}
-        bit_copy = {}
         bit_child = {}
         bit_str_ref = {}
+        idx_keys = [None]
+        idx_items = [None]
+        idx_raw = [None]
+        idx_copy = [None]
         child_mask = 0
         str_ref_mask = 0
 
         for idx, (k, s) in enumerate(items):
+            idx1 = idx + 1
             bit = 1 << idx
             raw = "_s_" + s
             desc = getattr(cls, raw)
-            setattr(cls, s, _SlotProp(desc.__get__, desc.__set__, bit))
-            key_get[k] = (bit, raw)
-            key_set[k] = (bit, raw)
-            kw_set[k] = (bit, raw)
-            kw_set[s] = (bit, raw)
-            bit_items[bit] = (k, raw)
-            bit_keys[bit] = k
+            getter = _attrgetter(raw)
+            setter = desc.__set__
+            setattr(cls, s, _SlotProp(getter, setter, bit, idx1))
+            key_get[k] = (bit, getter)
+            key_set[k] = (bit, getter, setter, idx1)
+            kw_set[k] = (bit, setter, idx1)
+            kw_set[s] = (bit, setter, idx1)
             bit_raw[bit] = raw
             copy_kind = 1 if s in list_set else (2 if s in dict_set else 0)
-            bit_copy[bit] = (raw, copy_kind)
+            idx_keys.append(k)
+            idx_items.append((k, getter))
+            idx_raw.append(getter)
+            idx_copy.append((getter, setter, copy_kind))
             if s in child_set:
                 child_mask |= bit
-                bit_child[bit] = (raw, s in dict_set)
+                bit_child[bit] = (getter, setter, s in dict_set)
             if s in str_ref_set:
                 str_ref_mask |= bit
-                bit_str_ref[bit] = raw
+                bit_str_ref[bit] = (getter, setter)
 
         cls._KEY_GET = key_get
+        cls._KEY_GET_FN = key_get.get
         cls._KEY_SET = key_set
+        cls._KEY_SET_FN = key_set.get
         cls._KW_SET = kw_set
-        cls._BIT_ITEMS = bit_items
-        cls._BIT_KEYS = bit_keys
+        cls._KW_SET_FN = kw_set.get
+        cls._IDX_KEYS = tuple(idx_keys)
+        cls._IDX_ITEMS = tuple(idx_items)
+        cls._IDX_RAW = tuple(idx_raw)
+        cls._IDX_COPY = tuple(idx_copy)
         cls._BIT_RAW = bit_raw
-        cls._BIT_COPY = bit_copy
         cls._CHILD_MASK = child_mask
         cls._BIT_CHILD = bit_child
         cls._STR_REF_MASK = str_ref_mask
         cls._BIT_STR_REF = bit_str_ref
-        if "__snap_frozen" in key_get:
-            cls._SNAP_FROZEN_BIT = key_get["__snap_frozen"][0]
+        if "__snap_frozen" in key_set:
+            cls._SNAP_FROZEN_BIT = key_set["__snap_frozen"][0]
+            cls._SNAP_FROZEN_IDX = key_set["__snap_frozen"][3]
 
     def __init__(self, provenance=Provenance.UNKNOWN, **kwargs):
         if type(provenance) is not Provenance and not isinstance(provenance, Provenance):
             raise TypeError(f"provenance must be Provenance, got {type(provenance).__name__}")
         self.provenance = provenance
         mask = 0
+        order = 0
+        shift = 0
         if kwargs:
-            kw_set = self._KW_SET
+            kw_get = self._KW_SET_FN
             for k, v in kwargs.items():
-                entry = kw_set.get(k)
+                entry = kw_get(k)
                 if entry is None:
                     raise KeyError(f"{type(self).__name__} has no declared field {k!r}")
+                bit, setter, idx1 = entry
                 if v is _UNSET:
-                    mask &= ~entry[0]
-                    setattr(self, entry[1], None)
+                    if mask & bit:
+                        mask &= ~bit
+                        order = _order_remove(order, idx1)
+                        shift -= 6
+                    setter(self, None)
                 else:
-                    setattr(self, entry[1], v)
-                    mask |= entry[0]
+                    setter(self, v)
+                    if not (mask & bit):
+                        mask |= bit
+                        order |= idx1 << shift
+                        shift += 6
         self._present = mask
+        self._order = order
 
     def __bool__(self):
         return True
@@ -226,19 +280,19 @@ class SynthNode:
     def __getitem__(self, key):
         if key == "kind":
             return self.kind
-        entry = self._KEY_GET.get(key)
+        entry = self._KEY_GET_FN(key)
         if entry is None:
             raise KeyError(f"{type(self).__name__} has no declared field {key!r}")
         if self._present & entry[0]:
-            return getattr(self, entry[1])
+            return entry[1](self)
         raise KeyError(key)
 
     def get(self, key, default=None):
         if key == "kind":
             return self.kind
-        entry = self._KEY_GET.get(key)
+        entry = self._KEY_GET_FN(key)
         if entry is not None and (self._present & entry[0]):
-            return getattr(self, entry[1])
+            return entry[1](self)
         return default
 
     def __setitem__(self, key, value):
@@ -246,103 +300,110 @@ class SynthNode:
             if value != self.kind:
                 raise KeyError(f"Cannot mutate {type(self).__name__}.kind to {value!r}")
             return
-        entry = self._KEY_SET.get(key)
+        entry = self._KEY_SET_FN(key)
         if entry is None:
             raise KeyError(f"{type(self).__name__} has no declared field {key!r}")
+        bit, _getter, setter, idx1 = entry
         if value is _UNSET:
-            self._present &= ~entry[0]
-            setattr(self, entry[1], None)
+            if self._present & bit:
+                self._present &= ~bit
+                self._order = _order_remove(self._order, idx1)
+            setter(self, None)
         else:
-            setattr(self, entry[1], value)
-            self._present |= entry[0]
+            setter(self, value)
+            if not (self._present & bit):
+                self._order |= idx1 << (self._present.bit_count() * 6)
+                self._present |= bit
 
     def __delitem__(self, key):
         if key == "kind":
             raise KeyError("Cannot delete kind")
-        entry = self._KEY_SET.get(key)
+        entry = self._KEY_SET_FN(key)
         if entry is None:
             raise KeyError(f"{type(self).__name__} has no declared field {key!r}")
-        if not (self._present & entry[0]):
+        bit, _getter, setter, idx1 = entry
+        if not (self._present & bit):
             raise KeyError(key)
-        self._present &= ~entry[0]
-        setattr(self, entry[1], None)
+        self._present &= ~bit
+        self._order = _order_remove(self._order, idx1)
+        setter(self, None)
 
     def pop(self, key, *args):
         if len(args) > 1:
             raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
         if key == "kind":
             raise KeyError("Cannot pop kind")
-        entry = self._KEY_SET.get(key)
+        entry = self._KEY_SET_FN(key)
         if entry is None or not (self._present & entry[0]):
             if args:
                 return args[0]
             raise KeyError(key)
-        val = getattr(self, entry[1])
-        self._present &= ~entry[0]
-        setattr(self, entry[1], None)
+        bit, getter, setter, idx1 = entry
+        val = getter(self)
+        self._present &= ~bit
+        self._order = _order_remove(self._order, idx1)
+        setter(self, None)
         return val
 
     def setdefault(self, key, default=None):
         if key == "kind":
             return self.kind
-        entry = self._KEY_SET.get(key)
+        entry = self._KEY_SET_FN(key)
         if entry is None:
             raise KeyError(f"{type(self).__name__} has no declared field {key!r}")
-        if self._present & entry[0]:
-            return getattr(self, entry[1])
+        bit, getter, setter, idx1 = entry
+        if self._present & bit:
+            return getter(self)
         if default is not _UNSET:
-            setattr(self, entry[1], default)
-            self._present |= entry[0]
+            setter(self, default)
+            self._order |= idx1 << (self._present.bit_count() * 6)
+            self._present |= bit
         return default
 
     def __contains__(self, key):
         if key == "kind":
             return True
-        entry = self._KEY_GET.get(key)
+        entry = self._KEY_GET_FN(key)
         return entry is not None and bool(self._present & entry[0])
 
     def __iter__(self):
         yield "kind"
-        bits = self._present
-        if bits:
-            bk = self._BIT_KEYS
-            while bits:
-                lb = bits & -bits
-                yield bk[lb]
-                bits ^= lb
+        order = self._order
+        if order:
+            ik = self._IDX_KEYS
+            while order:
+                yield ik[order & 63]
+                order >>= 6
 
     def keys(self):
         out = ["kind"]
-        bits = self._present
-        if bits:
-            bk = self._BIT_KEYS
-            while bits:
-                lb = bits & -bits
-                out.append(bk[lb])
-                bits ^= lb
+        order = self._order
+        if order:
+            ik = self._IDX_KEYS
+            while order:
+                out.append(ik[order & 63])
+                order >>= 6
         return out
 
     def items(self):
         out = [("kind", self.kind)]
-        bits = self._present
-        if bits:
-            bi = self._BIT_ITEMS
-            while bits:
-                lb = bits & -bits
-                k, raw = bi[lb]
-                out.append((k, getattr(self, raw)))
-                bits ^= lb
+        order = self._order
+        if order:
+            ii = self._IDX_ITEMS
+            while order:
+                k, getter = ii[order & 63]
+                out.append((k, getter(self)))
+                order >>= 6
         return out
 
     def values(self):
         out = [self.kind]
-        bits = self._present
-        if bits:
-            br = self._BIT_RAW
-            while bits:
-                lb = bits & -bits
-                out.append(getattr(self, br[lb]))
-                bits ^= lb
+        order = self._order
+        if order:
+            ir = self._IDX_RAW
+            while order:
+                out.append(ir[order & 63](self))
+                order >>= 6
         return out
 
     def __len__(self):
@@ -350,66 +411,77 @@ class SynthNode:
 
     def update(self, mapping):
         items = mapping.items() if hasattr(mapping, "items") else mapping
-        key_set = self._KEY_SET
+        key_get = self._KEY_SET_FN
         for k, v in items:
             if k == "kind":
                 if v != self.kind:
                     raise KeyError(f"Cannot mutate {type(self).__name__}.kind to {v!r}")
                 continue
-            entry = key_set.get(k)
+            entry = key_get(k)
             if entry is None:
                 raise KeyError(f"{type(self).__name__} has no declared field {k!r}")
+            bit, _getter, setter, idx1 = entry
             if v is _UNSET:
-                self._present &= ~entry[0]
-                setattr(self, entry[1], None)
+                if self._present & bit:
+                    self._present &= ~bit
+                    self._order = _order_remove(self._order, idx1)
+                setter(self, None)
             else:
-                setattr(self, entry[1], v)
-                self._present |= entry[0]
+                setter(self, v)
+                if not (self._present & bit):
+                    self._order |= idx1 << (self._present.bit_count() * 6)
+                    self._present |= bit
 
     def copy(self, *, deep_lists=False, **overrides):
         cls = type(self)
         dup = cls.__new__(cls)
         dup.provenance = self.provenance
-        bits = self._present
-        dup._present = bits
-        if bits:
-            bc = self._BIT_COPY
+        dup._present = self._present
+        order = self._order
+        dup._order = order
+        if order:
+            ic = self._IDX_COPY
             if not deep_lists:
-                while bits:
-                    lb = bits & -bits
-                    raw, _kc = bc[lb]
-                    setattr(dup, raw, getattr(self, raw))
-                    bits ^= lb
+                while order:
+                    getter, setter, _kc = ic[order & 63]
+                    setter(dup, getter(self))
+                    order >>= 6
             else:
-                while bits:
-                    lb = bits & -bits
-                    raw, kc = bc[lb]
-                    val = getattr(self, raw)
+                while order:
+                    getter, setter, kc = ic[order & 63]
+                    val = getter(self)
                     if kc == 1 and isinstance(val, list):
                         val = list(val)
                     elif kc == 2 and isinstance(val, dict):
                         val = dict(val)
-                    setattr(dup, raw, val)
-                    bits ^= lb
+                    setter(dup, val)
+                    order >>= 6
         if overrides:
-            kw_set = self._KW_SET
+            kw_get = self._KW_SET_FN
             mask = dup._present
+            dorder = dup._order
             for k, v in overrides.items():
                 if k == "provenance":
                     if type(v) is not Provenance and not isinstance(v, Provenance):
                         raise TypeError(f"provenance must be Provenance, got {type(v).__name__}")
                     dup.provenance = v
                 else:
-                    entry = kw_set.get(k)
+                    entry = kw_get(k)
                     if entry is None:
                         raise KeyError(f"{cls.__name__} has no declared field {k!r}")
+                    bit, setter, idx1 = entry
                     if v is _UNSET:
-                        mask &= ~entry[0]
-                        setattr(dup, entry[1], None)
+                        if mask & bit:
+                            mask &= ~bit
+                            dorder = _order_remove(dorder, idx1)
+                        setter(dup, None)
                     else:
-                        setattr(dup, entry[1], v)
-                        mask |= entry[0]
+                        setter(dup, v)
+                        if not (mask & bit):
+                            dorder |= idx1 << (mask.bit_count() * 6)
+                            mask |= bit
             dup._present = mask
+            dup._order = dorder
         return dup
 
     def __copy__(self):
@@ -421,45 +493,58 @@ class SynthNode:
         memo[id(self)] = dup
         dup.provenance = self.provenance
         dup._present = 0
-        bits = self._present
-        if bits:
-            br = self._BIT_RAW
-            while bits:
-                lb = bits & -bits
-                raw = br[lb]
-                setattr(dup, raw, _pycopy.deepcopy(getattr(self, raw), memo))
-                dup._present |= lb
-                bits ^= lb
+        dup._order = 0
+        order = self._order
+        if order:
+            ic = self._IDX_COPY
+            shift = 0
+            while order:
+                idx1 = order & 63
+                getter, setter, _kc = ic[idx1]
+                setter(dup, _pycopy.deepcopy(getter(self), memo))
+                dup._present |= 1 << (idx1 - 1)
+                dup._order |= idx1 << shift
+                shift += 6
+                order >>= 6
         return dup
 
     def __getstate__(self):
         fields = {}
-        bits = self._present
-        if bits:
-            bi = self._BIT_ITEMS
-            while bits:
-                lb = bits & -bits
-                k, raw = bi[lb]
-                fields[k] = getattr(self, raw)
-                bits ^= lb
+        order = self._order
+        if order:
+            ii = self._IDX_ITEMS
+            while order:
+                k, getter = ii[order & 63]
+                fields[k] = getter(self)
+                order >>= 6
         return (self.provenance.value, fields)
 
     def __setstate__(self, state):
         prov_raw, fields = state
         self.provenance = Provenance(prov_raw)
         mask = 0
-        key_set = self._KEY_SET
+        order = 0
+        shift = 0
+        key_get = self._KEY_SET_FN
         for k, v in fields.items():
-            entry = key_set.get(k)
+            entry = key_get(k)
             if entry is None:
                 raise KeyError(f"{type(self).__name__} has no declared field {k!r}")
+            bit, _getter, setter, idx1 = entry
             if v is _UNSET:
-                mask &= ~entry[0]
-                setattr(self, entry[1], None)
+                if mask & bit:
+                    mask &= ~bit
+                    order = _order_remove(order, idx1)
+                    shift -= 6
+                setter(self, None)
             else:
-                setattr(self, entry[1], v)
-                mask |= entry[0]
+                setter(self, v)
+                if not (mask & bit):
+                    mask |= bit
+                    order |= idx1 << shift
+                    shift += 6
         self._present = mask
+        self._order = order
 
     def rename(self, transform_node, transform_str=None):
         dup = self.copy(deep_lists=True)
@@ -468,22 +553,21 @@ class SynthNode:
             bch = self._BIT_CHILD
             while bits:
                 lb = bits & -bits
-                raw, is_dict = bch[lb]
-                val = getattr(dup, raw)
+                getter, setter, is_dict = bch[lb]
+                val = getter(dup)
                 if val is not None:
                     if is_dict and isinstance(val, dict):
-                        setattr(
+                        setter(
                             dup,
-                            raw,
                             {
                                 dk: (transform_node(dv) if isinstance(dv, AST_NODE_TYPES) else dv)
                                 for dk, dv in val.items()
                             },
                         )
                     elif isinstance(val, AST_NODE_TYPES):
-                        setattr(dup, raw, transform_node(val))
+                        setter(dup, transform_node(val))
                     elif isinstance(val, list):
-                        setattr(dup, raw, _clone_child_for_rename(val, transform_node))
+                        setter(dup, _clone_child_for_rename(val, transform_node))
                 bits ^= lb
         if transform_str is not None:
             sbits = dup._present & self._STR_REF_MASK
@@ -491,26 +575,25 @@ class SynthNode:
                 bsr = self._BIT_STR_REF
                 while sbits:
                     lb = sbits & -sbits
-                    raw = bsr[lb]
-                    val = getattr(dup, raw)
+                    getter, setter = bsr[lb]
+                    val = getter(dup)
                     if isinstance(val, str) and val:
-                        setattr(dup, raw, transform_str(val))
+                        setter(dup, transform_str(val))
                     sbits ^= lb
         return dup
 
     def to_dict(self, recursive=False):
         out = {"kind": self.kind}
-        bits = self._present
-        if bits:
-            bi = self._BIT_ITEMS
-            while bits:
-                lb = bits & -bits
-                k, raw = bi[lb]
-                val = getattr(self, raw)
+        order = self._order
+        if order:
+            ii = self._IDX_ITEMS
+            while order:
+                k, getter = ii[order & 63]
+                val = getter(self)
                 if recursive:
                     val = _to_plain_recursive(val)
                 out[k] = val
-                bits ^= lb
+                order >>= 6
         return out
 
     @classmethod
@@ -522,33 +605,42 @@ class SynthNode:
         obj = cls.__new__(cls)
         obj.provenance = provenance
         mask = 0
-        key_set = cls._KEY_SET
+        order = 0
+        shift = 0
+        key_get = cls._KEY_SET_FN
         for k, v in d.items():
             if k == "kind":
                 continue
-            entry = key_set.get(k)
+            entry = key_get(k)
             if entry is None:
                 raise KeyError(f"{cls.__name__} has no declared field {k!r}")
+            bit, _getter, setter, idx1 = entry
             if v is _UNSET:
-                mask &= ~entry[0]
-                setattr(obj, entry[1], None)
+                if mask & bit:
+                    mask &= ~bit
+                    order = _order_remove(order, idx1)
+                    shift -= 6
+                setter(obj, None)
             else:
-                setattr(obj, entry[1], v)
-                mask |= entry[0]
+                setter(obj, v)
+                if not (mask & bit):
+                    mask |= bit
+                    order |= idx1 << shift
+                    shift += 6
         obj._present = mask
+        obj._order = order
         return obj
 
     @recursive_repr()
     def __repr__(self):
         parts = [f"provenance={self.provenance.value!r}"]
-        bits = self._present
-        if bits:
-            bi = self._BIT_ITEMS
-            while bits:
-                lb = bits & -bits
-                k, raw = bi[lb]
-                parts.append(f"{k}={getattr(self, raw)!r}")
-                bits ^= lb
+        order = self._order
+        if order:
+            ii = self._IDX_ITEMS
+            while order:
+                k, getter = ii[order & 63]
+                parts.append(f"{k}={getter(self)!r}")
+                order >>= 6
         return f"{type(self).__name__}({', '.join(parts)})"
 
 
@@ -567,9 +659,9 @@ class ArtificialPopcount(SynthNode):
 
     kind = "ArtificialPopcount"
     _PRIMARY = (
-        ("lhs_ref", "lhs_ref"),
         ("operands", "operands"),
         ("acc_op", "acc_op"),
+        ("lhs_ref", "lhs_ref"),
         ("no_csa", "no_csa"),
         ("serial_acc", "serial_acc"),
         ("guard_conds", "guard_conds"),
@@ -620,6 +712,18 @@ class ArtificialExprSelect(SynthNode):
     _LIST_SLOTS = ("selectors",)
     __slots__ = _raw_slots(_PRIMARY)
 
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialExprSelect"
+        if key == "expr":
+            return self._s_expr if (self._present & 1) else default
+        if key == "selectors":
+            return self._s_selectors if (self._present & 2) else default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (self._present & entry[0]):
+            return entry[1](self)
+        return default
+
 
 class ArtificialExprMember(SynthNode):
     """Typed synthetic node wrapping a struct/union member projection over an expression."""
@@ -669,6 +773,18 @@ class ArtificialCoverMax(SynthNode):
     _LIST_SLOTS = ("arms", "loop_conds")
     __slots__ = _raw_slots(_PRIMARY)
 
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialCoverMax"
+        if key == "arms":
+            return self._s_arms if (self._present & 1) else default
+        if key == "loop_conds":
+            return self._s_loop_conds if (self._present & 2) else default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (self._present & entry[0]):
+            return entry[1](self)
+        return default
+
 
 class ArtificialMux(SynthNode):
     """Typed synthetic node for procedural/case/conditional mux merges."""
@@ -676,12 +792,12 @@ class ArtificialMux(SynthNode):
     kind = "ArtificialMux"
     _PRIMARY = (
         ("branches", "branches"),
-        ("operands", "operands"),
         ("selects", "selects"),
         ("branch_origins", "branch_origins"),
         ("is_case", "is_case"),
         ("case_qualifier", "case_qualifier"),
         ("compound_op", "compound_op"),
+        ("operands", "operands"),
         ("__opt_implicit_hold", "opt_implicit_hold"),
         ("__opt_hold_parent", "opt_hold_parent"),
         ("__opt_is_hold_parent", "opt_is_hold_parent"),
@@ -709,11 +825,24 @@ class ArtificialMux(SynthNode):
     _STRING_REF_SLOTS = ("opt_hold_parent", "opt_is_hold_parent")
     __slots__ = _raw_slots(_PRIMARY)
 
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialMux"
+        if key == "branches":
+            return self._s_branches if (self._present & 1) else default
+        if key == "selects":
+            return self._s_selects if (self._present & 2) else default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (self._present & entry[0]):
+            return entry[1](self)
+        return default
+
     def unfreeze_copy(self):
         """Return a mutable copy with all list slots cloned and snap_frozen cleared."""
         dup = self.copy(deep_lists=True)
         if dup._present & self._SNAP_FROZEN_BIT:
             dup._present &= ~self._SNAP_FROZEN_BIT
+            dup._order = _order_remove(dup._order, self._SNAP_FROZEN_IDX)
             dup._s_snap_frozen = None
         return dup
 
@@ -724,6 +853,19 @@ class ArtificialTag(SynthNode):
     kind = "ArtificialTag"
     _PRIMARY = (("text", "text"),)
     __slots__ = _raw_slots(_PRIMARY)
+
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialTag"
+        p = self._present
+        if key == "text":
+            return self._s_text if (p & 1) else default
+        if not (p & ~1):
+            return default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (p & entry[0]):
+            return entry[1](self)
+        return default
 
 
 class ArtificialSsaBind(SynthNode):
@@ -737,6 +879,18 @@ class ArtificialSsaBind(SynthNode):
     _CHILD_SLOTS = ("slot_tag", "expr")
     __slots__ = _raw_slots(_PRIMARY)
 
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialSsaBind"
+        if key == "slot_tag":
+            return self._s_slot_tag if (self._present & 1) else default
+        if key == "expr":
+            return self._s_expr if (self._present & 2) else default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (self._present & entry[0]):
+            return entry[1](self)
+        return default
+
 
 class ArtificialSsaSlot(SynthNode):
     """Typed synthetic node referencing a bound SSA slot tag."""
@@ -745,6 +899,19 @@ class ArtificialSsaSlot(SynthNode):
     _PRIMARY = (("slot_tag", "slot_tag"),)
     _CHILD_SLOTS = ("slot_tag",)
     __slots__ = _raw_slots(_PRIMARY)
+
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialSsaSlot"
+        p = self._present
+        if key == "slot_tag":
+            return self._s_slot_tag if (p & 1) else default
+        if not (p & ~1):
+            return default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (p & entry[0]):
+            return entry[1](self)
+        return default
 
 
 class ArtificialSeqGraph(SynthNode):
@@ -760,6 +927,18 @@ class ArtificialSeqGraph(SynthNode):
     _CHILD_SLOTS = ("bindings", "result")
     _LIST_SLOTS = ("bindings",)
     __slots__ = _raw_slots(_PRIMARY)
+
+    def get(self, key, default=None):
+        if key == "kind":
+            return "ArtificialSeqGraph"
+        if key == "bindings":
+            return self._s_bindings if (self._present & 1) else default
+        if key == "result":
+            return self._s_result if (self._present & 2) else default
+        entry = self._KEY_GET_FN(key)
+        if entry is not None and (self._present & entry[0]):
+            return entry[1](self)
+        return default
 
 
 SYNTH_CLASS_BY_KIND = MappingProxyType({
@@ -865,8 +1044,8 @@ class SynthVisitor:
                 bch = node._BIT_CHILD
                 while bits:
                     lb = bits & -bits
-                    raw, is_dict = bch[lb]
-                    val = getattr(node, raw)
+                    getter, _setter, is_dict = bch[lb]
+                    val = getter(node)
                     if val is not None:
                         if is_dict and isinstance(val, dict):
                             for dk in sorted(val.keys()):
