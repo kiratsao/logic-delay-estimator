@@ -757,8 +757,9 @@ class PR2ReviewRound9Test(unittest.TestCase):
             self.assertLessEqual(counts["esi"], 2, counts)
             cur = sigs_hb["y"]
             ssa_env = {}
+            import synth_ir
             adds = 0
-            while isinstance(cur, dict):
+            while isinstance(cur, synth_ir.AST_NODE_TYPES):
                 ck = cur.get("kind", "")
                 if ck == "ArtificialSeqGraph":
                     for b in cur.get("bindings") or []:
