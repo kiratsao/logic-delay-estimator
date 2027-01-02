@@ -3821,3 +3821,21 @@ def _lazy_splice_for(name):
                 fo4_state.index_partial_override_key(_k)
         return True
     return False
+
+
+is_parameter_name = _is_parameter_name
+lazy_splice_for = _lazy_splice_for
+inst_params = _inst_params
+inst_all_params = _inst_all_params
+
+
+def hotspot_scope(wrap_fn, es_wrapped):
+    g = globals()
+    ipn_w = wrap_fn("_is_parameter_name", _is_parameter_name)
+    gbw_w = wrap_fn("get_bit_width_from_elaborator", get_bit_width_from_elaborator)
+    return fo4_state.CompositeScope(
+        fo4_state.DictEntryScope(g, "_is_parameter_name", ipn_w),
+        fo4_state.DictEntryScope(g, "is_parameter_name", ipn_w),
+        fo4_state.DictEntryScope(g, "get_bit_width_from_elaborator", gbw_w),
+        fo4_state.DictEntryScope(g, "extract_signals", es_wrapped),
+    )

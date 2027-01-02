@@ -124,23 +124,20 @@ class WaveA1bGatesTest(unittest.TestCase):
             "_lazy_splice_for",
             "_inst_params_svc",
             "_inst_all_params_svc",
+            "set_elab_services",
+            "_COMPAT_ELAB_SERVICES",
         )
         for hn in hook_names:
             self.assertNotIn(hn, delay_memo.__dict__, f"{hn} still bound on delay_memo")
+            self.assertFalse(hasattr(delay_calc, hn), f"{hn} still exposed on delay_calc")
+        self.assertFalse(hasattr(delay_calc, "_LEGACY_SVC_ATTRS"))
 
-        with open(os.path.join(src_dir, "delay_memo.py"), "r", encoding="utf-8") as fh:
-            dm_tree = ast.parse(fh.read())
-        set_fn = next(
-            n for n in dm_tree.body if isinstance(n, ast.FunctionDef) and n.name == "set_elab_services"
-        )
-        self.assertEqual(
-            [n for n in ast.walk(set_fn) if isinstance(n, ast.Global)],
-            [],
-            "set_elab_services must not use global rebinding",
-        )
+        # RunCtx requires explicit services=; None raises TypeError.
+        gmap = {"top.a": {"kind": "IdentifierName", "identifier": {"text": "top.b"}}}
+        with self.assertRaises(TypeError):
+            delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {})
 
         # Explicit RunCtx.services isolates custom services and restores _ACTIVE_SERVICES on exception.
-        orig_compat_gbw = delay_memo._COMPAT_ELAB_SERVICES.get_bit_width_from_elaborator
         orig_active = delay_memo._ACTIVE_SERVICES[0]
         seen_active = []
 
@@ -153,7 +150,6 @@ class WaveA1bGatesTest(unittest.TestCase):
             get_bit_width_from_elaborator=_custom_gbw,
             lazy_splice_for=lambda *_a, **_k: None,
         )
-        gmap = {"top.a": {"kind": "IdentifierName", "identifier": {"text": "top.b"}}}
         ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=custom_svcs)
         fo4_state._TAINT_STACK.append([set(), set(), False, 0])
         try:
@@ -167,30 +163,17 @@ class WaveA1bGatesTest(unittest.TestCase):
             fo4_state._TAINT_STACK.pop()
         self.assertEqual(seen_active, ["gbw"])
         self.assertIs(delay_memo._ACTIVE_SERVICES[0], orig_active)
-        self.assertIs(delay_memo._COMPAT_ELAB_SERVICES.get_bit_width_from_elaborator, orig_compat_gbw)
 
-        # Legacy save/assign/restore and mock.patch.object continue working on delay_calc.
-        saved = (
-            delay_calc._is_parameter_name,
-            delay_calc.get_bit_width_from_elaborator,
-            delay_calc._inst_params_svc,
+        # ServicesScope isolates custom services and restores previous bundle on exit.
+        fn_scoped = lambda *_a, **_k: False
+        scoped_svcs = delay_calc.ElabServices(
+            is_parameter_name=fn_scoped,
+            get_bit_width_from_elaborator=lambda *_a, **_k: 9,
+            lazy_splice_for=lambda *_a, **_k: None,
         )
-        try:
-            fn_p = lambda *_a, **_k: True
-            fn_w = lambda *_a, **_k: 13
-            fn_ip = lambda *_a, **_k: {"W": 8}
-            delay_calc._is_parameter_name = fn_p
-            delay_calc.get_bit_width_from_elaborator = fn_w
-            delay_calc._inst_params_svc = fn_ip
-            self.assertIs(delay_calc._is_parameter_name, fn_p)
-            self.assertIs(delay_calc.get_bit_width_from_elaborator, fn_w)
-            self.assertIs(delay_calc._inst_params_svc, fn_ip)
-            with mock.patch.object(delay_calc, "get_bit_width_from_elaborator", lambda *_a: 7):
-                self.assertEqual(delay_calc.get_bit_width_from_elaborator({}, "x"), 7)
-            self.assertIs(delay_calc.get_bit_width_from_elaborator, fn_w)
-        finally:
-            delay_calc._is_parameter_name, delay_calc.get_bit_width_from_elaborator, delay_calc._inst_params_svc = saved
-        self.assertIs(delay_calc.get_bit_width_from_elaborator, saved[1])
+        with delay_calc.ServicesScope(scoped_svcs):
+            self.assertIs(delay_memo._ACTIVE_SERVICES[0], scoped_svcs)
+        self.assertIs(delay_memo._ACTIVE_SERVICES[0], orig_active)
 
         def _run_cli_inproc(argv):
             root_logger = logging.getLogger()
@@ -216,76 +199,36 @@ class WaveA1bGatesTest(unittest.TestCase):
                 root_logger.setLevel(orig_level)
             self.assertEqual(rc, 0, (out_buf.getvalue(), err_buf.getvalue()))
 
-        # A1b-KEEP-2 Repro 1 & Repro 2: CLI installs services onto the shared compat bundle.
+        # CLI instantiates fresh ElabServices per run and restores hotspot wrappers on exit.
         t05_path = os.path.join(ROOT, "tests", "rtl", "t05_packed_struct.sv")
         with tempfile.TemporaryDirectory(prefix="lde_a1b_k2_") as td:
             rpt1 = os.path.join(td, "r1.json")
-            rpt2 = os.path.join(td, "r2.json")
             orig_ctd = cli.calculate_tree_delay
             orig_ipn = hierarchy._is_parameter_name
-            hits = [0]
-            wrapped_once = [False]
+            orig_nw = delay_calc._node_width
+            orig_es = cli.utils.extract_signals
+            seen_svcs = []
 
-            def _stub_ipn(*args, **kwargs):
-                hits[0] += 1
-                return orig_ipn(*args, **kwargs)
-
-            def _wrap_ctd(*args, **kwargs):
-                if not wrapped_once[0]:
-                    wrapped_once[0] = True
-                    delay_calc._is_parameter_name = _stub_ipn
-                return orig_ctd(*args, **kwargs)
+            def _wrap_ctd(node, ctx_arg, *args, **kwargs):
+                seen_svcs.append(ctx_arg.services)
+                return orig_ctd(node, ctx_arg, *args, **kwargs)
 
             cli.calculate_tree_delay = _wrap_ctd
             try:
                 _run_cli_inproc(["--top", "t05_packed_struct", "--no-report", "--format", "json", "-o", rpt1, t05_path])
             finally:
                 cli.calculate_tree_delay = orig_ctd
-                delay_calc._is_parameter_name = orig_ipn
+            self.assertTrue(seen_svcs)
+            self.assertIs(seen_svcs[0].is_parameter_name, hierarchy.is_parameter_name)
+            self.assertIs(seen_svcs[0].get_bit_width_from_elaborator, hierarchy.get_bit_width_from_elaborator)
+            self.assertIs(seen_svcs[0].lazy_splice_for, hierarchy.lazy_splice_for)
+            self.assertIs(seen_svcs[0].inst_params, hierarchy.inst_params)
+            self.assertIs(seen_svcs[0].inst_all_params, hierarchy.inst_all_params)
+            self.assertIs(hierarchy._is_parameter_name, orig_ipn)
+            self.assertIs(delay_calc._node_width, orig_nw)
+            self.assertIs(cli.utils.extract_signals, orig_es)
 
-            self.assertGreaterEqual(hits[0], 20, f"Expected stub hits during CLI run, got {hits[0]}")
-            self.assertIs(delay_calc.get_bit_width_from_elaborator, hierarchy.get_bit_width_from_elaborator)
-            self.assertIs(delay_calc._lazy_splice_for, hierarchy._lazy_splice_for)
-            self.assertIs(delay_calc._inst_params_svc, hierarchy._inst_params)
-            self.assertIs(delay_calc._inst_all_params_svc, hierarchy._inst_all_params)
-
-            # Repro 2: spy on delay_calc.set_elab_services and call RunCtx without services= post-run.
-            with mock.patch.object(delay_calc, "set_elab_services", wraps=delay_calc.set_elab_services) as spy:
-                _run_cli_inproc(["--top", "t05_packed_struct", "--no-report", "--format", "json", "-o", rpt2, t05_path])
-            self.assertEqual(spy.call_count, 1)
-
-            post_ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {})
-            fo4_state._TAINT_STACK.append([set(), set(), False, 0])
-            try:
-                delay_val = delay_calc.calculate_tree_delay(
-                    {"kind": "UnaryPrefixExpression", "operatorToken": {"text": "|"},
-                     "operand": {"kind": "IdentifierName", "identifier": {"text": "top.a"}}},
-                    post_ctx,
-                )
-            finally:
-                fo4_state._TAINT_STACK.pop()
-            self.assertIsInstance(delay_val, tuple)
-            self.assertIsInstance(delay_val[0], (int, float))
-
-        # A1b-NOTE-8: catches routing legacy facade hook attrs to _COMPAT_ELAB_SERVICES instead of _ACTIVE_SERVICES[0].
-        compat_ipn_before = delay_memo._COMPAT_ELAB_SERVICES.is_parameter_name
-        fn_scoped = lambda *_a, **_k: False
-        fn_override = lambda *_a, **_k: True
-        scoped_svcs = delay_calc.ElabServices(
-            is_parameter_name=fn_scoped,
-            get_bit_width_from_elaborator=lambda *_a, **_k: 9,
-            lazy_splice_for=lambda *_a, **_k: None,
-        )
-        self.assertIsNot(scoped_svcs, delay_memo._COMPAT_ELAB_SERVICES)
-        with delay_memo._ServicesScope(scoped_svcs):
-            self.assertIs(delay_calc._is_parameter_name, fn_scoped)
-            self.assertIsNot(delay_calc._is_parameter_name, compat_ipn_before)
-            delay_calc._is_parameter_name = fn_override
-            self.assertIs(scoped_svcs.is_parameter_name, fn_override)
-            self.assertIs(delay_memo._COMPAT_ELAB_SERVICES.is_parameter_name, compat_ipn_before)
-        self.assertIs(delay_calc._is_parameter_name, delay_memo._COMPAT_ELAB_SERVICES.is_parameter_name)
-
-        # --hotspot emits [HOTSPOT] labels for all wrapped targets.
+        # --hotspot emits [HOTSPOT] labels for wrapped targets.
         with tempfile.TemporaryDirectory(prefix="lde_a1b_hs_") as td:
             sv_path = os.path.join(td, "hs.sv")
             with open(sv_path, "w", encoding="ascii", newline="\n") as fh:
@@ -615,7 +558,9 @@ class WaveA1bGatesTest(unittest.TestCase):
             self.assertEqual(delay_memo._M3_STORE["A"][0], 0)
             self.assertEqual(delay_memo._M2_CNT["id_entries"], 0)
             self.assertEqual(delay_memo._M3C["lookups"], 0)
-            self.assertIs(delay_memo._ACTIVE_SERVICES[0], delay_memo._COMPAT_ELAB_SERVICES)
+            self.assertIsInstance(delay_memo._ACTIVE_SERVICES[0], delay_memo.ElabServices)
+            self.assertIsNone(delay_memo._ACTIVE_SERVICES[0].is_parameter_name)
+            self.assertIsNone(delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator)
         finally:
             hierarchy._DEEPFIND_BRANCH.pop(_DummyDF, None)
             hierarchy._DEEPFIND_CENSUS.pop(_DummyDF, None)

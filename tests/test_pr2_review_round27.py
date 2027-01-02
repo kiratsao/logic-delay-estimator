@@ -652,7 +652,7 @@ class PR2ReviewRound27Test(unittest.TestCase):
             fo4_state._ARRAY_BASE_INDEX["m["] = ["m[0]", "m[0].f[3:0]", "m[0].f[5:2]"]
             comp = frozenset(("m[0].f[3:0]", "m[0].f[5:2]"))
             comp_ordered = ("m[0].f[3:0]", "m[0].f[5:2]")
-            ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {})
+            ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             preds, _, _ = delay_calc._scc_direct_dep_graph(ctx, comp, comp_ordered, frozenset(), gmap)
             self.assertIn("m[0].f[5:2]", preds["m[0].f[3:0]"])
         finally:
@@ -660,19 +660,12 @@ class PR2ReviewRound27Test(unittest.TestCase):
 
         # Finding #2: ScopedName(ElementSelectExpression(mem, ridx), sub) inside ArtificialExprMember.
         fo4_state.reset_global_state()
-        _saved_svcs = (
-            delay_calc._is_parameter_name,
-            delay_calc.get_bit_width_from_elaborator,
-            delay_calc._lazy_splice_for,
-            delay_calc._inst_params_svc,
-            delay_calc._inst_all_params_svc,
-        )
         try:
             _widths = {
                 "top.mem": 36, "top.mem[0]": 9, "top.mem[0].sub": 9,
                 "top.mem[0].sub.data": 8, "top.ridx": 2, "top.a": 8, "top.b": 8,
             }
-            delay_calc.set_elab_services(
+            svcs_r27 = delay_calc.ElabServices(
                 lambda *_a, **_kw: False,
                 lambda _imap, nm, *_a, **_kw: _widths.get(nm, 0),
                 lambda *_a, **_kw: None,
@@ -742,8 +735,8 @@ class PR2ReviewRound27Test(unittest.TestCase):
                 },
                 "member_tag": {"kind": "Identifier", "text": "data"},
             }
-            ctx_e = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), fake_imap)
-            ctx_i = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), fake_imap)
+            ctx_e = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), fake_imap, services=svcs_r27)
+            ctx_i = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), fake_imap, services=svcs_r27)
             d_ese, st_ese = delay_calc.calculate_tree_delay(ese_node, ctx_e, 1)
             d_isn, st_isn = delay_calc.calculate_tree_delay(isn_node, ctx_i, 1)
             self.assertAlmostEqual(d_ese, d_isn, places=4)
@@ -757,7 +750,6 @@ class PR2ReviewRound27Test(unittest.TestCase):
             )
             self.assertGreater(d_ese, 6.0)
         finally:
-            delay_calc.set_elab_services(*_saved_svcs)
             fo4_state.reset_global_state()
 
         # Finding #3: uninitialized struct local field used as shift amount.

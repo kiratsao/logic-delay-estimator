@@ -1,7 +1,6 @@
 """Thin compatibility facade for Wave A1a move-only split of delay_calc.py."""
 
 import sys as _sys
-import types as _types
 from types import MappingProxyType as _MappingProxyType
 
 import delay_memo
@@ -12,7 +11,7 @@ import delay_walk
 import const_eval
 
 from delay_memo import (
-    DepSet, ElabServices, ElabServicesProtocol, M3DepSet, RunCtx, _BRACKET_RE, _M23_ON, _M2_ALIAS, _M2_ID_KINDS, _M2_ON, _M2_SITES,
+    DepSet, ElabServices, ElabServicesProtocol, M3DepSet, RunCtx, ServicesScope, _BRACKET_RE, _M23_ON, _M2_ALIAS, _M2_ID_KINDS, _M2_ON, _M2_SITES,
     _M3_COLS, _M3_COL_KEYS, _M3_DIFF_SAMPLE_CAP, _M3_HIST_COLS, _M3_ON, _O1_MEMO_CAP,
     _PERF2A_CHECK, _PERF2B_CHECK, _PERF2B_OFF, _ServicesScope, _W27_AGREE_ON, _W27_DIFF_SAMPLE_CAP,
     _W27_PENDING_CAP, _W30_MARK, _W31_WIDE_CAP, _classify_miss_old, _diag_record_migration,
@@ -25,7 +24,7 @@ from delay_memo import (
     _m3_resolve, _m3_sample, _m3_simulate, _m3_stored, _m3_unresolved, _memo_lookup,
     _memo_lookup_armed, _memo_store, _memo_store_x, _perf2a_check, _perf2b_alias_check,
     _perf2b_fold, _perf2b_line, _perf2b_reset, _w27_eval_frame, _w27_hit_merge, _w27_merge,
-    _w27_park, _w27_resolve, _w31_store, op_fo4, set_elab_services,
+    _w27_park, _w27_resolve, _w31_store, op_fo4,
 )
 from delay_width import (
     _AEQ_IN_PROG, _FLIP_CMP_OP, _GENBLK_ANON_RE, _GEN_MANGLED_HEAD_RE, _INTRINSIC_1B_BINOPS,
@@ -140,7 +139,7 @@ from utils import (
     get_text_safe, strip_top_level_brackets, LazySignal,
 )
 
-__all__ = ['op_fo4', 'calculate_tree_delay', 'RunCtx', 'DepSet', 'set_elab_services', '_node_width', '_part_select_width', '_has_part_select', '_node_is_const_subtree', '_eval_const_int', '_operand_snippet', '_compound_snippet', '_snippet_cap', '_op_label', '_with_signal', '_hotspot_wrap', '_is_const_only', '_node_binop_text', '_selfref_accumulate_op', '_is_decoded_select_chain', '_is_const_init_entry', '_aggregate_elem_max', '_ast_equal', '_eq_const_operand']
+__all__ = ['op_fo4', 'calculate_tree_delay', 'RunCtx', 'DepSet', 'ServicesScope', '_node_width', '_part_select_width', '_has_part_select', '_node_is_const_subtree', '_eval_const_int', '_operand_snippet', '_compound_snippet', '_snippet_cap', '_op_label', '_with_signal', '_hotspot_wrap', '_is_const_only', '_node_binop_text', '_selfref_accumulate_op', '_is_decoded_select_chain', '_is_const_init_entry', '_aggregate_elem_max', '_ast_equal', '_eq_const_operand']
 
 _SUBMODULES = (delay_memo, delay_width, delay_w31, delay_scc_prep, delay_walk,)
 _STATE_ONLY = frozenset({
@@ -646,63 +645,21 @@ _OWNER_MAP = _MappingProxyType({
     '_with_signal': delay_width,
     'calculate_tree_delay': delay_walk,
     'op_fo4': delay_memo,
-    'set_elab_services': delay_memo,
-})
-
-_LEGACY_SVC_ATTRS = _MappingProxyType({
-    '_is_parameter_name': 'is_parameter_name',
-    'get_bit_width_from_elaborator': 'get_bit_width_from_elaborator',
-    '_lazy_splice_for': 'lazy_splice_for',
-    '_inst_params_svc': 'inst_params',
-    '_inst_all_params_svc': 'inst_all_params',
+    'ServicesScope': delay_memo,
 })
 
 
-class _FacadeModule(_types.ModuleType):
-    def __getattr__(self, name):
-        svc_field = _LEGACY_SVC_ATTRS.get(name)
-        if svc_field is not None:
-            return getattr(delay_memo._ACTIVE_SERVICES[0], svc_field)
-        owner = _OWNER_MAP.get(name)
-        if owner is not None:
-            return getattr(owner, name)
-        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+def hotspot_scope(wrap_fn, es_wrapped, snip_wrapped):
+    _s = _sys.modules[__name__]
+    return fo4_state.FacadeAttrScope(_s, (
+        ("_node_width", wrap_fn("_node_width", _s._node_width)),
+        ("_node_is_const_subtree", wrap_fn("_node_is_const_subtree", _s._node_is_const_subtree)),
+        ("_operand_snippet", snip_wrapped),
+        ("extract_signals", es_wrapped),
+    ))
 
-    def __setattr__(self, name, value):
-        if name.startswith("__") and name.endswith("__"):
-            super().__setattr__(name, value)
-            return
-        svc_field = _LEGACY_SVC_ATTRS.get(name)
-        if svc_field is not None:
-            setattr(delay_memo._ACTIVE_SERVICES[0], svc_field, value)
-            return
-        owner = _OWNER_MAP.get(name)
-        if owner is not None and owner in _SUBMODULES:
-            setattr(owner, name, value)
-        for sub in _SUBMODULES:
-            if name in sub.__dict__:
-                setattr(sub, name, value)
-        if name not in _STATE_ONLY:
-            super().__setattr__(name, value)
 
-    def __delattr__(self, name):
-        if name.startswith("__") and name.endswith("__"):
-            super().__delattr__(name)
-            return
-        svc_field = _LEGACY_SVC_ATTRS.get(name)
-        if svc_field is not None:
-            delattr(delay_memo._ACTIVE_SERVICES[0], svc_field)
-            return
-        deleted = False
-        owner = _OWNER_MAP.get(name)
-        if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
-            delattr(owner, name)
-            deleted = True
-        if name in self.__dict__:
-            super().__delattr__(name)
-            deleted = True
-        if not deleted:
-            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+_FacadeModule = fo4_state.make_facade_class(_OWNER_MAP, _SUBMODULES, _STATE_ONLY)
 
 
 _sys.modules[__name__].__class__ = _FacadeModule

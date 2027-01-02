@@ -650,7 +650,7 @@ endmodule
                 if "[" in k:
                     pfx = k[:k.find("[") + 1]
                     fo4_state._ARRAY_BASE_INDEX.setdefault(pfx, []).append(k)
-            ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), {}, {})
+            ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), {}, {}, services=delay_calc.ElabServices())
             smap, _, cbt, _, _ = delay_calc._opt_dense_scc_info(ctx)
             self.assertEqual(len(cbt), 2, cbt)
             tags = sorted(cbt)
@@ -669,7 +669,7 @@ endmodule
             self.assertEqual(cbt[t_idx][1].bit_count(), len(cbt[t_idx][0]))
 
             # Finding #5: nested _push_agg_self / _pop_agg_self discards/restores prev_sv[0].
-            ctx5 = delay_calc.RunCtx({}, {}, delay_calc.DepSet(), {}, {})
+            ctx5 = delay_calc.RunCtx({}, {}, delay_calc.DepSet(), {}, {}, services=delay_calc.ElabServices())
             sv1 = (1.0, [], frozenset(), frozenset(), None, 0, frozenset())
             sv2 = (2.0, [], frozenset(), frozenset(), None, 0, frozenset())
             fr1 = delay_calc._push_agg_self(ctx5, "top.m[0]", sv1, allow_reeval=False)

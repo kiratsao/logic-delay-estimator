@@ -1,7 +1,6 @@
 """Thin compatibility facade for Wave A1a move-only split of ast_extract.py."""
 
 import sys as _sys
-import types as _types
 from types import MappingProxyType as _MappingProxyType
 
 import ast_decl
@@ -435,40 +434,11 @@ _OWNER_MAP = _MappingProxyType({
 })
 
 
-class _FacadeModule(_types.ModuleType):
-    def __getattr__(self, name):
-        owner = _OWNER_MAP.get(name)
-        if owner is not None:
-            return getattr(owner, name)
-        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+def hotspot_scope(es_wrapped):
+    return fo4_state.FacadeAttrScope(_sys.modules[__name__], (("extract_signals", es_wrapped),))
 
-    def __setattr__(self, name, value):
-        if name.startswith("__") and name.endswith("__"):
-            super().__setattr__(name, value)
-            return
-        owner = _OWNER_MAP.get(name)
-        if owner is not None and owner in _SUBMODULES:
-            setattr(owner, name, value)
-        for sub in _SUBMODULES:
-            if name in sub.__dict__:
-                setattr(sub, name, value)
-        if name not in _STATE_ONLY:
-            super().__setattr__(name, value)
 
-    def __delattr__(self, name):
-        if name.startswith("__") and name.endswith("__"):
-            super().__delattr__(name)
-            return
-        deleted = False
-        owner = _OWNER_MAP.get(name)
-        if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
-            delattr(owner, name)
-            deleted = True
-        if name in self.__dict__:
-            super().__delattr__(name)
-            deleted = True
-        if not deleted:
-            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+_FacadeModule = fo4_state.make_facade_class(_OWNER_MAP, _SUBMODULES, _STATE_ONLY)
 
 
 _sys.modules[__name__].__class__ = _FacadeModule

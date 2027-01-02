@@ -755,16 +755,10 @@ class PR2ReviewRound10Test(unittest.TestCase):
             return {"kind": kind, "operatorToken": {"kind": "Op", "text": op}, "left": l, "right": r}
 
         saved_d = fo4_state._DELAY_MAX_DEPTH
-        saved_svcs = (
-            delay_calc._is_parameter_name,
-            delay_calc.get_bit_width_from_elaborator,
-            delay_calc._lazy_splice_for,
-            delay_calc._inst_params_svc,
-        )
         try:
             fo4_state.reset_global_state()
             fo4_state._DELAY_MAX_DEPTH = 40
-            delay_calc.set_elab_services(
+            svcs_a = delay_calc.ElabServices(
                 lambda *a, **k: False,
                 lambda em, nm: 1 if nm in ("top.b", "b") else 32,
                 lambda *a, **k: None,
@@ -789,16 +783,16 @@ class PR2ReviewRound10Test(unittest.TestCase):
                 finally:
                     fo4_state._TAINT_STACK.pop()
 
-            ctx_clean = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx_clean = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_a)
             d_clean, tr_clean = _eval_at(root_x, 2, ctx_clean)
-            ctx_t = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx_t = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_a)
             _eval_at(root_x, 41, ctx_t)
             d_shallow, tr_shallow = _eval_at(root_x, 2, ctx_t)
             self.assertAlmostEqual(d_shallow, 1.6, places=2)
             self.assertAlmostEqual(d_shallow, d_clean, places=2)
             self.assertEqual(tr_shallow, tr_clean)
 
-            ctx_s = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx_s = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_a)
             _eval_at(small_taut, 41, ctx_s)
             d_st, tr_st = _eval_at(small_taut, 39, ctx_s)
             self.assertAlmostEqual(d_st, 0.0, places=2)
@@ -812,10 +806,10 @@ class PR2ReviewRound10Test(unittest.TestCase):
                     alt10 = _bin("BinaryAndExpression", "&", alt10, _id(f"top.s{i + 1}"))
                 else:
                     alt10 = _bin("BinaryOrExpression", "|", alt10, _id(f"top.s{i + 1}"))
-            ctx_d15 = delay_calc.RunCtx(alt_sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx_d15 = delay_calc.RunCtx(alt_sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_a)
             d15, tr15 = _eval_at(alt10, 15, ctx_d15)
             d19_memo, tr19_memo = _eval_at(alt10, 19, ctx_d15)
-            ctx_d19 = delay_calc.RunCtx(alt_sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx_d19 = delay_calc.RunCtx(alt_sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_a)
             d19_clean, tr19_clean = _eval_at(alt10, 19, ctx_d19)
             self.assertAlmostEqual(d15, 6.0, places=2)
             self.assertTrue(tr15)
@@ -836,20 +830,20 @@ class PR2ReviewRound10Test(unittest.TestCase):
                     fo4_state._W1_GENERATION[0] = 1
                 return 0
 
-            delay_calc.set_elab_services(lambda *a, **k: False, _mock_bw, lambda *a, **k: None)
+            svcs_b = delay_calc.ElabServices(lambda *a, **k: False, _mock_bw, lambda *a, **k: None)
             em_dummy = {"top": object()}
-            w1 = delay_calc._node_width(cond_n, {}, em_dummy)
-            self.assertEqual(w1, 1)
-            self.assertFalse(any(k[2] == 1 for k in fo4_state._NODE_PROBE_CACHE))
-            self.assertNotIn((id(cond_n), id(em_dummy), 0), fo4_state._NODE_PROBE_CACHE)
-            fo4_state._NODE_WIDTH_CACHE.clear()
-            w2 = delay_calc._node_width(cond_n, {}, em_dummy)
+            with delay_calc.ServicesScope(svcs_b):
+                w1 = delay_calc._node_width(cond_n, {}, em_dummy)
+                self.assertEqual(w1, 1)
+                self.assertFalse(any(k[2] == 1 for k in fo4_state._NODE_PROBE_CACHE))
+                self.assertNotIn((id(cond_n), id(em_dummy), 0), fo4_state._NODE_PROBE_CACHE)
+                fo4_state._NODE_WIDTH_CACHE.clear()
+                w2 = delay_calc._node_width(cond_n, {}, em_dummy)
             self.assertEqual(w2, 32)
             self.assertEqual(fo4_state._NODE_PROBE_CACHE[(id(cond_n), id(em_dummy), 1)][2], 32)
             self.assertEqual(fo4_state._NODE_PROBE_CACHE[(id(sig_a), id(em_dummy), 1)][2], 32)
         finally:
             fo4_state._DELAY_MAX_DEPTH = saved_d
-            delay_calc.set_elab_services(*saved_svcs)
 
     def test_08_verifier_r2_keep_regressions(self):
         with tempfile.TemporaryDirectory(prefix="lde_r10_vr2_") as td:

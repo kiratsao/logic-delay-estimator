@@ -1,7 +1,7 @@
 """Thin compatibility facade for Wave A1a move-only split of cli.py."""
 
 import sys as _sys
-import types as _types
+import contextlib
 from types import MappingProxyType as _MappingProxyType
 
 import sys
@@ -392,7 +392,8 @@ def main():
     restores room for the SAME 500-level guard to fire as designed."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 8000))
     try:
-        return _main_impl()
+        with contextlib.ExitStack() as _run_stack:
+            return _main_impl(_run_stack)
     finally:
         _mf = cli_support._MOCK_FILE[0]
         if _mf:
@@ -403,7 +404,20 @@ def main():
                 pass   # already gone -- cleanup only, never affects the run
 
 
-def _main_impl():
+def _build_hotspot_scope(threshold):
+    _es = _hotspot_wrap("extract_signals", utils.extract_signals)
+    _snip = _hotspot_wrap("_operand_snippet", delay_calc._operand_snippet)
+    return fo4_state.CompositeScope(
+        fo4_state.SlotValueScope(fo4_state._HOTSPOT_THRESHOLD, threshold),
+        utils.hotspot_scope(_es),
+        ast_extract.hotspot_scope(_es),
+        delay_calc.hotspot_scope(_hotspot_wrap, _es, _snip),
+        hierarchy.hotspot_scope(_hotspot_wrap, _es),
+        fo4_state.DictEntryScope(globals(), "_operand_snippet", _snip),
+    )
+
+
+def _main_impl(_run_stack=None):
     """Orchestration pipeline (one run, ~10 phases in order): reset global
     state -> parse args (+ optional hotspot wrapper install) -> build the
     compilation (direct-.sv via the pyslang Driver, or -f filelists via the
@@ -424,6 +438,9 @@ def _main_impl():
     # be able to tell "refused to start on a bad knob" from both by the
     # code alone (round-2 verifier, 2026-09-27). See the exit-code list at
     # that [RUN-FAIL] exit.
+    if _run_stack is None:
+        with contextlib.ExitStack() as _local_stack:
+            return _main_impl(_local_stack)
     if fo4_state._W27_AGREE_RAW not in ("", "0", "1"):
         sys.stderr.write("[W27-AGREE] FATAL: LDE_W27_AGREE=%s is not 0 or 1\n"
                          % fo4_state._W27_AGREE_RAW)
@@ -536,31 +553,8 @@ def _main_impl():
             )
             sys.exit(1)
 
-    # Activate hotspot wrappers if requested. Bare-name calls resolve from the
-    # *calling function's own module* globals at call time, so each wrapper must
-    # be installed on the module(s) whose functions call it -- patching only
-    # cli's namespace (the monolith-era approach) is a silent no-op for every
-    # caller outside cli. Threshold check inside each wrapper is one float
-    # compare, so leaving the wrap installed is cheap.
     if args.hotspot > 0.0:
-        fo4_state._HOTSPOT_THRESHOLD[0] = args.hotspot
-        # owned + called within delay_calc
-        delay_calc._node_width = _hotspot_wrap("_node_width", delay_calc._node_width)
-        delay_calc._node_is_const_subtree = _hotspot_wrap(
-            "_node_is_const_subtree", delay_calc._node_is_const_subtree)
-        _snip = _hotspot_wrap("_operand_snippet", delay_calc._operand_snippet)
-        delay_calc._operand_snippet = _snip
-        globals()["_operand_snippet"] = _snip   # cli's own am-trace call sites
-        # owned by hierarchy; delay_calc reaches them through lazy shims that
-        # do attribute lookup on the hierarchy module per call
-        hierarchy._is_parameter_name = _hotspot_wrap(
-            "_is_parameter_name", hierarchy._is_parameter_name)
-        hierarchy.get_bit_width_from_elaborator = _hotspot_wrap(
-            "get_bit_width_from_elaborator", hierarchy.get_bit_width_from_elaborator)
-        # star-imported from utils into every namespace with bare callers
-        _es = _hotspot_wrap("extract_signals", utils.extract_signals)
-        utils.extract_signals = delay_calc.extract_signals = _es
-        ast_extract.extract_signals = hierarchy.extract_signals = _es
+        _run_stack.enter_context(_build_hotspot_scope(args.hotspot))
         logger.info(f"[HOTSPOT] probe enabled at {args.hotspot}s threshold "
                     f"on _node_width / get_bit_width_from_elaborator / "
                     f"_node_is_const_subtree / _is_parameter_name / _operand_snippet / "
@@ -3262,14 +3256,14 @@ def _main_impl():
     # _is_parameter_name / get_bit_width_from_elaborator is captured and its
     # [HOTSPOT] labels still fire. Then bundle the invariant delay-phase state; the
     # per-root current_path (seed) is set on the ctx just before each call.
-    delay_calc.set_elab_services(
-        hierarchy._is_parameter_name,
+    _elab_services = delay_calc.ElabServices(
+        hierarchy.is_parameter_name,
         hierarchy.get_bit_width_from_elaborator,
-        hierarchy._lazy_splice_for,
-        hierarchy._inst_params,
-        hierarchy._inst_all_params,
+        hierarchy.lazy_splice_for,
+        hierarchy.inst_params,
+        hierarchy.inst_all_params,
     )
-    _elab_services = delay_memo._COMPAT_ELAB_SERVICES
+    _run_stack.enter_context(delay_calc.ServicesScope(_elab_services))
     delay_calc._w31_reset(global_signal_map, elab_inst_map, services=_elab_services)       # W31-UNDER
     if not delay_calc._W31_OFF:
         logger.info("[PROFILE] W31 R2 census (ledger 50.57; the static R2 "
@@ -6121,40 +6115,7 @@ def _main_impl():
         sys.exit(2)
 
 
-class _FacadeModule(_types.ModuleType):
-    def __getattr__(self, name):
-        owner = _OWNER_MAP.get(name)
-        if owner is not None:
-            return getattr(owner, name)
-        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
-
-    def __setattr__(self, name, value):
-        if name.startswith("__") and name.endswith("__"):
-            super().__setattr__(name, value)
-            return
-        owner = _OWNER_MAP.get(name)
-        if owner is not None and owner in _SUBMODULES:
-            setattr(owner, name, value)
-        for sub in _SUBMODULES:
-            if name in sub.__dict__:
-                setattr(sub, name, value)
-        if name not in _STATE_ONLY:
-            super().__setattr__(name, value)
-
-    def __delattr__(self, name):
-        if name.startswith("__") and name.endswith("__"):
-            super().__delattr__(name)
-            return
-        deleted = False
-        owner = _OWNER_MAP.get(name)
-        if owner is not None and owner in _SUBMODULES and name in owner.__dict__:
-            delattr(owner, name)
-            deleted = True
-        if name in self.__dict__:
-            super().__delattr__(name)
-            deleted = True
-        if not deleted:
-            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+_FacadeModule = fo4_state.make_facade_class(_OWNER_MAP, _SUBMODULES, _STATE_ONLY)
 
 
 _sys.modules[__name__].__class__ = _FacadeModule

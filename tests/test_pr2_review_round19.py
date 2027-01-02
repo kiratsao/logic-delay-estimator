@@ -703,16 +703,15 @@ class PR2ReviewRound19Test(unittest.TestCase):
             for _ in range(24):
                 dag = {"kind": "AddExpression", "left": dag, "right": dag}
             orig_eval = delay_calc._eval_const_int
-            orig_is_param = delay_calc._is_parameter_name
             delay_calc._eval_const_int = lambda *_a, **_kw: None
-            delay_calc._is_parameter_name = lambda *_a, **_kw: False
+            svcs_dag = delay_calc.ElabServices(is_parameter_name=lambda *_a, **_kw: False)
             try:
-                t0 = time.process_time()
-                res_dag = delay_calc._is_runtime_selector_expr(dag, {})
-                dt = time.process_time() - t0
+                with delay_calc.ServicesScope(svcs_dag):
+                    t0 = time.process_time()
+                    res_dag = delay_calc._is_runtime_selector_expr(dag, {})
+                    dt = time.process_time() - t0
             finally:
                 delay_calc._eval_const_int = orig_eval
-                delay_calc._is_parameter_name = orig_is_param
             self.assertFalse(res_dag)
             self.assertLess(dt, 0.2, msg=f"shared DAG walk took {dt:.3f}s")
 

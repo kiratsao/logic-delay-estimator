@@ -326,11 +326,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         )
         dict_pc = typed_pc.to_dict(recursive=True)
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         ctx_t = delay_calc.RunCtx({"top.x": _ident("top.in0")}, {}, delay_calc.DepSet(), set(), {}, services=svcs)
         ctx_d = delay_calc.RunCtx({"top.x": _ident("top.in0")}, {}, delay_calc.DepSet(), set(), {}, services=svcs)
@@ -522,11 +522,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         # 4. C4 boundary compatibility: hand-constructed legacy dicts match typed nodes.
         fo4_state.reset_global_state()
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         gmap = {
             "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
@@ -717,11 +717,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         # 4. C4 boundary compatibility: hand-constructed legacy dicts match typed nodes.
         fo4_state.reset_global_state()
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         gmap = {
             "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
@@ -913,11 +913,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         # 4. C4 boundary compatibility: hand-constructed legacy ArtificialMux dict matches typed node.
         fo4_state.reset_global_state()
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         gmap = {
             "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},

@@ -9,6 +9,7 @@ and phase metadata.
 """
 from dataclasses import dataclass
 from types import MappingProxyType
+import types as _types
 from knobs import env_present, env_raw
 import synth_ir
 import bisect
@@ -332,6 +333,98 @@ class CompositeScope:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._unwind(exc_type, exc_val, exc_tb)
         return False
+
+
+class DictEntryScope:
+    """Save and restore a single mapping entry on entry/exit."""
+    __slots__ = ("_mapping", "_key", "_value", "_had_prev", "_prev", "_entered")
+
+    def __init__(self, mapping, key, value):
+        self._mapping, self._key, self._value = mapping, key, value
+        self._had_prev, self._prev, self._entered = False, None, False
+
+    def __enter__(self):
+        self._had_prev = self._key in self._mapping
+        self._prev = self._mapping.get(self._key)
+        self._mapping[self._key] = self._value
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            if self._had_prev:
+                self._mapping[self._key] = self._prev
+            else:
+                self._mapping.pop(self._key, None)
+        return False
+
+
+class FacadeAttrScope:
+    """Save and restore attributes on a facade module on entry/exit."""
+    __slots__ = ("_mod", "_updates", "_saved", "_entered")
+
+    def __init__(self, mod, updates):
+        self._mod, self._updates = mod, tuple(updates)
+        self._saved, self._entered = [], False
+
+    def __enter__(self):
+        for key, value in self._updates:
+            self._saved.append((key, getattr(self._mod, key)))
+            setattr(self._mod, key, value)
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            while self._saved:
+                key, prev = self._saved.pop()
+                setattr(self._mod, key, prev)
+        return False
+
+
+def make_facade_class(owner_map, submodules, state_only):
+    """Build a strict ModuleType subclass forwarding facade attribute ops."""
+    class _FacadeModule(_types.ModuleType):
+        def __getattr__(self, name):
+            owner = owner_map.get(name)
+            if owner is not None:
+                return getattr(owner, name)
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+        def __setattr__(self, name, value):
+            if name.startswith("__") and name.endswith("__"):
+                super().__setattr__(name, value)
+                return
+            owner = owner_map.get(name)
+            in_sub = any(name in sub.__dict__ for sub in submodules)
+            if owner is None and name not in state_only and name not in self.__dict__ and not in_sub:
+                raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+            if owner is not None and owner in submodules:
+                setattr(owner, name, value)
+            for sub in submodules:
+                if name in sub.__dict__:
+                    setattr(sub, name, value)
+            if name not in state_only:
+                super().__setattr__(name, value)
+
+        def __delattr__(self, name):
+            if name.startswith("__") and name.endswith("__"):
+                super().__delattr__(name)
+                return
+            deleted = False
+            owner = owner_map.get(name)
+            if owner is not None and owner in submodules and name in owner.__dict__:
+                delattr(owner, name)
+                deleted = True
+            if name in self.__dict__:
+                super().__delattr__(name)
+                deleted = True
+            if not deleted:
+                raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+    return _FacadeModule
 
 
 def module_walk_scope(cur_module, psig_ctx, param_sym_out, folded_reads_out, opt_write_out):

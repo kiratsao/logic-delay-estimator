@@ -1240,7 +1240,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 sigs_270[f"top.w{j}"] = _id_n(f"top.w{j - 1}")
             fo4_state._OPTIONAL_WRITE_KEYS.update(y_keys)
             fo4_state._ARRAY_BASE_INDEX["top.y["] = list(y_keys)
-            ctx_270 = delay_calc.RunCtx(sigs_270, {}, delay_calc.DepSet(), set(), {})
+            ctx_270 = delay_calc.RunCtx(sigs_270, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             smap_270, _, comp_270, _, wire_ctx_270 = delay_calc._opt_dense_scc_info(ctx_270)
             self.assertEqual(len(smap_270), 12)
             self.assertEqual(len(comp_270), 1)
@@ -1264,7 +1264,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
             fo4_state._STRUCT_MEMBER_CHILDREN["top.x"] = ["top.mid"]
             fo4_state._STRUCT_MEMBER_CHILDREN["top.mid"] = ["top.q[0]"]
             cp = delay_calc.DepSet({"top.a[0:1]"})
-            ctx = delay_calc.RunCtx(sigs, {}, cp, set(), {})
+            ctx = delay_calc.RunCtx(sigs, {}, cp, set(), {}, services=delay_calc.ElabServices())
             orig_w4 = delay_calc._w4_walk_signal
 
             def _mock_w4(name, node, ctx_, depth, *a, **kw):
@@ -1309,7 +1309,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
             fo4_state._STRUCT_MEMBER_CHILDREN["top.non_scc"] = ["top.scc_k"]
             fo4_state._STRUCT_MEMBER_CHILDREN["top.scc_k"] = ["top.scc_k.hi"]
             cp = delay_calc.DepSet({"top.start[0:1]", tag})
-            ctx = delay_calc.RunCtx(sigs_sr, {}, cp, set(), {})
+            ctx = delay_calc.RunCtx(sigs_sr, {}, cp, set(), {}, services=delay_calc.ElabServices())
             ctx.opt_scc_map = (
                 {"top.scc_k[0:1]": tag, "top.s_bad": tag},
                 {},
@@ -1369,7 +1369,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 "top.shared_anc.k0", "top.shared_anc.k1",
             ]
             cp = delay_calc.DepSet({"top.start", t0, t1})
-            ctx = delay_calc.RunCtx(sigs_2s, {}, cp, set(), {})
+            ctx = delay_calc.RunCtx(sigs_2s, {}, cp, set(), {}, services=delay_calc.ElabServices())
             ctx.opt_scc_map = (
                 {"top.shared_anc.k0": t0, "top.shared_anc.k1": t1, "top.c0": t0, "top.c1": t1},
                 {},
@@ -1433,7 +1433,12 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 "top.m1": mux_1safe,
                 "top.bad": {"kind": "IdentifierName", "identifier": {"text": "top.bad"}},
             }
-            ctx_sd = delay_calc.RunCtx(sigs_sd, {}, delay_calc.DepSet(), set(), {})
+            svcs_sd = delay_calc.ElabServices(
+                lambda *_a, **_kw: False,
+                lambda *_a, **_kw: 1,
+                lambda *_a, **_kw: None,
+            )
+            ctx_sd = delay_calc.RunCtx(sigs_sd, {}, delay_calc.DepSet(), set(), {}, services=svcs_sd)
             cbt = {tag: (frozenset({"top.bad"}), 1)}
             sc = {}
             k2, n2 = delay_calc._safe_anc_default_node(ctx_sd, "top.m2", tag, cbt, sc)
@@ -1448,22 +1453,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 fo4_state._DIAG_NOSEL_MUX["multi_driver"],
                 len(fo4_state._DIAG_NOSEL_MUX["samples"]),
             )
-            prev_elab = (
-                delay_calc._is_parameter_name,
-                delay_calc.get_bit_width_from_elaborator,
-                delay_calc._lazy_splice_for,
-                delay_calc._inst_params_svc,
-                delay_calc._inst_all_params_svc,
-            )
-            delay_calc.set_elab_services(
-                lambda *_a, **_kw: False,
-                lambda *_a, **_kw: 1,
-                lambda *_a, **_kw: None,
-            )
-            try:
-                delay_calc.calculate_tree_delay(n2, ctx_sd, 0)
-            finally:
-                delay_calc.set_elab_services(*prev_elab)
+            delay_calc.calculate_tree_delay(n2, ctx_sd, 0)
             ns_after = (
                 fo4_state._DIAG_NOSEL_MUX["accumulate"],
                 fo4_state._DIAG_NOSEL_MUX["last_write"],
@@ -1491,7 +1481,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 fo4_state._ARRAY_BASE_INDEX.update(arr_idx)
                 fo4_state._STRUCT_MEMBER_CHILDREN.update(smc)
                 cp = delay_calc.DepSet({start_k})
-                ctx = delay_calc.RunCtx(sigs, {}, cp, set(), {})
+                ctx = delay_calc.RunCtx(sigs, {}, cp, set(), {}, services=delay_calc.ElabServices())
                 ctx.opt_scc_map = (dict(scc_map), {}, {}, {}, None)
                 orig_w4 = delay_calc._w4_walk_signal
 
@@ -1583,7 +1573,7 @@ class PR2ReviewRound22Test(unittest.TestCase):
                 fo4_state._ARRAY_PARAM_SYM_INDEX.update(sym_idx)
                 init_cp = {"top.y[k]"} if fn_label in ("dynsel", "portagg") else {start_k}
                 cp = delay_calc.DepSet(init_cp)
-                ctx = delay_calc.RunCtx(sigs, {}, cp, set(), {})
+                ctx = delay_calc.RunCtx(sigs, {}, cp, set(), {}, services=delay_calc.ElabServices())
                 ctx.opt_scc_map = (dict(scc_map), dict(agg_smap), {}, {}, None)
                 orig_w4 = delay_calc._w4_walk_signal
 
