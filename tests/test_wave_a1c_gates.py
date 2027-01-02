@@ -356,6 +356,202 @@ class WaveA1cGatesTest(unittest.TestCase):
             f"InlinedStructReturn dropped by register_assignment: {sorted(tmp_map)}",
         )
 
+    def test_03_family2_census_and_representation_invariance(self):
+        # Mutation caught: reintroducing a legacy dict literal for ArtificialExprSelect,
+        # ArtificialExprMember, or ArtificialDynWriteSel in src/, breaking C2 hash/canonical/
+        # shard/deepcopy/prefix invariance (including target_base prefixing), dropping
+        # provenance on runtime construction, or breaking C4 legacy-dict boundary parity
+        # in calculate_tree_delay / delay_width._node_width.
+        import pyslang
+        import ast_extract
+        import ast_subst
+        import delay_calc
+        import delay_walk
+        import delay_width
+        import fo4_state
+        import hierarchy
+        import incremental
+        import synth_ir
+        import utils
+
+        family2_kinds = {
+            "ArtificialExprSelect",
+            "ArtificialExprMember",
+            "ArtificialDynWriteSel",
+        }
+
+        # 1. Static AST census: zero legacy Family 2 dict constructors anywhere in src/.
+        bad_sites = []
+        src_dir = os.path.join(ROOT, "src")
+        for fn in sorted(os.listdir(src_dir)):
+            if not fn.endswith(".py"):
+                continue
+            path = os.path.join(src_dir, fn)
+            with open(path, "r", encoding="ascii") as f:
+                tree = ast.parse(f.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict):
+                    for k, v in zip(node.keys, node.values):
+                        if (isinstance(k, ast.Constant) and k.value == "kind"
+                                and isinstance(v, ast.Constant) and v.value in family2_kinds):
+                            bad_sites.append(f"{fn}:{node.lineno}: {v.value}")
+        self.assertEqual(bad_sites, [], f"Legacy Family 2 dict constructors remain: {bad_sites}")
+
+        # 2. C2 invariance across all 3 Family 2 node classes.
+        bit_sel0 = [{
+            "kind": "ElementSelect",
+            "selector": {
+                "kind": "BitSelect",
+                "expr": {"kind": "IntegerLiteralExpression", "literal": {"text": "0"}},
+            },
+        }]
+        dyn_sel = [_ident("idx")]
+        samples = [
+            synth_ir.ArtificialExprSelect(
+                provenance=synth_ir.Provenance.EXPR_SELECT,
+                expr={"kind": "BinaryExpression", "operatorToken": {"text": "+"},
+                      "left": _ident("a"), "right": _ident("b")},
+                selectors=bit_sel0,
+            ),
+            synth_ir.ArtificialExprMember(
+                provenance=synth_ir.Provenance.EXPR_MEMBER,
+                expr={"kind": "BinaryExpression", "operatorToken": {"text": "|"},
+                      "left": _ident("a"), "right": _ident("b")},
+                member_tag={"kind": "ArtificialTag", "text": "f0"},
+            ),
+            synth_ir.ArtificialDynWriteSel(
+                provenance=synth_ir.Provenance.DYN_PART_WRITE,
+                expr=_ident("d"),
+                selectors=dyn_sel,
+                target_base="arr",
+            ),
+        ]
+        for sn in samples:
+            plain = sn.to_dict(recursive=True)
+            self.assertEqual(incremental.digest_ast_node(sn), incremental.digest_ast_node(plain), sn.kind)
+            self.assertEqual(utils._canonical_ast(sn), utils._canonical_ast(plain), sn.kind)
+            self.assertTrue(delay_walk._ast_equal(sn, plain), sn.kind)
+            self.assertTrue(delay_walk._ast_equal(plain, sn), sn.kind)
+            enc = fo4_state._shard_enc(sn)
+            dec = fo4_state._shard_dec(json.loads(json.dumps(enc)))
+            self.assertIs(type(dec), type(sn), sn.kind)
+            self.assertIs(dec.provenance, sn.provenance, sn.kind)
+            self.assertEqual(incremental.digest_ast_node(dec), incremental.digest_ast_node(plain), sn.kind)
+            dc = copy.deepcopy(sn)
+            self.assertIs(type(dc), type(sn), sn.kind)
+            self.assertIs(dc.provenance, sn.provenance, sn.kind)
+            self.assertEqual(set(dc.keys()), set(sn.keys()), sn.kind)
+            pref = utils.prefix_identifiers(sn, "u0")
+            self.assertIs(type(pref), type(sn), sn.kind)
+            self.assertIs(pref.provenance, sn.provenance, sn.kind)
+            if isinstance(sn, synth_ir.ArtificialDynWriteSel):
+                self.assertEqual(pref["target_base"], "u0.arr")
+
+        # 3. Runtime census on real SV snippets and ast_subst helpers.
+        fo4_state.reset_global_state()
+        sv_part = (
+            "module top(input logic [7:0] d, input logic [1:0] idx, output logic [15:0] v);\n"
+            "  always_comb begin\n"
+            "    v = 16'd0;\n"
+            "    v[idx +: 4] = d[3:0];\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        doc_part = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_part).root.to_json())
+        lm_part = {}
+        ast_extract.walk_json_for_assignments(doc_part, lm_part, [], {}, {})
+        found_part = []
+        for val in lm_part.values():
+            stack = [val]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
+                    if cur.get("kind") == "ArtificialDynWriteSel":
+                        found_part.append(cur)
+                    stack.extend(cur.values())
+                elif isinstance(cur, list):
+                    stack.extend(cur)
+        self.assertTrue(found_part, lm_part)
+        self.assertTrue(
+            any(isinstance(n, synth_ir.ArtificialDynWriteSel) and n.provenance is synth_ir.Provenance.DYN_PART_WRITE for n in found_part),
+            found_part,
+        )
+
+        fo4_state.reset_global_state()
+        sv_elem = (
+            "module top(input logic d, input logic [1:0] idx, output logic [3:0][3:0] arr);\n"
+            "  always_comb begin\n"
+            "    arr = '0;\n"
+            "    arr[idx][0] = d;\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        doc_elem = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_elem).root.to_json())
+        lm_elem = {}
+        ast_extract.walk_json_for_assignments(doc_elem, lm_elem, [], {}, {})
+        found_elem = []
+        for val in lm_elem.values():
+            stack = [val]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
+                    if cur.get("kind") == "ArtificialDynWriteSel":
+                        found_elem.append(cur)
+                    stack.extend(cur.values())
+                elif isinstance(cur, list):
+                    stack.extend(cur)
+        self.assertTrue(found_elem, lm_elem)
+        self.assertTrue(
+            any(isinstance(n, synth_ir.ArtificialDynWriteSel) and n.provenance is synth_ir.Provenance.DYN_ELEM_WRITE for n in found_elem),
+            found_elem,
+        )
+
+        bin_expr = {
+            "kind": "BinaryExpression",
+            "operatorToken": {"text": "+"},
+            "left": _ident("a"),
+            "right": _ident("b"),
+        }
+        sel_res = ast_subst._apply_select_to_expr(bin_expr, bit_sel0, {}, share_refs=False)
+        self.assertIsInstance(sel_res, synth_ir.ArtificialExprSelect)
+        self.assertIs(sel_res.provenance, synth_ir.Provenance.EXPR_SELECT)
+        mem_res = ast_subst._apply_member_to_expr(bin_expr, _ident("f0"), {}, share_refs=False)
+        self.assertIsInstance(mem_res, synth_ir.ArtificialExprMember)
+        self.assertIs(mem_res.provenance, synth_ir.Provenance.EXPR_MEMBER)
+
+        # 4. C4 boundary compatibility: hand-constructed legacy dicts match typed nodes.
+        fo4_state.reset_global_state()
+        svcs = delay_calc.ElabServices(
+            hierarchy._is_parameter_name,
+            hierarchy.get_bit_width_from_elaborator,
+            hierarchy._lazy_splice_for,
+            hierarchy._inst_params,
+            hierarchy._inst_all_params,
+        )
+        gmap = {
+            "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
+            "b": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd4"}},
+            "d": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd1"}},
+            "idx": {"kind": "IntegerLiteralExpression", "literal": {"text": "2'd1"}},
+        }
+        for sn in samples:
+            plain = sn.to_dict(recursive=True)
+            ctx_t = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs)
+            ctx_d = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs)
+            dt, st_t = delay_calc.calculate_tree_delay(sn, ctx_t)
+            dd, st_d = delay_calc.calculate_tree_delay(plain, ctx_d)
+            utils._materialize_stages(st_t)
+            utils._materialize_stages(st_d)
+            self.assertEqual(dt, dd, sn.kind)
+            self.assertEqual(st_t, st_d, sn.kind)
+            import delay_memo
+            with delay_memo._ServicesScope(svcs):
+                self.assertEqual(
+                    delay_width._node_width(sn, gmap, {}),
+                    delay_width._node_width(plain, gmap, {}),
+                    sn.kind,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
