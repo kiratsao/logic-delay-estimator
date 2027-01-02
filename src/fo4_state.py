@@ -1,14 +1,11 @@
 """Shared mutable state (caches, diagnostics, per-run containers) for the
 FO4 estimator modules.
 
-Ownership rule: lookup-table constants live with their consumer module,
-which assigns them onto this namespace at import time (e.g. delay_calc owns
-_OP_LABELS/_BINOP_TEXTS, ast_extract owns _COMPOUND_ASSIGN_OPS, hierarchy
-owns _PARAM_DECL_KINDS, utils owns _SV_LITERAL_RE/_IDENT_RE). Do NOT define
-copies here: a stale copy silently diverges from the live one (review
-2026-07-02 S2.2 found five such copies, all wrong). This file keeps only
-genuinely single-source items: delay constants, depth limits, empty
-containers, and exception classes.
+Ownership rule: shared read-only constants and regexes used across modules
+are single-sourced directly in this file (no import-time cross-module writes
+onto fo4_state). Mutable module-level containers are declared through
+state_var() / external_state_var() with explicit lifecycle, concurrency role,
+and phase metadata.
 """
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -358,6 +355,34 @@ MUX_DELAY = 1.7
 
 _NAME_MAX_DEPTH = 50
 _DELAY_MAX_DEPTH = 500
+_OP_LABELS = MappingProxyType({
+    "+": "Add", "-": "Sub", "*": "Mul", "/": "Div", "%": "Mod",
+    "&": "And", "|": "Or", "^": "Xor", "~^": "Xnor", "^~": "Xnor", "~": "Not",
+    "&&": "LogAnd", "||": "LogOr", "!": "LogNot",
+    "<": "Lt", ">": "Gt", "<=": "Le", ">=": "Ge", "==": "Eq", "!=": "Ne",
+    "<<": "Shl", ">>": "Shr", "<<<": "Sla", ">>>": "Sra",
+    "?": "Mux2:1",
+})
+_BINOP_TEXTS = (
+    "+", "-", "*", "/", "%",
+    "<<", ">>", "<<<", ">>>",
+    "&", "|", "^", "~^", "^~",
+    "&&", "||",
+    "==", "!=", "===", "!==", "==?", "!=?",
+    "<", "<=", ">", ">=",
+    "**",
+)
+_SV_LITERAL_RE = re.compile(
+    r"\d*\s*'\s*[sS]?[bBoOdDhH]\s*[0-9a-fA-FxXzZ_?]+|'[01xXzZ]")
+_PARAM_DECL_KINDS = frozenset((
+    "ParameterDeclaration", "TypeParameterDeclaration",
+))
+
+
+def set_w19_decl_leaves(val):
+    """Update the lazily built per-run W19 enum declaration blocklist."""
+    global _W19_DECL_LEAVES
+    _W19_DECL_LEAVES = val
 
 _INLINE_DIAG = state_var("_INLINE_DIAG", lambda: {
     "name_misses": 0,

@@ -858,7 +858,7 @@ def calculate_tree_delay(node, ctx, _depth=0, _ctx_signed=None):
                 if _hit_trunc:
                     _fr_top[2] = True
                 if _dtaint:
-                    fo4_state._CAPPED_TAINT |= _dtaint
+                    fo4_state._CAPPED_TAINT.update(_dtaint)
                     _fr_top[0] |= _dtaint
                 if delay_memo._W27_AGREE_ON:
                     delay_memo._w27_hit_merge(_fr_top, _de, _dn)
@@ -1208,7 +1208,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                                 _bd, _bst, _btaint, _btested, _btrunc = _se[1], _se[2], _se[3], _se[4], False
                                 _bw = _se[8]
                                 if _btaint:
-                                    fo4_state._CAPPED_TAINT |= _btaint
+                                    fo4_state._CAPPED_TAINT.update(_btaint)
                                 if fo4_state._TAINT_STACK:
                                     _pt = fo4_state._TAINT_STACK[-1]
                                     if _btaint:
@@ -1303,7 +1303,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
         if _slot_ent is not None:
             _sd, _sst, _staint, _stested, _strunc = _slot_ent
             if _staint:
-                fo4_state._CAPPED_TAINT |= _staint
+                fo4_state._CAPPED_TAINT.update(_staint)
             if fo4_state._TAINT_STACK:
                 _fr = fo4_state._TAINT_STACK[-1]
                 if _staint:
@@ -2039,7 +2039,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                         return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
                                                   signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
                     if _sv_taint:
-                        fo4_state._CAPPED_TAINT |= _sv_taint
+                        fo4_state._CAPPED_TAINT.update(_sv_taint)
                     if fo4_state._TAINT_STACK:
                         _tf_sv = fo4_state._TAINT_STACK[-1]
                         if _sv_taint:
@@ -2074,7 +2074,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                                 return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
                                                           signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
                             if _sv_taint:
-                                fo4_state._CAPPED_TAINT |= _sv_taint
+                                fo4_state._CAPPED_TAINT.update(_sv_taint)
                             if fo4_state._TAINT_STACK:
                                 _tf_sv = fo4_state._TAINT_STACK[-1]
                                 if _sv_taint:
@@ -2134,7 +2134,7 @@ def _calculate_tree_delay_impl(node, ctx, _depth=0, _ctx_signed=None):
                                     return (0.0, [_make_stage(0.0, "DEPTH_LIMIT",
                                                               signal=f"recursion_limit_hit (>{fo4_state._DELAY_MAX_DEPTH})")])
                                 if _sv_taint:
-                                    fo4_state._CAPPED_TAINT |= _sv_taint
+                                    fo4_state._CAPPED_TAINT.update(_sv_taint)
                                 if fo4_state._TAINT_STACK:
                                     _tf_sv = fo4_state._TAINT_STACK[-1]
                                     if _sv_taint:
@@ -6306,7 +6306,7 @@ def _w4_scc_dispatch(name, node, ctx, depth):
             res = _solve_dense_scc(ctx, tgt_tag, outer_blocked, start_depth=max(1, depth))
         combined, scc_taint, scc_tested, scc_dyn, scc_m3, scc_trunc, scc_span = res
         if scc_taint:
-            fo4_state._CAPPED_TAINT |= scc_taint
+            fo4_state._CAPPED_TAINT.update(scc_taint)
             if fo4_state._TAINT_STACK:
                 fo4_state._TAINT_STACK[-1][0] |= scc_taint
         if fo4_state._TAINT_STACK:
