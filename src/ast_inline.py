@@ -379,15 +379,21 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
             if _sv.get("kind", "") not in _trivial_seed_kinds:
                 fo4_state._SSA_NEXT_ID[0] += 1
                 _sid = f"s{fo4_state._SSA_NEXT_ID[0]}"
-                _bind_rec = ast_subst._copy_dunders(_sv, {
-                    "kind": "ArtificialSsaBind",
-                    "slot_tag": {"kind": "ArtificialTag", "text": _sid},
-                    "expr": _sv,
-                })
+                _bind_rec = ast_subst._copy_dunders(_sv, synth_ir.ArtificialSsaBind(
+                    provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+                    slot_tag=synth_ir.ArtificialTag(
+                        provenance=synth_ir.Provenance.SYNTH_TAG,
+                        text=_sid,
+                    ),
+                    expr=_sv,
+                ))
                 _ssa_bindings.append(_bind_rec)
                 _slot = ast_subst._copy_dunders(_sv, {
                     "kind": "ArtificialSsaSlot",
-                    "slot_tag": {"kind": "ArtificialTag", "text": _sid},
+                    "slot_tag": synth_ir.ArtificialTag(
+                        provenance=synth_ir.Provenance.SYNTH_TAG,
+                        text=_sid,
+                    ),
                 })
                 _nonfold_ids[id(_slot)] = _slot
                 _no_inv_ids[id(_slot)] = _slot
@@ -678,15 +684,21 @@ def _maybe_checkpoint_ssa(node, dag_budget, ssa_bindings, nonfold_ids=None, no_i
         return node
     fo4_state._SSA_NEXT_ID[0] += 1
     sid = f"s{fo4_state._SSA_NEXT_ID[0]}"
-    bind_rec = ast_subst._copy_dunders(node, {
-        "kind": "ArtificialSsaBind",
-        "slot_tag": {"kind": "ArtificialTag", "text": sid},
-        "expr": node,
-    })
+    bind_rec = ast_subst._copy_dunders(node, synth_ir.ArtificialSsaBind(
+        provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+        slot_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=sid,
+        ),
+        expr=node,
+    ))
     ssa_bindings.append(bind_rec)
     slot = ast_subst._copy_dunders(node, {
         "kind": "ArtificialSsaSlot",
-        "slot_tag": {"kind": "ArtificialTag", "text": sid},
+        "slot_tag": synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=sid,
+        ),
     })
     if nonfold_ids is not None:
         nonfold_ids[id(slot)] = slot
@@ -1014,9 +1026,12 @@ def _merge_fn_snapshots(local_vars, snapshots, skip_names=(), size_memo=None, de
         if len(vals) == 1:
             local_vars[nm] = vals[0]
         elif len(vals) > 1:
-            _cov = {"kind": "ArtificialCoverMax", "arms": vals}
+            _cov = synth_ir.ArtificialCoverMax(
+                provenance=synth_ir.Provenance.COVER_LOOP_MERGE,
+                arms=vals,
+            )
             if loop_conds:
-                _cov["loop_conds"] = list(loop_conds)
+                _cov.loop_conds = list(loop_conds)
             if decl_meta is not None and nm in decl_meta:
                 _cov = ast_subst._stamp_decl_meta_on_node(_cov, decl_meta[nm])
             local_vars[nm] = _cov
@@ -1329,7 +1344,10 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             provenance=synth_ir.Provenance.EXPR_SELECT,
                             expr=new_rhs,
                             selectors=[],
-                            slot_tag={"kind": "ArtificialTag", "text": str(_slot_idx)},
+                            slot_tag=synth_ir.ArtificialTag(
+                                provenance=synth_ir.Provenance.SYNTH_TAG,
+                                text=str(_slot_idx),
+                            ),
                         )
                         if decl_meta is not None and _tgt in decl_meta:
                             _slot_n = ast_subst._stamp_decl_meta_on_node(
@@ -2757,7 +2775,10 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
             if len(_args_list) == 1:
                 return synth_ir.shallow_copy(_args_list[0])
             elif _args_list:
-                return {"kind": "ArtificialCoverMax", "arms": _args_list}
+                return synth_ir.ArtificialCoverMax(
+                    provenance=synth_ir.Provenance.COVER_FALLBACK,
+                    arms=_args_list,
+                )
             return {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}}
 
     # Call #2+ SSA template reuse for loop-bearing scalar-argument functions.
@@ -2942,12 +2963,12 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                 if _tpl_data is not None:
                     _used_arg_spec, _tpl_inner_bindings, _tpl_result, _ret_dunders = _tpl_data
                     _arg_bindings = [
-                        {
-                            "kind": "ArtificialSsaBind",
-                            "slot_tag": {"kind": "Identifier", "text": _tag_j},
-                            "expr": local_vars[_fj],
-                            "__decl_width": _wj,
-                        }
+                        synth_ir.ArtificialSsaBind(
+                            provenance=synth_ir.Provenance.SSA_ARG_BIND,
+                            slot_tag={"kind": "Identifier", "text": _tag_j},
+                            expr=local_vars[_fj],
+                            decl_width=_wj,
+                        )
                         for _fj, _tag_j, _wj in _used_arg_spec
                     ]
                     _all_bindings = _arg_bindings + list(_tpl_inner_bindings)

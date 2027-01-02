@@ -1654,9 +1654,12 @@ def _apply_select_to_expr(actual, subst_sels, template_node, share_refs):
             _apply_select_to_expr(arm, subst_sels, template_node, share_refs)
             for arm in (actual.get("arms") or ())
         ]
-        _res = {"kind": "ArtificialCoverMax", "arms": new_arms}
+        _res = synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=new_arms,
+        )
         if actual.get("loop_conds"):
-            _res["loop_conds"] = actual["loop_conds"]
+            _res.loop_conds = actual["loop_conds"]
         return _copy_dunders(actual, _res)
     base_val = actual if share_refs else copy.deepcopy(actual)
     return _copy_dunders(actual, synth_ir.ArtificialExprSelect(
@@ -1713,9 +1716,12 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
             )
             for arm in (new_left.get("arms") or ())
         ]
-        _res = {"kind": "ArtificialCoverMax", "arms": new_arms}
+        _res = synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=new_arms,
+        )
         if new_left.get("loop_conds"):
-            _res["loop_conds"] = new_left["loop_conds"]
+            _res.loop_conds = new_left["loop_conds"]
         return _copy_dunders(new_left, _res)
     if lk == "InlinedStructReturn":
         m_tag, m_sels = _extract_member_tag_and_sels(new_right)
@@ -1809,7 +1815,10 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
         res = synth_ir.ArtificialExprMember(
             provenance=synth_ir.Provenance.EXPR_MEMBER,
             expr=inner_e if share_refs else copy.deepcopy(inner_e),
-            member_tag={"kind": "ArtificialTag", "text": combined_tag},
+            member_tag=synth_ir.ArtificialTag(
+                provenance=synth_ir.Provenance.SYNTH_TAG,
+                text=combined_tag,
+            ),
         )
         if m_sels:
             res.selectors = m_sels
@@ -1818,7 +1827,10 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
     res = synth_ir.ArtificialExprMember(
         provenance=synth_ir.Provenance.EXPR_MEMBER,
         expr=base_val,
-        member_tag={"kind": "ArtificialTag", "text": m_tag},
+        member_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=m_tag,
+        ),
     )
     if m_sels:
         res.selectors = m_sels
@@ -2224,10 +2236,16 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
     if isinstance(val, synth_ir.AST_NODE_TYPES) and val.get("__uninit_decl"):
         if len(sub_vals) == 1:
             return _copy_dunders(val, sub_vals[0])
-        res = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": sub_vals})
+        res = _copy_dunders(val, synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=sub_vals,
+        ))
         return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
     base = val if share_refs else copy.deepcopy(val)
-    res = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base] + sub_vals})
+    res = _copy_dunders(val, synth_ir.ArtificialCoverMax(
+        provenance=synth_ir.Provenance.COVER_SUBKEYS,
+        arms=[base] + sub_vals,
+    ))
     return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
 
 
@@ -2443,12 +2461,15 @@ def _merge_local_sibling_writes(cand, base_nm, val, var_map, share_refs):
     if len(sib_keys) > 1:
         sib_keys.sort()
     sib_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sib_keys]
-    return _copy_dunders(val, {
-        "kind": "ArtificialCoverMax",
-        "arms": [base_expr] + sib_vals,
+    return _copy_dunders(val, synth_ir.ArtificialCoverMax(
+        provenance=synth_ir.Provenance.COVER_SUBKEYS,
+        arms=[base_expr] + sib_vals,
         # Distinct tag per read key so c[0]^c[1] does not GF(2)-cancel while c[0]^c[0] still does.
-        "slot_tag": {"kind": "ArtificialTag", "text": cand},
-    })
+        slot_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=cand,
+        ),
+    ))
 
 
 def _merge_scoped_local_siblings(full_key, left_key, val, var_map, share_refs):
@@ -2463,11 +2484,14 @@ def _merge_scoped_local_siblings(full_key, left_key, val, var_map, share_refs):
         brk_sibs = [sk for sk in sorted(var_map) if sk.startswith(p_lb)]
         if brk_sibs:
             sib_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in brk_sibs]
-            return _copy_dunders(val, {
-                "kind": "ArtificialCoverMax",
-                "arms": [base_expr] + sib_vals,
-                "slot_tag": {"kind": "ArtificialTag", "text": full_key},
-            })
+            return _copy_dunders(val, synth_ir.ArtificialCoverMax(
+                provenance=synth_ir.Provenance.COVER_SUBKEYS,
+                arms=[base_expr] + sib_vals,
+                slot_tag=synth_ir.ArtificialTag(
+                    provenance=synth_ir.Provenance.SYNTH_TAG,
+                    text=full_key,
+                ),
+            ))
     return base_expr
 
 
@@ -2618,7 +2642,10 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                         if sub_keys and _extract_nonconst_sel_exprs(r_sels):
                             base_v = b_val if share_refs else copy.deepcopy(b_val)
                             sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sub_keys]
-                            cover = _copy_dunders(b_val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                            cover = _copy_dunders(b_val, synth_ir.ArtificialCoverMax(
+                                provenance=synth_ir.Provenance.COVER_SUBKEYS,
+                                arms=[base_v] + sub_vals,
+                            ))
                             res = _apply_select_to_expr(cover, r_sels, sub_right, share_refs)
                             if isinstance(res, synth_ir.AST_NODE_TYPES):
                                 mux_w, arr_dims = _array_select_mux_info(sub_keys, r_sels, b_val.get("__decl_dims") or () if isinstance(b_val, synth_ir.AST_NODE_TYPES) else ())
@@ -2632,7 +2659,10 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                             if ov_keys:
                                 base_v = b_val if share_refs else copy.deepcopy(b_val)
                                 sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in ov_keys]
-                                cover = _copy_dunders(b_val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                                cover = _copy_dunders(b_val, synth_ir.ArtificialCoverMax(
+                                    provenance=synth_ir.Provenance.COVER_SUBKEYS,
+                                    arms=[base_v] + sub_vals,
+                                ))
                                 return _apply_select_to_expr(cover, r_sels, sub_right, share_refs)
                         return _apply_select_to_expr(b_val, r_sels, sub_right, share_refs)
             _base_isel = lhs_view
@@ -2688,7 +2718,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                         elif _is_union_node(b_val) and rem.startswith("."):
                             arms.append(var_map[k] if share_refs else copy.deepcopy(var_map[k]))
                     if arms:
-                        cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
+                        cover = arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms)
                         res = _copy_dunders(b_val, synth_ir.ArtificialExprSelect(
                             provenance=synth_ir.Provenance.EXPR_SELECT,
                             expr=cover,
@@ -2741,7 +2771,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 mem_brks = sorted(k for k in var_map if k.startswith(base_mem + "["))
                                 if mem_brks:
                                     arms = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in mem_brks]
-                                    cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
+                                    cover = arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms)
                                     res = _copy_dunders(p_val, synth_ir.ArtificialExprSelect(
                                         provenance=synth_ir.Provenance.EXPR_SELECT,
                                         expr=cover,
@@ -2782,7 +2812,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
                                 for sk in sorted(dot_subs + brk_subs)
                             ]
-                            return _copy_dunders(p_val, arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms})
+                            return _copy_dunders(p_val, arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms))
                         _z = _copy_dunders(
                             p_val,
                             {
@@ -2806,12 +2836,12 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 if sub_keys:
                                     if _extract_nonconst_sel_exprs(r_sels):
                                         sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sub_keys]
-                                        cover = _copy_dunders(p_val, {"kind": "ArtificialCoverMax", "arms": [mem_expr] + sub_vals})
+                                        cover = _copy_dunders(p_val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[mem_expr] + sub_vals))
                                         return _with_newer_sub_keys(full_key, cover, var_map, share_refs)
                                     ov_keys = _overlapping_local_sub_keys(full_key, sub_keys) if full_key else []
                                     if ov_keys:
                                         sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in ov_keys]
-                                        cover = _copy_dunders(p_val, {"kind": "ArtificialCoverMax", "arms": [mem_expr] + sub_vals})
+                                        cover = _copy_dunders(p_val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[mem_expr] + sub_vals))
                                         return _with_newer_sub_keys(full_key, cover, var_map, share_refs)
                         return _merge_scoped_local_siblings(full_key, left_key, mem_expr, var_map, share_refs)
                     else:
@@ -2977,9 +3007,9 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     if extra_keys:
                         base_v = v if share_refs else copy.deepcopy(v)
                         sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sorted(set(extra_keys))]
-                        merged = {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals}
+                        merged = synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[base_v] + sub_vals)
                         if sib_keys:
-                            merged["slot_tag"] = {"kind": "ArtificialTag", "text": cand}
+                            merged.slot_tag = synth_ir.ArtificialTag(provenance=synth_ir.Provenance.SYNTH_TAG, text=cand)
                         return _apply_select_to_expr(merged, tail_sels, node, share_refs)
                     return _apply_select_to_expr(v, tail_sels, node, share_refs)
         if nm in var_map:
@@ -3014,7 +3044,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
                                 for sk in sorted(dot_subs + brk_subs)
                             ]
-                            return _copy_dunders(val, arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms})
+                            return _copy_dunders(val, arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms))
                 sub_keys = sorted(k for k in var_map if k.startswith(nm + "["))
                 dot_keys = sorted(k for k in var_map if k.startswith(nm + "."))
                 if (sub_keys or dot_keys) and (
@@ -3025,7 +3055,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 ):
                     all_u_keys = sorted(set(sub_keys) | set(dot_keys))
                     arms = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in all_u_keys]
-                    cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
+                    cover = arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms)
                     res = _copy_dunders(val, synth_ir.ArtificialExprSelect(
                         provenance=synth_ir.Provenance.EXPR_SELECT,
                         expr=cover,
@@ -3045,7 +3075,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     base_v = val if share_refs else copy.deepcopy(val)
                     all_i_keys = sorted(set(sub_keys) | set(dot_keys))
                     sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in all_i_keys]
-                    cover = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                    cover = _copy_dunders(val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[base_v] + sub_vals))
                     res = _apply_select_to_expr(cover, subst_sels, node, share_refs)
                     if sub_keys and isinstance(res, synth_ir.AST_NODE_TYPES):
                         mux_w, arr_dims = _array_select_mux_info(sub_keys, subst_sels, val.get("__decl_dims") or () if isinstance(val, synth_ir.AST_NODE_TYPES) else ())
@@ -3064,7 +3094,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 if merged_keys:
                     base_v = val if share_refs else copy.deepcopy(val)
                     sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in merged_keys]
-                    cover = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                    cover = _copy_dunders(val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[base_v] + sub_vals))
                     return _apply_select_to_expr(cover, subst_sels, node, share_refs)
             return _apply_select_to_expr(val, subst_sels, node, share_refs)
         return node if (cow and not _sels_changed) else synth_ir.with_fields(node, {"selectors": subst_sels})
