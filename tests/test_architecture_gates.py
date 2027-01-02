@@ -286,9 +286,13 @@ def _resolve_internal_mod_chain(dotted, all_mods):
     parts = dotted.split(".")
     if parts[0] == "src":
         parts = parts[1:]
-    if parts and all(p in all_mods for p in parts):
-        return parts
-    return []
+    prefix = []
+    for part in parts:
+        if part in all_mods:
+            prefix.append(part)
+        else:
+            break
+    return prefix
 
 
 def _resolve_internal_mod(dotted, all_mods):
@@ -730,18 +734,24 @@ class ArchitectureGatesTest(unittest.TestCase):
         self.assertTrue(hasattr(pyslang.syntax.SyntaxKind, "ScopedName"))
 
     def test_07_loc_caps_whole_tree_ratchet_and_ownership_table(self):
-        nested_py = []
-        for dirpath, dirnames, filenames in os.walk(SRC):
-            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-            if os.path.abspath(dirpath) == os.path.abspath(SRC):
-                continue
+        nested_entries = []
+        for dirpath, dirnames, filenames in os.walk(SRC, followlinks=False):
+            is_root = os.path.abspath(dirpath) == os.path.abspath(SRC)
+            for d in sorted(dirnames):
+                full_d = os.path.join(dirpath, d)
+                if os.path.islink(full_d):
+                    nested_entries.append(os.path.relpath(full_d, ROOT) + " (symlink dir)")
             for fn in sorted(filenames):
-                if fn.endswith(".py"):
-                    nested_py.append(os.path.relpath(os.path.join(dirpath, fn), ROOT))
+                if is_root:
+                    if fn.endswith(".pyw"):
+                        nested_entries.append(os.path.relpath(os.path.join(dirpath, fn), ROOT))
+                elif fn.endswith((".py", ".pyw")):
+                    nested_entries.append(os.path.relpath(os.path.join(dirpath, fn), ROOT))
         self.assertEqual(
-            nested_py,
+            nested_entries,
             [],
-            "Unexpected nested .py files under src/:\n" + "\n".join(nested_py),
+            "Unexpected nested .py/.pyw files or symlinked dirs under src/:\n"
+            + "\n".join(nested_entries),
         )
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
@@ -923,26 +933,89 @@ class ArchitectureGatesTest(unittest.TestCase):
             mod_fam = _module_family(mod)
             sys_aliases = set()
             sys_modules_aliases = set()
+            dyn_import_aliases = set()
+            importlib_aliases = set()
+            builtins_aliases = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         if alias.name == "sys":
                             sys_aliases.add(alias.asname or "sys")
-                elif isinstance(node, ast.ImportFrom) and node.module == "sys":
-                    for alias in node.names:
-                        if alias.name == "modules":
-                            sys_modules_aliases.add(alias.asname or "modules")
+                        elif alias.name == "importlib":
+                            importlib_aliases.add(alias.asname or "importlib")
+                        elif alias.name == "builtins":
+                            builtins_aliases.add(alias.asname or "builtins")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module == "sys":
+                        for alias in node.names:
+                            if alias.name == "modules":
+                                sys_modules_aliases.add(alias.asname or "modules")
+                    elif node.module == "importlib":
+                        for alias in node.names:
+                            if alias.name == "import_module":
+                                dyn_import_aliases.add(alias.asname or "import_module")
+                    elif node.module == "builtins":
+                        for alias in node.names:
+                            if alias.name == "__import__":
+                                dyn_import_aliases.add(alias.asname or "__import__")
+
+            def _is_sys_expr(expr):
+                return (
+                    (isinstance(expr, ast.Name) and expr.id in sys_aliases)
+                    or (isinstance(expr, ast.Attribute) and expr.attr in ("sys", "_sys"))
+                )
 
             def _is_sys_modules_expr(expr):
-                return (
-                    (isinstance(expr, ast.Name) and expr.id in sys_modules_aliases)
-                    or (
-                        isinstance(expr, ast.Attribute)
-                        and expr.attr == "modules"
-                        and isinstance(expr.value, ast.Name)
-                        and expr.value.id in sys_aliases
-                    )
-                )
+                if isinstance(expr, ast.Name) and expr.id in sys_modules_aliases:
+                    return True
+                if isinstance(expr, ast.Attribute) and expr.attr == "modules" and _is_sys_expr(expr.value):
+                    return True
+                if (
+                    isinstance(expr, ast.Call)
+                    and isinstance(expr.func, ast.Name)
+                    and expr.func.id == "getattr"
+                    and len(expr.args) >= 2
+                    and _is_sys_expr(expr.args[0])
+                    and isinstance(expr.args[1], ast.Constant)
+                    and expr.args[1].value == "modules"
+                ):
+                    return True
+                return False
+
+            def _is_dyn_import_expr(expr):
+                if isinstance(expr, ast.Name):
+                    return expr.id in dyn_import_aliases or expr.id in ("__import__", "import_module")
+                if isinstance(expr, ast.Attribute):
+                    return expr.attr in ("import_module", "__import__")
+                return False
+
+            changed = True
+            while changed:
+                changed = False
+                for node in ast.walk(tree):
+                    val = None
+                    targets = []
+                    if isinstance(node, ast.Assign):
+                        val = node.value
+                        targets = node.targets
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        val = node.value
+                        targets = [node.target]
+                    if val is None:
+                        continue
+                    for raw_t in targets:
+                        for t in _iter_target_nodes(raw_t):
+                            if not isinstance(t, ast.Name):
+                                continue
+                            if _is_sys_expr(val) and t.id not in sys_aliases:
+                                sys_aliases.add(t.id)
+                                changed = True
+                            if _is_sys_modules_expr(val) and t.id not in sys_modules_aliases:
+                                sys_modules_aliases.add(t.id)
+                                changed = True
+                            if _is_dyn_import_expr(val) and t.id not in dyn_import_aliases:
+                                dyn_import_aliases.add(t.id)
+                                changed = True
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.module:
@@ -1016,6 +1089,17 @@ class ArchitectureGatesTest(unittest.TestCase):
                         )
                 elif isinstance(node, ast.Call):
                     fn = node.func
+                    if (
+                        isinstance(fn, ast.Name)
+                        and fn.id == "getattr"
+                        and len(node.args) >= 2
+                        and _is_sys_expr(node.args[0])
+                        and isinstance(node.args[1], ast.Constant)
+                        and node.args[1].value == "modules"
+                    ):
+                        forbidden_writes.append(
+                            f"{mod}.py:{node.lineno}: forbidden getattr(sys, \"modules\")"
+                        )
                     if isinstance(fn, ast.Attribute):
                         if _is_sys_modules_expr(fn.value):
                             forbidden_writes.append(
@@ -1043,7 +1127,7 @@ class ArchitectureGatesTest(unittest.TestCase):
                                     f"{mod}.py:{node.lineno}: dict.{fn.attr} mutation on {tgt_mod}"
                                 )
                     elif isinstance(fn, ast.Name):
-                        if fn.id in ("__import__", "import_module"):
+                        if _is_dyn_import_expr(fn):
                             forbidden_writes.append(
                                 f"{mod}.py:{node.lineno}: forbidden dynamic import {fn.id}(...)"
                             )
@@ -1140,6 +1224,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         all_mods = sorted(LAYER_MAP.keys())
         ast_bare_violations = []
         factory_owner_violations = []
+        annotations_refs = []
         ast_factory_fo4 = set()
         ast_factory_ext = set()
 
@@ -1147,6 +1232,13 @@ class ArchitectureGatesTest(unittest.TestCase):
             src_path = os.path.join(SRC, f"{modname}.py")
             with open(src_path, "r", encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), filename=src_path)
+            for node in ast.walk(tree):
+                if (
+                    (isinstance(node, ast.Name) and node.id == "__annotations__")
+                    or (isinstance(node, ast.Attribute) and node.attr == "__annotations__")
+                    or (isinstance(node, ast.Constant) and node.value == "__annotations__")
+                ):
+                    annotations_refs.append(f"{modname}.py:{getattr(node, 'lineno', 0)}: __annotations__")
             for stmt in _iter_module_level_stmts(tree.body):
                 val = None
                 names = []
@@ -1184,6 +1276,12 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         imported_mods = {modname: importlib.import_module(modname) for modname in all_mods}
 
+        self.assertEqual(
+            annotations_refs,
+            [],
+            "Direct code references to __annotations__ are forbidden:\n"
+            + "\n".join(annotations_refs),
+        )
         self.assertEqual(
             ast_bare_violations,
             [],
