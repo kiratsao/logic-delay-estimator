@@ -282,25 +282,29 @@ def _is_private_name(name):
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
-def _resolve_internal_mod(dotted, all_mods):
+def _resolve_internal_mod_chain(dotted, all_mods):
     parts = dotted.split(".")
-    if parts[0] in all_mods:
-        return parts[0]
-    if parts[0] == "src" and len(parts) >= 2 and parts[1] in all_mods:
-        return parts[1]
-    return None
+    if parts[0] == "src":
+        parts = parts[1:]
+    if parts and all(p in all_mods for p in parts):
+        return parts
+    return []
+
+
+def _resolve_internal_mod(dotted, all_mods):
+    chain = _resolve_internal_mod_chain(dotted, all_mods)
+    return chain[-1] if chain else None
 
 
 def _resolve_mod_expr(expr, mod_aliases, all_mods):
-    if isinstance(expr, ast.Name) and expr.id in mod_aliases:
-        return mod_aliases[expr.id]
-    if (
-        isinstance(expr, ast.Attribute)
-        and isinstance(expr.value, ast.Name)
-        and expr.value.id == "src"
-        and expr.attr in all_mods
-    ):
-        return expr.attr
+    if isinstance(expr, ast.Name):
+        return mod_aliases.get(expr.id)
+    if isinstance(expr, ast.Attribute):
+        if isinstance(expr.value, ast.Name) and expr.value.id == "src":
+            return expr.attr if expr.attr in all_mods else None
+        parent = _resolve_mod_expr(expr.value, mod_aliases, all_mods)
+        if parent is not None and expr.attr in all_mods:
+            return expr.attr
     return None
 
 
@@ -366,9 +370,13 @@ def _collect_internal_mod_aliases(tree, all_mods):
                     continue
                 if alias.asname:
                     aliases[alias.asname] = tgt
-                elif alias.name.split(".")[0] in all_mods:
-                    aliases[tgt] = tgt
-        elif isinstance(node, ast.ImportFrom) and node.module == "src":
+                else:
+                    root = alias.name.split(".")[0]
+                    if root in all_mods:
+                        aliases[root] = root
+        elif isinstance(node, ast.ImportFrom) and node.module and (
+            node.module == "src" or _resolve_internal_mod(node.module, all_mods) is not None
+        ):
             for alias in node.names:
                 if alias.name in all_mods:
                     aliases[alias.asname or alias.name] = alias.name
@@ -442,8 +450,7 @@ def _iter_internal_imports(tree, all_mods):
         is_top = id(node) in top_ids
         if isinstance(node, ast.Import):
             for alias in node.names:
-                mod = _resolve_internal_mod(alias.name, all_mods)
-                if mod is not None:
+                for mod in _resolve_internal_mod_chain(alias.name, all_mods):
                     yield node.lineno, mod, is_top
         elif isinstance(node, ast.ImportFrom) and node.module:
             if node.module == "src":
@@ -451,9 +458,13 @@ def _iter_internal_imports(tree, all_mods):
                     if alias.name in all_mods:
                         yield node.lineno, alias.name, is_top
             else:
-                mod = _resolve_internal_mod(node.module, all_mods)
-                if mod is not None:
+                chain = _resolve_internal_mod_chain(node.module, all_mods)
+                for mod in chain:
                     yield node.lineno, mod, is_top
+                if chain:
+                    for alias in node.names:
+                        if alias.name in all_mods:
+                            yield node.lineno, alias.name, is_top
 
 
 class ArchitectureGatesTest(unittest.TestCase):
@@ -719,6 +730,20 @@ class ArchitectureGatesTest(unittest.TestCase):
         self.assertTrue(hasattr(pyslang.syntax.SyntaxKind, "ScopedName"))
 
     def test_07_loc_caps_whole_tree_ratchet_and_ownership_table(self):
+        nested_py = []
+        for dirpath, dirnames, filenames in os.walk(SRC):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            if os.path.abspath(dirpath) == os.path.abspath(SRC):
+                continue
+            for fn in sorted(filenames):
+                if fn.endswith(".py"):
+                    nested_py.append(os.path.relpath(os.path.join(dirpath, fn), ROOT))
+        self.assertEqual(
+            nested_py,
+            [],
+            "Unexpected nested .py files under src/:\n" + "\n".join(nested_py),
+        )
+
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
         all_mods = {f[:-3] for f in py_files}
         self.assertEqual(
@@ -896,6 +921,28 @@ class ArchitectureGatesTest(unittest.TestCase):
             mod_aliases = _collect_internal_mod_aliases(tree, all_mods)
             dict_aliases = _collect_mod_dict_aliases(tree, mod_aliases, all_mods, mod)
             mod_fam = _module_family(mod)
+            sys_aliases = set()
+            sys_modules_aliases = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "sys":
+                            sys_aliases.add(alias.asname or "sys")
+                elif isinstance(node, ast.ImportFrom) and node.module == "sys":
+                    for alias in node.names:
+                        if alias.name == "modules":
+                            sys_modules_aliases.add(alias.asname or "modules")
+
+            def _is_sys_modules_expr(expr):
+                return (
+                    (isinstance(expr, ast.Name) and expr.id in sys_modules_aliases)
+                    or (
+                        isinstance(expr, ast.Attribute)
+                        and expr.attr == "modules"
+                        and isinstance(expr.value, ast.Name)
+                        and expr.value.id in sys_aliases
+                    )
+                )
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.module:
@@ -930,7 +977,13 @@ class ArchitectureGatesTest(unittest.TestCase):
                     for raw_t in node.targets:
                         _scan_write_target(raw_t, node.lineno, fqn, "assign")
                 elif isinstance(node, ast.AugAssign):
-                    _scan_write_target(node.target, node.lineno, fqn, "augassign")
+                    tgt_mod = _is_mod_dict_expr(node.target, mod_aliases, dict_aliases, mod)
+                    if tgt_mod is not None:
+                        forbidden_writes.append(
+                            f"{mod}.py:{node.lineno}: augassign mutation on {tgt_mod}.__dict__"
+                        )
+                    else:
+                        _scan_write_target(node.target, node.lineno, fqn, "augassign")
                 elif isinstance(node, ast.AnnAssign) and node.value is not None:
                     _scan_write_target(node.target, node.lineno, fqn, "annassign")
                 elif isinstance(node, (ast.For, ast.AsyncFor)):
@@ -954,9 +1007,24 @@ class ArchitectureGatesTest(unittest.TestCase):
                                     forbidden_writes.append(
                                         f"{mod}.py:{node.lineno}: del dict entry on {tgt_mod}"
                                     )
+                elif isinstance(node, ast.Subscript):
+                    if _is_sys_modules_expr(node.value) and not (
+                        isinstance(node.slice, ast.Name) and node.slice.id == "__name__"
+                    ):
+                        forbidden_writes.append(
+                            f"{mod}.py:{node.lineno}: forbidden sys.modules[...] access"
+                        )
                 elif isinstance(node, ast.Call):
                     fn = node.func
                     if isinstance(fn, ast.Attribute):
+                        if _is_sys_modules_expr(fn.value):
+                            forbidden_writes.append(
+                                f"{mod}.py:{node.lineno}: forbidden sys.modules.{fn.attr}(...)"
+                            )
+                        if fn.attr in ("import_module", "__import__"):
+                            forbidden_writes.append(
+                                f"{mod}.py:{node.lineno}: forbidden dynamic import .{fn.attr}(...)"
+                            )
                         tgt_mod = _resolve_mod_expr(fn.value, mod_aliases, all_mods)
                         if tgt_mod is not None and tgt_mod != mod:
                             if fn.attr in ("__setattr__", "__delattr__"):
@@ -975,7 +1043,11 @@ class ArchitectureGatesTest(unittest.TestCase):
                                     f"{mod}.py:{node.lineno}: dict.{fn.attr} mutation on {tgt_mod}"
                                 )
                     elif isinstance(fn, ast.Name):
-                        if fn.id in ("setattr", "delattr") and node.args:
+                        if fn.id in ("__import__", "import_module"):
+                            forbidden_writes.append(
+                                f"{mod}.py:{node.lineno}: forbidden dynamic import {fn.id}(...)"
+                            )
+                        elif fn.id in ("setattr", "delattr") and node.args:
                             tgt_mod = _resolve_mod_expr(node.args[0], mod_aliases, all_mods)
                             if tgt_mod is not None and tgt_mod != mod:
                                 forbidden_writes.append(
@@ -1148,7 +1220,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         for modname in all_mods:
             mod_obj = imported_mods[modname]
             for name in dir(mod_obj):
-                if name in ("__builtins__", "__all__"):
+                if name in ("__builtins__", "__all__", "__annotations__"):
                     continue
                 val = getattr(mod_obj, name)
                 if not isinstance(val, mut_rt_types):
