@@ -6,6 +6,7 @@ Pure Python standard library only; zero internal imports and zero mutable module
 import copy as _pycopy
 from enum import Enum
 import hashlib
+import math
 from operator import attrgetter as _attrgetter
 from reprlib import recursive_repr
 from types import MappingProxyType
@@ -122,10 +123,9 @@ def _clone_child_for_rename(val, transform_node):
     if isinstance(val, (dict, SynthNode)):
         return transform_node(val)
     if isinstance(val, list):
-        return [
-            transform_node(item) if isinstance(item, (dict, SynthNode)) else item
-            for item in val
-        ]
+        return [_clone_child_for_rename(item, transform_node) for item in val]
+    if isinstance(val, tuple):
+        return tuple(_clone_child_for_rename(item, transform_node) for item in val)
     return val
 
 
@@ -466,6 +466,9 @@ class SynthNode:
                     if type(v) is not Provenance and not isinstance(v, Provenance):
                         raise TypeError(f"provenance must be Provenance, got {type(v).__name__}")
                     dup.provenance = v
+                elif k == "kind":
+                    if v != cls.kind:
+                        raise KeyError(f"Cannot mutate {cls.__name__}.kind to {v!r}")
                 else:
                     entry = kw_get(k)
                     if entry is None:
@@ -561,13 +564,13 @@ class SynthNode:
                         setter(
                             dup,
                             {
-                                dk: (transform_node(dv) if isinstance(dv, AST_NODE_TYPES) else dv)
+                                dk: _clone_child_for_rename(dv, transform_node)
                                 for dk, dv in val.items()
                             },
                         )
                     elif isinstance(val, AST_NODE_TYPES):
                         setter(dup, transform_node(val))
-                    elif isinstance(val, list):
+                    elif isinstance(val, (list, tuple)):
                         setter(dup, _clone_child_for_rename(val, transform_node))
                 bits ^= lb
         if transform_str is not None:
@@ -1053,138 +1056,226 @@ class SynthVisitor:
         return None
 
 
-_FAIL_CLOSED_FLAGS = ("__capped", "__uninit_decl", "__w31um", "__reassigned_select", "__multi_write")
+_CANON_IGNORABLE_META_KEYS = frozenset((
+    "__trace_key", "__trace_mod", "__trace_psig", "__key", "__snap_frozen", "__orig_src",
+))
+
+_CANON_SEMANTIC_META_KEYS = frozenset((
+    "__decl_width", "__decl_type", "__decl_is_union", "__decl_dims",
+    "__decl_elem_type", "__decl_signed", "__mux_width", "__array_dims", "__folded_sym",
+))
+
+_CANON_TOKEN_KINDS = frozenset((
+    "", "Identifier", "SystemIdentifier", "IntegerLiteral", "IntegerBase",
+    "RealLiteral", "StringLiteral", "UnbasedUnsizedLiteral",
+    "And", "Or", "Xor", "Plus", "Minus", "Tilde", "Question", "Colon",
+    "Equals", "DoubleEquals", "TripleEquals", "Exclamation", "ExclamationEquals",
+    "ExclamationDoubleEquals", "DoubleAnd", "DoubleOr",
+    "LeftShift", "RightShift", "TripleLeftShift", "TripleRightShift",
+    "Star", "DoubleStar", "Slash", "Percent",
+    "LessThan", "LessThanEquals", "GreaterThan", "GreaterThanEquals",
+    "TildeAnd", "TildeOr", "TildeXor", "XorTilde", "PlusColon", "MinusColon",
+    "Dot", "DoubleColon", "OpenParenthesis", "CloseParenthesis",
+    "OpenBracket", "CloseBracket", "OpenBrace", "CloseBrace",
+    "Comma", "Apostrophe", "QuestionEquals", "DoubleEqualsQuestion",
+    "ExclamationEqualsQuestion", "SignedKeyword", "UnsignedKeyword",
+    "LogicKeyword", "BitKeyword", "IntKeyword", "IntegerKeyword",
+    "RegKeyword", "WireKeyword", "DefaultKeyword",
+))
 
 _SUPPORTED_CANON_KINDS = frozenset((
-    "IdentifierName",
-    "IdentifierSelectName",
-    "MemberAccessExpression",
-    "ElementSelectExpression",
-    "ElementSelect",
-    "BitSelect",
-    "RangeSelect",
-    "SimpleRangeSelect",
-    "AscendingRangeSelect",
-    "DescendingRangeSelect",
-    "ScopedName",
-    "IntegerLiteralExpression",
-    "IntegerVectorExpression",
-    "UnbasedUnsizedLiteralExpression",
-    "RealLiteralExpression",
-    "StringLiteralExpression",
-    "ParenthesizedExpression",
-    "UnaryPrefixExpression",
-    "UnaryLogicalNotExpression",
-    "UnaryBitwiseNotExpression",
-    "BinaryExpression",
-    "BinaryAndExpression",
-    "BinaryOrExpression",
-    "BinaryXorExpression",
-    "AddExpression",
-    "SubtractExpression",
-    "MultiplyExpression",
-    "EqualityExpression",
-    "ConditionalExpression",
-    "ConcatenationExpression",
-    "MultipleConcatenationExpression",
-    "ArtificialTag",
-    "ArtificialPopcount",
-    "PortCrossing",
-    "InlinedStructReturn",
-    "ArtificialExprSelect",
-    "ArtificialExprMember",
-    "ArtificialDynWriteSel",
-    "ArtificialCoverMax",
+    "IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
+    "ElementSelectExpression", "ElementSelect", "BitSelect", "RangeSelect",
+    "SimpleRangeSelect", "AscendingRangeSelect", "DescendingRangeSelect",
+    "ScopedName", "IntegerLiteralExpression", "IntegerVectorExpression",
+    "UnbasedUnsizedLiteralExpression", "RealLiteralExpression",
+    "StringLiteralExpression", "ParenthesizedExpression", "UnaryPrefixExpression",
+    "UnaryLogicalNotExpression", "UnaryBitwiseNotExpression", "BinaryExpression",
+    "BinaryAndExpression", "BinaryOrExpression", "BinaryXorExpression",
+    "AddExpression", "SubtractExpression", "MultiplyExpression",
+    "EqualityExpression", "ConditionalExpression", "ConcatenationExpression",
+    "MultipleConcatenationExpression", "ArtificialTag", "ArtificialPopcount",
+    "PortCrossing", "InlinedStructReturn", "ArtificialExprSelect",
+    "ArtificialExprMember", "ArtificialDynWriteSel", "ArtificialCoverMax",
     "ArtificialMux",
 ))
+
+
+def _canon_scalar(val):
+    if isinstance(val, float):
+        if math.isnan(val):
+            return None
+        return ("float", 0.0 if val == 0.0 else val)
+    if val is None or isinstance(val, (bool, int, str)):
+        return (type(val).__name__, val)
+    return None
+
+
+def _canon_meta_arg(arg):
+    if isinstance(arg, float):
+        if math.isnan(arg):
+            return (False, None)
+        return (True, 0.0 if arg == 0.0 else arg)
+    if arg is None or isinstance(arg, (bool, int, str)):
+        return (True, arg)
+    if isinstance(arg, (tuple, frozenset)):
+        parts = []
+        for elt in arg:
+            ok, cv = _canon_meta_arg(elt)
+            if not ok:
+                return (False, None)
+            parts.append(cv)
+        return (True, tuple(parts) if type(arg) is tuple else frozenset(parts))
+    try:
+        hash(arg)
+    except TypeError:
+        return (False, None)
+    return (True, arg)
 
 
 def canonical_semantic_key(node, *, scope=None, bit_coords=None, type_coercion=None, tainted=False):
     """Return a deterministic hashable semantic key tuple, or None when failing closed."""
     if tainted:
         return None
-    seen = set()
+    ok_s, c_scope = _canon_meta_arg(scope)
+    ok_b, c_bits = _canon_meta_arg(bit_coords)
+    ok_t, c_type = _canon_meta_arg(type_coercion)
+    if not (ok_s and ok_b and ok_t):
+        return None
 
-    def _build(cur, is_root=False):
-        if cur is None or isinstance(cur, (bool, int, float, str)):
-            return (type(cur).__name__, cur)
-        if isinstance(cur, list):
+    memo = {}
+    active = set()
+    keepalive = []
+    root_out = [None]
+    stack = [(0, node, True, root_out, 0)]
+
+    while stack:
+        op = stack.pop()
+        tag = op[0]
+        if tag == 0:
+            cur, is_root, dest, idx = op[1], op[2], op[3], op[4]
+            if cur is None or isinstance(cur, (bool, int, float, str)):
+                sv = _canon_scalar(cur)
+                if sv is None:
+                    return None
+                dest[idx] = sv
+                continue
             oid = id(cur)
-            if oid in seen:
+            if isinstance(cur, (list, tuple)):
+                if oid in active:
+                    return None
+                mkey = (oid, type(cur) is list)
+                cached = memo.get(mkey)
+                if cached is not None:
+                    dest[idx] = cached
+                    continue
+                active.add(oid)
+                keepalive.append(cur)
+                buf = [None] * len(cur)
+                stack.append((1, oid, mkey, "list" if type(cur) is list else "tuple", buf, dest, idx))
+                for i in range(len(cur) - 1, -1, -1):
+                    stack.append((0, cur[i], False, buf, i))
+                continue
+            if not isinstance(cur, AST_NODE_TYPES):
                 return None
-            seen.add(oid)
-            try:
-                out = []
-                for item in cur:
-                    ck = _build(item)
-                    if ck is None:
-                        return None
-                    out.append(ck)
-                return ("list", tuple(out))
-            finally:
-                seen.discard(oid)
-        if not isinstance(cur, AST_NODE_TYPES):
-            return None
-        oid = id(cur)
-        if oid in seen:
-            return None
-        seen.add(oid)
-        try:
+            if oid in active:
+                return None
+            mkey = (oid, is_root)
+            cached = memo.get(mkey)
+            if cached is not None:
+                dest[idx] = cached
+                continue
             k = node_kind(cur)
+            raw_k = cur.get("kind", "") if isinstance(cur, dict) else None
             if (not is_root and isinstance(cur, dict) and isinstance(cur.get("text"), str)
-                    and set(cur.keys()) <= {"kind", "text", "trivia"}):
-                return ("tok", k, cur["text"])
+                    and set(cur.keys()) <= {"kind", "text", "trivia"}
+                    and type(raw_k) is str and raw_k in _CANON_TOKEN_KINDS):
+                tok_res = ("tok", raw_k, cur["text"])
+                memo[mkey] = tok_res
+                keepalive.append(cur)
+                dest[idx] = tok_res
+                continue
             if k not in _SUPPORTED_CANON_KINDS:
                 return None
-            for flag in _FAIL_CLOSED_FLAGS:
-                if cur.get(flag):
-                    return None
-            items = []
+            if isinstance(cur, dict) and not all(isinstance(k0, str) for k0 in cur.keys()):
+                return None
+            keys = []
+            vals = []
+            fields_tasks = []
             for key, val in sorted(cur.items(), key=lambda kv: kv[0]):
-                if key in ("kind", "trivia", "__trace_key", "__trace_mod", "__trace_psig", "__key", "__snap_frozen", "__orig_src"):
+                if key in ("kind", "trivia") or key in _CANON_IGNORABLE_META_KEYS:
                     continue
+                if key.startswith("__") and key not in _CANON_SEMANTIC_META_KEYS:
+                    return None
                 if isinstance(val, dict) and k == "InlinedStructReturn" and key == "fields":
-                    f_parts = []
-                    for fk in sorted(val.keys()):
-                        fv = _build(val[fk])
-                        if fv is None:
-                            return None
-                        f_parts.append((fk, fv))
-                    items.append((key, ("dict", tuple(f_parts))))
-                elif isinstance(val, AST_NODE_TYPES):
-                    cv = _build(val)
-                    if cv is None:
+                    f_oid = id(val)
+                    if f_oid == oid or f_oid in active:
                         return None
-                    items.append((key, cv))
-                elif isinstance(val, list):
-                    cv = _build(val)
-                    if cv is None:
+                    if not all(isinstance(fk, str) for fk in val.keys()):
                         return None
-                    items.append((key, cv))
+                    fmkey = (f_oid, "fields")
+                    f_cached = memo.get(fmkey)
+                    if f_cached is not None:
+                        keys.append(key)
+                        vals.append(f_cached)
+                        continue
+                    f_keys = sorted(val.keys())
+                    f_buf = [None] * len(f_keys)
+                    keys.append(key)
+                    vals.append(None)
+                    fields_tasks.append((len(vals) - 1, f_oid, fmkey, f_keys, val, f_buf))
+                elif isinstance(val, (AST_NODE_TYPES, list, tuple)):
+                    keys.append(key)
+                    vals.append(None)
+                    fields_tasks.append((len(vals) - 1, None, None, None, val, None))
                 elif val is None or isinstance(val, (bool, int, float, str)):
-                    items.append((key, (type(val).__name__, val)))
-                elif isinstance(val, tuple):
-                    t_parts = []
-                    for tv in val:
-                        ck = _build(tv)
-                        if ck is None:
-                            return None
-                        t_parts.append(ck)
-                    items.append((key, ("tuple", tuple(t_parts))))
+                    sv = _canon_scalar(val)
+                    if sv is None:
+                        return None
+                    keys.append(key)
+                    vals.append(sv)
                 else:
                     return None
-            raw = (k, tuple(items))
-            if len(repr(raw)) > 512:
-                dig = hashlib.blake2b(repr(raw).encode("utf-8", errors="surrogateescape"), digest_size=16).hexdigest()
-                return (k, "#H", dig)
-            return raw
-        finally:
-            seen.discard(oid)
+            active.add(oid)
+            keepalive.append(cur)
+            stack.append((2, oid, mkey, k, keys, vals, dest, idx))
+            for pos, f_oid, fmkey, f_keys, raw_v, f_buf in reversed(fields_tasks):
+                if f_oid is not None:
+                    active.add(f_oid)
+                    keepalive.append(raw_v)
+                    stack.append((3, f_oid, fmkey, f_keys, f_buf, vals, pos))
+                    for fi in range(len(f_keys) - 1, -1, -1):
+                        stack.append((0, raw_v[f_keys[fi]], False, f_buf, fi))
+                else:
+                    stack.append((0, raw_v, False, vals, pos))
+        elif tag == 1:
+            oid, mkey, label, buf, dest, idx = op[1], op[2], op[3], op[4], op[5], op[6]
+            active.discard(oid)
+            res = (label, tuple(buf))
+            memo[mkey] = res
+            dest[idx] = res
+        elif tag == 2:
+            oid, mkey, k, keys, vals, dest, idx = op[1], op[2], op[3], op[4], op[5], op[6], op[7]
+            active.discard(oid)
+            raw = (k, tuple(zip(keys, vals)))
+            raw_repr = repr(raw)
+            if len(raw_repr) > 512:
+                dig = hashlib.blake2b(raw_repr.encode("utf-8", errors="surrogateescape"), digest_size=16).hexdigest()
+                res = (k, "#H", dig)
+            else:
+                res = raw
+            memo[mkey] = res
+            dest[idx] = res
+        else:
+            f_oid, fmkey, f_keys, f_buf, dest, idx = op[1], op[2], op[3], op[4], op[5], op[6]
+            active.discard(f_oid)
+            res = ("dict", tuple(zip(f_keys, f_buf)))
+            memo[fmkey] = res
+            dest[idx] = res
 
-    body = _build(node, is_root=True)
-    if body is None:
+    if root_out[0] is None:
         return None
-    return ("canon-v1", scope, bit_coords, type_coercion, body)
+    return ("canon-v1", c_scope, c_bits, c_type, root_out[0])
 
 
 __all__ = [

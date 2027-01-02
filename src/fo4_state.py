@@ -369,9 +369,16 @@ class FacadeAttrScope:
         self._saved, self._entered = [], False
 
     def __enter__(self):
-        for key, value in self._updates:
-            self._saved.append((key, getattr(self._mod, key)))
-            setattr(self._mod, key, value)
+        try:
+            for key, value in self._updates:
+                prev = getattr(self._mod, key)
+                setattr(self._mod, key, value)
+                self._saved.append((key, prev))
+        except BaseException:
+            while self._saved:
+                key, prev = self._saved.pop()
+                setattr(self._mod, key, prev)
+            raise
         self._entered = True
         return self
 
@@ -382,6 +389,22 @@ class FacadeAttrScope:
                 key, prev = self._saved.pop()
                 setattr(self._mod, key, prev)
         return False
+
+
+def build_facade_owner_map(submodules, extra=None):
+    """Derive a read-only symbol -> owning submodule map from DAG-ordered submodules."""
+    out = dict(extra) if extra else {}
+    for sub in submodules:
+        sname = sub.__name__
+        for k, v in sub.__dict__.items():
+            if k.startswith("__") or k in out or isinstance(v, _types.ModuleType):
+                continue
+            if callable(v):
+                vmod = getattr(v, "__module__", None)
+                if vmod is not None and vmod != sname:
+                    continue
+            out[k] = sub
+    return MappingProxyType(out)
 
 
 def make_facade_class(owner_map, submodules, state_only):
@@ -2698,6 +2721,9 @@ class _ShardTooBigError(Exception):
     pass
 
 
+_SHARD_RESERVED_SINGLE_KEYS = frozenset(("__synth__", "__tk__", "__t__", "__s__"))
+
+
 def _shard_enc(v, _budget=None):
     if _budget is not None:
         _budget[0] += 1
@@ -2706,7 +2732,12 @@ def _shard_enc(v, _budget=None):
     if isinstance(v, synth_ir.SynthNode):
         return synth_ir.to_shard_tag(v, lambda _x: _shard_enc(_x, _budget))
     if isinstance(v, dict):
-        if all(isinstance(_k, str) for _k in v):
+        needs_escape = (
+            not all(isinstance(_k, str) for _k in v)
+            or (len(v) == 1 and next(iter(v)) in _SHARD_RESERVED_SINGLE_KEYS)
+            or ("__s__" in v and set(v.keys()) <= {"__s__", "__frozen__"})
+        )
+        if not needs_escape:
             return {_k: _shard_enc(_x, _budget) for _k, _x in v.items()}
         return {"__tk__": [[_shard_enc(_k, _budget), _shard_enc(_x, _budget)]
                            for _k, _x in v.items()]}
@@ -2732,7 +2763,7 @@ def _shard_dec(v):
             return {_shard_dec(_k): _shard_dec(_x) for _k, _x in v["__tk__"]}
         if "__t__" in v and len(v) == 1:
             return tuple(_shard_dec(_x) for _x in v["__t__"])
-        if "__s__" in v:
+        if "__s__" in v and set(v.keys()) <= {"__s__", "__frozen__"}:
             _it = (_shard_dec(_x) for _x in v["__s__"])
             return frozenset(_it) if v.get("__frozen__") else set(_it)
         return {_k: _shard_dec(_x) for _k, _x in v.items()}
@@ -2811,11 +2842,11 @@ def _shard_values_equal(a, b):
                 return False
             bits ^= lb
         return True
-    if type(a) is list and type(b) is list:
+    if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
-    if type(a) is tuple and type(b) is tuple:
+    if isinstance(a, tuple) and isinstance(b, tuple):
         return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
-    if type(a) is dict and type(b) is dict:
+    if isinstance(a, dict) and isinstance(b, dict):
         if len(a) != len(b) or a.keys() != b.keys():
             return False
         return all(_shard_values_equal(v, b[k]) for k, v in a.items())

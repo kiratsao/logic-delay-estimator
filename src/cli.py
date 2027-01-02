@@ -2,7 +2,6 @@
 
 import sys as _sys
 import contextlib
-from types import MappingProxyType as _MappingProxyType
 
 import sys
 import os
@@ -89,50 +88,7 @@ _STATE_ONLY = frozenset({
     '_WALK_TRACE_ON',
     '_WALK_TRACE_PATH',
 })
-_OWNER_MAP = _MappingProxyType({
-    '_CACHE_BYPASS_KNOBS': cli_support,
-    '_FLIST_ARG_OPTS': cli_elab,
-    '_MOCK_FILE': cli_support,
-    '_TRUNC_ROOTS_ON': cli_elab,
-    '_WALK_TAG': cli_support,
-    '_WALK_TAG_MISS': cli_support,
-    '_WALK_TRACE': cli_support,
-    '_WALK_TRACE_FH': cli_support,
-    '_WALK_TRACE_ON': cli_support,
-    '_WALK_TRACE_PATH': cli_support,
-    '_WalkTraceSink': cli_support,
-    '_ab_find_child_inst': cli_elab,
-    '_ab_find_hier_insts': cli_elab,
-    '_ab_find_parents': cli_elab,
-    '_ab_iter_modules': cli_elab,
-    '_ab_prepare': cli_elab,
-    '_ab_select_target': cli_elab,
-    '_ab_sentinel_params': cli_elab,
-    '_ab_verify_and_report': cli_elab,
-    '_b1_closure_files': cli_elab,
-    '_build_arg_parser': cli_support,
-    '_build_filtered_report': cli_support,
-    '_build_single_unit_compilation': cli_elab,
-    '_build_single_unit_tree': cli_elab,
-    '_cache_bypass_reason': cli_support,
-    '_compile_single_unit_tree': cli_elab,
-    '_fail_on_error_diags': cli_elab,
-    '_flist_collect': cli_elab,
-    '_flist_resolve': cli_elab,
-    '_hier_children': cli_elab,
-    '_hier_resolve': cli_elab,
-    '_hier_scope_of': cli_elab,
-    '_is_terminal_signal': cli_support,
-    '_load_pyslang': cli_elab,
-    '_near_miss_candidates': cli_support,
-    '_path_text': cli_support,
-    '_pyslang_version_str': cli_elab,
-    '_resolve_featab_key': cli_support,
-    '_walk_tag': cli_support,
-    '_walk_tag_seed': cli_support,
-    '_walk_trace_dump': cli_support,
-    '_write_filtered_report': cli_support,
-})
+_OWNER_MAP = fo4_state.build_facade_owner_map(_SUBMODULES)
 
 
 _SLANG_EXTRA_VALUE_OPTS = frozenset((
