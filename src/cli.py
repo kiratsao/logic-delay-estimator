@@ -3014,8 +3014,7 @@ def _main_impl():
             print(f"  {sig}")
             print(f"    branches ({len(br)}):")
             for i, b in enumerate(br[:16]):
-                bk = b.get(
-"kind", "?") if isinstance(b, synth_ir.AST_NODE_TYPES) else type(b).__name__
+                bk = b.get("kind", "?") if isinstance(b, synth_ir.AST_NODE_TYPES) else type(b).__name__
                 bc = _eval_const_int(b) if isinstance(b, synth_ir.AST_NODE_TYPES) else None
                 snip = _operand_snippet(b) if isinstance(b, synth_ir.AST_NODE_TYPES) else "?"
                 print(f"      [{i}] kind={bk}, const={bc}, snippet={snip!r}")

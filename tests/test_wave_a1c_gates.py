@@ -417,7 +417,7 @@ class WaveA1cGatesTest(unittest.TestCase):
                 provenance=synth_ir.Provenance.EXPR_MEMBER,
                 expr={"kind": "BinaryExpression", "operatorToken": {"text": "|"},
                       "left": _ident("a"), "right": _ident("b")},
-                member_tag={"kind": "ArtificialTag", "text": "f0"},
+                member_tag=synth_ir.ArtificialTag(provenance=synth_ir.Provenance.SYNTH_TAG, text="f0"),
             ),
             synth_ir.ArtificialDynWriteSel(
                 provenance=synth_ir.Provenance.DYN_PART_WRITE,
@@ -940,6 +940,202 @@ class WaveA1cGatesTest(unittest.TestCase):
                     delay_width._node_width(plain, gmap, {}),
                     sn.provenance,
                 )
+
+
+    def test_06_blind_review_c2_shard_demotion_clustering_census_and_pickle(self):
+        # Mutation caught: reverting _shard_values_equal in fo4_state (breaks
+        # --workers/--shard-out merge on SynthNode-bearing containers), restoring
+        # dict(_old_d)/dict(_tb) demotions in ast_inline.py:1258/2934, reverting
+        # parallel_fork._extract_shallow_refs to isinstance(cur, dict), reverting
+        # fo4_state._census_ids_for_ref/_census_record_ref_node to isinstance(..., dict),
+        # dropping __getstate__/__setstate__ (pickle protocols 0/1), shallow list
+        # aliasing in SynthNode.rename, or with_fields copy-kwarg shadowing.
+        import pickle
+        import subprocess
+        import tempfile
+        import pyslang
+        import ast_extract
+        import ast_inline
+        import fo4_state
+        import parallel_fork
+        import synth_ir
+
+        fo4_state.reset_global_state()
+
+        # 1. BLOCKING-1: shard capture/merge structural equality + CLI --workers 2.
+        mux = synth_ir.ArtificialMux(
+            provenance=synth_ir.Provenance.COND_BRANCH,
+            branches=[_ident("a_sig"), _ident("b_sig")],
+            selects=[_ident("sel_sig")],
+            branch_origins=["stmt"],
+            operands=[_ident("a_sig"), _ident("b_sig")],
+        )
+        m1 = fo4_state._shard_dec(fo4_state._shard_enc(mux))
+        m2 = fo4_state._shard_dec(fo4_state._shard_enc(mux))
+        self.assertIsNot(m1, m2)
+        self.assertEqual(fo4_state._shard_diff_value({"k": [m1]}, {"k": [m2]}), (None, None))
+        self.assertIsNone(fo4_state._shard_apply_value_scalar({"k": m1}, "k", m2))
+        m_diff = synth_ir.ArtificialMux(
+            provenance=synth_ir.Provenance.CASE_STMT,
+            branches=[_ident("a_sig"), _ident("b_sig")],
+            selects=[_ident("sel_sig")],
+            branch_origins=["stmt"],
+            operands=[_ident("a_sig"), _ident("b_sig")],
+        )
+        self.assertIsNotNone(fo4_state._shard_diff_value({"k": [m_diff]}, {"k": [m2]})[1])
+        # End-to-end 2D array range-slice design under --workers 2.
+        sv_2d = (
+            "module top(\n"
+            "  input  logic sel,\n"
+            "  input  logic [3:0] a, b, c, d,\n"
+            "  output logic [7:0] y0, y1\n"
+            ");\n"
+            "  logic [1:0][7:0] arr;\n"
+            "  always_comb begin\n"
+            "    arr = '0;\n"
+            "    arr[0][3:0] = sel ? a : b;\n"
+            "    arr[0][7:4] = sel ? c : d;\n"
+            "    arr[1][3:0] = sel ? d : a;\n"
+            "    arr[1][7:4] = sel ? b : c;\n"
+            "    y0 = arr[0];\n"
+            "    y1 = arr[1];\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="lde_a1c_w2_") as td:
+            sv_path = os.path.join(td, "arr2d.sv")
+            out_path = os.path.join(td, "out.json")
+            with open(sv_path, "w", encoding="ascii", newline="\n") as fh:
+                fh.write(sv_2d)
+            doc_2d = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_2d).root.to_json())
+            lm_2d = {}
+            fo4_state.reset_global_state()
+            ast_extract.walk_json_for_assignments(doc_2d, lm_2d, [], {}, {})
+            self.assertTrue(
+                bool(fo4_state._PENDING_2D_RANGE_MERGES),
+                "expected 2D range fixture to populate _PENDING_2D_RANGE_MERGES",
+            )
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run(
+                [sys.executable, "-B", os.path.join(SRC, "lde.py"),
+                 "--top", "top", "--workers", "2", "--no-report",
+                 "--format", "json", "-o", out_path, sv_path],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, combined)
+            self.assertNotIn("unmergeable", combined)
+            self.assertNotIn("[ERROR] [WORKERS]", combined)
+
+        # 2. BLOCKING-2: no dict() demotion on union/array SSA checkpoint or template binding.
+        fo4_state.reset_global_state()
+        chain_expr = "x"
+        for i in range(18):
+            chain_expr = f"({chain_expr} ^ 8'd{i})"
+        sv_union = (
+            "module top(input logic [7:0] x, output logic [7:0] y);\n"
+            "  typedef union packed {\n"
+            "    logic [7:0] raw;\n"
+            "    logic [1:0][3:0] nib;\n"
+            "  } u_t;\n"
+            "  function automatic logic [7:0] inner(input logic [7:0] a);\n"
+            f"    return {chain_expr.replace('x', 'a')};\n"
+            "  endfunction\n"
+            "  function automatic logic [7:0] outer(input logic [7:0] a);\n"
+            "    u_t u;\n"
+            "    u = inner(a);\n"
+            "    return u.raw;\n"
+            "  endfunction\n"
+            "  assign y = outer(x);\n"
+            "endmodule\n"
+        )
+        doc_u = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_union).root.to_json())
+        lm_u = {}
+        fmap_u = {}
+        ast_extract.walk_json_for_assignments(doc_u, lm_u, [], fmap_u, {})
+        ast_inline.inline_calls_in_tree(lm_u["y"], fmap_u)
+        legacy_hits = []
+        seen_ids = set()
+        stack = [lm_u.get("y")]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
+                if id(cur) in seen_ids:
+                    continue
+                seen_ids.add(id(cur))
+                if type(cur) is dict and cur.get("kind") in synth_ir.SYNTH_CLASS_BY_KIND:
+                    legacy_hits.append(cur.get("kind"))
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        self.assertEqual(legacy_hits, [], f"Legacy synthetic dicts leaked: {legacy_hits}")
+
+        # 3. BLOCKING-3: parallel_fork._extract_shallow_refs matches dict form on ArtificialMux.
+        mux_refs = synth_ir.ArtificialMux(
+            provenance=synth_ir.Provenance.COND_BRANCH,
+            branches=["a_sig", "b_sig"],
+            selects=["sel_sig"],
+            branch_origins=["stmt"],
+            operands=["a_sig", "b_sig"],
+        )
+        refs_typed = parallel_fork._extract_shallow_refs(mux_refs)
+        refs_plain = parallel_fork._extract_shallow_refs(mux_refs.to_dict(recursive=True))
+        self.assertEqual(refs_typed, refs_plain)
+        self.assertIn("a_sig", refs_typed)
+        self.assertIn("sel_sig", refs_typed)
+        self.assertEqual(
+            parallel_fork._extract_shallow_refs(mux),
+            parallel_fork._extract_shallow_refs(mux.to_dict(recursive=True)),
+        )
+
+        # 4. BLOCKING-4: fo4_state census helpers traverse SynthNode bounds.
+        fo4_state.reset_global_state()
+        expr_sel = synth_ir.ArtificialExprSelect(
+            provenance=synth_ir.Provenance.EXPR_SELECT,
+            expr=_ident("top.u0.PARAM_W"),
+            selectors=[_ident("0")],
+        )
+        bin_typed = {
+            "kind": "BinaryExpression",
+            "left": expr_sel,
+            "right": _ident("top.u0.OTHER_P"),
+        }
+        bin_plain = {
+            "kind": "BinaryExpression",
+            "left": expr_sel.to_dict(recursive=True),
+            "right": _ident("top.u0.OTHER_P"),
+        }
+        ids_t = fo4_state._census_ids_for_ref(bin_typed)
+        ids_p = fo4_state._census_ids_for_ref(bin_plain)
+        self.assertEqual(ids_t, ids_p)
+        self.assertIn((None, "PARAM_W"), ids_t)
+        bucket_t = {}
+        bucket_p = {}
+        fo4_state._census_record_ref_node(bucket_t, "part-select", "m", expr_sel, True)
+        fo4_state._census_record_ref_node(bucket_p, "part-select", "m", expr_sel.to_dict(recursive=True), True)
+        self.assertEqual(bucket_t, bucket_p)
+        self.assertIn(("m", "PARAM_W"), bucket_t)
+
+        # 5. NIT-1/NIT-2/NIT-5: pickle protocols 0..5, rename deep_lists, with_fields edge cases.
+        for kind, cls in synth_ir.SYNTH_CLASS_BY_KIND.items():
+            inst = cls(provenance=synth_ir.Provenance.COMPAT_DICT)
+            first_k, _first_s = cls._PRIMARY[0]
+            inst[first_k] = "p_val"
+            for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+                rt = pickle.loads(pickle.dumps(inst, protocol=proto))
+                self.assertIs(type(rt), cls, (kind, proto))
+                self.assertIs(rt.provenance, synth_ir.Provenance.COMPAT_DICT, (kind, proto))
+                self.assertEqual(rt.items(), inst.items(), (kind, proto))
+        mux_ren = mux.rename(lambda n: n)
+        self.assertIsNot(mux_ren.branch_origins, mux.branch_origins)
+        self.assertEqual(mux_ren.branch_origins, mux.branch_origins)
+        same_k = synth_ir.with_fields(mux, {"kind": "ArtificialMux"})
+        self.assertIsInstance(same_k, synth_ir.ArtificialMux)
+        with self.assertRaises(KeyError):
+            synth_ir.with_fields(mux, {"deep_lists": True})
+
+        fo4_state.reset_global_state()
 
 
 if __name__ == "__main__":

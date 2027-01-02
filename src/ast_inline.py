@@ -1255,7 +1255,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         )
                         if (_decl_dims or _is_decl_union) and isinstance(_new_d, synth_ir.AST_NODE_TYPES):
                             _old_d = _new_d
-                            _new_d = dict(_old_d)
+                            _new_d = synth_ir.shallow_copy(_old_d)
                             if _decl_dims:
                                 _new_d["__decl_dims"] = tuple(_decl_dims)
                             if _is_decl_union:
@@ -2931,7 +2931,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                                 dag_budget=_tpl_budget,
                             )
                             if _tbe_new is not _tbe:
-                                _tb = dict(_tb)
+                                _tb = synth_ir.shallow_copy(_tb)
                                 _tb["expr"] = _tbe_new
                             _tpl_inlined_bindings.append(_tb)
                         if (_tpl_budget[2] is None

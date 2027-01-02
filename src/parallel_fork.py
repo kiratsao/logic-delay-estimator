@@ -1,6 +1,6 @@
 """Layer 3: Linux CoW fork parallel runner with Union-Find clustering and LPT scheduling.
 
-Pure Python stdlib + sta_align only. Zero mutable module globals; zero pickle.
+Pure Python stdlib + synth_ir + sta_align only. Zero mutable module globals; zero pickle.
 Uses advisory mmap scoreboard, O_EXCL atomic chunk claims, PR_SET_PDEATHSIG with
 immediate getppid() re-check, and sibling-kill/reap on any child failure or timeout.
 """
@@ -20,6 +20,7 @@ import time
 import traceback
 
 import sta_align
+import synth_ir
 
 _PR_SET_PDEATHSIG = 1
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\[\]]*$")
@@ -125,7 +126,7 @@ def _extract_shallow_refs(node, limit=16):
             for item in reversed(cur[:16]):
                 stack.append(item)
             continue
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             for key in (
                 "signal",
                 "name",

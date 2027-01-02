@@ -106,8 +106,6 @@ def _clone_child_for_rename(val, transform_node):
             transform_node(item) if isinstance(item, (dict, SynthNode)) else item
             for item in val
         ]
-    if isinstance(val, dict):
-        return val
     return val
 
 
@@ -434,8 +432,37 @@ class SynthNode:
                 bits ^= lb
         return dup
 
+    def __getstate__(self):
+        fields = {}
+        bits = self._present
+        if bits:
+            bi = self._BIT_ITEMS
+            while bits:
+                lb = bits & -bits
+                k, raw = bi[lb]
+                fields[k] = getattr(self, raw)
+                bits ^= lb
+        return (self.provenance.value, fields)
+
+    def __setstate__(self, state):
+        prov_raw, fields = state
+        self.provenance = Provenance(prov_raw)
+        mask = 0
+        key_set = self._KEY_SET
+        for k, v in fields.items():
+            entry = key_set.get(k)
+            if entry is None:
+                raise KeyError(f"{type(self).__name__} has no declared field {k!r}")
+            if v is _UNSET:
+                mask &= ~entry[0]
+                setattr(self, entry[1], None)
+            else:
+                setattr(self, entry[1], v)
+                mask |= entry[0]
+        self._present = mask
+
     def rename(self, transform_node, transform_str=None):
-        dup = self.copy()
+        dup = self.copy(deep_lists=True)
         bits = dup._present & self._CHILD_MASK
         if bits:
             bch = self._BIT_CHILD
@@ -784,7 +811,9 @@ def shallow_copy(obj):
 
 def with_fields(obj, updates):
     if isinstance(obj, SynthNode):
-        return obj.copy(**updates)
+        dup = obj.copy()
+        dup.update(updates)
+        return dup
     out = dict(obj)
     out.update(updates)
     return out
