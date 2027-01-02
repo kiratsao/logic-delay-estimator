@@ -611,14 +611,7 @@ class PR2ReviewRound23Test(unittest.TestCase):
         fo4_state.reset_global_state()
         saved_max = fo4_state._DELAY_MAX_DEPTH
         saved_taint = fo4_state._TAINT_STACK[:]
-        saved_svcs = (
-            delay_calc._is_parameter_name,
-            delay_calc.get_bit_width_from_elaborator,
-            delay_calc._lazy_splice_for,
-            delay_calc._inst_params_svc,
-            delay_calc._inst_all_params_svc,
-        )
-        delay_calc.set_elab_services(lambda *a, **k: False, lambda *a, **k: 8, lambda *a, **k: None)
+        svcs_r23 = delay_calc.ElabServices(lambda *a, **k: False, lambda *a, **k: 8, lambda *a, **k: None)
         try:
             gmap = {}
             opt_keys = set()
@@ -647,7 +640,7 @@ class PR2ReviewRound23Test(unittest.TestCase):
 
             # (a) Truncated SCC solve must set frame[2]=True and NOT cache into opt_scc_vals.
             fo4_state._DELAY_MAX_DEPTH = 4
-            ctx_t = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, wmemo={})
+            ctx_t = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, wmemo={}, services=svcs_r23)
             fo4_state._TAINT_STACK[:] = [[set(), set(), False, 0]]
             res_t = delay_calc._w4_scc_dispatch("top.y[0+:4]", gmap["top.y[0+:4]"], ctx_t, 1)
             self.assertIsNotNone(res_t)
@@ -656,7 +649,7 @@ class PR2ReviewRound23Test(unittest.TestCase):
 
             # (b) Untruncated SCC solve stores scc_span, updates frame[3], and rejects too-deep reuse.
             fo4_state._DELAY_MAX_DEPTH = 25
-            ctx_u = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, wmemo={})
+            ctx_u = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, wmemo={}, services=svcs_r23)
             fo4_state._TAINT_STACK[:] = [[set(), set(), False, 0]]
             res_u = delay_calc._w4_scc_dispatch("top.y[0+:4]", gmap["top.y[0+:4]"], ctx_u, 1)
             self.assertIsNotNone(res_u)
@@ -672,7 +665,6 @@ class PR2ReviewRound23Test(unittest.TestCase):
             self.assertGreater(fo4_state._W22["o1_depth_span_rejects"], rej_before)
             self.assertTrue(fo4_state._TAINT_STACK[-1][2], "re-solved deeper SCC hit cap and must mark trunc")
         finally:
-            delay_calc.set_elab_services(*saved_svcs)
             fo4_state._DELAY_MAX_DEPTH = saved_max
             fo4_state._TAINT_STACK[:] = saved_taint
             fo4_state.reset_global_state()

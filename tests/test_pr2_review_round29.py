@@ -536,17 +536,11 @@ class TestPR2ReviewRound29(unittest.TestCase):
             return {"kind": k, "operatorToken": {"kind": "Op", "text": op}, "left": left, "right": right}
 
         saved_d = fo4_state._DELAY_MAX_DEPTH
-        saved_svcs = (
-            delay_calc._is_parameter_name,
-            delay_calc.get_bit_width_from_elaborator,
-            delay_calc._lazy_splice_for,
-            delay_calc._inst_params_svc,
-        )
         try:
             # 1. Depth-span soundness (cross-call and intra-terminal diamond at _DELAY_MAX_DEPTH=10).
             fo4_state.reset_global_state()
             fo4_state._DELAY_MAX_DEPTH = 10
-            delay_calc.set_elab_services(lambda *a, **k: False, lambda em, nm: 8, lambda *a, **k: None)
+            svcs_8 = delay_calc.ElabServices(lambda *a, **k: False, lambda em, nm: 8, lambda *a, **k: None)
             sigs = {"top.a": None, **{f"top.b{i}": None for i in range(6)}, **{f"top.c{i}": None for i in range(6)}}
 
             def _alt_chain(length):
@@ -567,7 +561,7 @@ class TestPR2ReviewRound29(unittest.TestCase):
                     fo4_state._TAINT_STACK.pop()
 
             n = _alt_chain(6)
-            ctx = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_8)
             _eval_trunc(n, ctx)
             w = n
             for i in range(6):
@@ -576,7 +570,7 @@ class TestPR2ReviewRound29(unittest.TestCase):
                 else:
                     w = _bin("BinaryAndExpression", "&", w, _id(f"top.c{i}"))
             dc, ops_c, tr_c = _eval_trunc(w, ctx)
-            ctxf = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctxf = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_8)
             df, ops_f, tr_f = _eval_trunc(w, ctxf)
             self.assertAlmostEqual(dc, df, places=4)
             self.assertTrue(tr_c and tr_f, (tr_c, tr_f, ops_c, ops_f))
@@ -585,7 +579,6 @@ class TestPR2ReviewRound29(unittest.TestCase):
 
             fo4_state.reset_global_state()
             fo4_state._DELAY_MAX_DEPTH = 10
-            delay_calc.set_elab_services(lambda *a, **k: False, lambda em, nm: 8, lambda *a, **k: None)
             sub = _alt_chain(6)
             deep_sub = sub
             for i in range(5):
@@ -594,10 +587,10 @@ class TestPR2ReviewRound29(unittest.TestCase):
                 else:
                     deep_sub = _bin("BinaryAndExpression", "&", deep_sub, _id(f"top.c{i}"))
             diam = _bin("BinaryOrExpression", "|", sub, deep_sub)
-            ctx1 = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx1 = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_8)
             dd1, _, tr1 = _eval_trunc(diam, ctx1)
             diam_ns = _bin("BinaryOrExpression", "|", copy.deepcopy(sub), copy.deepcopy(deep_sub))
-            ctx2 = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {})
+            ctx2 = delay_calc.RunCtx(sigs, {}, delay_calc.DepSet(), set(), {}, services=svcs_8)
             dd2, _, tr2 = _eval_trunc(diam_ns, ctx2)
             self.assertAlmostEqual(dd1, dd2, places=4)
             self.assertEqual(tr1, tr2)
@@ -610,7 +603,7 @@ class TestPR2ReviewRound29(unittest.TestCase):
                 "top.m[1]": _id("top.w.f"),
                 "top.w": _bin("BinaryXorExpression", "^", _id("top.m[0]"), _id("top.c")),
             }
-            ctx3 = delay_calc.RunCtx(gmap3, {}, delay_calc.DepSet(), set(), {})
+            ctx3 = delay_calc.RunCtx(gmap3, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             dp3, _, _ = delay_calc._scc_direct_dep_graph(
                 ctx3, frozenset(("top.m[0]", "top.m[1]")), ("top.m[0]", "top.m[1]"),
                 frozenset(), gmap3, outer_blocked=frozenset(("top.w",)),
@@ -625,7 +618,7 @@ class TestPR2ReviewRound29(unittest.TestCase):
                 "top.a_e[0]": _id("top.other_arr[0]"),
             }
             comp4 = frozenset(gmap4.keys())
-            ctx4 = delay_calc.RunCtx(gmap4, {}, delay_calc.DepSet(), set(), {})
+            ctx4 = delay_calc.RunCtx(gmap4, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             self.assertTrue(delay_calc._in_comp_or_field_alias("top.n_e[0].vld", comp4, gmap4, ctx4))
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_e[0].t1[3:0]", comp4, gmap4, ctx4))
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.p_e[0].vld", comp4, gmap4, ctx4))
@@ -634,7 +627,6 @@ class TestPR2ReviewRound29(unittest.TestCase):
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_e[0].sub", comp4, gmap4, ctx4))
         finally:
             fo4_state._DELAY_MAX_DEPTH = saved_d
-            delay_calc._is_parameter_name, delay_calc.get_bit_width_from_elaborator, delay_calc._lazy_splice_for, delay_calc._inst_params_svc = saved_svcs
             fo4_state.reset_global_state()
 
         # 2. Acyclic dir_preds dense SCC with optional-write sibling edges.
@@ -719,18 +711,12 @@ endmodule
 
         saved_o1 = fo4_state._O1_MEMO_ON[0]
         saved_r3 = delay_calc._r3_width_fallback
-        saved_svcs = (
-            delay_calc._is_parameter_name,
-            delay_calc.get_bit_width_from_elaborator,
-            delay_calc._lazy_splice_for,
-            delay_calc._inst_params_svc,
-        )
         try:
             # R2-1a: _pass_dag must keep ssa_frame_seq monotonic across SCC members sharing a template result.
+            svcs_8 = delay_calc.ElabServices(lambda *a, **k: False, lambda em, nm: 8, lambda *a, **k: None)
             def _run_1a(o1_on):
                 fo4_state.reset_global_state()
                 fo4_state._O1_MEMO_ON[0] = o1_on
-                delay_calc.set_elab_services(lambda *a, **k: False, lambda em, nm: 8, lambda *a, **k: None)
                 tpl_res = _bin("BinaryXorExpression", "^", {"kind": "ArtificialSsaSlot", "slot_tag": {"text": "x"}}, _id("top.c"))
                 slow_expr = _bin("BinaryAddExpression", "+", _bin("BinaryAddExpression", "+", _id("top.a"), _id("top.b")), _id("top.c"))
                 sg_fast = {"kind": "ArtificialSeqGraph", "bindings": [{"slot_tag": {"text": "x"}, "expr": _id("top.a")}], "result": tpl_res}
@@ -742,7 +728,7 @@ endmodule
                     "top.m[15:12]": _bin("BinaryXorExpression", "^", _id("top.m[11:8]"), _id("top.c")),
                 }
                 comp = frozenset(gmap.keys())
-                ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {})
+                ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs_8)
                 ctx.opt_scc_map = ({k: "T0" for k in comp}, {}, {"T0": (comp, 0xF)}, {}, None)
                 res = delay_calc._solve_dense_scc(ctx, "T0", frozenset(), start_depth=1)
                 return {k: round(v[0], 4) for k, v in res[0].items()}
@@ -757,13 +743,13 @@ endmodule
             delay_calc._r3_width_fallback = lambda lhs, site: (
                 (4, "t") if "m[3:0]" in lhs else ((32, "t") if "m[35:4]" in lhs else (0, "n"))
             )
+            svcs_1b = delay_calc.ElabServices(
+                lambda *a, **k: False, lambda em, nm: 5 if "amt" in nm else 8, lambda *a, **k: None,
+            )
             for wrap_paren in (False, True):
                 def _run_1b(o1_on):
                     fo4_state.reset_global_state()
                     fo4_state._O1_MEMO_ON[0] = o1_on
-                    delay_calc.set_elab_services(
-                        lambda *a, **k: False, lambda em, nm: 5 if "amt" in nm else 8, lambda *a, **k: None,
-                    )
                     sh = _bin("BinaryLeftShiftExpression", "<<", lit_1b1, _id("top.amt"))
                     if wrap_paren:
                         sh = _par(_par(sh))
@@ -773,7 +759,7 @@ endmodule
                         "top.m[39:36]": _bin("BinaryXorExpression", "^", _id("top.m[35:4]"), _id("top.c")),
                     }
                     comp = frozenset(gmap.keys())
-                    ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {})
+                    ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs_1b)
                     ctx.opt_scc_map = ({k: "T0" for k in comp}, {}, {"T0": (comp, 0x7)}, {}, None)
                     res = delay_calc._solve_dense_scc(ctx, "T0", frozenset(), start_depth=1)
                     return {k: round(v[0], 4) for k, v in res[0].items()}
@@ -789,7 +775,7 @@ endmodule
 
             # R2-2: Whole-array const-init base read in a 64-element dense SCC.
             fo4_state.reset_global_state()
-            delay_calc.set_elab_services(lambda *a, **k: False, lambda em, nm: 5, lambda *a, **k: None)
+            svcs_5 = delay_calc.ElabServices(lambda *a, **k: False, lambda em, nm: 5, lambda *a, **k: None)
             gmap2 = {"top.q": _lit("'0")}
             for i in range(32):
                 lo = 4 * i
@@ -805,7 +791,7 @@ endmodule
             fo4_state._ARRAY_BASE_INDEX["top.m["] = sorted(k for k in gmap2 if k.startswith("top.m["))
             fo4_state._ARRAY_BASE_INDEX["top.q["] = sorted(k for k in gmap2 if k.startswith("top.q["))
             comp2 = frozenset(fo4_state._ARRAY_BASE_INDEX["top.m["] + fo4_state._ARRAY_BASE_INDEX["top.q["])
-            ctx2 = delay_calc.RunCtx(gmap2, {}, delay_calc.DepSet(), set(), {})
+            ctx2 = delay_calc.RunCtx(gmap2, {}, delay_calc.DepSet(), set(), {}, services=svcs_5)
             ctx2.opt_scc_map = ({k: "T0" for k in comp2}, {}, {"T0": (comp2, (1 << len(comp2)) - 1)}, {}, None)
             dp2, _, _ = delay_calc._scc_direct_dep_graph(ctx2, comp2, tuple(sorted(comp2)), frozenset(), gmap2)
             self.assertEqual(len(dp2["top.m[4:0]"]), 32)
@@ -823,7 +809,7 @@ endmodule
             fo4_state._ARRAY_BASE_INDEX["top.n_e["] = ["top.n_e[0]", "top.n_e[0].sub.x"]
             fo4_state._ARRAY_SYM_INDEX["top.n_e["] = ["top.n_e[P].vld"]
             comp3 = frozenset(("top.n_e[0]",))
-            ctx3 = delay_calc.RunCtx(gmap3, {}, delay_calc.DepSet(), set(), {})
+            ctx3 = delay_calc.RunCtx(gmap3, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_e[0].vld", comp3, gmap3, ctx3))
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_e[0].sub", comp3, gmap3, ctx3))
             self.assertTrue(
@@ -836,7 +822,7 @@ endmodule
                 "top.n_e[1]": _id("top.a"),
             }
             fo4_state._ARRAY_BASE_INDEX["top.n_e["] = ["top.n_e[0]", "top.n_e[1]"]
-            ctx3b = delay_calc.RunCtx(gmap3b, {}, delay_calc.DepSet(), set(), {})
+            ctx3b = delay_calc.RunCtx(gmap3b, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             self.assertTrue(delay_calc._in_comp_or_field_alias("top.n_e[0].vld", frozenset(("top.n_e[0]",)), gmap3b, ctx3b))
             fo4_state._OPTIONAL_WRITE_KEYS.add("top.n_e[0].vld")
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_e[0].vld", frozenset(("top.n_e[0]",)), gmap3b, ctx3b))
@@ -847,19 +833,18 @@ endmodule
                 "top.n_e[0][0:0]": _id("top.a"),
             }
             fo4_state._ARRAY_BASE_INDEX["top.n_e["] = ["top.n_e[0]", "top.n_e[0][0:0]"]
-            ctx3c = delay_calc.RunCtx(gmap3c, {}, delay_calc.DepSet(), set(), {})
+            ctx3c = delay_calc.RunCtx(gmap3c, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_e[0].vld", frozenset(("top.n_e[0]",)), gmap3c, ctx3c))
             gmap3d = {
                 "top.m[3:0]": {"kind": "ArtificialMux", "branches": []},
                 "top.m[5:2]": _id("top.a"),
             }
             fo4_state._ARRAY_BASE_INDEX["top.m["] = ["top.m[3:0]", "top.m[5:2]"]
-            ctx3d = delay_calc.RunCtx(gmap3d, {}, delay_calc.DepSet(), set(), {})
+            ctx3d = delay_calc.RunCtx(gmap3d, {}, delay_calc.DepSet(), set(), {}, services=delay_calc.ElabServices())
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.m[3:0].vld", frozenset(("top.m[3:0]",)), gmap3d, ctx3d))
         finally:
             fo4_state._O1_MEMO_ON[0] = saved_o1
             delay_calc._r3_width_fallback = saved_r3
-            delay_calc._is_parameter_name, delay_calc.get_bit_width_from_elaborator, delay_calc._lazy_splice_for, delay_calc._inst_params_svc = saved_svcs
             fo4_state.reset_global_state()
 
 

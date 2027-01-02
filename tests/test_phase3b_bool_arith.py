@@ -612,16 +612,17 @@ endmodule
         n_unknown = {"kind": "IdentifierName", "identifier": {"text": "mystery_w"}}
         orig_cache = dict(fo4_state._NODE_WIDTH_CACHE)
         orig_flag = fo4_state._LAST_NODE_WIDTH_DEFAULTED[0]
-        orig_gbw = delay_calc.get_bit_width_from_elaborator
-        try:
-            delay_calc.get_bit_width_from_elaborator = lambda _emap, _nm: (
+        svcs_k2 = delay_calc.ElabServices(
+            get_bit_width_from_elaborator=lambda _emap, _nm: (
                 fo4_state._LAST_WIDTH_DEFAULTED.__setitem__(0, True) or 1
-            )
+            ),
+        )
+        try:
             fo4_state._NODE_WIDTH_CACHE[id(n_unknown)] = 1
             fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = False
-            self.assertFalse(delay_calc._is_bool_or_1b_en(n_unknown, {}, {}))
+            with delay_calc.ServicesScope(svcs_k2):
+                self.assertFalse(delay_calc._is_bool_or_1b_en(n_unknown, {}, {}))
         finally:
-            delay_calc.get_bit_width_from_elaborator = orig_gbw
             fo4_state._NODE_WIDTH_CACHE.clear()
             fo4_state._NODE_WIDTH_CACHE.update(orig_cache)
             fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = orig_flag

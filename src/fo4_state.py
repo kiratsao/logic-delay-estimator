@@ -9,6 +9,7 @@ and phase metadata.
 """
 from dataclasses import dataclass
 from types import MappingProxyType
+import types as _types
 from knobs import env_present, env_raw
 import synth_ir
 import bisect
@@ -332,6 +333,121 @@ class CompositeScope:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._unwind(exc_type, exc_val, exc_tb)
         return False
+
+
+class DictEntryScope:
+    """Save and restore a single mapping entry on entry/exit."""
+    __slots__ = ("_mapping", "_key", "_value", "_had_prev", "_prev", "_entered")
+
+    def __init__(self, mapping, key, value):
+        self._mapping, self._key, self._value = mapping, key, value
+        self._had_prev, self._prev, self._entered = False, None, False
+
+    def __enter__(self):
+        self._had_prev = self._key in self._mapping
+        self._prev = self._mapping.get(self._key)
+        self._mapping[self._key] = self._value
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            if self._had_prev:
+                self._mapping[self._key] = self._prev
+            else:
+                self._mapping.pop(self._key, None)
+        return False
+
+
+class FacadeAttrScope:
+    """Save and restore attributes on a facade module on entry/exit."""
+    __slots__ = ("_mod", "_updates", "_saved", "_entered")
+
+    def __init__(self, mod, updates):
+        self._mod, self._updates = mod, tuple(updates)
+        self._saved, self._entered = [], False
+
+    def __enter__(self):
+        try:
+            for key, value in self._updates:
+                prev = getattr(self._mod, key)
+                setattr(self._mod, key, value)
+                self._saved.append((key, prev))
+        except BaseException:
+            while self._saved:
+                key, prev = self._saved.pop()
+                setattr(self._mod, key, prev)
+            raise
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._entered:
+            self._entered = False
+            while self._saved:
+                key, prev = self._saved.pop()
+                setattr(self._mod, key, prev)
+        return False
+
+
+def build_facade_owner_map(submodules, extra=None):
+    """Derive a read-only symbol -> owning submodule map from DAG-ordered submodules."""
+    out = dict(extra) if extra else {}
+    for sub in submodules:
+        sname = sub.__name__
+        for k, v in sub.__dict__.items():
+            if k.startswith("__") or k in out or isinstance(v, _types.ModuleType):
+                continue
+            if callable(v):
+                vmod = getattr(v, "__module__", None)
+                if vmod is not None and vmod != sname:
+                    continue
+            out[k] = sub
+    return MappingProxyType(out)
+
+
+def make_facade_class(owner_map, submodules, state_only):
+    """Build a strict ModuleType subclass forwarding facade attribute ops."""
+    class _FacadeModule(_types.ModuleType):
+        def __getattr__(self, name):
+            owner = owner_map.get(name)
+            if owner is not None:
+                return getattr(owner, name)
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+        def __setattr__(self, name, value):
+            if name.startswith("__") and name.endswith("__"):
+                super().__setattr__(name, value)
+                return
+            owner = owner_map.get(name)
+            in_sub = any(name in sub.__dict__ for sub in submodules)
+            if owner is None and name not in state_only and name not in self.__dict__ and not in_sub:
+                raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+            if owner is not None and owner in submodules:
+                setattr(owner, name, value)
+            for sub in submodules:
+                if name in sub.__dict__:
+                    setattr(sub, name, value)
+            if name not in state_only:
+                super().__setattr__(name, value)
+
+        def __delattr__(self, name):
+            if name.startswith("__") and name.endswith("__"):
+                super().__delattr__(name)
+                return
+            deleted = False
+            owner = owner_map.get(name)
+            if owner is not None and owner in submodules and name in owner.__dict__:
+                delattr(owner, name)
+                deleted = True
+            if name in self.__dict__:
+                super().__delattr__(name)
+                deleted = True
+            if not deleted:
+                raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+    return _FacadeModule
 
 
 def module_walk_scope(cur_module, psig_ctx, param_sym_out, folded_reads_out, opt_write_out):
@@ -2605,6 +2721,9 @@ class _ShardTooBigError(Exception):
     pass
 
 
+_SHARD_RESERVED_SINGLE_KEYS = frozenset(("__synth__", "__tk__", "__t__", "__s__"))
+
+
 def _shard_enc(v, _budget=None):
     if _budget is not None:
         _budget[0] += 1
@@ -2613,7 +2732,12 @@ def _shard_enc(v, _budget=None):
     if isinstance(v, synth_ir.SynthNode):
         return synth_ir.to_shard_tag(v, lambda _x: _shard_enc(_x, _budget))
     if isinstance(v, dict):
-        if all(isinstance(_k, str) for _k in v):
+        needs_escape = (
+            not all(isinstance(_k, str) for _k in v)
+            or (len(v) == 1 and next(iter(v)) in _SHARD_RESERVED_SINGLE_KEYS)
+            or ("__s__" in v and set(v.keys()) <= {"__s__", "__frozen__"})
+        )
+        if not needs_escape:
             return {_k: _shard_enc(_x, _budget) for _k, _x in v.items()}
         return {"__tk__": [[_shard_enc(_k, _budget), _shard_enc(_x, _budget)]
                            for _k, _x in v.items()]}
@@ -2639,7 +2763,7 @@ def _shard_dec(v):
             return {_shard_dec(_k): _shard_dec(_x) for _k, _x in v["__tk__"]}
         if "__t__" in v and len(v) == 1:
             return tuple(_shard_dec(_x) for _x in v["__t__"])
-        if "__s__" in v:
+        if "__s__" in v and set(v.keys()) <= {"__s__", "__frozen__"}:
             _it = (_shard_dec(_x) for _x in v["__s__"])
             return frozenset(_it) if v.get("__frozen__") else set(_it)
         return {_k: _shard_dec(_x) for _k, _x in v.items()}
@@ -2718,11 +2842,11 @@ def _shard_values_equal(a, b):
                 return False
             bits ^= lb
         return True
-    if type(a) is list and type(b) is list:
+    if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
-    if type(a) is tuple and type(b) is tuple:
+    if isinstance(a, tuple) and isinstance(b, tuple):
         return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
-    if type(a) is dict and type(b) is dict:
+    if isinstance(a, dict) and isinstance(b, dict):
         if len(a) != len(b) or a.keys() != b.keys():
             return False
         return all(_shard_values_equal(v, b[k]) for k, v in a.items())

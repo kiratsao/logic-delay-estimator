@@ -636,6 +636,7 @@ class PR2ReviewRound25Test(unittest.TestCase):
                 current_path=delay_calc.DepSet(),
                 rhs_deps={},
                 inst_map={},
+                services=delay_calc.ElabServices(),
             )
             res = delay_calc._walk_optional_write_fallback_m3("top.arr[0]", ctx, 0, 1.5, [], None)
             self.assertEqual(res, (1.5, [], None))

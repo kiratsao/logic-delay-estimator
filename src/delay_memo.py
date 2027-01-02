@@ -49,13 +49,14 @@ class ElabServices:
         self.inst_all_params = inst_all_params
 
 
-# Shared default ElabServices bundle populated by cli.py via delay_calc.set_elab_services()
-# (and by unit tests). Per-walk overrides are supported via RunCtx(..., services=) and _ServicesScope.
-_COMPAT_ELAB_SERVICES = ElabServices()
-_ACTIVE_SERVICES = fo4_state.external_state_var("delay_memo", "_ACTIVE_SERVICES", lambda: [_COMPAT_ELAB_SERVICES], "reset_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda v: v.__setitem__(0, _COMPAT_ELAB_SERVICES))
+_ACTIVE_SERVICES = fo4_state.external_state_var(
+    "delay_memo", "_ACTIVE_SERVICES", lambda: [ElabServices()],
+    "reset_per_run", "transient_scaffold", "delay_walk",
+    reset_fn=lambda v: v.__setitem__(0, ElabServices()),
+)
 
 
-class _ServicesScope:
+class ServicesScope:
     """Exception-safe scope binding an ElabServices bundle onto _ACTIVE_SERVICES."""
 
     __slots__ = ("_svcs", "_prev", "_entered")
@@ -79,14 +80,7 @@ class _ServicesScope:
         return False
 
 
-def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_params=None, inst_all_params=None):
-    """Populate fields on the shared _COMPAT_ELAB_SERVICES bundle and return it."""
-    _COMPAT_ELAB_SERVICES.is_parameter_name = is_parameter_name
-    _COMPAT_ELAB_SERVICES.get_bit_width_from_elaborator = get_bit_width
-    _COMPAT_ELAB_SERVICES.lazy_splice_for = lazy_splice_for
-    _COMPAT_ELAB_SERVICES.inst_params = inst_params
-    _COMPAT_ELAB_SERVICES.inst_all_params = inst_all_params
-    return _COMPAT_ELAB_SERVICES
+_ServicesScope = ServicesScope
 
 
 class RunCtx:
@@ -109,6 +103,8 @@ class RunCtx:
     )
 
     def __init__(self, signal_map, memo, current_path, rhs_deps, inst_map, wmemo=None, in_icg_en=False, services=None):
+        if services is None:
+            raise TypeError("RunCtx requires an explicit ElabServices instance (services= cannot be None)")
         self.signal_map = signal_map
         self.memo = memo
         self.current_path = current_path
@@ -116,7 +112,7 @@ class RunCtx:
         self.inst_map = inst_map
         self.wmemo = wmemo if wmemo is not None else {}
         self.in_icg_en = bool(in_icg_en)
-        self.services = services if services is not None else _COMPAT_ELAB_SERVICES
+        self.services = services
         self.dag_memo = {}
         self.canon_memo = {}
         self.const_int_memo = {}

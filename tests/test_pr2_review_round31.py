@@ -553,7 +553,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
                 "top.n_age[1]": {"kind": "ArtificialMux", "branches": []},
             }
             comp = frozenset(gmap.keys())
-            ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), {}, {})
+            ctx = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), {}, {}, services=delay_calc.ElabServices())
 
             self.assertTrue(delay_calc._in_comp_or_field_alias(("<scc-r-no>", "top.n_e[0]", "top.gv"), comp, gmap, ctx))
             self.assertTrue(delay_calc._in_comp_or_field_alias(("<scc-hub-local>", "T0", 1), comp, gmap, ctx))
@@ -576,7 +576,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
             # External deeper child must reject 2-D slice.
             fo4_state._ARRAY_BASE_INDEX["top.n_age["] = ["top.n_age[1]", "top.n_age[1][0][0]"]
             gmap["top.n_age[1][0][0]"] = _id("top.y")
-            ctx2 = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), {}, {})
+            ctx2 = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), {}, {}, services=delay_calc.ElabServices())
             self.assertFalse(delay_calc._in_comp_or_field_alias("top.n_age[1][0]", comp | {"top.n_age[ai]"}, gmap, ctx2))
 
             # _ast_mentions_signal: direct hit, normalized bracket hit, miss, memo hit.
@@ -591,7 +591,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
 
             # _suspend_seq_self / _resume_seq_self LIFO restore.
             tok = ("<seq-self-v>", "top.a[0]", 1)
-            ctx_s = delay_calc.RunCtx({}, {}, delay_calc.DepSet({tok}), {}, {})
+            ctx_s = delay_calc.RunCtx({}, {}, delay_calc.DepSet({tok}), {}, {}, services=delay_calc.ElabServices())
             ctx_s.seq_self_active = ("top.a[0]", tok, (1.0, [], frozenset(), frozenset(), None, 0, frozenset()))
             prev = delay_calc._suspend_seq_self(ctx_s)
             self.assertIsNotNone(prev)
@@ -600,7 +600,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
             delay_calc._resume_seq_self(ctx_s, prev)
             self.assertEqual(ctx_s.seq_self_active, prev)
             self.assertIn(tok, ctx_s.current_path)
-            self.assertIsNone(delay_calc._suspend_seq_self(delay_calc.RunCtx({}, {}, delay_calc.DepSet(), {}, {})))
+            self.assertIsNone(delay_calc._suspend_seq_self(delay_calc.RunCtx({}, {}, delay_calc.DepSet(), {}, {}, services=delay_calc.ElabServices())))
 
             # Verifier R1: bool_opt_memo invalidation/keying across _R3_SCOPE, _W1_GENERATION, _SSA_WIDTH_SIG,
             # and <scc-hub-local> selects list detection.
@@ -610,13 +610,6 @@ class TestPR2ReviewRound31(unittest.TestCase):
                 list(fo4_state._SSA_VAL_STACK),
                 list(fo4_state._SSA_WIDTH_STACK),
                 list(fo4_state._SSA_WIDTH_SIG),
-            )
-            saved_svcs = (
-                delay_calc._is_parameter_name,
-                delay_calc.get_bit_width_from_elaborator,
-                delay_calc._lazy_splice_for,
-                delay_calc._inst_params_svc,
-                delay_calc._inst_all_params_svc,
             )
             try:
                 def _lit(txt):
@@ -639,13 +632,13 @@ class TestPR2ReviewRound31(unittest.TestCase):
 
                 # Case 1: _depth=0 _R3_SCOPE switch modA (1b) -> modB (8b).
                 widths = {"modA": 1, "modB": 8}
-                delay_calc.set_elab_services(
+                svcs_c1 = delay_calc.ElabServices(
                     lambda *a, **k: False,
                     lambda em, nm: widths.get(fo4_state._R3_SCOPE[0], 8),
                     lambda *a, **k: None,
                 )
                 fo4_state.reset_global_state()
-                ctx_bo = delay_calc.RunCtx({"s": None}, {}, delay_calc.DepSet(), set(), {})
+                ctx_bo = delay_calc.RunCtx({"s": None}, {}, delay_calc.DepSet(), set(), {}, services=svcs_c1)
                 fo4_state._R3_SCOPE[0] = "modA"
                 d_a, _ = delay_calc.calculate_tree_delay(taut_or, ctx_bo, _depth=0)
                 self.assertAlmostEqual(d_a, 0.0, places=4)
@@ -658,13 +651,13 @@ class TestPR2ReviewRound31(unittest.TestCase):
 
                 # Case 2: mid-walk _W1_GENERATION bump at _depth=1 with constant _R3_SCOPE="modA".
                 gen_w = {0: 1, 1: 8}
-                delay_calc.set_elab_services(
+                svcs_c2 = delay_calc.ElabServices(
                     lambda *a, **k: False,
                     lambda em, nm: gen_w.get(fo4_state._W1_GENERATION[0], 8),
                     lambda *a, **k: None,
                 )
                 fo4_state.reset_global_state()
-                ctx_bo2 = delay_calc.RunCtx({"s": None}, {}, delay_calc.DepSet(), set(), {})
+                ctx_bo2 = delay_calc.RunCtx({"s": None}, {}, delay_calc.DepSet(), set(), {}, services=svcs_c2)
                 fo4_state._R3_SCOPE[0] = "modA"
                 ctx_bo2.ssa_frame_ids.append(1)
                 d_g1, _ = delay_calc.calculate_tree_delay(taut_or, ctx_bo2, _depth=1)
@@ -677,7 +670,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
                 self.assertGreater(d_g2, 0.0)
 
                 # Case 3: _SSA_WIDTH_SIG change at _depth=1 on ArtificialSsaSlot (no manual width-cache clear).
-                delay_calc.set_elab_services(
+                svcs_8 = delay_calc.ElabServices(
                     lambda *a, **k: False,
                     lambda em, nm: 8,
                     lambda *a, **k: None,
@@ -700,7 +693,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
                         "right": _lit("1"),
                     },
                 }
-                ctx_bo3 = delay_calc.RunCtx({"s": None}, {}, delay_calc.DepSet(), set(), {})
+                ctx_bo3 = delay_calc.RunCtx({"s": None}, {}, delay_calc.DepSet(), set(), {}, services=svcs_8)
                 fo4_state._SSA_VAL_STACK.append({
                     "__fnarg_s": (1.0, [{"delay": 1.0, "operator": "Input", "signal": "s"}], frozenset(), frozenset(), False)
                 })
@@ -718,11 +711,6 @@ class TestPR2ReviewRound31(unittest.TestCase):
 
                 # Case 4: <scc-hub-local> must detect hub signal inside selects list for non-const branches.
                 fo4_state.reset_global_state()
-                delay_calc.set_elab_services(
-                    lambda *a, **k: False,
-                    lambda em, nm: 8,
-                    lambda *a, **k: None,
-                )
                 mux_node = {
                     "kind": "ArtificialMux",
                     "selects": [_id("top.gv")],
@@ -730,7 +718,7 @@ class TestPR2ReviewRound31(unittest.TestCase):
                 }
                 gmap_hl = {"top.n_e[0]": mux_node, "top.a": None, "top.b": None, "top.c": None, "top.gv": None}
                 s_sc = {}
-                ctx_hl = delay_calc.RunCtx(gmap_hl, {}, delay_calc.DepSet({"top.gv"}), set(), {})
+                ctx_hl = delay_calc.RunCtx(gmap_hl, {}, delay_calc.DepSet({"top.gv"}), set(), {}, services=svcs_8)
                 ctx_hl.scc_step = (
                     "T_HL", frozenset(("top.n_e[0]",)), "top.other", {}, {}, s_sc,
                     None, {}, frozenset(), {}, frozenset(), {}, ("top.gv",),
@@ -746,7 +734,6 @@ class TestPR2ReviewRound31(unittest.TestCase):
                 fo4_state._SSA_VAL_STACK[:] = saved_ssa[0]
                 fo4_state._SSA_WIDTH_STACK[:] = saved_ssa[1]
                 fo4_state._SSA_WIDTH_SIG[:] = saved_ssa[2]
-                delay_calc.set_elab_services(*saved_svcs)
         finally:
             fo4_state.reset_global_state()
 

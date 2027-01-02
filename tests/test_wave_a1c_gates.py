@@ -326,11 +326,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         )
         dict_pc = typed_pc.to_dict(recursive=True)
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         ctx_t = delay_calc.RunCtx({"top.x": _ident("top.in0")}, {}, delay_calc.DepSet(), set(), {}, services=svcs)
         ctx_d = delay_calc.RunCtx({"top.x": _ident("top.in0")}, {}, delay_calc.DepSet(), set(), {}, services=svcs)
@@ -522,11 +522,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         # 4. C4 boundary compatibility: hand-constructed legacy dicts match typed nodes.
         fo4_state.reset_global_state()
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         gmap = {
             "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
@@ -717,11 +717,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         # 4. C4 boundary compatibility: hand-constructed legacy dicts match typed nodes.
         fo4_state.reset_global_state()
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         gmap = {
             "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
@@ -913,11 +913,11 @@ class WaveA1cGatesTest(unittest.TestCase):
         # 4. C4 boundary compatibility: hand-constructed legacy ArtificialMux dict matches typed node.
         fo4_state.reset_global_state()
         svcs = delay_calc.ElabServices(
-            hierarchy._is_parameter_name,
+            hierarchy.is_parameter_name,
             hierarchy.get_bit_width_from_elaborator,
-            hierarchy._lazy_splice_for,
-            hierarchy._inst_params,
-            hierarchy._inst_all_params,
+            hierarchy.lazy_splice_for,
+            hierarchy.inst_params,
+            hierarchy.inst_all_params,
         )
         gmap = {
             "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
@@ -1367,23 +1367,42 @@ class WaveA1cGatesTest(unittest.TestCase):
             list(es_upd.keys()),
             ["kind", "expr", "selectors", "__mux_width", "__array_dims", "__decl_width"],
         )
-        # 63-slot limit: 50 primary + 16 meta = 66 > 63 must raise ValueError even under -O.
-        many_primary = tuple((f"f{i}", f"f{i}") for i in range(50))
+        # 63-slot limit (A1d-NOTE-5): 47 primary + 16 meta = 63 accepted;
+        # 48 primary + 16 meta = 64 must raise ValueError even under -O.
+        n_meta = len(synth_ir._META_ITEMS)
+        self.assertEqual(n_meta, 16)
+        ok_primary = tuple((f"f{i}", f"f{i}") for i in range(63 - n_meta))
+        cls63 = type(
+            "_Exact63Slots",
+            (synth_ir.SynthNode,),
+            {
+                "kind": "_Exact63Slots",
+                "_PRIMARY": ok_primary,
+                "__slots__": synth_ir._raw_slots(ok_primary),
+            },
+        )
+        inst63 = cls63(provenance=synth_ir.Provenance.UNKNOWN, f0="a", f46="b")
+        self.assertEqual(inst63["f46"], "b")
+        self.assertEqual(list(inst63.keys()), ["kind", "f0", "f46"])
+        inst63["f46"] = "c"
+        self.assertEqual(inst63.f46, "c")
+
+        many_primary = tuple((f"f{i}", f"f{i}") for i in range(64 - n_meta))
         with self.assertRaises(ValueError):
             type(
-                "_TooManySlots",
+                "_TooManySlots64",
                 (synth_ir.SynthNode,),
                 {
-                    "kind": "_TooManySlots",
+                    "kind": "_TooManySlots64",
                     "_PRIMARY": many_primary,
                     "__slots__": synth_ir._raw_slots(many_primary),
                 },
             )
         opt_probe = (
             "import sys; sys.path.insert(0, %r); import synth_ir\n"
-            "p = tuple((f'f{i}', f'f{i}') for i in range(50))\n"
+            "p = tuple((f'f{i}', f'f{i}') for i in range(64 - len(synth_ir._META_ITEMS)))\n"
             "try:\n"
-            "    type('_TooManyOpt', (synth_ir.SynthNode,), {'kind': '_TooManyOpt', '_PRIMARY': p, '__slots__': synth_ir._raw_slots(p)})\n"
+            "    type('_TooManyOpt64', (synth_ir.SynthNode,), {'kind': '_TooManyOpt64', '_PRIMARY': p, '__slots__': synth_ir._raw_slots(p)})\n"
             "except ValueError:\n"
             "    sys.exit(0)\n"
             "sys.exit(1)\n"

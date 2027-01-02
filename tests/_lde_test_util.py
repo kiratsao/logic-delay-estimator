@@ -38,7 +38,12 @@ ZYGOTE_SOCK_ENV = "LDE_TEST_ZYGOTE_SOCK"
 ZYGOTE_ENV_SIG_ENV = "LDE_TEST_ZYGOTE_ENV_SIG"
 VERILATOR_CACHE_ENV = "LDE_VERILATOR_CACHE_DIR"
 VERILATOR_NO_CACHE_ENV = "LDE_VERILATOR_NO_CACHE"
+GATE_JOBS_ENV = "LDE_TEST_GATE_JOBS"
 RESOURCE_WARNING_FILTER = "error::ResourceWarning"
+VERILATOR_VERSION_TIMEOUT_S = 15.0
+VERILATOR_BUILD_TIMEOUT_S = 180.0
+VERILATOR_SIM_TIMEOUT_S = 60.0
+ZYGOTE_START_TIMEOUT_S = 30.0
 
 _IGNORED_SIG_KEYS = frozenset({
     PROFILE_ENV,
@@ -47,6 +52,7 @@ _IGNORED_SIG_KEYS = frozenset({
     ZYGOTE_ENV_SIG_ENV,
     VERILATOR_CACHE_ENV,
     VERILATOR_NO_CACHE_ENV,
+    GATE_JOBS_ENV,
 })
 _EXTRA_SIG_KEYS = (
     "PYTHONHASHSEED",
@@ -94,19 +100,28 @@ def _merge_resource_warning_env(env):
     if not cur:
         env["PYTHONWARNINGS"] = RESOURCE_WARNING_FILTER
         return
-    parts = [p.strip() for p in cur.split(",") if p.strip()]
-    if RESOURCE_WARNING_FILTER not in parts:
-        parts.append(RESOURCE_WARNING_FILTER)
-        env["PYTHONWARNINGS"] = ",".join(parts)
+    kept = []
+    for raw in cur.split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        fields = part.split(":")
+        if part == RESOURCE_WARNING_FILTER:
+            continue
+        if len(fields) >= 3 and fields[2].strip() == "ResourceWarning":
+            continue
+        kept.append(part)
+    kept.append(RESOURCE_WARNING_FILTER)
+    env["PYTHONWARNINGS"] = ",".join(kept)
 
 
 def base_python_env(extra_env=None, pycache_prefix=None):
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     env["PYTHONPYCACHEPREFIX"] = pycache_prefix or ensure_pycache_prefix()
-    _merge_resource_warning_env(env)
     if extra_env:
         env.update(extra_env)
+    _merge_resource_warning_env(env)
     return env
 
 
@@ -117,9 +132,9 @@ def _base_fresh_bytecode_env(extra_env=None):
     env.pop(ZYGOTE_SOCK_ENV, None)
     env.pop(ZYGOTE_ENV_SIG_ENV, None)
     env[NO_ZYGOTE_ENV] = "1"
-    _merge_resource_warning_env(env)
     if extra_env:
         env.update(extra_env)
+    _merge_resource_warning_env(env)
     return env
 
 
@@ -364,6 +379,14 @@ def run_lde_cache(sv_file, top="top", timeout_s=60, temp_prefix="lde_testc_"):
 
 
 def verilator_jobs():
+    raw = os.environ.get(GATE_JOBS_ENV)
+    if raw:
+        try:
+            gate_jobs = int(raw)
+        except ValueError:
+            gate_jobs = 1
+        if gate_jobs > 1:
+            return max(1, min(default_jobs(), max(1, os.cpu_count() or 1) // gate_jobs))
     return default_jobs()
 
 
@@ -381,7 +404,12 @@ def verilator_version_string(verilator_bin="verilator"):
     cached = _VERILATOR_VERSION_CACHE.get(resolved)
     if cached is not None:
         return cached
-    proc = subprocess.run([resolved, "--version"], capture_output=True, text=True)
+    proc = subprocess.run(
+        [resolved, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=VERILATOR_VERSION_TIMEOUT_S,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"verilator --version failed: {proc.stderr.strip()}")
     ver = proc.stdout.strip()
@@ -418,6 +446,8 @@ def run_verilator_cached(
     *,
     is_path=False,
     verilator_bin="verilator",
+    build_timeout_s=VERILATOR_BUILD_TIMEOUT_S,
+    sim_timeout_s=VERILATOR_SIM_TIMEOUT_S,
 ):
     """Build (or reuse cached binary) and run a Verilator simulation.
 
@@ -446,7 +476,7 @@ def run_verilator_cached(
             "--Mdir", obj_dir,
             sv_path, tb_path,
         ]
-        build = subprocess.run(cmd, capture_output=True, text=True)
+        build = subprocess.run(cmd, capture_output=True, text=True, timeout=build_timeout_s)
         if build.returncode != 0:
             return build, None
         exe = os.path.join(obj_dir, f"V{module_name}")
@@ -457,7 +487,7 @@ def run_verilator_cached(
             build, exe = _build_and_run_in(td)
             if exe is None:
                 return build, None
-            sim = subprocess.run([exe], capture_output=True, text=True)
+            sim = subprocess.run([exe], capture_output=True, text=True, timeout=sim_timeout_s)
             return build, sim
 
     ver_str = verilator_version_string(resolved)
@@ -466,7 +496,7 @@ def run_verilator_cached(
     final_exe = os.path.join(cache_dir, f"{key}_V{module_name}")
 
     if os.path.isfile(final_exe) and os.access(final_exe, os.X_OK):
-        sim = subprocess.run([final_exe], capture_output=True, text=True)
+        sim = subprocess.run([final_exe], capture_output=True, text=True, timeout=sim_timeout_s)
         return None, sim
 
     try:
@@ -477,7 +507,7 @@ def run_verilator_cached(
             build, exe = _build_and_run_in(td)
             if exe is None:
                 return build, None
-            sim = subprocess.run([exe], capture_output=True, text=True)
+            sim = subprocess.run([exe], capture_output=True, text=True, timeout=sim_timeout_s)
             return build, sim
 
     try:
@@ -485,9 +515,10 @@ def run_verilator_cached(
         if exe is None:
             return build, None
         os.chmod(exe, 0o755)
-        if not os.path.isfile(final_exe):
-            os.replace(exe, final_exe)
-        sim = subprocess.run([final_exe], capture_output=True, text=True)
+        os.replace(exe, final_exe)
+        if not os.access(final_exe, os.X_OK):
+            raise PermissionError(f"Cached Verilator binary is not executable: {final_exe}")
+        sim = subprocess.run([final_exe], capture_output=True, text=True, timeout=sim_timeout_s)
         return build, sim
     finally:
         shutil.rmtree(tmp_build, ignore_errors=True)
@@ -890,10 +921,11 @@ def _serve_zygote(sock_path, expected_sig, src_dir=None):
 class ZygoteServer:
     """Context-managed Linux single-threaded AF_UNIX fork-zygote server."""
 
-    def __init__(self, pycache_prefix, base_env=None, src_dir=None):
+    def __init__(self, pycache_prefix, base_env=None, src_dir=None, start_timeout_s=ZYGOTE_START_TIMEOUT_S):
         self.pycache_prefix = pycache_prefix
         self.base_env = base_env
         self.src_dir = src_dir
+        self.start_timeout_s = start_timeout_s
         self._tmpdir = None
         self.sock_path = None
         self.env_sig = None
@@ -935,10 +967,37 @@ class ZygoteServer:
             text=True,
             start_new_session=True,
         )
-        line = self._proc.stdout.readline().strip()
+        fd = self._proc.stdout.fileno()
+        buf = bytearray()
+        deadline = time.monotonic() + float(self.start_timeout_s)
+        timed_out = False
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            rlist, _, _ = select.select([fd], [], [], rem)
+            if not rlist:
+                timed_out = True
+                break
+            chunk = os.read(fd, 1)
+            if not chunk or chunk == b"\n":
+                break
+            buf.extend(chunk)
+        line = buf.decode("utf-8", errors="replace").strip() if not timed_out else ""
         if line != "READY":
-            err = ""
-            if self._proc.stderr is not None:
+            if timed_out:
+                sys.stderr.write(f"[zygote] startup timed out after {self.start_timeout_s:.2f}s\n")
+                try:
+                    os.killpg(self._proc.pid, signal.SIGKILL)
+                except OSError:
+                    if self._proc.poll() is None:
+                        self._proc.kill()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            elif self._proc.stderr is not None:
                 if self._proc.poll() is None:
                     try:
                         self._proc.wait(timeout=2.0)
@@ -947,10 +1006,28 @@ class ZygoteServer:
                             os.killpg(self._proc.pid, signal.SIGKILL)
                         except OSError:
                             self._proc.kill()
-                        self._proc.wait(timeout=2.0)
-                err = self._proc.stderr.read()
-            if err:
-                sys.stderr.write(f"[zygote] failed to start:\n{err}\n")
+                        try:
+                            self._proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                if self._proc.poll() is not None:
+                    err = ""
+                    err_fd = self._proc.stderr.fileno()
+                    chunks = []
+                    err_deadline = time.monotonic() + 1.0
+                    while time.monotonic() < err_deadline:
+                        rem = max(0.0, err_deadline - time.monotonic())
+                        rr, _, _ = select.select([err_fd], [], [], rem)
+                        if not rr:
+                            break
+                        data = os.read(err_fd, 4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                    if chunks:
+                        err = b"".join(chunks).decode("utf-8", errors="replace")
+                    if err:
+                        sys.stderr.write(f"[zygote] failed to start:\n{err}\n")
             self.close()
             return False
         return True
