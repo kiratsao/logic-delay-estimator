@@ -9,8 +9,11 @@ import csv
 import functools
 import hashlib
 import fo4_state
+import synth_ir
 
 _EMPTY_BRACKETS_RE = re.compile(r'\[\]')
+_AST_NODE_TYPES = synth_ir.AST_NODE_TYPES
+_AST_CONTAINER_TYPES = synth_ir.AST_CONTAINER_TYPES
 
 __all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', 'strip_top_level_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages', 'ChunkedDepSet']
 
@@ -53,13 +56,15 @@ def get_safe(obj, attr_name, default=None):
 
 
 def get_text_safe(obj):
-    if isinstance(obj, dict): return str(obj.get("text", "")).strip()
-    if obj is not None and not isinstance(obj, list): return str(obj).strip()
+    if type(obj) is dict or isinstance(obj, _AST_NODE_TYPES):
+        return str(obj.get("text", "")).strip()
+    if obj is not None and not isinstance(obj, list):
+        return str(obj).strip()
     return ""
 
 
 def get_base_name(n):
-    if not isinstance(n, dict): return get_text_safe(n)
+    if not isinstance(n, synth_ir.AST_NODE_TYPES): return get_text_safe(n)
     k = n.get("kind", "")
     if k == "IdentifierName": return get_text_safe(n.get("identifier"))
     if "name" in n: return get_base_name(n["name"])
@@ -79,11 +84,11 @@ def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
     `arr[$bits(x)]`, `arr[a:b]`, `arr[start+:w]` all produce readable,
     non-empty bracket content (the report renderer needs that to keep
     distinct indexed signals from collapsing into the bare base)."""
-    if not isinstance(expr, dict): return get_text_safe(expr) or "?"
+    if not isinstance(expr, synth_ir.AST_NODE_TYPES): return get_text_safe(expr) or "?"
     if use_orig and isinstance(expr.get("__orig_src"), str) and expr["__orig_src"]:
         return expr["__orig_src"]
     kind = expr.get("kind", "")
-    if kind == "ArtificialExprSelect" and not expr.get("selectors") and isinstance(expr.get("expr"), dict):
+    if kind == "ArtificialExprSelect" and not expr.get("selectors") and isinstance(expr.get("expr"), synth_ir.AST_NODE_TYPES):
         return _selector_idx_text(expr["expr"], _depth + 1, _visited, use_orig=use_orig)
 
     # Range-select wrappers (when called directly on these as the top expr).
@@ -103,7 +108,7 @@ def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
     # System / user function call: $bits(x), $clog2(N), my_func(a,b)
     if kind == "InvocationExpression":
         left = expr.get("left", {})
-        if isinstance(left, dict):
+        if isinstance(left, synth_ir.AST_NODE_TYPES):
             func_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig)
             if not func_name:
                 func_name = get_text_safe(left.get("identifier", {})) or get_text_safe(left)
@@ -119,7 +124,7 @@ def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
     op_tok = expr.get("operatorToken", {})
     op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
     left = expr.get("left"); right = expr.get("right")
-    if op and isinstance(left, dict) and isinstance(right, dict):
+    if op and isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         l = _selector_idx_text(left, _depth + 1, _visited, use_orig=use_orig)
         r = _selector_idx_text(right, _depth + 1, _visited, use_orig=use_orig)
         return f"{l}{op}{r}"
@@ -137,7 +142,7 @@ def _selector_idx_text(expr, _depth=0, _visited=None, use_orig=False):
 
 def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     if _depth > fo4_state._NAME_MAX_DEPTH: return ""
-    if not isinstance(node, dict): return ""
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return ""
     kind = node.get("kind", "")
     if _visited is None and _depth == 0:
         if kind == "IdentifierName":
@@ -168,7 +173,7 @@ def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     nid = id(node)
     if nid in _visited: return ""
     _visited.add(nid)
-    if kind == "ArtificialExprSelect" and not node.get("selectors") and isinstance(node.get("expr"), dict):
+    if kind == "ArtificialExprSelect" and not node.get("selectors") and isinstance(node.get("expr"), synth_ir.AST_NODE_TYPES):
         return get_node_name(node["expr"], _depth + 1, _visited, use_orig=use_orig)
 
     if kind == "IdentifierName":
@@ -234,8 +239,8 @@ def get_node_name(node, _depth=0, _visited=None, use_orig=False):
     elif kind == "ScopedName":
         left = node.get("left", {})
         right = node.get("right", {})
-        l_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig) if isinstance(left, dict) else get_text_safe(left)
-        r_name = get_node_name(right, _depth + 1, _visited, use_orig=use_orig) if isinstance(right, dict) else get_text_safe(right)
+        l_name = get_node_name(left, _depth + 1, _visited, use_orig=use_orig) if isinstance(left, synth_ir.AST_NODE_TYPES) else get_text_safe(left)
+        r_name = get_node_name(right, _depth + 1, _visited, use_orig=use_orig) if isinstance(right, synth_ir.AST_NODE_TYPES) else get_text_safe(right)
         if l_name and r_name: return f"{l_name}.{r_name}"
         return l_name or r_name
 
@@ -258,7 +263,7 @@ def get_node_name(node, _depth=0, _visited=None, use_orig=False):
             return f"{base}[{l_text}-:{r_text}]"
 
         sel_expr = selector.get("expr") or selector.get("value") or selector
-        sel_text = _selector_idx_text(sel_expr, _depth + 1, _visited, use_orig=use_orig) if isinstance(sel_expr, dict) else (get_text_safe(sel_expr) or "?")
+        sel_text = _selector_idx_text(sel_expr, _depth + 1, _visited, use_orig=use_orig) if isinstance(sel_expr, synth_ir.AST_NODE_TYPES) else (get_text_safe(sel_expr) or "?")
         if base: return f"{base}[{sel_text}]"
         return ""
 
@@ -273,7 +278,7 @@ def extract_signals(node, _depth=0, _visited=None):
     cycles. Returns list[str]."""
     idents = []
     if _depth > fo4_state._NAME_MAX_DEPTH: return idents
-    if not isinstance(node, dict): return idents
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return idents
     if _visited is None: _visited = set()
     nid = id(node)
     if nid in _visited: return idents
@@ -287,11 +292,11 @@ def extract_signals(node, _depth=0, _visited=None):
 
     for k, v in node.items():
         if k in ["kind", "operator", "operatorToken", "attributes", "type", "selector", "name", "key", "port", "port_name"]: continue
-        if isinstance(v, dict):
+        if isinstance(v, synth_ir.AST_NODE_TYPES):
             idents.extend(extract_signals(v, _depth + 1, _visited))
         elif isinstance(v, list):
             for item in v:
-                if isinstance(item, dict):
+                if isinstance(item, synth_ir.AST_NODE_TYPES):
                     idents.extend(extract_signals(item, _depth + 1, _visited))
 
     seen = set()
@@ -302,7 +307,7 @@ def _first_signal_name(node, _depth=0, _visited=None):
     """Return the first signal name extract_signals(node) would emit, exiting early."""
     if _depth > fo4_state._NAME_MAX_DEPTH:
         return ""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return ""
     if _visited is None:
         _visited = set()
@@ -316,13 +321,13 @@ def _first_signal_name(node, _depth=0, _visited=None):
     for k, v in node.items():
         if k in ("kind", "operator", "operatorToken", "attributes", "type", "selector", "name", "key", "port", "port_name"):
             continue
-        if isinstance(v, dict):
+        if isinstance(v, synth_ir.AST_NODE_TYPES):
             res = _first_signal_name(v, _depth + 1, _visited)
             if res:
                 return res
         elif isinstance(v, list):
             for item in v:
-                if isinstance(item, dict):
+                if isinstance(item, synth_ir.AST_NODE_TYPES):
                     res = _first_signal_name(item, _depth + 1, _visited)
                     if res:
                         return res
@@ -330,7 +335,7 @@ def _first_signal_name(node, _depth=0, _visited=None):
 
 
 def extract_single_name(node):
-    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "IdentifierName":
         ident = node.get("identifier")
         return ident.get("text", "") if isinstance(ident, dict) else ""
     return _first_signal_name(node)
@@ -349,7 +354,7 @@ def mux_trace_idents(node, cap=4000):
         if visits > cap:
             out.append("<ident-walk-cap>")
             break
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             ident = n.get("identifier")
             if isinstance(ident, dict):
                 t = ident.get("text", "")
@@ -357,10 +362,10 @@ def mux_trace_idents(node, cap=4000):
                     seen.add(t)
                     out.append(t)
             for v in n.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(n, list):
-            stack.extend(x for x in n if isinstance(x, (dict, list)))
+            stack.extend(x for x in n if isinstance(x, synth_ir.AST_CONTAINER_TYPES))
     return out
 
 
@@ -382,7 +387,7 @@ _ASTDEPTH_VISIT_CAP = 5_000_000
 
 def _astdepth_measure(node, _shared_memo=None):
     """Iterative post-order DAG (max_depth, unique_visits) over a dict/list AST-JSON graph."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return 1, 1
     memo = _shared_memo if _shared_memo is not None else {}
     in_progress = set()
@@ -392,7 +397,7 @@ def _astdepth_measure(node, _shared_memo=None):
     while frames:
         state, cur = frames.pop()
         if state == 0:
-            if not isinstance(cur, (dict, list)):
+            if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
                 val_stack.append(0)
                 continue
             cid = id(cur)
@@ -404,7 +409,7 @@ def _astdepth_measure(node, _shared_memo=None):
             visits += 1
             if visits > _ASTDEPTH_VISIT_CAP:
                 return max(memo.values(), default=0), visits
-            if isinstance(cur, dict) and "text" in cur:
+            if type(cur) is dict and "text" in cur:
                 _tr = cur.get("trivia")
                 if _tr is None:
                     if len(cur) <= 2:
@@ -420,11 +425,11 @@ def _astdepth_measure(node, _shared_memo=None):
                         memo[cid] = 3
                         val_stack.append(3)
                         continue
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 n_ch = 0
                 marker_idx = -1
                 for v in cur.values():
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         if n_ch == 0:
                             in_progress.add(cid)
                             marker_idx = len(frames)
@@ -440,7 +445,7 @@ def _astdepth_measure(node, _shared_memo=None):
                 n_ch = 0
                 marker_idx = -1
                 for v in cur:
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         if n_ch == 0:
                             in_progress.add(cid)
                             marker_idx = len(frames)
@@ -491,7 +496,7 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
         immutable in AST-JSON).
     diag_ident = optional (module_def, hier_path, lhs) for the [ASTDEPTH]
     DIAG and the depth guard's structured identity."""
-    if not isinstance(node, dict): return node
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return node
     _pref = f"{prefix}."
 
     # W21-FSPROBE (ledger 43.0.1): composition-time reader accounting.
@@ -530,36 +535,42 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
             _mod, _hier, _lhs, node.get("kind", ""), _depth, ASTDEPTH_WARN)
 
     # ---- single-pass iterative copy + selective prefixing ----
+    def _new_like(obj):
+        return obj.copy() if isinstance(obj, synth_ir.SynthNode) else {}
+
     if _fan is None:
         cloned = _shared_cloned if _shared_cloned is not None else {}
         if node.get("kind") != "ArtificialMux":
             _root_ck = (id(node), True, False)
             if _root_ck in cloned:
                 return cloned[_root_ck]
-            root = {}
+            root = _new_like(node)
             cloned[_root_ck] = root
         else:
-            root = {}
+            root = _new_like(node)
     else:
         cloned = None
-        root = {}
+        root = _new_like(node)
     # stack entries: (src_container, dst_container, prefix_active, is_ident_slot)
     stack = [(node, root, True, False)]
     while stack:
         src, dst, active, is_ident = stack.pop()
-        if isinstance(src, dict):
+        if isinstance(src, synth_ir.AST_NODE_TYPES):
             kind = src.get("kind", "")
             _is_identifier_node = active and kind in ("IdentifierName",
                                                       "IdentifierSelectName")
+            _src_is_synth = isinstance(src, synth_ir.SynthNode)
             for k, v in src.items():
+                if _src_is_synth and k == "kind":
+                    continue
                 if k == "trivia":
                     dst[k] = v
                 elif active and k in ("__opt_hold_parent", "__opt_is_hold_parent") and isinstance(v, str) and v:
                     dst[k] = v if v.startswith(_pref) else (_pref + v)
-                elif isinstance(v, dict):
+                elif isinstance(v, synth_ir.AST_NODE_TYPES):
                     a = (active and k == "left") if kind == "ScopedName" else active
                     ci = _is_identifier_node and k == "identifier"
-                    if not ci and "text" in v:
+                    if not ci and type(v) is dict and "text" in v:
                         _tr = v.get("trivia")
                         _fast_tok = False
                         if _tr is None and len(v) <= 2:
@@ -584,10 +595,10 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
                         if ck in cloned:
                             dst[k] = cloned[ck]
                             continue
-                        nd = {}
+                        nd = _new_like(v)
                         cloned[ck] = nd
                     else:
-                        nd = {}
+                        nd = _new_like(v)
                     dst[k] = nd
                     stack.append((v, nd, a, ci))
                 elif isinstance(v, list):
@@ -626,16 +637,16 @@ def prefix_identifiers(node, prefix, diag_ident=None, count_reads=True, _shared_
                         _e[3] = True
         else:  # list
             for v in src:
-                if isinstance(v, dict):
+                if isinstance(v, synth_ir.AST_NODE_TYPES):
                     if cloned is not None:
                         ck = (id(v), active, False)
                         if ck in cloned:
                             dst.append(cloned[ck])
                             continue
-                        nd = {}
+                        nd = _new_like(v)
                         cloned[ck] = nd
                     else:
-                        nd = {}
+                        nd = _new_like(v)
                     dst.append(nd)
                     stack.append((v, nd, active, False))
                 elif isinstance(v, list):
@@ -703,7 +714,7 @@ def _psig_warn_summary(logger):
 
 def _syntax_text(n):
     """Concatenated token text of a syntax-JSON subtree (trivia excluded)."""
-    if isinstance(n, dict):
+    if isinstance(n, synth_ir.AST_NODE_TYPES):
         t = n.get("text")
         return (t if isinstance(t, str) else "") + "".join(
             _syntax_text(v) for k, v in n.items() if k != "trivia")
@@ -1013,7 +1024,9 @@ def _canonical_ast(node, _memo=None):
     Determinism: sorted keys + trivia skipped + text-only scalars => the same
     AST serializes byte-identically on every call and across re-parses. NOT for
     display."""
-    if not isinstance(node, (dict, list)):
+    node_types = _AST_NODE_TYPES
+    cont_types = _AST_CONTAINER_TYPES
+    if not (type(node) is dict or type(node) is list or isinstance(node, cont_types)):
         return ""
     memo = _memo if _memo is not None else {}
     in_progress = set()
@@ -1023,7 +1036,7 @@ def _canonical_ast(node, _memo=None):
     while frames:
         state, cur = frames.pop()
         if state == 0:
-            if not isinstance(cur, (dict, list)):
+            if not (type(cur) is dict or type(cur) is list or isinstance(cur, cont_types)):
                 val_stack.append("")
                 continue
             oid = id(cur)
@@ -1038,7 +1051,7 @@ def _canonical_ast(node, _memo=None):
                 continue
             in_progress.add(oid)
             cycle_flags.append(False)
-            if isinstance(cur, dict):
+            if type(cur) is dict or isinstance(cur, node_types):
                 kind = cur.get("kind", "")
                 plan = []
                 children = []
@@ -1046,7 +1059,7 @@ def _canonical_ast(node, _memo=None):
                     if key == "trivia":
                         continue
                     v = cur[key]
-                    if isinstance(v, (dict, list)):
+                    if type(v) is dict or type(v) is list or isinstance(v, cont_types):
                         plan.append((True, key))
                         children.append(v)
                     elif key == "text":

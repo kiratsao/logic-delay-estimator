@@ -5,6 +5,7 @@ import ast as _pyast
 import time
 import logging
 import fo4_state
+import synth_ir
 import delay_memo
 from types import MappingProxyType
 from comb_models import _eval_safe_const_int
@@ -1035,9 +1036,9 @@ def _w19_enum_const_name(n):
     """W19 item 3: the normalized text of a direct operand that is a bare
     or scoped NAME (parens unwrapped). Local token-text only -- calls no
     pinned hotspot helper (same discipline as _w2_sized_literal_width)."""
-    while isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression":
+    while isinstance(n, synth_ir.AST_NODE_TYPES) and n.get("kind") == "ParenthesizedExpression":
         n = n.get("expression") or n.get("expr")
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     if n.get("kind") not in ("IdentifierName", "ScopedName"):
         return None
@@ -1172,9 +1173,9 @@ def _w4_shift_data_width(node, l_w, l_const, l_defaulted):
         # so it is never unwrapped -- its width is the cast's, not the
         # target's.
         for _ in range(8):
-            if (isinstance(_root, dict)
+            if (isinstance(_root, synth_ir.AST_NODE_TYPES)
                     and _root.get("kind") == "ParenthesizedExpression"
-                    and isinstance(_root.get("expression"), dict)):
+                    and isinstance(_root.get("expression"), synth_ir.AST_NODE_TYPES)):
                 _root = _root["expression"]
             else:
                 break
@@ -1745,7 +1746,7 @@ def _make_signed_lookup(elaborator_inst_map, path_cache=None, ssa_memo=None):
     _active_sids = set()
 
     def _lookup(node_or_name):
-        if isinstance(node_or_name, dict) and node_or_name.get("kind") == "ArtificialSsaSlot":
+        if isinstance(node_or_name, synth_ir.AST_NODE_TYPES) and node_or_name.get("kind") == "ArtificialSsaSlot":
             _sid = (node_or_name.get("slot_tag") or {}).get("text", "")
             if _sid and ssa_memo is not None:
                 _sc = ssa_memo.get(("__slot__", _sid))
@@ -1833,7 +1834,7 @@ def _eval_const_int_scoped(node):
     val = _eval_const_int(node, safe_pm)
     if val is not None:
         return val
-    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "IdentifierName":
         nm = get_text_safe(node.get("identifier", {}))
         leaf = nm.rsplit(".", 1)[-1] if "." in nm else nm
         if (leaf not in fo4_state._GLOBAL_PARAM_VALUES
@@ -1875,7 +1876,7 @@ _LIT_ZERO_CAND_KINDS = frozenset((
 
 def _is_lit_zero_node(n):
     """True only for literal '0 or a safe unsigned leaf const equal to 0."""
-    if not isinstance(n, dict) or n.get("kind", "") not in _LIT_ZERO_CAND_KINDS:
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or n.get("kind", "") not in _LIT_ZERO_CAND_KINDS:
         return False
     return is_safe_zero_leaf(n, _safe_param_map())
 
@@ -1930,20 +1931,20 @@ def _has_conflicting_signal_map_write(nm, global_signal_map):
                 anc = nm[:i]
                 if anc in global_signal_map:
                     anc_drv = global_signal_map[anc]
-                    if not (isinstance(anc_drv, dict) and _is_lit_zero_node(anc_drv)):
+                    if not (isinstance(anc_drv, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(anc_drv)):
                         return True
                 if dot_active:
                     if anc in fo4_state._DOT_CHILD_BASES:
                         pfx_d = anc + "."
                         for k, v in global_signal_map.items():
                             if (not k.endswith("_dpin") and k.startswith(pfx_d)
-                                    and not (isinstance(v, dict) and _is_lit_zero_node(v))):
+                                    and not (isinstance(v, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(v))):
                                 return True
                 else:
                     pfx_d = anc + "."
                     if any(
                         not k.endswith("_dpin") and k.startswith(pfx_d)
-                        and not (isinstance(v, dict) and _is_lit_zero_node(v))
+                        and not (isinstance(v, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(v))
                         for k, v in global_signal_map.items()
                     ):
                         return True
@@ -1955,7 +1956,7 @@ def _has_conflicting_signal_map_write(nm, global_signal_map):
             anc = nm[:i]
             if anc in global_signal_map:
                 anc_drv = global_signal_map[anc]
-                if not (isinstance(anc_drv, dict) and _is_lit_zero_node(anc_drv)):
+                if not (isinstance(anc_drv, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(anc_drv)):
                     return True
             anc_pfx = anc + "["
             if idx_active:
@@ -1970,7 +1971,7 @@ def _has_conflicting_signal_map_write(nm, global_signal_map):
                 if k.endswith("_dpin"):
                     continue
                 k_drv = global_signal_map.get(k)
-                if not (isinstance(k_drv, dict) and _is_lit_zero_node(k_drv)):
+                if not (isinstance(k_drv, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(k_drv)):
                     return True
     if first_br < 0:
         return False
@@ -1989,7 +1990,7 @@ def _has_conflicting_signal_map_write(nm, global_signal_map):
             if k == nm or k.endswith("_dpin") or not k.startswith(arr_pfx):
                 continue
             k_drv = global_signal_map.get(k)
-            if isinstance(k_drv, dict) and _is_lit_zero_node(k_drv):
+            if isinstance(k_drv, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(k_drv):
                 continue
             if (
                 k.startswith(nm + "[")
@@ -2011,12 +2012,12 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         return True
     if not delay_memo._is_const_only(st):
         return False
-    if (len(st) == 1 and isinstance(st[0], dict)
+    if (len(st) == 1 and isinstance(st[0], synth_ir.AST_NODE_TYPES)
             and st[0].get("operator") == "Const/Param"
             and st[0].get("signal") == "[high-slice-0]"):
         return True
     cur = _unwrap_parens_shallow(expr)
-    if not isinstance(cur, dict) or cur.get("kind") not in (
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES) or cur.get("kind") not in (
         "IdentifierName", "IdentifierSelectName",
         "MemberAccessExpression", "ElementSelectExpression", "ScopedName",
     ):
@@ -2026,7 +2027,7 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         if _has_conflicting_signal_map_write(nm, global_signal_map):
             return False
         drv = global_signal_map.get(nm)
-        return isinstance(drv, dict) and _is_lit_zero_node(drv)
+        return isinstance(drv, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(drv)
     if nm and "[" in nm and "[?]" not in nm:
         base = nm.split("[", 1)[0]
         blen = len(base)
@@ -2035,7 +2036,7 @@ def _is_proven_const_zero(expr, st, global_signal_map):
         if _has_conflicting_signal_map_write(nm, global_signal_map):
             return False
         drv = global_signal_map.get(base)
-        if isinstance(drv, dict) and _is_lit_zero_node(drv):
+        if isinstance(drv, synth_ir.AST_NODE_TYPES) and _is_lit_zero_node(drv):
             return True
     return False
 
@@ -2045,13 +2046,13 @@ def _is_proven_1b(expr_node, elaborator_inst_map):
     cur = expr_node
     for _ in range(6):
         cur = _unwrap_prop_seq_expr(cur)
-        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+        if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ParenthesizedExpression":
             nxt = cur.get("expression") or cur.get("expr")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 cur = nxt
                 continue
         break
-    if not isinstance(cur, dict):
+    if not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return False
     if cur.get("kind") in ("IdentifierSelectName", "ElementSelectExpression") and _has_part_select(cur):
         return False
@@ -2071,11 +2072,11 @@ def _is_self_q_expr(arm, current_path):
     an = arm
     for _ in range(6):
         an = _unwrap_prop_seq_expr(an)
-        if isinstance(an, dict) and an.get("kind") == "ParenthesizedExpression":
+        if isinstance(an, synth_ir.AST_NODE_TYPES) and an.get("kind") == "ParenthesizedExpression":
             an = an.get("expression") or an.get("expr") or {}
         else:
             break
-    if isinstance(an, dict) and an.get("kind") in (
+    if isinstance(an, synth_ir.AST_NODE_TYPES) and an.get("kind") in (
             "IdentifierName", "IdentifierSelectName",
             "MemberAccessExpression", "ScopedName"):
         xn = extract_single_name(an)
@@ -2089,12 +2090,12 @@ def _has_incomplete_stop(st):
     if not st:
         return False
     s = st[0]
-    if not isinstance(s, dict):
+    if not isinstance(s, synth_ir.AST_NODE_TYPES):
         return False
     if s.get("operator") == "LoopBreak":
         return True
     stop = s.get("stop")
-    return isinstance(stop, dict) and stop.get("cls") != "INPUT_PORT"
+    return isinstance(stop, synth_ir.AST_NODE_TYPES) and stop.get("cls") != "INPUT_PORT"
 
 
 def _has_loopbreak_or_trunc(st):
@@ -2102,12 +2103,12 @@ def _has_loopbreak_or_trunc(st):
     if not st:
         return False
     s = st[0]
-    if not isinstance(s, dict):
+    if not isinstance(s, synth_ir.AST_NODE_TYPES):
         return False
     if s.get("operator") == "LoopBreak":
         return True
     stop = s.get("stop")
-    return isinstance(stop, dict) and stop.get("cls") in ("TRUNCATION", "LOOP_BREAK", "TIMEOUT")
+    return isinstance(stop, synth_ir.AST_NODE_TYPES) and stop.get("cls") in ("TRUNCATION", "LOOP_BREAK", "TIMEOUT")
 
 
 _INTRINSIC_1B_KINDS = frozenset((
@@ -2135,7 +2136,7 @@ def _make_strict_width_fn(global_signal_map, elaborator_inst_map):
     """Width lookup immune to stale defaulted flags on _NODE_WIDTH_CACHE hits (D1)."""
     def _w(_nd):
         cur = _unwrap_parens_shallow(_nd)
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             return None
         ck = cur.get("kind", "")
         if ck == "IntegerVectorExpression":
@@ -2146,9 +2147,9 @@ def _make_strict_width_fn(global_signal_map, elaborator_inst_map):
             return 1
         tok = cur.get("operatorToken")
         op_txt = (get_text_safe(tok) if isinstance(tok, dict) else (cur.get("operator") or "")).strip()
-        if isinstance(cur.get("left"), dict) and isinstance(cur.get("right"), dict) and op_txt in _INTRINSIC_1B_BINOPS:
+        if isinstance(cur.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(cur.get("right"), synth_ir.AST_NODE_TYPES) and op_txt in _INTRINSIC_1B_BINOPS:
             return 1
-        if isinstance(cur.get("operand"), dict) and cur.get("left") is None and cur.get("right") is None and op_txt in _INTRINSIC_1B_UNOPS:
+        if isinstance(cur.get("operand"), synth_ir.AST_NODE_TYPES) and cur.get("left") is None and cur.get("right") is None and op_txt in _INTRINSIC_1B_UNOPS:
             return 1
         if ck in (
             "IdentifierName", "IdentifierSelectName",
@@ -2172,7 +2173,7 @@ def _make_strict_width_fn(global_signal_map, elaborator_inst_map):
 def _expr_exact_width(node, strict_w_fn):
     """Return exact self-determined bit-width for literals, concats, and signals."""
     n = _unwrap_parens_shallow(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     if contains_unsized_fill_one(n):
         return None
@@ -2187,7 +2188,7 @@ def _expr_exact_width(node, strict_w_fn):
         total = 0
         items = [
             e for e in (n.get("expressions") or [])
-            if isinstance(e, dict) and e.get("kind") not in ("Comma", "CommaToken")
+            if isinstance(e, synth_ir.AST_NODE_TYPES) and e.get("kind") not in ("Comma", "CommaToken")
         ]
         if not items:
             return None
@@ -2275,9 +2276,9 @@ def _unwrap_parens_shallow(node, limit=6):
     cur = node
     for _ in range(limit):
         cur = _unwrap_prop_seq_expr(cur)
-        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+        if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ParenthesizedExpression":
             nxt = cur.get("expression") or cur.get("expr")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 cur = nxt
                 continue
         break
@@ -2306,7 +2307,7 @@ def _match_add_const_cmp(op, left, right, const_map):
         add_n, c2_n, c2, eff_op = _unwrap_parens_shallow(right), left, l_c, _FLIP_CMP_OP[op]
     else:
         return None
-    if not isinstance(add_n, dict):
+    if not isinstance(add_n, synth_ir.AST_NODE_TYPES):
         return None
     a_tok = add_n.get("operatorToken")
     a_op = (get_text_safe(a_tok) if isinstance(a_tok, dict) else (add_n.get("operator") or "")).strip()
@@ -2314,7 +2315,7 @@ def _match_add_const_cmp(op, left, right, const_map):
         return None
     al = add_n.get("left")
     ar = add_n.get("right")
-    if not isinstance(al, dict) or not isinstance(ar, dict):
+    if not isinstance(al, synth_ir.AST_NODE_TYPES) or not isinstance(ar, synth_ir.AST_NODE_TYPES):
         return None
     alc = _eval_safe_const_int(al, const_map, allow_signed=False)
     arc = _eval_safe_const_int(ar, const_map, allow_signed=False)
@@ -2328,7 +2329,7 @@ def _match_add_const_cmp(op, left, right, const_map):
 def _is_bool_or_1b_en(pred_node, elaborator_inst_map, global_signal_map):
     """True iff pred_node is proven 1-bit or a boolean predicate expression."""
     p = _unwrap_parens_shallow(pred_node)
-    if not isinstance(p, dict):
+    if not isinstance(p, synth_ir.AST_NODE_TYPES):
         return False
     if _is_proven_1b(p, elaborator_inst_map):
         return True
@@ -2361,7 +2362,7 @@ def _ssa_width_sig_update(parent_sig, fnarg_items):
 
 def _collect_dyn_sels_from_sel(sel_node, depth=0):
     """Unwrap nested selector AST nodes and return potentially dynamic index expressions."""
-    if depth > 8 or not isinstance(sel_node, dict):
+    if depth > 8 or not isinstance(sel_node, synth_ir.AST_NODE_TYPES):
         return []
     sk = sel_node.get("kind", "")
     if sk in ("BitSelect", "ElementSelect"):
@@ -2369,7 +2370,7 @@ def _collect_dyn_sels_from_sel(sel_node, depth=0):
         return _collect_dyn_sels_from_sel(inner, depth + 1)
     if sk in ("AscendingRangeSelect", "DescendingRangeSelect"):
         l = sel_node.get("left", {})
-        return [l] if isinstance(l, dict) else []
+        return [l] if isinstance(l, synth_ir.AST_NODE_TYPES) else []
     if sk in ("SimpleRangeSelect", "RangeSelect"):
         return []
     return [sel_node]
@@ -2415,7 +2416,7 @@ def _collect_dyn_sels_from_sel(sel_node, depth=0):
 
 def _decl_node_width(n):
     """Return declared packed bit-width stamped on AST dict `n`, or 0 when absent/unresolved."""
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return 0
     dw = n.get("__decl_width")
     if isinstance(dw, int) and not isinstance(dw, bool) and dw > 0:
@@ -2431,7 +2432,7 @@ def _decl_node_width(n):
 
 def _decl_field_width(n, m_tag):
     """Resolve bit-width of dotted field `m_tag` from `__decl_type` via _R3_TYPES, else 0."""
-    if not m_tag or not isinstance(n, dict):
+    if not m_tag or not isinstance(n, synth_ir.AST_NODE_TYPES):
         return 0
     dt = n.get("__decl_type")
     if not (isinstance(dt, tuple) and len(dt) == 3):
@@ -2459,7 +2460,7 @@ def _decl_field_width(n, m_tag):
 
 def _decl_field_select_width(n, m_tag, n_sels):
     """Resolve bit-width of indexed member `m_tag[...]` after peeling `n_sels` dims, else 0."""
-    if not m_tag or n_sels <= 0 or not isinstance(n, dict):
+    if not m_tag or n_sels <= 0 or not isinstance(n, synth_ir.AST_NODE_TYPES):
         return 0
     dt = n.get("__decl_type")
     if not (isinstance(dt, tuple) and len(dt) == 3):
@@ -2513,7 +2514,7 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True
 
     Returns exact bitWidth >= 1 (including 1 for 1-bit fields) on elaborated hit,
     or 0 when unknown (never falling back to the parent struct's full width)."""
-    if not m_tag or not isinstance(expr, dict):
+    if not m_tag or not isinstance(expr, synth_ir.AST_NODE_TYPES):
         return 0
     _LEAF_KINDS = frozenset((
         "IdentifierName", "IdentifierSelectName", "MemberAccessExpression",
@@ -2529,7 +2530,7 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True
     seen = set()
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -2545,11 +2546,11 @@ def _member_width_from_expr(expr, m_tag, elaborator_inst_map, bare_fallback=True
         for kk, vv in cur.items():
             if kk in _SKIP_KEYS:
                 continue
-            if isinstance(vv, dict):
+            if isinstance(vv, synth_ir.AST_NODE_TYPES):
                 children.append(vv)
             elif isinstance(vv, list):
                 for it in vv:
-                    if isinstance(it, dict):
+                    if isinstance(it, synth_ir.AST_NODE_TYPES):
                         children.append(it)
         for ch in reversed(children):
             stack.append(ch)
@@ -2690,7 +2691,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     Cached by id(node): the result is a pure function of the AST subtree shape
     and the (per-run-constant) elaborator state, so memoising by id is safe
     for the lifetime of a delay-calc pass."""
-    _is_ssa_slot = isinstance(node, dict) and node.get("kind") == "ArtificialSsaSlot"
+    _is_ssa_slot = isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "ArtificialSsaSlot"
     _wsig = fo4_state._SSA_WIDTH_SIG[-1] if fo4_state._SSA_WIDTH_SIG else 0
     nid = id(node)
     if _wsig != 0 and not _is_ssa_slot:
@@ -2703,7 +2704,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         if cached is not None: return cached
     # W22 A1 (log-only instrument): a real (first-visit) width probe.
     fo4_state._W22["width_probes"] += 1
-    if isinstance(node, dict) and node.get("kind", "") in _NW_ONE_BIT_RESULT_KINDS:
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind", "") in _NW_ONE_BIT_RESULT_KINDS:
         fo4_state._LAST_NODE_WIDTH_DEFAULTED[0] = False
         if _wsig == 0 or len(fo4_state._NODE_WIDTH_CACHE) < 65536:
             fo4_state._NODE_WIDTH_CACHE[_wkey] = 1
@@ -2711,7 +2712,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     _nw_nk = None
     elab_id = id(elaborator_inst_map)
     if (not _is_ssa_slot and not fo4_state._SSA_WIDTH_STACK
-            and fo4_state._WIDTH_DUMP is None and isinstance(node, dict)
+            and fo4_state._WIDTH_DUMP is None and isinstance(node, synth_ir.AST_NODE_TYPES)
             and not any(k.startswith("__") for k in node)):
         _nk = node.get("kind", "")
         if _nk == "IdentifierName":
@@ -2755,7 +2756,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     p_memo = fo4_state._NODE_PROBE_CACHE
 
     def _contains_mux_expr(root):
-        if not isinstance(root, (dict, list)):
+        if not isinstance(root, synth_ir.AST_CONTAINER_TYPES):
             return False
         rid = id(root)
         cached_m = mux_memo.get(rid)
@@ -2780,7 +2781,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                     continue
                 in_progress.add(cid)
                 cycle_flags.append(False)
-                if isinstance(cur, dict):
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
                     if cur.get("kind", "") in (
                         "ConditionalExpression", "ArtificialMux",
                         "ArtificialCoverMax", "InlinedStructReturn",
@@ -2794,10 +2795,10 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                         continue
                     children = [
                         vv for kk, vv in cur.items()
-                        if kk not in _SKIP_META_KEYS and isinstance(vv, (dict, list))
+                        if kk not in _SKIP_META_KEYS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES)
                     ]
                 else:
-                    children = [it for it in cur if isinstance(it, (dict, list))]
+                    children = [it for it in cur if isinstance(it, synth_ir.AST_CONTAINER_TYPES)]
                 frames.append((1, (cid, cur, len(children))))
                 for ch in reversed(children):
                     frames.append((0, ch))
@@ -2819,7 +2820,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         return bool(val_stack and val_stack[-1])
 
     def _first_wide_sig(root):
-        if not isinstance(root, dict):
+        if not isinstance(root, synth_ir.AST_NODE_TYPES):
             return 0
         gen0 = fo4_state._W1_GENERATION[0]
         rk = (id(root), elab_id, gen0)
@@ -2833,7 +2834,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         while frames:
             st, cur = frames.pop()
             if st == 0:
-                if not isinstance(cur, dict):
+                if not isinstance(cur, synth_ir.AST_NODE_TYPES):
                     val_stack.append(0)
                     continue
                 cid = id(cur)
@@ -2862,11 +2863,11 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 for kk, vv in cur.items():
                     if kk in _SIG_SKIP_KEYS:
                         continue
-                    if isinstance(vv, dict):
+                    if isinstance(vv, synth_ir.AST_NODE_TYPES):
                         children.append(vv)
                     elif isinstance(vv, list):
                         for it in vv:
-                            if isinstance(it, dict):
+                            if isinstance(it, synth_ir.AST_NODE_TYPES):
                                 children.append(it)
                 if not children:
                     if fo4_state._W1_GENERATION[0] == gen_entry:
@@ -2904,7 +2905,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
     p_cycles = []
 
     def probe(n):
-        if not isinstance(n, dict):
+        if not isinstance(n, synth_ir.AST_NODE_TYPES):
             return 0
         if n.get("kind") == "ArtificialSsaSlot":
             _sid = (n.get("slot_tag") or {}).get("text", "")
@@ -2945,13 +2946,13 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
         # `1'(x == y)` still register as 1-bit-result expressions.
         if kind == "ParenthesizedExpression":
             inner = n.get("expression") or n.get("expr") or {}
-            return probe(inner) if isinstance(inner, dict) else 0
+            return probe(inner) if isinstance(inner, synth_ir.AST_NODE_TYPES) else 0
         if kind == "CastExpression":
             inner = n.get("expression") or n.get("expr") or n.get("right") or {}
-            return probe(inner) if isinstance(inner, dict) else 0
+            return probe(inner) if isinstance(inner, synth_ir.AST_NODE_TYPES) else 0
         if kind == "SignedCastExpression":
             inner = n.get("inner") or n.get("expression") or n.get("expr") or {}
-            return probe(inner) if isinstance(inner, dict) else 0
+            return probe(inner) if isinstance(inner, synth_ir.AST_NODE_TYPES) else 0
         if kind == "InvocationExpression":
             _sfn = _extract_sys_name(n.get("left"))
             if _sfn in ("$onehot", "$onehot0"):
@@ -2966,7 +2967,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             fo4_state._SSA_WIDTH_SIG.append(_parent_wsig)
             try:
                 for _bnd in (n.get("bindings") or ()):
-                    if not isinstance(_bnd, dict):
+                    if not isinstance(_bnd, synth_ir.AST_NODE_TYPES):
                         continue
                     _sid = (_bnd.get("slot_tag") or {}).get("text", "")
                     if _sid:
@@ -3001,7 +3002,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             if dw > 0:
                 return dw
             best = 0
-            if isinstance(n.get("base_expr"), dict):
+            if isinstance(n.get("base_expr"), synth_ir.AST_NODE_TYPES):
                 best = max(best, probe(n.get("base_expr")))
             for fv in (n.get("fields") or {}).values():
                 fw = probe(fv)
@@ -3016,7 +3017,10 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             if not sels:
                 return probe(n.get("expr"))
             if arr_dims > 0 and len(sels) > arr_dims:
-                tail = {"kind": "ArtificialExprSelect", "selectors": sels[arr_dims:]}
+                tail = synth_ir.ArtificialExprSelect(
+                    provenance=synth_ir.Provenance.WIDTH_TAIL_SELECT,
+                    selectors=sels[arr_dims:],
+                )
                 ps_w = _part_select_width(tail)
                 if ps_w > 0:
                     return ps_w
@@ -3079,9 +3083,9 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             for k, v in n.items():
                 if k in ("kind", "operator", "operatorToken", "type", "attributes",
                          "openBrace", "closeBrace", "comma"): continue
-                items = v if isinstance(v, list) else [v] if isinstance(v, dict) else []
+                items = v if isinstance(v, list) else [v] if isinstance(v, synth_ir.AST_NODE_TYPES) else []
                 for it in items:
-                    if isinstance(it, dict):
+                    if isinstance(it, synth_ir.AST_NODE_TYPES):
                         total += probe(it)
             return total
         # Sized integer literal: extract bit-width from "3'b0", "4'd4"
@@ -3117,7 +3121,7 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
                 w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, full_name)
                 if w > 1: return w
             right = n.get("right") or n.get("name") or n.get("member")
-            if isinstance(right, dict):
+            if isinstance(right, synth_ir.AST_NODE_TYPES):
                 right_name = extract_single_name(right)
                 if right_name:
                     w = delay_memo._ACTIVE_SERVICES[0].get_bit_width_from_elaborator(elaborator_inst_map, right_name)
@@ -3172,12 +3176,12 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             best = _decl_node_width(n)
             for k, v in n.items():
                 if k in _SKIP_META_KEYS: continue
-                if isinstance(v, dict):
+                if isinstance(v, synth_ir.AST_NODE_TYPES):
                     bw = probe(v)
                     if bw > best: best = bw
                 elif isinstance(v, list):
                     for it in v:
-                        if isinstance(it, dict):
+                        if isinstance(it, synth_ir.AST_NODE_TYPES):
                             bw = probe(it)
                             if bw > best: best = bw
             return best
@@ -3187,12 +3191,12 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             return max(_dw, _fw)
         for k, v in n.items():
             if k in _SKIP_META_KEYS: continue
-            if isinstance(v, dict):
+            if isinstance(v, synth_ir.AST_NODE_TYPES):
                 w = probe(v)
                 if w > 1: return w
             elif isinstance(v, list):
                 for it in v:
-                    if isinstance(it, dict):
+                    if isinstance(it, synth_ir.AST_NODE_TYPES):
                         w = probe(it)
                         if w > 1: return w
         return 0
@@ -3398,7 +3402,7 @@ def _ids_in_node(node):
     (never consulted for billing)."""
     out = []
     def _walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "IdentifierName":
                 ident = n.get("identifier", {})
                 nm = ident.get("text", "") if isinstance(ident, dict) else ""
@@ -3416,7 +3420,7 @@ def _expr_ident_leaves(node):
     """Collect a superset of bare identifier leaf names referenced inside a const-fold AST node."""
     out = []
     def _walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k in ("IdentifierName", "IdentifierSelectName"):
                 ident = n.get("identifier", {})
@@ -3431,11 +3435,11 @@ def _expr_ident_leaves(node):
                 if nm:
                     out.append(nm.rsplit(".", 1)[-1] if "." in nm else nm)
             for kk, v in n.items():
-                if kk != "trivia" and isinstance(v, (dict, list)):
+                if kk != "trivia" and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     _walk(v)
         elif isinstance(n, list):
             for it in n:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     _walk(it)
     _walk(node)
     return out
@@ -3474,19 +3478,19 @@ def _part_select_width(node):
     group as a single-element select, which on `arr[hi:lo]` collapses to
     the element width (1b for a packed vector) and then reduction OR /
     width-driven delay calc under-charges the resulting stage."""
-    if not isinstance(node, dict): return 0
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return 0
     sels = []
     k = node.get("kind", "")
     if k in ("IdentifierSelectName", "ArtificialExprSelect", "ArtificialExprMember"):
         sels = node.get("selectors", []) or []
     elif k in ("ElementSelectExpression", "ElementSelect"):
         s = node.get("select") or node.get("selector")
-        if isinstance(s, dict): sels = [s]
+        if isinstance(s, synth_ir.AST_NODE_TYPES): sels = [s]
     if not sels: return 0
     last = sels[-1]
-    if not isinstance(last, dict): return 0
+    if not isinstance(last, synth_ir.AST_NODE_TYPES): return 0
     inner = last.get("selector", last) if last.get("kind") == "ElementSelect" else last
-    if not isinstance(inner, dict): return 0
+    if not isinstance(inner, synth_ir.AST_NODE_TYPES): return 0
     ik = inner.get("kind", "")
     if ik in ("SimpleRangeSelect", "RangeSelect"):
         _safe_pm = _safe_param_map()
@@ -3608,19 +3612,19 @@ def _has_part_select(node):
     """Return True if `node`'s outermost selector is a range/part-select.
     Used to decide whether to fall back to the parent signal's width when
     the bounds aren't statically evaluable (e.g. genvar-driven slice)."""
-    if not isinstance(node, dict): return False
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return False
     sels = []
     k = node.get("kind", "")
     if k in ("IdentifierSelectName", "ArtificialExprSelect", "ArtificialExprMember"):
         sels = node.get("selectors", []) or []
     elif k in ("ElementSelectExpression", "ElementSelect"):
         s = node.get("select") or node.get("selector")
-        if isinstance(s, dict): sels = [s]
+        if isinstance(s, synth_ir.AST_NODE_TYPES): sels = [s]
     if not sels: return False
     last = sels[-1]
-    if not isinstance(last, dict): return False
+    if not isinstance(last, synth_ir.AST_NODE_TYPES): return False
     inner = last.get("selector", last) if last.get("kind") == "ElementSelect" else last
-    if not isinstance(inner, dict): return False
+    if not isinstance(inner, synth_ir.AST_NODE_TYPES): return False
     return inner.get("kind", "") in (
         "SimpleRangeSelect", "RangeSelect",
         "AscendingRangeSelect", "DescendingRangeSelect",
@@ -3635,7 +3639,7 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
     delay recursion when we can statically prove constness.
 
     Bounded recursion (12) keeps pathological trees safe."""
-    if _depth > 12 or not isinstance(node, dict): return False
+    if _depth > 12 or not isinstance(node, synth_ir.AST_NODE_TYPES): return False
 
     kind = node.get("kind", "")
     if kind == "ArtificialSsaSlot":
@@ -3713,7 +3717,7 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
         return rv
 
     left = node.get("left"); right = node.get("right"); operand = node.get("operand")
-    if isinstance(left, dict) and isinstance(right, dict):
+    if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         op_tok = node.get("operatorToken", {})
         op_text = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or "")
         if op_text in fo4_state._BINOP_TEXTS:
@@ -3724,7 +3728,7 @@ def _node_is_const_subtree(node, elaborator_inst_map, _depth=0):
         fo4_state._NODE_CONST_CACHE[nid] = False
         return False
 
-    if isinstance(operand, dict):
+    if isinstance(operand, synth_ir.AST_NODE_TYPES):
         op_tok = node.get("operatorToken", {})
         op_text = get_text_safe(op_tok) if op_tok else (node.get("operator", "") or "")
         unary_ops = ("+", "-", "~", "!", "|", "&", "^", "~|", "~&", "~^")
@@ -3750,7 +3754,7 @@ def _operand_snippet(node, _qualified=False, _keying=False, _cdepth=0):
     expressions that share a first leaf don't both collapse to that leaf; pass
     `_keying=True` to suppress this (for the few callers that use the result as
     a decision key, so their behaviour is provably unchanged by the display)."""
-    if not isinstance(node, dict): return "..."
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return "..."
     _sk = (id(node), _qualified, _keying, _cdepth)
     _sc = fo4_state._NODE_SNIPPET_CACHE.get(_sk)
     if _sc is not None and _sc[0] is node:
@@ -3776,12 +3780,12 @@ def _operand_snippet_body(node, _qualified=False, _keying=False, _cdepth=0):
         if "expressions" in node:
             operand_lists.append(node.get("expressions") or [])
         inner = node.get("concatenation")
-        if isinstance(inner, dict) and "expressions" in inner:
+        if isinstance(inner, synth_ir.AST_NODE_TYPES) and "expressions" in inner:
             operand_lists.append(inner.get("expressions") or [])
         snips = []
         for lst in operand_lists:
             for it in lst:
-                if isinstance(it, dict) and it.get("kind") not in ("Comma", "Token"):
+                if isinstance(it, synth_ir.AST_NODE_TYPES) and it.get("kind") not in ("Comma", "Token"):
                     snips.append(_operand_snippet(it, _qualified=_qualified, _keying=_keying, _cdepth=_cdepth))
                     if len(snips) > 4:
                         break
@@ -3862,9 +3866,9 @@ def _compound_snippet(node, k, _qualified, _cdepth):
         if _cdepth >= fo4_state._SNIPPET_MAX_CDEPTH:
             return "(... ? ... : ...)"
         pred = node.get("predicate")
-        if isinstance(pred, dict) and pred.get("kind") == "ConditionalPredicate":
+        if isinstance(pred, synth_ir.AST_NODE_TYPES) and pred.get("kind") == "ConditionalPredicate":
             conds = pred.get("conditions", []) or []
-            pred = conds[0].get("expr", pred) if (conds and isinstance(conds[0], dict)) else pred
+            pred = conds[0].get("expr", pred) if (conds and isinstance(conds[0], synth_ir.AST_NODE_TYPES)) else pred
         ps = _operand_snippet(pred, _qualified=_qualified, _cdepth=_cdepth + 1)
         ls = _operand_snippet(node.get("left"), _qualified=_qualified, _cdepth=_cdepth + 1)
         rs = _operand_snippet(node.get("right"), _qualified=_qualified, _cdepth=_cdepth + 1)
@@ -3873,7 +3877,7 @@ def _compound_snippet(node, k, _qualified, _cdepth):
         ot = node.get("operatorToken")
         op = get_text_safe(ot) if isinstance(ot, dict) else ""
         l, r = node.get("left"), node.get("right")
-        if op in fo4_state._BINOP_TEXTS and isinstance(l, dict) and isinstance(r, dict):
+        if op in fo4_state._BINOP_TEXTS and isinstance(l, synth_ir.AST_NODE_TYPES) and isinstance(r, synth_ir.AST_NODE_TYPES):
             if _cdepth >= fo4_state._SNIPPET_MAX_CDEPTH:
                 return f"(... {op} ...)"
             ls = _operand_snippet(l, _qualified=_qualified, _cdepth=_cdepth + 1)
@@ -3911,12 +3915,12 @@ def _sig_operand(node):
 def _sig_ternary(node):
     """`(pred ? left : right)` for a ConditionalExpression mux stage."""
     pred_node = node.get("predicate")
-    if isinstance(pred_node, dict):
+    if isinstance(pred_node, synth_ir.AST_NODE_TYPES):
         pred_inner = pred_node
         # ConditionalPredicate wraps a list of ConditionalPattern; pick the first expr.
         if pred_node.get("kind") == "ConditionalPredicate":
             conds = pred_node.get("conditions", []) or []
-            if conds and isinstance(conds[0], dict):
+            if conds and isinstance(conds[0], synth_ir.AST_NODE_TYPES):
                 pred_inner = conds[0].get("expr", pred_node)
         pred_snip = _operand_snippet(pred_inner)
     else:
@@ -3931,13 +3935,13 @@ def _mux_signal(sels, brs, label):
     blank for intermediate Mux stages. Prefer the select expression(s); fall
     back to a branch summary."""
     if sels:
-        snips = [_operand_snippet(s) for s in sels[:3] if isinstance(s, dict)]
+        snips = [_operand_snippet(s) for s in sels[:3] if isinstance(s, synth_ir.AST_NODE_TYPES)]
         snips = [s for s in snips if s and s != "..."]
         if snips:
             suffix = " ..." if len(sels) > 3 else ""
             return f"[{label}: {', '.join(snips)}{suffix}]"
     if brs:
-        snips = [_operand_snippet(b) for b in brs[:2] if isinstance(b, dict)]
+        snips = [_operand_snippet(b) for b in brs[:2] if isinstance(b, synth_ir.AST_NODE_TYPES)]
         snips = [s for s in snips if s and s != "..."]
         if snips:
             suffix = " ..." if len(brs) > 2 else ""
@@ -4154,7 +4158,7 @@ def _hotspot_wrap(label, fn):
                 ctx = ""
                 if args:
                     a0 = args[0]
-                    if isinstance(a0, dict):
+                    if isinstance(a0, synth_ir.AST_NODE_TYPES):
                         ctx = f" kind={a0.get('kind', '?')!r}"
                     elif isinstance(a0, str):
                         ctx = f" arg0={a0[:80]!r}"
@@ -4187,7 +4191,7 @@ def _node_binop_text(n):
     kinds (BinaryOrExpression/BinaryAndExpression) and the generic
     BinaryExpression(operatorToken). '' if not a binary op. Mirrors the local
     _binop_op_text used in the AOI dispatch."""
-    if not isinstance(n, dict): return ""
+    if not isinstance(n, synth_ir.AST_NODE_TYPES): return ""
     k = n.get("kind", "")
     if k == "BinaryOrExpression":  return "|"
     if k == "BinaryAndExpression": return "&"
@@ -4209,11 +4213,11 @@ def _eq_const_operand(node):
     # Unwrap parens/casts: `is_svd = (sig == const)` and enum casts wrap the
     # comparison, so the OR operand is a ParenthesizedExpression, not the `==`.
     for _ in range(6):
-        if isinstance(node, dict) and node.get("kind") in ("ParenthesizedExpression", "CastExpression", "SignedCastExpression"):
+        if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") in ("ParenthesizedExpression", "CastExpression", "SignedCastExpression"):
             node = node.get("inner") or node.get("expression") or node.get("expr") or node.get("right") or {}
         else:
             break
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return None
     k = node.get("kind", "")
     op_tok = node.get("operatorToken", {})
@@ -4222,7 +4226,7 @@ def _eq_const_operand(node):
     if not is_eq:
         return None
     l, r = node.get("left"), node.get("right")
-    if not isinstance(l, dict) or not isinstance(r, dict):
+    if not isinstance(l, synth_ir.AST_NODE_TYPES) or not isinstance(r, synth_ir.AST_NODE_TYPES):
         return None
     lc = _eval_const_int_scoped(l)
     rc = _eval_const_int_scoped(r)

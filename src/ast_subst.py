@@ -4,6 +4,7 @@ import re
 import logging
 import copy
 import fo4_state
+import synth_ir
 import ast_decl
 from types import MappingProxyType
 from utils import (
@@ -53,15 +54,15 @@ def _has_loop_generate(mod_json):
     stack = [mod_json]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind") == "LoopGenerate":
                 return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -73,7 +74,7 @@ def _has_param_for_loop(mod_json):
     stack = [mod_json]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k in ("ForLoopStatement", "LoopStatement", "DoWhileStatement"):
                 has_for = True
@@ -82,11 +83,11 @@ def _has_param_for_loop(mod_json):
             if has_for and has_param:
                 return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -102,15 +103,15 @@ def _collect_gen_local_signals(members, block):
     stack = [block]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind") == "HierarchyInstantiation":
                 return [], False
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     local_sigs = []
     seen = set()
@@ -142,19 +143,19 @@ def _collect_gen_local_signals(members, block):
         check_stack = list(members) if isinstance(members, list) else []
         while check_stack:
             cur = check_stack.pop()
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 ck = cur.get("kind", "")
-                if ck == "LoopGenerate" and isinstance(cur.get("block"), dict):
+                if ck == "LoopGenerate" and isinstance(cur.get("block"), synth_ir.AST_NODE_TYPES):
                     loop_blocks.add(id(cur["block"]))
                 elif ck == "GenerateBlock" and id(cur) not in loop_blocks:
                     if ast_decl._gen_direct_decl_names(cur.get("members")) & local_set:
                         return [], False
                 for v in cur.values():
-                    if isinstance(v, (dict, list)):
+                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                         check_stack.append(v)
             elif isinstance(cur, list):
                 for it in cur:
-                    if isinstance(it, (dict, list)):
+                    if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                         check_stack.append(it)
     return local_sigs, bool(local_sigs)
 
@@ -166,13 +167,13 @@ def _gen_shadows_locals(node, local_names):
     stack = [node]
     while stack:
         n = stack.pop()
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "GenerateBlock" and (
                     ast_decl._gen_direct_decl_names(n.get("members")) & local_names):
                 return True
-            stack.extend(v for v in n.values() if isinstance(v, (dict, list)))
+            stack.extend(v for v in n.values() if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
         elif isinstance(n, list):
-            stack.extend(v for v in n if isinstance(v, (dict, list)))
+            stack.extend(v for v in n if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
     return False
 
 
@@ -182,7 +183,7 @@ def _gen_subst_locals(node, subst, local_names, nonfold_ids=None, cow=False):
         if cow:
             out_l = None
             for idx, i in enumerate(node):
-                if isinstance(i, (dict, list)):
+                if isinstance(i, synth_ir.AST_CONTAINER_TYPES):
                     ni = _gen_subst_locals(i, subst, local_names, nonfold_ids=nonfold_ids, cow=True)
                     if ni is not i:
                         if out_l is None:
@@ -193,7 +194,7 @@ def _gen_subst_locals(node, subst, local_names, nonfold_ids=None, cow=False):
                 elif out_l is not None:
                     out_l.append(i)
             return node if out_l is None else out_l
-        return [_gen_subst_locals(i, subst, local_names, nonfold_ids=nonfold_ids, cow=False) if isinstance(i, (dict, list)) else i
+        return [_gen_subst_locals(i, subst, local_names, nonfold_ids=nonfold_ids, cow=False) if isinstance(i, synth_ir.AST_CONTAINER_TYPES) else i
                 for i in node]
     if not local_names or not _gen_shadows_locals(node, local_names):
         return _substitute_idents(node, subst, nonfold_ids=nonfold_ids, _has_brk_keys=False, cow=cow)
@@ -205,17 +206,19 @@ def _gen_subst_locals(node, subst, local_names, nonfold_ids=None, cow=False):
     if cow:
         out = None
         for k, v in node.items():
-            if isinstance(v, (dict, list)):
+            if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                 nv = _gen_subst_locals(v, subst, local_names, nonfold_ids=nonfold_ids, cow=True)
                 if nv is not v:
                     if out is None:
-                        out = dict(node)
+                        out = synth_ir.shallow_copy(node)
                     out[k] = nv
         return node if out is None else out
-    out = {}
+    out = node.copy() if isinstance(node, synth_ir.SynthNode) else {}
     for k, v in node.items():
+        if isinstance(node, synth_ir.SynthNode) and k == "kind":
+            continue
         out[k] = (_gen_subst_locals(v, subst, local_names, nonfold_ids=nonfold_ids, cow=False)
-                  if isinstance(v, (dict, list)) else v)
+                  if isinstance(v, synth_ir.AST_CONTAINER_TYPES) else v)
     return out
 
 
@@ -237,7 +240,7 @@ def _register_gen_mangled_r3(local_sigs, scope_tag, members, eff_cm, cur_mod, bl
         if isinstance(_mit, dict) and _mit.get("kind") in ("DataDeclaration", "NetDeclaration"):
             _mty = _mit.get("type")
             for _mdcl in (_mit.get("declarators") or ()):
-                if isinstance(_mdcl, dict):
+                if isinstance(_mdcl, synth_ir.AST_NODE_TYPES):
                     _mnm = ((_mdcl.get("name") or {}).get("text")) or ""
                     if _mnm in local_sigs:
                         _decl_tys[_mnm] = (_mty, len(_mdcl.get("dimensions") or []))
@@ -258,7 +261,7 @@ def _register_gen_mangled_r3(local_sigs, scope_tag, members, eff_cm, cur_mod, bl
                     _tent = _td_map[_raw_tn]
                     _tbw = (
                         _tent["dims"][0]
-                        if isinstance(_tent, dict) and _tent.get("k") == "alias"
+                        if isinstance(_tent, synth_ir.AST_NODE_TYPES) and _tent.get("k") == "alias"
                         and _tent.get("dims") and len(_tent["dims"]) == 1
                         else None
                     )
@@ -296,7 +299,7 @@ def _block_has_const_for_features(node):
     stack = [node]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k == "ForLoopStatement":
                 has_for = True
@@ -309,11 +312,11 @@ def _block_has_const_for_features(node):
             if (has_for and has_feat) or (has_while and (has_feat or has_decl)):
                 return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -328,7 +331,7 @@ _SEL_IDENT_SKIP_KEYS = frozenset((
 
 def _ast_expr_uses_any_ident(node, names=None):
     """True iff expression AST `node` references any ident in `names` (or any ident if None)."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return False
     stack = [(node, False)]
     visited = set()
@@ -336,10 +339,10 @@ def _ast_expr_uses_any_ident(node, names=None):
         cur, in_member = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append((it, in_member))
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         vkey = (id(cur), in_member)
         if vkey in visited:
@@ -358,57 +361,57 @@ def _ast_expr_uses_any_ident(node, names=None):
                 if nm and (names is None or nm in names):
                     return True
             sels = cur.get("selectors")
-            if isinstance(sels, (dict, list)):
+            if isinstance(sels, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((sels, False))
             continue
         if ck in ("ScopedName", "ClassScopedName"):
             sep_node = cur.get("separator")
             is_scope_res = ck == "ClassScopedName" or (
-                isinstance(sep_node, dict) and (
+                isinstance(sep_node, synth_ir.AST_NODE_TYPES) and (
                     sep_node.get("text") == "::" or sep_node.get("kind") == "DoubleColon"
                 )
             )
             if not is_scope_res:
                 left = cur.get("left")
-                if isinstance(left, (dict, list)):
+                if isinstance(left, synth_ir.AST_CONTAINER_TYPES):
                     stack.append((left, in_member))
             right = cur.get("right")
-            if isinstance(right, (dict, list)):
+            if isinstance(right, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((right, True))
             continue
         if ck in ("ElementSelectExpression", "ElementSelect"):
             sel = cur.get("selector")
-            if isinstance(sel, (dict, list)):
+            if isinstance(sel, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((sel, False))
             base = cur.get("left") or cur.get("value") or cur.get("expr")
-            if isinstance(base, (dict, list)):
+            if isinstance(base, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((base, in_member))
             continue
         if ck == "MemberAccessExpression":
             base = cur.get("value") or cur.get("expression") or cur.get("expr") or cur.get("left")
-            if isinstance(base, (dict, list)):
+            if isinstance(base, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((base, in_member))
             continue
         if ck == "InvocationExpression":
             args = cur.get("arguments")
-            if isinstance(args, (dict, list)):
+            if isinstance(args, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((args, False))
             continue
         if ck in ("NamedArgument", "NamedPortConnection"):
             ex = cur.get("expr")
-            if isinstance(ex, (dict, list)):
+            if isinstance(ex, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((ex, False))
             continue
         if ck in ("CastExpression", "SignedCastExpression"):
             for key in ("left", "right", "expression", "expr", "inner"):
                 val = cur.get(key)
-                if isinstance(val, (dict, list)):
+                if isinstance(val, synth_ir.AST_CONTAINER_TYPES):
                     stack.append((val, in_member))
             continue
         for key, val in cur.items():
             if key in _SEL_IDENT_SKIP_KEYS:
                 continue
-            if isinstance(val, (dict, list)):
+            if isinstance(val, synth_ir.AST_CONTAINER_TYPES):
                 stack.append((val, in_member))
     return False
 
@@ -419,7 +422,7 @@ def _iter_signal_selectors(node):
     visited = set()
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in visited:
@@ -428,41 +431,41 @@ def _iter_signal_selectors(node):
         ck = cur.get("kind", "")
         if ck == "IdentifierSelectName":
             for sel in (cur.get("selectors") or ()):
-                if isinstance(sel, dict) and sel.get("kind", "") != "MemberSelect":
+                if isinstance(sel, synth_ir.AST_NODE_TYPES) and sel.get("kind", "") != "MemberSelect":
                     yield sel
             continue
         if ck in ("ElementSelectExpression", "ElementSelect"):
             sel = cur.get("selector")
-            if isinstance(sel, dict):
+            if isinstance(sel, synth_ir.AST_NODE_TYPES):
                 yield sel
             nxt = cur.get("left") or cur.get("value") or cur.get("expr")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 stack.append(nxt)
             continue
         if ck == "MemberAccessExpression":
             nxt = cur.get("value") or cur.get("expression") or cur.get("expr") or cur.get("left")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 stack.append(nxt)
             continue
         if ck == "ScopedName":
             sep_node = cur.get("separator")
-            is_scope_res = isinstance(sep_node, dict) and (
+            is_scope_res = isinstance(sep_node, synth_ir.AST_NODE_TYPES) and (
                 sep_node.get("text") == "::" or sep_node.get("kind") == "DoubleColon"
             )
             r = cur.get("right")
             l = cur.get("left")
-            if isinstance(r, dict):
+            if isinstance(r, synth_ir.AST_NODE_TYPES):
                 stack.append(r)
-            if not is_scope_res and isinstance(l, dict):
+            if not is_scope_res and isinstance(l, synth_ir.AST_NODE_TYPES):
                 stack.append(l)
             continue
 
 
 def _ast_node_has_folded_sym_select(node):
     """True iff any selector of signal AST `node` contains a `__folded_sym` literal."""
-    if isinstance(node, dict) and node.get("kind") == "IdentifierName":
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "IdentifierName":
         return False
-    if isinstance(node, dict) and node.get("kind") == "IdentifierSelectName":
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "IdentifierSelectName":
         sels = node.get("selectors")
         if isinstance(sels, list) and len(sels) == 1:
             es = sels[0]
@@ -478,10 +481,10 @@ def _ast_node_has_folded_sym_select(node):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in visited:
@@ -490,7 +493,7 @@ def _ast_node_has_folded_sym_select(node):
         if cur.get("__folded_sym"):
             return True
         for val in cur.values():
-            if isinstance(val, (dict, list)):
+            if isinstance(val, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(val)
     return False
 
@@ -508,7 +511,7 @@ def _signal_node_selectors_use_any_ident(node, names):
 def _collect_select_signals_where(node, pred, descend_selectors=False, _depth=0, _visited=None, _out=None):
     """Collect get_node_name strings of signal leaves in `node` satisfying `pred(sig_node)`."""
     out = [] if _out is None else _out
-    if _depth > fo4_state._NAME_MAX_DEPTH or not isinstance(node, dict):
+    if _depth > fo4_state._NAME_MAX_DEPTH or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return out
     kind = node.get("kind", "")
     if not kind or kind == "IdentifierName" or kind in _SUBST_LEAF_KINDS:
@@ -542,13 +545,13 @@ def _collect_select_signals_where(node, pred, descend_selectors=False, _depth=0,
     for k, v in node.items():
         if k in _SUBST_SKIP_KEYS or k in ("kind", "operator", "attributes", "type", "selector", "name", "key", "port", "port_name"):
             continue
-        if isinstance(v, dict):
+        if isinstance(v, synth_ir.AST_NODE_TYPES):
             if "text" in v or v.get("kind", "") in _SUBST_LEAF_KINDS:
                 continue
             _collect_select_signals_where(v, pred, descend_selectors, _depth + 1, _visited, out)
         elif isinstance(v, list):
             for item in v:
-                if isinstance(item, dict):
+                if isinstance(item, synth_ir.AST_NODE_TYPES):
                     if "text" in item or item.get("kind", "") in _SUBST_LEAF_KINDS:
                         continue
                     _collect_select_signals_where(item, pred, descend_selectors, _depth + 1, _visited, out)
@@ -557,7 +560,7 @@ def _collect_select_signals_where(node, pred, descend_selectors=False, _depth=0,
 
 def _collect_select_ident_signals(node, names, _visited=None):
     """Collect signal keys whose selector AST references any identifier in `names`."""
-    if not names or not isinstance(node, dict):
+    if not names or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return []
     return _collect_select_signals_where(
         node,
@@ -569,7 +572,7 @@ def _collect_select_ident_signals(node, names, _visited=None):
 
 def _collect_folded_select_signals(node, _visited=None):
     """Collect signal keys whose selector AST carries any folded identifier-bearing literal."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return []
     if node.get("kind") == "IdentifierSelectName":
         sels = node.get("selectors")
@@ -579,7 +582,7 @@ def _collect_folded_select_signals(node, _visited=None):
                 sl = es.get("selector")
                 if isinstance(sl, dict) and sl.get("kind") == "BitSelect":
                     ex = sl.get("expr")
-                    if (isinstance(ex, dict)
+                    if (isinstance(ex, synth_ir.AST_NODE_TYPES)
                             and ex.get("kind") == "IntegerLiteralExpression"
                             and "__folded_sym" not in ex):
                         return []
@@ -638,7 +641,7 @@ def _fold_const_selects(node, const_map, param_types=None):
             elif out_l is not None:
                 out_l.append(x)
         return node if out_l is None else out_l
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return node
     k = node.get("kind", "")
     if not k or k in _FOLD_LEAF_KINDS or "text" in node:
@@ -646,7 +649,7 @@ def _fold_const_selects(node, const_map, param_types=None):
     if k == "ArtificialExprSelect":
         base_expr = node.get("expr")
         sels = node.get("selectors")
-        if (isinstance(base_expr, dict)
+        if (isinstance(base_expr, synth_ir.AST_NODE_TYPES)
                 and base_expr.get("kind") in (
                     "IntegerLiteralExpression",
                     "IntegerVectorExpression",
@@ -657,7 +660,7 @@ def _fold_const_selects(node, const_map, param_types=None):
             sel = sels[0].get("selector")
             if isinstance(sel, dict) and sel.get("kind") == "BitSelect":
                 sel_expr = sel.get("expr")
-                if (isinstance(sel_expr, dict)
+                if (isinstance(sel_expr, synth_ir.AST_NODE_TYPES)
                         and "__orig_src" not in base_expr and "__folded_sym" not in base_expr
                         and "__orig_src" not in sel_expr and "__folded_sym" not in sel_expr):
                     base_info = _sv_parse_lit(base_expr)
@@ -669,31 +672,31 @@ def _fold_const_selects(node, const_map, param_types=None):
                             return ast_decl._typed_int_literal_node((base_u >> idx_v) & 1, (1, False))
     if k == "BitSelect":
         expr = node.get("expr")
-        if isinstance(expr, dict):
+        if isinstance(expr, synth_ir.AST_NODE_TYPES):
             if ast_decl._is_canon_int_lit(expr):
                 return node
             val = ast_decl._eval_select_index(expr, const_map, param_types)
             if val is not None:
-                out = dict(node)
+                out = synth_ir.shallow_copy(node)
                 out["expr"] = _stamp_folded_select_lit(expr, val)
                 return out
     if k in ast_decl._RANGE_SELECT_KINDS:
         out = None
         for side in ("left", "right"):
             ep = node.get(side)
-            if isinstance(ep, dict):
+            if isinstance(ep, synth_ir.AST_NODE_TYPES):
                 if ast_decl._is_canon_int_lit(ep):
                     continue
                 val = ast_decl._eval_select_index(ep, const_map, param_types)
                 if val is not None:
                     if out is None:
-                        out = dict(node)
+                        out = synth_ir.shallow_copy(node)
                     out[side] = _stamp_folded_select_lit(ep, val)
                 else:
                     sub_ep = _fold_const_selects(ep, const_map, param_types)
                     if sub_ep is not ep:
                         if out is None:
-                            out = dict(node)
+                            out = synth_ir.shallow_copy(node)
                         out[side] = sub_ep
         return node if out is None else out
     if const_map and k == "SequentialBlockStatement":
@@ -703,7 +706,7 @@ def _fold_const_selects(node, const_map, param_types=None):
             cur_pt = param_types
             new_items = None
             for idx, it in enumerate(items):
-                decl_names = ast_decl._direct_block_decl_names(it) if isinstance(it, dict) else set()
+                decl_names = ast_decl._direct_block_decl_names(it) if isinstance(it, synth_ir.AST_NODE_TYPES) else set()
                 if decl_names:
                     cur_cm = ast_decl._strip_shadow(cur_cm, decl_names)
                     cur_pt = ast_decl._strip_shadow(cur_pt, decl_names)
@@ -716,7 +719,7 @@ def _fold_const_selects(node, const_map, param_types=None):
                     new_items.append(it)
             if new_items is None:
                 return node
-            out = dict(node)
+            out = synth_ir.shallow_copy(node)
             out["items"] = new_items
             return out
     if const_map and k == "ForLoopStatement":
@@ -727,12 +730,12 @@ def _fold_const_selects(node, const_map, param_types=None):
             cur_cm = const_map
             cur_pt = param_types
             for idx, init_n in enumerate(init_list):
-                if isinstance(init_n, dict):
+                if isinstance(init_n, synth_ir.AST_NODE_TYPES):
                     ik = init_n.get("kind", "")
                     nms = []
                     if ik == "ForVariableDeclaration":
                         decl = init_n.get("declarator") or init_n.get("declarators")
-                        decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, dict) else []
+                        decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, synth_ir.AST_NODE_TYPES) else []
                         for dec in decls:
                             if isinstance(dec, dict) and dec.get("kind") != "Comma":
                                 nm = get_text_safe(dec.get("name"))
@@ -754,32 +757,32 @@ def _fold_const_selects(node, const_map, param_types=None):
                 elif new_inits is not None:
                     new_inits.append(init_n)
         stmt = node.get("statement")
-        if isinstance(stmt, dict):
+        if isinstance(stmt, synth_ir.AST_NODE_TYPES):
             shadow |= ast_decl._loop_body_decl_names(stmt)
         if shadow:
             inner_cm = ast_decl._strip_shadow(const_map, shadow)
             inner_pt = ast_decl._strip_shadow(param_types, shadow)
             out = None
             if new_inits is not None:
-                out = dict(node)
+                out = synth_ir.shallow_copy(node)
                 out["initializers"] = new_inits
             for kk, vv in node.items():
                 if kk == "initializers" or kk in _FOLD_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     nv = _fold_const_selects(vv, inner_cm, inner_pt)
                     if nv is not vv:
                         if out is None:
-                            out = dict(node)
+                            out = synth_ir.shallow_copy(node)
                         out[kk] = nv
             return node if out is None else out
         if new_inits is not None:
-            out = dict(node)
+            out = synth_ir.shallow_copy(node)
             out["initializers"] = new_inits
             for kk, vv in node.items():
                 if kk == "initializers" or kk in _FOLD_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     nv = _fold_const_selects(vv, const_map, param_types)
                     if nv is not vv:
                         out[kk] = nv
@@ -793,14 +796,14 @@ def _fold_const_selects(node, const_map, param_types=None):
             for kk, vv in node.items():
                 if kk in _FOLD_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     if kk == "initialExpr":
                         nv = _fold_const_selects(vv, const_map, param_types)
                     else:
                         nv = _fold_const_selects(vv, inner_cm, inner_pt)
                     if nv is not vv:
                         if out is None:
-                            out = dict(node)
+                            out = synth_ir.shallow_copy(node)
                         out[kk] = nv
             return node if out is None else out
     if const_map and k == "GenerateBlock":
@@ -816,22 +819,22 @@ def _fold_const_selects(node, const_map, param_types=None):
             for kk, vv in node.items():
                 if kk in _FOLD_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     nv = _fold_const_selects(vv, inner_cm, inner_pt)
                     if nv is not vv:
                         if out is None:
-                            out = dict(node)
+                            out = synth_ir.shallow_copy(node)
                         out[kk] = nv
             return node if out is None else out
     out = None
     for kk, vv in node.items():
         if kk in _FOLD_SKIP_KEYS:
             continue
-        if isinstance(vv, (dict, list)):
+        if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
             nv = _fold_const_selects(vv, const_map, param_types)
             if nv is not vv:
                 if out is None:
-                    out = dict(node)
+                    out = synth_ir.shallow_copy(node)
                 out[kk] = nv
     return node if out is None else out
 
@@ -876,7 +879,7 @@ def _active_stripped_params(const_map, unroll_const_map):
     stripped = {
         k
         for d in cands
-        if isinstance(d, dict)
+        if isinstance(d, synth_ir.AST_NODE_TYPES)
         for k in d
         if k not in cm
     }
@@ -891,7 +894,7 @@ def _active_stripped_params(const_map, unroll_const_map):
 def _record_folded_select_reads(node, _visited=None):
     """Record read signal keys whose selector AST carries a folded identifier-bearing literal."""
     fout = fo4_state._FOLDED_READS_OUT[0]
-    if fout is None or not isinstance(node, dict):
+    if fout is None or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return
     for sn in _collect_folded_select_signals(node, _visited=_visited):
         if '[' in sn and not sn.endswith("_dpin"):
@@ -900,7 +903,7 @@ def _record_folded_select_reads(node, _visited=None):
 
 def _record_param_sym_reads(node, const_map, unroll_const_map, _visited_fold=None, _visited_ident=None, _visited_sig=None):
     """Record folded-select reads and stripped-param symbolic reads from `node`."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return
     _record_folded_select_reads(node, _visited=_visited_fold)
     out_slot = fo4_state._PARAM_SYM_OUT[0]
@@ -920,7 +923,7 @@ def _record_param_sym_reads(node, const_map, unroll_const_map, _visited_fold=Non
 
 def _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=False, lhs_node=None):
     """Record stripped-param symbolic LHS writes (non-FF) and RHS reads (always)."""
-    is_struct_ret = isinstance(rhs, dict) and rhs.get("kind") == "InlinedStructReturn"
+    is_struct_ret = isinstance(rhs, synth_ir.AST_NODE_TYPES) and rhs.get("kind") == "InlinedStructReturn"
     if is_struct_ret:
         _vf = set()
         _vi = set()
@@ -939,7 +942,7 @@ def _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=Fals
     if not stripped:
         return
     lhs_set = out_slot[0]
-    ast_lhs = set(_collect_select_ident_signals(lhs_node, stripped)) if isinstance(lhs_node, dict) else set()
+    ast_lhs = set(_collect_select_ident_signals(lhs_node, stripped)) if isinstance(lhs_node, synth_ir.AST_NODE_TYPES) else set()
     lhs_uses = bool(
         lhs_name
         and '[' in lhs_name
@@ -959,7 +962,7 @@ def _record_param_sym_lhs(lhs_name, rhs, const_map, unroll_const_map, is_ff=Fals
 def _record_param_sym_inst(node, const_map, unroll_const_map):
     """Record active stripped-param names visible at a HierarchyInstantiation site."""
     out_slot = fo4_state._PARAM_SYM_OUT[0]
-    if out_slot is None or unroll_const_map is None or not isinstance(node, dict):
+    if out_slot is None or unroll_const_map is None or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return
     mod_type = get_base_name(node.get("type", {}))
     if not mod_type:
@@ -967,7 +970,7 @@ def _record_param_sym_inst(node, const_map, unroll_const_map):
     stripped = _active_stripped_params(const_map, unroll_const_map)
     inst_map_out = out_slot[3]
     for inst in node.get("instances", ()):
-        if not isinstance(inst, dict):
+        if not isinstance(inst, synth_ir.AST_NODE_TYPES):
             continue
         inst_name = get_text_safe(inst.get("name"))
         if not inst_name:
@@ -1063,12 +1066,12 @@ def _resolve_covering_loop_iters(extractor_fn, node, const_map, unroll_const_map
 def _for_header_decl_names(for_node):
     """Return all variable names declared by ForVariableDeclaration entries in initializers."""
     names = set()
-    if not isinstance(for_node, dict):
+    if not isinstance(for_node, synth_ir.AST_NODE_TYPES):
         return names
     for init_n in (for_node.get("initializers") or ()):
         if isinstance(init_n, dict) and init_n.get("kind") == "ForVariableDeclaration":
             decl = init_n.get("declarator") or init_n.get("declarators")
-            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, dict) else []
+            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, synth_ir.AST_NODE_TYPES) else []
             for d in decls:
                 if isinstance(d, dict) and d.get("kind") != "Comma":
                     nm = get_text_safe(d.get("name"))
@@ -1096,7 +1099,7 @@ def _restore_scalar_locals(saved, scalar_env, scalar_decls, scalar_ptypes):
 
 def _is_int_scalar_decl_type(type_node):
     """True iff type_node is an un-dimensioned integer scalar (int/integer/shortint/longint/byte)."""
-    if not isinstance(type_node, dict):
+    if not isinstance(type_node, synth_ir.AST_NODE_TYPES):
         return False
     if type_node.get("kind") != "IntType":
         return False
@@ -1117,7 +1120,7 @@ def _lhs_written_bases(lhs):
     stack = [lhs]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             ck = cur.get("kind", "")
             if ck == "ConcatenationExpression":
                 for sub in cur.get("expressions") or ():
@@ -1131,12 +1134,12 @@ def _lhs_written_bases(lhs):
                 continue
             if ck == "StreamExpression":
                 inner = cur.get("expression")
-                if isinstance(inner, dict):
+                if isinstance(inner, synth_ir.AST_NODE_TYPES):
                     stack.append(inner)
                 continue
             if ck == "ParenthesizedExpression":
                 inner = cur.get("expression") or cur.get("expr")
-                if isinstance(inner, dict):
+                if isinstance(inner, synth_ir.AST_NODE_TYPES):
                     stack.append(inner)
                 continue
             bn = _scalar_base_name(extract_single_name(cur))
@@ -1158,14 +1161,14 @@ _POISON_SKIP_KEYS = _SUBST_SKIP_KEYS | frozenset(("identifier", "literal"))
 def _eval_const_cond_stmt(stmt, const_map, param_types=None):
     """Evaluate a ConditionalStatement predicate to 0, 1, or None (runtime)."""
     pred = stmt.get("predicate")
-    if not isinstance(pred, dict):
+    if not isinstance(pred, synth_ir.AST_NODE_TYPES):
         return None
     conds = pred.get("conditions") or []
     if not conds:
         return None
     result = 1
     for c in conds:
-        if not isinstance(c, dict):
+        if not isinstance(c, synth_ir.AST_NODE_TYPES):
             return None
         if c.get("kind") not in ("", "ConditionalPattern"):
             return None
@@ -1184,13 +1187,13 @@ def extract_function_decls(mod_json):
     """Walk a ModuleDeclaration JSON and collect FunctionDeclaration nodes."""
     funcs = {}
     def walk(n):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("kind") == "FunctionDeclaration":
                 proto = n.get("prototype", {}) or {}
                 # Function name is in proto.name (an IdentifierName)
                 name_node = proto.get("name", {})
                 fname = ""
-                if isinstance(name_node, dict):
+                if isinstance(name_node, synth_ir.AST_NODE_TYPES):
                     ident = name_node.get("identifier", {})
                     if isinstance(ident, dict):
                         fname = ident.get("text", "")
@@ -1209,11 +1212,11 @@ def extract_function_decls(mod_json):
                 cur_dt = None
                 has_mut_port = False
                 ports = proto.get("portList", {}) or {}
-                for p in ports.get("ports", []) if isinstance(ports, dict) else []:
-                    if isinstance(p, dict):
+                for p in ports.get("ports", []) if isinstance(ports, synth_ir.AST_NODE_TYPES) else []:
+                    if isinstance(p, synth_ir.AST_NODE_TYPES):
                         _dir = get_text_safe(p.get("direction", "")).strip().lower()
                         _dt = p.get("dataType")
-                        _is_explicit_dt = isinstance(_dt, dict) and not (
+                        _is_explicit_dt = isinstance(_dt, synth_ir.AST_NODE_TYPES) and not (
                             _dt.get("kind") == "ImplicitType" and not (_dt.get("dimensions") or [])
                         )
                         if _dir:
@@ -1223,7 +1226,7 @@ def extract_function_decls(mod_json):
                             cur_dt = _dt
                         _eff_dt = _dt if _is_explicit_dt else cur_dt
                         decl = p.get("declarator", {})
-                        if isinstance(decl, dict):
+                        if isinstance(decl, synth_ir.AST_NODE_TYPES):
                             nm = get_text_safe(decl.get("name"))
                             if nm:
                                 formals.append(nm)
@@ -1232,13 +1235,13 @@ def extract_function_decls(mod_json):
                                 if (
                                     cur_dir == "input"
                                     and not decl.get("dimensions")
-                                    and isinstance(_eff_dt, dict)
+                                    and isinstance(_eff_dt, synth_ir.AST_NODE_TYPES)
                                 ):
                                     formal_types[nm] = _eff_dt
                                 _ini = decl.get("initializer")
                                 if isinstance(_ini, dict) and _ini.get("kind") == "EqualsValueClause":
                                     _ini = _ini.get("expr", {})
-                                if isinstance(_ini, dict) and _ini.get("kind"):
+                                if isinstance(_ini, synth_ir.AST_NODE_TYPES) and _ini.get("kind"):
                                     defaults[nm] = _ini
                 # Body items + return expression. The return may be wrapped in
                 # a begin...end block, or use the implicit `fname = expr;`
@@ -1248,7 +1251,7 @@ def extract_function_decls(mod_json):
                     if isinstance(_it, dict) and _it.get("kind") == "PortDeclaration":
                         _hdr = _it.get("header")
                         _ndir = get_text_safe(
-                            (_hdr.get("direction") if isinstance(_hdr, dict) else None)
+                            (_hdr.get("direction") if isinstance(_hdr, synth_ir.AST_NODE_TYPES) else None)
                             or _it.get("direction", "")
                         ).strip().lower()
                         if _ndir in ("output", "inout", "ref"):
@@ -1279,13 +1282,13 @@ def _last_assign_rhs_to(items, target):
     name is never assigned."""
     result = [None]
     def walk(node):
-        if isinstance(node, dict):
+        if isinstance(node, synth_ir.AST_NODE_TYPES):
             k = node.get("kind", "")
             if k == "FunctionDeclaration":
                 return  # don't cross into a nested function's body
             expr = node.get("expr") if k == "ExpressionStatement" else (
                 node if (k == "AssignmentExpression" or k in _COMPOUND_ASSIGN_OPS) else None)
-            if isinstance(expr, dict) and (
+            if isinstance(expr, synth_ir.AST_NODE_TYPES) and (
                     expr.get("kind") == "AssignmentExpression"
                     or expr.get("kind") in _COMPOUND_ASSIGN_OPS):
                 if extract_single_name(expr.get("left", {})) == target:
@@ -1311,9 +1314,9 @@ def _find_func_return(items, fname=None):
     that RHS depends on via local_vars before the final substitution."""
     def _scan(items):
         if not isinstance(items, list):
-            items = [items] if isinstance(items, dict) else []
+            items = [items] if isinstance(items, synth_ir.AST_NODE_TYPES) else []
         for it in items:
-            if not isinstance(it, dict): continue
+            if not isinstance(it, synth_ir.AST_NODE_TYPES): continue
             k = it.get("kind", "")
             if k == "ReturnStatement":
                 return it.get("returnValue")
@@ -1344,12 +1347,12 @@ _PROPAGATED_DUNDERS = frozenset(("__capped", "__decl_width", "__decl_type"))
 
 def _copy_dunders(src, dst):
     """Return a dict copy of `dst` carrying propagatable `__`-prefixed keys from `src`."""
-    if not isinstance(src, dict) or not isinstance(dst, dict):
+    if not isinstance(src, synth_ir.AST_NODE_TYPES) or not isinstance(dst, synth_ir.AST_NODE_TYPES):
         return dst
     dunders = {k: v for k, v in src.items() if k in _PROPAGATED_DUNDERS}
     if not dunders:
         return dst
-    out = dict(dst)
+    out = synth_ir.shallow_copy(dst)
     out.update(dunders)
     return out
 
@@ -1360,7 +1363,7 @@ def _packed_dims_product(dims_node, const_map):
         return 1
     mult = 1
     for dim in dims_node:
-        if not isinstance(dim, dict):
+        if not isinstance(dim, synth_ir.AST_NODE_TYPES):
             return None
         spec = dim.get("specifier")
         sel = spec.get("selector") if isinstance(spec, dict) and spec.get("kind") == "RangeDimensionSpecifier" else None
@@ -1403,7 +1406,7 @@ def _packed_selectors_product(selectors, const_map):
 
 def _extract_decl_packed_meta(type_node, const_map=None, _depth=0):
     """Return (decl_width_int_or_None, decl_type_tuple_or_None) for a packed SV type."""
-    if _depth > 8 or not isinstance(type_node, dict):
+    if _depth > 8 or not isinstance(type_node, synth_ir.AST_NODE_TYPES):
         return (None, None)
     tk = type_node.get("kind", "")
     dims = type_node.get("dimensions") or []
@@ -1437,7 +1440,7 @@ def _extract_decl_packed_meta(type_node, const_map=None, _depth=0):
         mx = 0
         members = type_node.get("members") or ()
         for mem in members:
-            if not isinstance(mem, dict):
+            if not isinstance(mem, synth_ir.AST_NODE_TYPES):
                 continue
             mtype = mem.get("dataType") or mem.get("type")
             mw, mt = _extract_decl_packed_meta(mtype, const_map, _depth + 1)
@@ -1463,14 +1466,14 @@ def _extract_decl_packed_meta(type_node, const_map=None, _depth=0):
 
 def _stamp_decl_meta_on_node(node, meta, nonfold_ids=None, no_inv_ids=None, dag_budget=None):
     """Non-mutatingly attach `__decl_width` / `__decl_type` from `meta` onto dict `node`."""
-    if not isinstance(node, dict) or not meta:
+    if not isinstance(node, synth_ir.AST_NODE_TYPES) or not meta:
         return node
     dw, dt = meta
     if dw is None and dt is None:
         return node
     if (dw is None or node.get("__decl_width") == dw) and (dt is None or node.get("__decl_type") == dt):
         return node
-    out = dict(node)
+    out = synth_ir.shallow_copy(node)
     if dw is not None:
         out["__decl_width"] = dw
     if dt is not None:
@@ -1563,7 +1566,7 @@ def _r3_member_decl_meta(decl_type, m_tag):
 
 def _is_union_node(node):
     """True iff AST dict `node` carries union type metadata."""
-    return isinstance(node, dict) and (
+    return isinstance(node, synth_ir.AST_NODE_TYPES) and (
         bool(node.get("__decl_is_union")) or _r3_type_is_union(node.get("__decl_type"))
     )
 
@@ -1577,10 +1580,10 @@ def _extract_nonconst_sel_exprs(node_or_list):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in reversed(cur):
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in visited:
@@ -1589,7 +1592,7 @@ def _extract_nonconst_sel_exprs(node_or_list):
         ck = cur.get("kind", "")
         if ck in ("ElementSelect", "BitSelect"):
             inner = cur.get("expr") or cur.get("selector")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 ik = inner.get("kind", "")
                 if ik in ("BitSelect", "AscendingRangeSelect", "DescendingRangeSelect",
                           "SimpleRangeSelect", "RangeSelect"):
@@ -1600,7 +1603,7 @@ def _extract_nonconst_sel_exprs(node_or_list):
                     "SimpleRangeSelect", "RangeSelect"):
             for side in ("left", "right"):
                 ep = cur.get(side)
-                if isinstance(ep, dict) and _eval_const_int(ep) is None:
+                if isinstance(ep, synth_ir.AST_NODE_TYPES) and _eval_const_int(ep) is None:
                     out.append(ep)
         elif ck == "IdentifierSelectName":
             sels = cur.get("selectors")
@@ -1609,23 +1612,23 @@ def _extract_nonconst_sel_exprs(node_or_list):
         elif ck in ("ScopedName", "ClassScopedName"):
             r = cur.get("right")
             l = cur.get("left")
-            if isinstance(r, dict):
+            if isinstance(r, synth_ir.AST_NODE_TYPES):
                 stack.append(r)
-            if isinstance(l, dict):
+            if isinstance(l, synth_ir.AST_NODE_TYPES):
                 stack.append(l)
         elif ck == "ElementSelectExpression":
             sel = cur.get("selector")
-            if isinstance(sel, dict):
+            if isinstance(sel, synth_ir.AST_NODE_TYPES):
                 stack.append(sel)
             base = cur.get("left") or cur.get("value") or cur.get("expr")
-            if isinstance(base, dict):
+            if isinstance(base, synth_ir.AST_NODE_TYPES):
                 stack.append(base)
     return out
 
 
 def _apply_select_to_expr(actual, subst_sels, template_node, share_refs):
     """Apply substituted selectors to `actual` when replacing an IdentifierSelectName base."""
-    if not isinstance(actual, dict):
+    if not isinstance(actual, synth_ir.AST_NODE_TYPES):
         return actual
     ak = actual.get("kind", "")
     if ak == "IdentifierName":
@@ -1651,21 +1654,24 @@ def _apply_select_to_expr(actual, subst_sels, template_node, share_refs):
             _apply_select_to_expr(arm, subst_sels, template_node, share_refs)
             for arm in (actual.get("arms") or ())
         ]
-        _res = {"kind": "ArtificialCoverMax", "arms": new_arms}
+        _res = synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=new_arms,
+        )
         if actual.get("loop_conds"):
-            _res["loop_conds"] = actual["loop_conds"]
+            _res.loop_conds = actual["loop_conds"]
         return _copy_dunders(actual, _res)
     base_val = actual if share_refs else copy.deepcopy(actual)
-    return _copy_dunders(actual, {
-        "kind": "ArtificialExprSelect",
-        "expr": base_val,
-        "selectors": subst_sels,
-    })
+    return _copy_dunders(actual, synth_ir.ArtificialExprSelect(
+        provenance=synth_ir.Provenance.EXPR_SELECT,
+        expr=base_val,
+        selectors=subst_sels,
+    ))
 
 
 def _extract_member_tag_and_sels(right_node):
     """Extract (dotted_member_tag, selector_list) from a member-position AST node."""
-    if not isinstance(right_node, dict):
+    if not isinstance(right_node, synth_ir.AST_NODE_TYPES):
         return (get_text_safe(right_node), [])
     rk = right_node.get("kind", "")
     if rk == "IdentifierName":
@@ -1685,20 +1691,20 @@ def _extract_member_tag_and_sels(right_node):
 
 def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_member_access=False, allow_plain_scoped=True):
     """Apply a member access to `new_left`, distributing over ArtificialCoverMax."""
-    if not isinstance(new_left, dict):
+    if not isinstance(new_left, synth_ir.AST_NODE_TYPES):
         return new_left
     lk = new_left.get("kind", "")
     if lk in _PLAIN_NAME_KINDS and allow_plain_scoped:
         if is_member_access:
-            out = dict(template_node)
+            out = synth_ir.shallow_copy(template_node)
             for key in ("value", "expression", "expr", "left"):
                 if key in out:
                     out[key] = new_left
                     break
-            if isinstance(new_right, dict):
+            if isinstance(new_right, synth_ir.AST_NODE_TYPES):
                 out["name"] = copy.deepcopy(new_right)
             return out
-        out = dict(template_node)
+        out = synth_ir.shallow_copy(template_node)
         out["left"] = new_left
         out["right"] = new_right
         return out
@@ -1710,14 +1716,17 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
             )
             for arm in (new_left.get("arms") or ())
         ]
-        _res = {"kind": "ArtificialCoverMax", "arms": new_arms}
+        _res = synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=new_arms,
+        )
         if new_left.get("loop_conds"):
-            _res["loop_conds"] = new_left["loop_conds"]
+            _res.loop_conds = new_left["loop_conds"]
         return _copy_dunders(new_left, _res)
     if lk == "InlinedStructReturn":
         m_tag, m_sels = _extract_member_tag_and_sels(new_right)
         fields = new_left.get("fields") or {}
-        full_m = get_node_name(new_right) if isinstance(new_right, dict) else ""
+        full_m = get_node_name(new_right) if isinstance(new_right, synth_ir.AST_NODE_TYPES) else ""
         _is_union = _is_union_node(new_left)
         _has_u_sibling = False
         if _is_union and m_tag and fields:
@@ -1748,16 +1757,16 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
                 sub_brk = [fk for fk in fields if fk.startswith(p_brk)]
                 base_e = new_left.get("base_expr")
                 if sub_dot and not m_sels and not sub_brk:
-                    sub_isr = {
-                        "kind": "InlinedStructReturn",
-                        "base": f"{new_left.get('base', '')}.{m_tag}",
-                        "fields": sub_dot,
-                    }
-                    if isinstance(base_e, dict):
+                    sub_isr = synth_ir.InlinedStructReturn(
+                        provenance=synth_ir.Provenance.SUBST_STRUCT,
+                        base=f"{new_left.get('base', '')}.{m_tag}",
+                        fields=sub_dot,
+                    )
+                    if isinstance(base_e, synth_ir.AST_NODE_TYPES):
                         sub_isr["base_expr"] = _project_dotted_member(base_e, m_tag, share_refs)
                     out_sub = _copy_dunders(new_left, sub_isr)
                     if out_sub is sub_isr:
-                        out_sub = dict(sub_isr)
+                        out_sub = synth_ir.shallow_copy(sub_isr)
                     out_sub.pop("__decl_width", None)
                     out_sub.pop("__decl_type", None)
                     out_sub.pop("__decl_is_union", None)
@@ -1771,7 +1780,7 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
                     return out_sub
                 if not sub_dot and not sub_brk:
                     if not (_is_union and fields):
-                        if isinstance(base_e, dict):
+                        if isinstance(base_e, synth_ir.AST_NODE_TYPES):
                             return _copy_dunders(
                                 new_left,
                                 _apply_member_to_expr(
@@ -1786,14 +1795,14 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
     if lk == "AssignmentPatternExpression":
         m_tag, m_sels = _extract_member_tag_and_sels(new_right)
         pat = new_left.get("pattern")
-        if (m_tag and "." not in m_tag and isinstance(pat, dict)
+        if (m_tag and "." not in m_tag and isinstance(pat, synth_ir.AST_NODE_TYPES)
                 and pat.get("kind") == "StructuredAssignmentPattern"):
             for item in (pat.get("items") or ()):
                 if not isinstance(item, dict) or item.get("kind") != "AssignmentPatternItem":
                     continue
                 k_node = item.get("key")
-                k_txt = get_text_safe(k_node.get("identifier", {})) if isinstance(k_node, dict) else ""
-                if k_txt == m_tag and isinstance(item.get("expr"), dict):
+                k_txt = get_text_safe(k_node.get("identifier", {})) if isinstance(k_node, synth_ir.AST_NODE_TYPES) else ""
+                if k_txt == m_tag and isinstance(item.get("expr"), synth_ir.AST_NODE_TYPES):
                     fval = item["expr"]
                     if m_sels:
                         return _copy_dunders(new_left, _apply_select_to_expr(fval, m_sels, new_right, share_refs))
@@ -1803,22 +1812,28 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
         prev_tag = (new_left.get("member_tag") or {}).get("text", "")
         combined_tag = f"{prev_tag}.{m_tag}" if (prev_tag and m_tag) else (prev_tag or m_tag)
         inner_e = new_left.get("expr")
-        res = {
-            "kind": "ArtificialExprMember",
-            "expr": inner_e if share_refs else copy.deepcopy(inner_e),
-            "member_tag": {"kind": "ArtificialTag", "text": combined_tag},
-        }
+        res = synth_ir.ArtificialExprMember(
+            provenance=synth_ir.Provenance.EXPR_MEMBER,
+            expr=inner_e if share_refs else copy.deepcopy(inner_e),
+            member_tag=synth_ir.ArtificialTag(
+                provenance=synth_ir.Provenance.SYNTH_TAG,
+                text=combined_tag,
+            ),
+        )
         if m_sels:
-            res["selectors"] = m_sels
+            res.selectors = m_sels
         return _copy_dunders(new_left, res)
     base_val = new_left if share_refs else copy.deepcopy(new_left)
-    res = {
-        "kind": "ArtificialExprMember",
-        "expr": base_val,
-        "member_tag": {"kind": "ArtificialTag", "text": m_tag},
-    }
+    res = synth_ir.ArtificialExprMember(
+        provenance=synth_ir.Provenance.EXPR_MEMBER,
+        expr=base_val,
+        member_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=m_tag,
+        ),
+    )
     if m_sels:
-        res["selectors"] = m_sels
+        res.selectors = m_sels
     return _copy_dunders(new_left, res)
 
 
@@ -1861,7 +1876,7 @@ def _member_position_guard(node, var_map, share_refs=False, nonfold_ids=None):
     (IntegerLiteral "0") minted `pkt_entry.0` (a minted-dotted artefact),
     an initialized one minted `pkt_entry.rr`. SELECTOR INDICES inside the member position stay
     substitutable (`s.arr[i]` -- i is a real loop-var reference)."""
-    if not isinstance(node, dict): return node
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return node
     k = node.get("kind", "")
     if k == "IdentifierName":
         return copy.deepcopy(node)                      # member leaf: keep
@@ -1885,7 +1900,7 @@ def _has_sized_or_based_lit(node):
         cid = id(cur)
         if cid in seen:
             continue
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             seen.add(cid)
             k = cur.get("kind", "")
             if k in ("IntegerVectorExpression", "UnbasedUnsizedLiteralExpression"):
@@ -1896,12 +1911,12 @@ def _has_sized_or_based_lit(node):
                 if "'" in txt:
                     return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             seen.add(cid)
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -1932,7 +1947,7 @@ _ALWAYS_NONCONST_KINDS = _NEVER_FOLD_KINDS - frozenset(("IdentifierName",))
 def _expr_proven_nonconst(node, cm_keys, nc_set):
     """Iterative structural proof that `_eval_select_index(node, cm, ...)` must return None
     for any `cm` whose key set is a subset of `cm_keys`. Caches proven nodes in `nc_set`."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return False
     if id(node) in nc_set:
         return True
@@ -1942,7 +1957,7 @@ def _expr_proven_nonconst(node, cm_keys, nc_set):
     while frames:
         st, cur = frames.pop()
         if st == 0:
-            if not isinstance(cur, dict):
+            if not isinstance(cur, synth_ir.AST_NODE_TYPES):
                 res_stack.append(False)
                 continue
             cid = id(cur)
@@ -1982,7 +1997,7 @@ def _expr_proven_nonconst(node, cm_keys, nc_set):
                 frames.append((0, inner))
             elif k == "ConditionalPredicate":
                 conds = cur.get("conditions") or ()
-                if len(conds) == 1 and isinstance(conds[0], dict):
+                if len(conds) == 1 and isinstance(conds[0], synth_ir.AST_NODE_TYPES):
                     frames.append((1, (cur, cid, "any", 1)))
                     frames.append((0, conds[0]))
                 else:
@@ -1992,10 +2007,10 @@ def _expr_proven_nonconst(node, cm_keys, nc_set):
                 frames.append((0, cur.get("right")))
                 frames.append((0, cur.get("left")))
                 frames.append((0, cur.get("predicate")))
-            elif isinstance(cur.get("operand"), dict) and cur.get("left") is None and cur.get("right") is None:
+            elif isinstance(cur.get("operand"), synth_ir.AST_NODE_TYPES) and cur.get("left") is None and cur.get("right") is None:
                 frames.append((1, (cur, cid, "any", 1)))
                 frames.append((0, cur.get("operand")))
-            elif isinstance(cur.get("left"), dict) and isinstance(cur.get("right"), dict):
+            elif isinstance(cur.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(cur.get("right"), synth_ir.AST_NODE_TYPES):
                 l, r = cur.get("left"), cur.get("right")
                 if id(l) in nc_set or id(r) in nc_set:
                     nc_set[cid] = cur
@@ -2019,7 +2034,7 @@ def _expr_proven_nonconst(node, cm_keys, nc_set):
 
 def _resolve_lhs_target(lhs, var_map, share_refs=True, nonfold_ids=None):
     """Preserve base variable/field identifiers while substituting selector index expressions."""
-    if not isinstance(lhs, dict):
+    if not isinstance(lhs, synth_ir.AST_NODE_TYPES):
         return lhs
     lk = lhs.get("kind", "")
     if lk == "IdentifierName":
@@ -2033,15 +2048,15 @@ def _resolve_lhs_target(lhs, var_map, share_refs=True, nonfold_ids=None):
         return out
     if lk == "ScopedName":
         out = dict(lhs)
-        if isinstance(lhs.get("left"), dict):
+        if isinstance(lhs.get("left"), synth_ir.AST_NODE_TYPES):
             out["left"] = _resolve_lhs_target(lhs["left"], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
-        if isinstance(lhs.get("right"), dict):
+        if isinstance(lhs.get("right"), synth_ir.AST_NODE_TYPES):
             out["right"] = _member_position_guard(lhs["right"], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
         return out
     if lk == "MemberAccessExpression":
         out = dict(lhs)
         for key in ("value", "expression", "expr", "left"):
-            if key in out and isinstance(out[key], dict):
+            if key in out and isinstance(out[key], synth_ir.AST_NODE_TYPES):
                 out[key] = _resolve_lhs_target(out[key], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
                 break
         return out
@@ -2049,14 +2064,14 @@ def _resolve_lhs_target(lhs, var_map, share_refs=True, nonfold_ids=None):
         out = dict(lhs)
         out["expressions"] = [
             _resolve_lhs_target(e, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
-            if isinstance(e, dict) else e
+            if isinstance(e, synth_ir.AST_NODE_TYPES) else e
             for e in (lhs.get("expressions") or ())
         ]
         return out
     if lk == "ParenthesizedExpression":
         out = dict(lhs)
         for key in ("expression", "expr"):
-            if key in out and isinstance(out[key], dict):
+            if key in out and isinstance(out[key], synth_ir.AST_NODE_TYPES):
                 out[key] = _resolve_lhs_target(out[key], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
                 break
         return out
@@ -2069,19 +2084,19 @@ def _extract_lhs_targets(lhs_sub):
     seen = set()
 
     def _walk(cur):
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             return
         ck = cur.get("kind", "")
         if ck == "Comma":
             return
         if ck == "ParenthesizedExpression":
             inner = cur.get("expression") or cur.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 _walk(inner)
             return
         if ck == "ConcatenationExpression":
             for el in cur.get("expressions") or ():
-                if isinstance(el, dict):
+                if isinstance(el, synth_ir.AST_NODE_TYPES):
                     _walk(el)
             return
         nm = extract_single_name(cur)
@@ -2112,10 +2127,10 @@ def _overlapping_local_sub_keys(full_cand, sub_keys):
 def _selector_has_range(sels):
     """True iff any selector wraps a part/range select."""
     for s in sels or ():
-        if not isinstance(s, dict):
+        if not isinstance(s, synth_ir.AST_NODE_TYPES):
             continue
         inner = s.get("selector", s) if s.get("kind") == "ElementSelect" else s
-        if isinstance(inner, dict) and inner.get("kind", "") in ast_decl._RANGE_SELECT_KINDS:
+        if isinstance(inner, synth_ir.AST_NODE_TYPES) and inner.get("kind", "") in ast_decl._RANGE_SELECT_KINDS:
             return True
     return False
 
@@ -2164,7 +2179,7 @@ def _array_select_mux_info(keys, subst_sels, decl_dims=()):
 
 def _replace_decl_dunders(node, mw, mt, mu):
     """Return a shallow copy of `node` with stale __decl_* keys replaced by `(mw, mt, mu)`."""
-    out = dict(node)
+    out = synth_ir.shallow_copy(node)
     out.pop("__decl_width", None)
     out.pop("__decl_type", None)
     out.pop("__decl_is_union", None)
@@ -2184,17 +2199,17 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
     dot_keys = sorted(k for k in var_map if k.startswith(p_dot))
     brk_keys = sorted(k for k in var_map if k.startswith(p_brk))
     if not dot_keys and not brk_keys:
-        if share_refs or not isinstance(val, dict):
+        if share_refs or not isinstance(val, synth_ir.AST_NODE_TYPES):
             return val
         vk = val.get("kind")
         if vk == "IdentifierName" and len(val) == 2 and isinstance(val.get("identifier"), dict):
             return {"kind": "IdentifierName", "identifier": dict(val["identifier"])}
         if vk in ("IntegerLiteralExpression", "IntegerVectorExpression") and len(val) <= 3:
             if all(not isinstance(fv, list) for fv in val.values()):
-                return {fk: (dict(fv) if isinstance(fv, dict) else fv) for fk, fv in val.items()}
+                return {fk: (dict(fv) if isinstance(fv, synth_ir.AST_NODE_TYPES) else fv) for fk, fv in val.items()}
         return copy.deepcopy(val)
     _mem_meta = None
-    if isinstance(val, dict) and val.get("kind") == "ArtificialExprMember" and not val.get("selectors"):
+    if isinstance(val, synth_ir.AST_NODE_TYPES) and val.get("kind") == "ArtificialExprMember" and not val.get("selectors"):
         _mt_tag = (val.get("member_tag") or {}).get("text", "")
         if _mt_tag:
             _cand_meta = _r3_member_decl_meta(val.get("__decl_type"), _mt_tag)
@@ -2205,8 +2220,12 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
             sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
             for sk in dot_keys
         }
-        isr = {"kind": "InlinedStructReturn", "base": key, "fields": fields}
-        if isinstance(val, dict) and not val.get("__uninit_decl"):
+        isr = synth_ir.InlinedStructReturn(
+            provenance=synth_ir.Provenance.SUBST_STRUCT,
+            base=key,
+            fields=fields,
+        )
+        if isinstance(val, synth_ir.AST_NODE_TYPES) and not val.get("__uninit_decl"):
             isr["base_expr"] = val if share_refs else copy.deepcopy(val)
         res = _copy_dunders(val, isr)
         return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
@@ -2214,13 +2233,19 @@ def _with_newer_sub_keys(key, val, var_map, share_refs):
         var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
         for sk in sorted(dot_keys + brk_keys)
     ]
-    if isinstance(val, dict) and val.get("__uninit_decl"):
+    if isinstance(val, synth_ir.AST_NODE_TYPES) and val.get("__uninit_decl"):
         if len(sub_vals) == 1:
             return _copy_dunders(val, sub_vals[0])
-        res = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": sub_vals})
+        res = _copy_dunders(val, synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_SUBKEYS,
+            arms=sub_vals,
+        ))
         return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
     base = val if share_refs else copy.deepcopy(val)
-    res = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base] + sub_vals})
+    res = _copy_dunders(val, synth_ir.ArtificialCoverMax(
+        provenance=synth_ir.Provenance.COVER_SUBKEYS,
+        arms=[base] + sub_vals,
+    ))
     return _replace_decl_dunders(res, *_mem_meta) if _mem_meta is not None else res
 
 
@@ -2320,7 +2345,7 @@ def _resolve_union_scoped_read(full_key, sub_right, node, var_map, share_refs):
         if not (full_key.startswith(p_nm + ".") or full_key.startswith(p_nm + "[")):
             continue
         p_val = var_map[p_nm]
-        if not isinstance(p_val, dict):
+        if not isinstance(p_val, synth_ir.AST_NODE_TYPES):
             continue
         steps = _split_access_steps(full_key[len(p_nm):])
         if not steps:
@@ -2436,12 +2461,15 @@ def _merge_local_sibling_writes(cand, base_nm, val, var_map, share_refs):
     if len(sib_keys) > 1:
         sib_keys.sort()
     sib_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sib_keys]
-    return _copy_dunders(val, {
-        "kind": "ArtificialCoverMax",
-        "arms": [base_expr] + sib_vals,
+    return _copy_dunders(val, synth_ir.ArtificialCoverMax(
+        provenance=synth_ir.Provenance.COVER_SUBKEYS,
+        arms=[base_expr] + sib_vals,
         # Distinct tag per read key so c[0]^c[1] does not GF(2)-cancel while c[0]^c[0] still does.
-        "slot_tag": {"kind": "ArtificialTag", "text": cand},
-    })
+        slot_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=cand,
+        ),
+    ))
 
 
 def _merge_scoped_local_siblings(full_key, left_key, val, var_map, share_refs):
@@ -2456,16 +2484,19 @@ def _merge_scoped_local_siblings(full_key, left_key, val, var_map, share_refs):
         brk_sibs = [sk for sk in sorted(var_map) if sk.startswith(p_lb)]
         if brk_sibs:
             sib_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in brk_sibs]
-            return _copy_dunders(val, {
-                "kind": "ArtificialCoverMax",
-                "arms": [base_expr] + sib_vals,
-                "slot_tag": {"kind": "ArtificialTag", "text": full_key},
-            })
+            return _copy_dunders(val, synth_ir.ArtificialCoverMax(
+                provenance=synth_ir.Provenance.COVER_SUBKEYS,
+                arms=[base_expr] + sib_vals,
+                slot_tag=synth_ir.ArtificialTag(
+                    provenance=synth_ir.Provenance.SYNTH_TAG,
+                    text=full_key,
+                ),
+            ))
     return base_expr
 
 
 def _is_nonfold(n, nonfold_ids):
-    return isinstance(n, dict) and (
+    return isinstance(n, synth_ir.AST_NODE_TYPES) and (
         n.get("kind", "") in _NEVER_FOLD_KINDS
         or (nonfold_ids is not None and id(n) in nonfold_ids)
     )
@@ -2473,7 +2504,7 @@ def _is_nonfold(n, nonfold_ids):
 
 def _collect_var_subtree_ids(node, var_names, nonfold_ids=None):
     """Collect ids of subtrees containing any ident in `var_names` or pending constant folds."""
-    if not isinstance(node, (dict, list)) or not var_names:
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES) or not var_names:
         return set()
     target_ids = set()
     in_progress = set()
@@ -2487,7 +2518,7 @@ def _collect_var_subtree_ids(node, var_names, nonfold_ids=None):
                 if cid in in_progress:
                     target_ids.add(cid)
                 continue
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 ck = cur.get("kind", "")
                 if ck in _SUBST_LEAF_KINDS or "text" in cur:
                     done.add(cid)
@@ -2499,18 +2530,18 @@ def _collect_var_subtree_ids(node, var_names, nonfold_ids=None):
                         hit = True
                 elif ck == "BitSelect":
                     expr = cur.get("expr")
-                    if isinstance(expr, dict) and not ast_decl._is_canon_int_lit(expr) and not _is_nonfold(cur, nonfold_ids):
+                    if isinstance(expr, synth_ir.AST_NODE_TYPES) and not ast_decl._is_canon_int_lit(expr) and not _is_nonfold(cur, nonfold_ids):
                         hit = True
                 elif ck in ast_decl._RANGE_SELECT_KINDS:
                     if not _is_nonfold(cur, nonfold_ids):
                         for side in ("left", "right"):
                             ep = cur.get(side)
-                            if isinstance(ep, dict) and not ast_decl._is_canon_int_lit(ep):
+                            if isinstance(ep, synth_ir.AST_NODE_TYPES) and not ast_decl._is_canon_int_lit(ep):
                                 hit = True
                                 break
                 elif (ck != "CastExpression"
-                      and isinstance(cur.get("left"), dict)
-                      and isinstance(cur.get("right"), dict)
+                      and isinstance(cur.get("left"), synth_ir.AST_NODE_TYPES)
+                      and isinstance(cur.get("right"), synth_ir.AST_NODE_TYPES)
                       and not _is_nonfold(cur, nonfold_ids)
                       and _eval_const_int(cur) is not None):
                     hit = True
@@ -2520,7 +2551,7 @@ def _collect_var_subtree_ids(node, var_names, nonfold_ids=None):
                     hit = True
                 ch = [
                     vv for kk, vv in cur.items()
-                    if kk not in _SUBST_SKIP_KEYS and isinstance(vv, (dict, list))
+                    if kk not in _SUBST_SKIP_KEYS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES)
                 ]
                 if not ch:
                     if hit:
@@ -2532,7 +2563,7 @@ def _collect_var_subtree_ids(node, var_names, nonfold_ids=None):
                 for vv in reversed(ch):
                     stack.append((0, vv))
             else:
-                ch = [it for it in cur if isinstance(it, (dict, list))]
+                ch = [it for it in cur if isinstance(it, synth_ir.AST_CONTAINER_TYPES)]
                 if not ch:
                     done.add(cid)
                     continue
@@ -2558,7 +2589,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
     When `cow=True`, unchanged subtrees are returned by reference without allocating copies.
     When `nonfold_ids` is a dict, records nodes proven non-foldable under const_map=None
     so repeated loop iterations skip O(N) fold/cast/signed rescans in O(1)."""
-    if not isinstance(node, dict): return node
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return node
     if cow and target_ids is not None and id(node) not in target_ids:
         return node
     kind = node.get("kind", "")
@@ -2574,11 +2605,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
     if kind in ("ScopedName", "ClassScopedName"):
         sep_node = node.get("separator")
         is_scope_res = (kind == "ClassScopedName") or (
-            isinstance(sep_node, dict) and (
+            isinstance(sep_node, synth_ir.AST_NODE_TYPES) and (
                 sep_node.get("text") == "::" or sep_node.get("kind") == "DoubleColon"
             )
         )
-        if not is_scope_res and isinstance(node.get("left"), dict) and isinstance(node.get("right"), dict):
+        if not is_scope_res and isinstance(node.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(node.get("right"), synth_ir.AST_NODE_TYPES):
             sub_right = _member_position_guard(node["right"], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
             lhs_view = _resolve_lhs_target(node["left"], var_map, share_refs=share_refs, nonfold_ids=nonfold_ids)
             full_key = get_node_name({"kind": "ScopedName", "left": lhs_view, "right": sub_right})
@@ -2589,7 +2620,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     return _u_res
             if full_key and full_key in var_map:
                 return _merge_scoped_local_siblings(full_key, left_key, var_map[full_key], var_map, share_refs)
-            if isinstance(sub_right, dict) and sub_right.get("kind") == "IdentifierSelectName":
+            if isinstance(sub_right, synth_ir.AST_NODE_TYPES) and sub_right.get("kind") == "IdentifierSelectName":
                 r_ident = get_text_safe(sub_right.get("identifier", {}))
                 r_sels = list(sub_right.get("selectors") or ())
                 if left_key and r_ident:
@@ -2611,10 +2642,13 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                         if sub_keys and _extract_nonconst_sel_exprs(r_sels):
                             base_v = b_val if share_refs else copy.deepcopy(b_val)
                             sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sub_keys]
-                            cover = _copy_dunders(b_val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                            cover = _copy_dunders(b_val, synth_ir.ArtificialCoverMax(
+                                provenance=synth_ir.Provenance.COVER_SUBKEYS,
+                                arms=[base_v] + sub_vals,
+                            ))
                             res = _apply_select_to_expr(cover, r_sels, sub_right, share_refs)
-                            if isinstance(res, dict):
-                                mux_w, arr_dims = _array_select_mux_info(sub_keys, r_sels, b_val.get("__decl_dims") or () if isinstance(b_val, dict) else ())
+                            if isinstance(res, synth_ir.AST_NODE_TYPES):
+                                mux_w, arr_dims = _array_select_mux_info(sub_keys, r_sels, b_val.get("__decl_dims") or () if isinstance(b_val, synth_ir.AST_NODE_TYPES) else ())
                                 if mux_w > 1:
                                     res["__mux_width"] = mux_w
                                 if arr_dims >= 1:
@@ -2625,12 +2659,15 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                             if ov_keys:
                                 base_v = b_val if share_refs else copy.deepcopy(b_val)
                                 sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in ov_keys]
-                                cover = _copy_dunders(b_val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                                cover = _copy_dunders(b_val, synth_ir.ArtificialCoverMax(
+                                    provenance=synth_ir.Provenance.COVER_SUBKEYS,
+                                    arms=[base_v] + sub_vals,
+                                ))
                                 return _apply_select_to_expr(cover, r_sels, sub_right, share_refs)
                         return _apply_select_to_expr(b_val, r_sels, sub_right, share_refs)
             _base_isel = lhs_view
             _prefix_tags = []
-            while isinstance(_base_isel, dict) and _base_isel.get("kind") == "ScopedName":
+            while isinstance(_base_isel, synth_ir.AST_NODE_TYPES) and _base_isel.get("kind") == "ScopedName":
                 _bl = _base_isel.get("left")
                 _br = _base_isel.get("right")
                 _pt, _ps = _extract_member_tag_and_sels(_br)
@@ -2640,11 +2677,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 if _pt:
                     _prefix_tags.append(_pt)
                 _base_isel = _bl
-            if isinstance(_base_isel, dict) and _base_isel.get("kind") == "IdentifierSelectName":
+            if isinstance(_base_isel, synth_ir.AST_NODE_TYPES) and _base_isel.get("kind") == "IdentifierSelectName":
                 b_nm = get_text_safe(_base_isel.get("identifier", {}))
                 b_sels = list(_base_isel.get("selectors") or ())
                 b_val = var_map.get(b_nm)
-                if (b_nm and isinstance(b_val, dict) and b_val.get("__uninit_decl")
+                if (b_nm and isinstance(b_val, synth_ir.AST_NODE_TYPES) and b_val.get("__uninit_decl")
                         and _extract_nonconst_sel_exprs(b_sels)):
                     r_tag, r_sels = _extract_member_tag_and_sels(sub_right)
                     _all_tags = list(reversed(_prefix_tags)) + ([r_tag] if r_tag else [])
@@ -2681,12 +2718,12 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                         elif _is_union_node(b_val) and rem.startswith("."):
                             arms.append(var_map[k] if share_refs else copy.deepcopy(var_map[k]))
                     if arms:
-                        cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
-                        res = _copy_dunders(b_val, {
-                            "kind": "ArtificialExprSelect",
-                            "expr": cover,
-                            "selectors": b_sels,
-                        })
+                        cover = arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms)
+                        res = _copy_dunders(b_val, synth_ir.ArtificialExprSelect(
+                            provenance=synth_ir.Provenance.EXPR_SELECT,
+                            expr=cover,
+                            selectors=b_sels,
+                        ))
                         mux_w, arr_dims = _array_select_mux_info(all_arr_keys, b_sels, b_val.get("__decl_dims") or ())
                         if mux_w > 1:
                             res["__mux_width"] = mux_w
@@ -2700,14 +2737,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 if _elem_t is None:
                                     break
                         if full_r_tag and _elem_t is not None and (r_sels or _is_union_node(b_val)):
-                            _mnode = {
-                                "kind": "ArtificialExprMember",
-                                "expr": res,
-                                "member_tag": {"kind": "Identifier", "text": full_r_tag},
-                                "__decl_type": _elem_t,
-                            }
+                            _mnode = synth_ir.ArtificialExprMember(
+                                provenance=synth_ir.Provenance.EXPR_MEMBER,
+                                expr=res,
+                                member_tag={"kind": "Identifier", "text": full_r_tag},
+                                decl_type=_elem_t,
+                            )
                             if r_sels:
-                                _mnode["selectors"] = list(r_sels)
+                                _mnode.selectors = list(r_sels)
                             return _mnode
                         if r_sels:
                             return _apply_select_to_expr(res, r_sels, sub_right, share_refs)
@@ -2725,8 +2762,8 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     if p_nm not in var_map:
                         continue
                     p_val = var_map[p_nm]
-                    if isinstance(p_val, dict) and p_val.get("__uninit_decl"):
-                        if isinstance(sub_right, dict) and sub_right.get("kind") == "IdentifierSelectName" and left_key:
+                    if isinstance(p_val, synth_ir.AST_NODE_TYPES) and p_val.get("__uninit_decl"):
+                        if isinstance(sub_right, synth_ir.AST_NODE_TYPES) and sub_right.get("kind") == "IdentifierSelectName" and left_key:
                             r_ident = get_text_safe(sub_right.get("identifier", {}))
                             r_sels = list(sub_right.get("selectors") or ())
                             if r_ident and (_extract_nonconst_sel_exprs(r_sels) or _selector_has_range(r_sels)):
@@ -2734,12 +2771,12 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 mem_brks = sorted(k for k in var_map if k.startswith(base_mem + "["))
                                 if mem_brks:
                                     arms = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in mem_brks]
-                                    cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
-                                    res = _copy_dunders(p_val, {
-                                        "kind": "ArtificialExprSelect",
-                                        "expr": cover,
-                                        "selectors": r_sels,
-                                    })
+                                    cover = arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms)
+                                    res = _copy_dunders(p_val, synth_ir.ArtificialExprSelect(
+                                        provenance=synth_ir.Provenance.EXPR_SELECT,
+                                        expr=cover,
+                                        selectors=r_sels,
+                                    ))
                                     if _extract_nonconst_sel_exprs(r_sels):
                                         mux_w, arr_dims = _array_select_mux_info(mem_brks, r_sels, ())
                                         if mux_w > 1:
@@ -2756,7 +2793,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
                                 for sk in dot_subs
                             }
-                            res_isr = _copy_dunders(p_val, {"kind": "InlinedStructReturn", "base": full_key, "fields": fields})
+                            res_isr = _copy_dunders(
+                                p_val,
+                                synth_ir.InlinedStructReturn(
+                                    provenance=synth_ir.Provenance.SUBST_STRUCT,
+                                    base=full_key,
+                                    fields=fields,
+                                ),
+                            )
                             if full_key.startswith(p_nm + "."):
                                 _rel = full_key[len(p_nm) + 1:]
                                 _rm = _r3_member_decl_meta(p_val.get("__decl_type"), _rel)
@@ -2768,7 +2812,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
                                 for sk in sorted(dot_subs + brk_subs)
                             ]
-                            return _copy_dunders(p_val, arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms})
+                            return _copy_dunders(p_val, arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms))
                         _z = _copy_dunders(
                             p_val,
                             {
@@ -2783,7 +2827,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                             p_val, sub_right, node, share_refs,
                             is_member_access=False, allow_plain_scoped=(not share_refs),
                         )
-                        if isinstance(sub_right, dict) and sub_right.get("kind") == "IdentifierSelectName":
+                        if isinstance(sub_right, synth_ir.AST_NODE_TYPES) and sub_right.get("kind") == "IdentifierSelectName":
                             r_ident = get_text_safe(sub_right.get("identifier", {}))
                             r_sels = list(sub_right.get("selectors") or ())
                             if r_ident:
@@ -2792,12 +2836,12 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 if sub_keys:
                                     if _extract_nonconst_sel_exprs(r_sels):
                                         sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sub_keys]
-                                        cover = _copy_dunders(p_val, {"kind": "ArtificialCoverMax", "arms": [mem_expr] + sub_vals})
+                                        cover = _copy_dunders(p_val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[mem_expr] + sub_vals))
                                         return _with_newer_sub_keys(full_key, cover, var_map, share_refs)
                                     ov_keys = _overlapping_local_sub_keys(full_key, sub_keys) if full_key else []
                                     if ov_keys:
                                         sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in ov_keys]
-                                        cover = _copy_dunders(p_val, {"kind": "ArtificialCoverMax", "arms": [mem_expr] + sub_vals})
+                                        cover = _copy_dunders(p_val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[mem_expr] + sub_vals))
                                         return _with_newer_sub_keys(full_key, cover, var_map, share_refs)
                         return _merge_scoped_local_siblings(full_key, left_key, mem_expr, var_map, share_refs)
                     else:
@@ -2805,17 +2849,17 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
         out = None if cow else {}
         for k, v in node.items():
             if k == "right":
-                nv = _member_position_guard(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(v, dict) else v
+                nv = _member_position_guard(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids) if isinstance(v, synth_ir.AST_NODE_TYPES) else v
             elif is_scope_res and k == "left":
-                nv = v if cow else (copy.deepcopy(v) if isinstance(v, dict) else v)
+                nv = v if cow else (copy.deepcopy(v) if isinstance(v, synth_ir.AST_NODE_TYPES) else v)
             elif cow and k in _SUBST_SKIP_KEYS:
                 nv = v
-            elif isinstance(v, dict):
+            elif isinstance(v, synth_ir.AST_NODE_TYPES):
                 nv = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow, target_ids=target_ids, _has_sub_keys=_has_sub_keys)
             elif isinstance(v, list):
                 _nl = None
                 for _li, _it in enumerate(v):
-                    if isinstance(_it, dict):
+                    if isinstance(_it, synth_ir.AST_NODE_TYPES):
                         _ni = _substitute_idents(_it, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow, target_ids=target_ids, _has_sub_keys=_has_sub_keys)
                         if _ni is not _it:
                             if _nl is None:
@@ -2829,14 +2873,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             else:
                 nv = v
             if nv is not v and out is None:
-                out = dict(node)
+                out = synth_ir.shallow_copy(node)
             if out is not None:
                 out[k] = nv
         if out is None:
             return node
         if not is_scope_res:
             new_left = out.get("left")
-            if isinstance(new_left, dict) and (
+            if isinstance(new_left, synth_ir.AST_NODE_TYPES) and (
                 new_left.get("kind") not in _PLAIN_NAME_KINDS
                 or (share_refs and new_left is not node.get("left"))
             ):
@@ -2853,14 +2897,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 nv = v if cow else copy.deepcopy(v)               # member position
             elif cow and k in _SUBST_SKIP_KEYS:
                 nv = v
-            elif isinstance(v, dict):
+            elif isinstance(v, synth_ir.AST_NODE_TYPES):
                 if k in ("value", "expression", "expr", "left") and base_key is None:
                     base_key = k
                 nv = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow, target_ids=target_ids, _has_sub_keys=_has_sub_keys)
             elif isinstance(v, list):
                 _nl = None
                 for _li, _it in enumerate(v):
-                    if isinstance(_it, dict):
+                    if isinstance(_it, synth_ir.AST_NODE_TYPES):
                         _ni = _substitute_idents(_it, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow, target_ids=target_ids, _has_sub_keys=_has_sub_keys)
                         if _ni is not _it:
                             if _nl is None:
@@ -2874,14 +2918,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             else:
                 nv = v
             if nv is not v and out is None:
-                out = dict(node)
+                out = synth_ir.shallow_copy(node)
             if out is not None:
                 out[k] = nv
         if out is None:
             return node
         if base_key is not None:
             new_base = out.get(base_key)
-            if isinstance(new_base, dict) and (
+            if isinstance(new_base, synth_ir.AST_NODE_TYPES) and (
                 new_base.get("kind") not in _PLAIN_NAME_KINDS
                 or (share_refs and new_base is not node.get(base_key))
             ):
@@ -2896,14 +2940,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
         if nm in var_map:
             if not _has_sub_keys:
                 val = var_map[nm]
-                if share_refs or not isinstance(val, dict):
+                if share_refs or not isinstance(val, synth_ir.AST_NODE_TYPES):
                     return val
                 vk = val.get("kind")
                 if vk == "IdentifierName" and len(val) == 2 and isinstance(val.get("identifier"), dict):
                     return {"kind": "IdentifierName", "identifier": dict(val["identifier"])}
                 if vk in ("IntegerLiteralExpression", "IntegerVectorExpression") and len(val) <= 3:
                     if all(not isinstance(fv, list) for fv in val.values()):
-                        return {fk: (dict(fv) if isinstance(fv, dict) else fv) for fk, fv in val.items()}
+                        return {fk: (dict(fv) if isinstance(fv, synth_ir.AST_NODE_TYPES) else fv) for fk, fv in val.items()}
                 return copy.deepcopy(val)
             return _with_newer_sub_keys(nm, var_map[nm], var_map, share_refs)
         if cow:
@@ -2963,14 +3007,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     if extra_keys:
                         base_v = v if share_refs else copy.deepcopy(v)
                         sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in sorted(set(extra_keys))]
-                        merged = {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals}
+                        merged = synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[base_v] + sub_vals)
                         if sib_keys:
-                            merged["slot_tag"] = {"kind": "ArtificialTag", "text": cand}
+                            merged.slot_tag = synth_ir.ArtificialTag(provenance=synth_ir.Provenance.SYNTH_TAG, text=cand)
                         return _apply_select_to_expr(merged, tail_sels, node, share_refs)
                     return _apply_select_to_expr(v, tail_sels, node, share_refs)
         if nm in var_map:
             val = var_map[nm]
-            if isinstance(val, dict) and val.get("__uninit_decl"):
+            if isinstance(val, synth_ir.AST_NODE_TYPES) and val.get("__uninit_decl"):
                 if not _extract_nonconst_sel_exprs(subst_sels) and not _selector_has_range(subst_sels):
                     full_cand = get_node_name({
                         "kind": "IdentifierSelectName",
@@ -2987,13 +3031,20 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 sk[len(p_dot):]: (var_map[sk] if share_refs else copy.deepcopy(var_map[sk]))
                                 for sk in dot_subs
                             }
-                            return _copy_dunders(val, {"kind": "InlinedStructReturn", "base": full_cand, "fields": fields})
+                            return _copy_dunders(
+                                val,
+                                synth_ir.InlinedStructReturn(
+                                    provenance=synth_ir.Provenance.SUBST_STRUCT,
+                                    base=full_cand,
+                                    fields=fields,
+                                ),
+                            )
                         if dot_subs or brk_subs:
                             arms = [
                                 var_map[sk] if share_refs else copy.deepcopy(var_map[sk])
                                 for sk in sorted(dot_subs + brk_subs)
                             ]
-                            return _copy_dunders(val, arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms})
+                            return _copy_dunders(val, arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms))
                 sub_keys = sorted(k for k in var_map if k.startswith(nm + "["))
                 dot_keys = sorted(k for k in var_map if k.startswith(nm + "."))
                 if (sub_keys or dot_keys) and (
@@ -3004,12 +3055,12 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 ):
                     all_u_keys = sorted(set(sub_keys) | set(dot_keys))
                     arms = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in all_u_keys]
-                    cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
-                    res = _copy_dunders(val, {
-                        "kind": "ArtificialExprSelect",
-                        "expr": cover,
-                        "selectors": subst_sels,
-                    })
+                    cover = arms[0] if len(arms) == 1 else synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=arms)
+                    res = _copy_dunders(val, synth_ir.ArtificialExprSelect(
+                        provenance=synth_ir.Provenance.EXPR_SELECT,
+                        expr=cover,
+                        selectors=subst_sels,
+                    ))
                     if sub_keys and _extract_nonconst_sel_exprs(subst_sels):
                         mux_w, arr_dims = _array_select_mux_info(sub_keys, subst_sels, val.get("__decl_dims") or ())
                         if mux_w > 1:
@@ -3024,10 +3075,10 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     base_v = val if share_refs else copy.deepcopy(val)
                     all_i_keys = sorted(set(sub_keys) | set(dot_keys))
                     sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in all_i_keys]
-                    cover = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                    cover = _copy_dunders(val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[base_v] + sub_vals))
                     res = _apply_select_to_expr(cover, subst_sels, node, share_refs)
-                    if sub_keys and isinstance(res, dict):
-                        mux_w, arr_dims = _array_select_mux_info(sub_keys, subst_sels, val.get("__decl_dims") or () if isinstance(val, dict) else ())
+                    if sub_keys and isinstance(res, synth_ir.AST_NODE_TYPES):
+                        mux_w, arr_dims = _array_select_mux_info(sub_keys, subst_sels, val.get("__decl_dims") or () if isinstance(val, synth_ir.AST_NODE_TYPES) else ())
                         if mux_w > 1:
                             res["__mux_width"] = mux_w
                         if arr_dims >= 1:
@@ -3043,28 +3094,31 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 if merged_keys:
                     base_v = val if share_refs else copy.deepcopy(val)
                     sub_vals = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in merged_keys]
-                    cover = _copy_dunders(val, {"kind": "ArtificialCoverMax", "arms": [base_v] + sub_vals})
+                    cover = _copy_dunders(val, synth_ir.ArtificialCoverMax(provenance=synth_ir.Provenance.COVER_SUBKEYS, arms=[base_v] + sub_vals))
                     return _apply_select_to_expr(cover, subst_sels, node, share_refs)
             return _apply_select_to_expr(val, subst_sels, node, share_refs)
-        return node if (cow and not _sels_changed) else {**node, "selectors": subst_sels}
-    out = None if cow else {}
+        return node if (cow and not _sels_changed) else synth_ir.with_fields(node, {"selectors": subst_sels})
+    _node_is_synth = isinstance(node, synth_ir.SynthNode)
+    out = None if cow else (node.copy() if _node_is_synth else {})
     changed = False
     for k, v in node.items():
+        if _node_is_synth and k == "kind":
+            continue
         if cow and k in _SUBST_SKIP_KEYS:
             if out is not None:
                 out[k] = v
-        elif isinstance(v, dict):
+        elif isinstance(v, synth_ir.AST_NODE_TYPES):
             nv = _substitute_idents(v, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow, target_ids=target_ids, _has_sub_keys=_has_sub_keys)
             if nv is not v:
                 changed = True
                 if out is None:
-                    out = dict(node)
+                    out = synth_ir.shallow_copy(node)
             if out is not None:
                 out[k] = nv
         elif isinstance(v, list):
             nl = None
             for _li, _it in enumerate(v):
-                if isinstance(_it, dict):
+                if isinstance(_it, synth_ir.AST_NODE_TYPES):
                     ni = _substitute_idents(_it, var_map, share_refs=share_refs, nonfold_ids=nonfold_ids, _has_brk_keys=_has_brk_keys, cow=cow, target_ids=target_ids, _has_sub_keys=_has_sub_keys)
                     if ni is not _it:
                         if nl is None:
@@ -3077,7 +3131,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             if nl is not None:
                 changed = True
                 if out is None:
-                    out = dict(node)
+                    out = synth_ir.shallow_copy(node)
                 out[k] = nl
             elif out is not None:
                 out[k] = v
@@ -3087,7 +3141,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
     if kind == "BitSelect":
         if out is None:
             _expr = node.get("expr")
-            if not isinstance(_expr, dict) or ast_decl._is_canon_int_lit(_expr) or _is_nonfold(node, nonfold_ids):
+            if not isinstance(_expr, synth_ir.AST_NODE_TYPES) or ast_decl._is_canon_int_lit(_expr) or _is_nonfold(node, nonfold_ids):
                 return node
             _fpi = ast_decl._fast_plain_lit_info(_expr) if ("__orig_src" not in _expr and "__folded_sym" not in _expr) else None
             _folded = _fpi[0] if _fpi is not None else eval_const_sv_cond(_expr)
@@ -3099,11 +3153,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             for _dk, _dv in _expr.items():
                 if _dk.startswith("__"):
                     _lit[_dk] = _dv
-            out = dict(node)
+            out = synth_ir.shallow_copy(node)
             out["expr"] = _lit
             return out
         _expr = out.get("expr")
-        if isinstance(_expr, dict):
+        if isinstance(_expr, synth_ir.AST_NODE_TYPES):
             _orig = node.get("expr")
             if ast_decl._is_canon_int_lit(_expr) and "__folded_sym" not in _expr:
                 return out
@@ -3126,7 +3180,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                 return node
             for _side in ("left", "right"):
                 _ep = node.get(_side)
-                if isinstance(_ep, dict) and not ast_decl._is_canon_int_lit(_ep):
+                if isinstance(_ep, synth_ir.AST_NODE_TYPES) and not ast_decl._is_canon_int_lit(_ep):
                     _fpi = ast_decl._fast_plain_lit_info(_ep) if ("__orig_src" not in _ep and "__folded_sym" not in _ep) else None
                     _folded = _fpi[0] if _fpi is not None else eval_const_sv_cond(_ep)
                     if _folded is not None:
@@ -3135,7 +3189,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                             if _dk.startswith("__"):
                                 _lit[_dk] = _dv
                         if out is None:
-                            out = dict(node)
+                            out = synth_ir.shallow_copy(node)
                         out[_side] = _lit
             if out is None:
                 if nonfold_ids is not None:
@@ -3144,7 +3198,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             return out
         for _side in ("left", "right"):
             _ep = out.get(_side)
-            if isinstance(_ep, dict):
+            if isinstance(_ep, synth_ir.AST_NODE_TYPES):
                 _orig = node.get(_side)
                 if ast_decl._is_canon_int_lit(_ep) and "__folded_sym" not in _ep:
                     continue
@@ -3166,13 +3220,13 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
     if _okind == "ArtificialExprSelect":
         _sels = _tgt.get("selectors")
         _bexpr = _tgt.get("expr")
-        if (isinstance(_bexpr, dict)
+        if (isinstance(_bexpr, synth_ir.AST_NODE_TYPES)
                 and isinstance(_sels, list) and len(_sels) == 1
                 and isinstance(_sels[0], dict) and _sels[0].get("kind") == "ElementSelect"):
             _sel = _sels[0].get("selector")
             if isinstance(_sel, dict) and _sel.get("kind") == "BitSelect":
                 _sexpr = _sel.get("expr")
-                if (isinstance(_sexpr, dict)
+                if (isinstance(_sexpr, synth_ir.AST_NODE_TYPES)
                         and "__orig_src" not in _bexpr and "__folded_sym" not in _bexpr
                         and "__orig_src" not in _sexpr and "__folded_sym" not in _sexpr):
                     _bi = ast_decl._fast_plain_lit_info(_bexpr)
@@ -3201,7 +3255,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             if isinstance(_ot, dict) and _ot.get("text") == "&&":
                 _al = _tgt.get("left")
                 _ar = _tgt.get("right")
-                if isinstance(_al, dict) and isinstance(_ar, dict):
+                if isinstance(_al, synth_ir.AST_NODE_TYPES) and isinstance(_ar, synth_ir.AST_NODE_TYPES):
                     if (_ar.get("kind") == "IntegerLiteralExpression"
                             and "__orig_src" not in _ar and "__folded_sym" not in _ar
                             and isinstance(_ar.get("literal"), dict) and _ar["literal"].get("text") == "1'd1"
@@ -3229,8 +3283,8 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
     _oleft = _tgt.get("left")
     _oright = _tgt.get("right")
     if (_okind != "CastExpression"
-            and isinstance(_oleft, dict)
-            and isinstance(_oright, dict)):
+            and isinstance(_oleft, synth_ir.AST_NODE_TYPES)
+            and isinstance(_oright, synth_ir.AST_NODE_TYPES)):
         if out is None and _is_nonfold(_tgt, nonfold_ids):
             return _tgt
         if _okind == "ConditionalExpression":
@@ -3269,7 +3323,7 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
             _inner = _tgt.get("expression") or _tgt.get("expr")
             if _is_nonfold(_inner, nonfold_ids):
                 nonfold_ids[id(_tgt)] = _tgt
-        elif isinstance(_tgt.get("operand"), dict) and _oleft is None and _oright is None:
+        elif isinstance(_tgt.get("operand"), synth_ir.AST_NODE_TYPES) and _oleft is None and _oright is None:
             if _is_nonfold(_tgt.get("operand"), nonfold_ids):
                 nonfold_ids[id(_tgt)] = _tgt
         elif _okind == "ConditionalPredicate":
@@ -3325,7 +3379,7 @@ def _node_mentions_base(node, base):
     seen = set()
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             cid = id(cur)
             if cid in seen:
                 continue
@@ -3336,7 +3390,7 @@ def _node_mentions_base(node, base):
                 if _base_ident(txt) == base:
                     return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             cid = id(cur)
@@ -3344,7 +3398,7 @@ def _node_mentions_base(node, base):
                 continue
             seen.add(cid)
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -3358,7 +3412,7 @@ def _assignment_is_accumulating(lhs_name, rhs_json):
     #   * a hand-written `lhs = lhs OP x` whose RHS names the lhs.
     # A plain per-iteration temp (`rd_sel = sel[i]`) matches neither, so it
     # still skips-from-mux.
-    if not isinstance(rhs_json, dict):
+    if not isinstance(rhs_json, synth_ir.AST_NODE_TYPES):
         return False
     if rhs_json.get("__compound_op"):
         return True
@@ -3416,7 +3470,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
     accumulating self-reference (x = x | term -> AOI/compound path). Also
     registers indexed/base variants (skip_base_strip=True when the caller
     already resolved bus vs indexed keys). Mutates local_map; returns None."""
-    if not lhs_name or not isinstance(rhs_json, dict): return
+    if not lhs_name or not isinstance(rhs_json, synth_ir.AST_NODE_TYPES): return
     active_conds = active_conds or []
     origin = "loop" if fo4_state._FOR_LOOP_DEPTH[0] > 0 else "stmt"
 
@@ -3431,8 +3485,8 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
     # merge into the AOI / reduction ArtificialMux, never be skipped.
     if _is_loop_local_name(lhs_name) and not _assignment_is_accumulating(lhs_name, rhs_json):
         _mark_proc_dirty(lhs_name)
-        if lhs_name in local_map and isinstance(rhs_json, dict):
-            local_map[lhs_name] = {**rhs_json, "__multi_write": True}
+        if lhs_name in local_map and isinstance(rhs_json, synth_ir.AST_NODE_TYPES):
+            local_map[lhs_name] = synth_ir.with_fields(rhs_json, {"__multi_write": True})
         else:
             local_map[lhs_name] = rhs_json
         return
@@ -3443,7 +3497,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
         # to `lhs = lhs OP rhs`, the synthetic RHS carries __compound_op.
         # Promote that onto the ArtificialMux so the dispatcher can route
         # the mux to the AOI / parallel model rather than a priority chain.
-        compound_op = node.get("__compound_op") if isinstance(node, dict) else None
+        compound_op = node.get("__compound_op") if isinstance(node, synth_ir.AST_NODE_TYPES) else None
         _base_nm = name.split("[", 1)[0].split(".", 1)[0]
         _obs_acc = False
         _rdr_acc = False
@@ -3469,7 +3523,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                         _seen_j.add(id(_jb))
         _ex_pre = local_map.get(name)
         _is_acc_tgt = _in_acc_set or (
-            isinstance(_ex_pre, dict)
+            isinstance(_ex_pre, synth_ir.AST_NODE_TYPES)
             and _ex_pre.get("kind") == "ArtificialMux"
             and bool(_ex_pre.get("compound_op") in ("+", "-", "*") or compound_op in ("+", "-", "*"))
         )
@@ -3489,7 +3543,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                     _opt_set.add(name)
                 else:
                     _prev_ex = local_map[name]
-                    if (isinstance(_prev_ex, dict)
+                    if (isinstance(_prev_ex, synth_ir.AST_NODE_TYPES)
                             and _prev_ex.get("kind") == "ArtificialMux"
                             and _prev_ex.get("selects")):
                         _opt_set.add(name)
@@ -3502,18 +3556,21 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
         _stamp_key = False                     # W8-M merge rule (self-ref)
         if name in local_map:
             ex = local_map[name]
-            if isinstance(ex, dict) and ex.get("kind") == "ArtificialMux":
+            if isinstance(ex, synth_ir.AST_NODE_TYPES) and ex.get("kind") == "ArtificialMux":
                 if ex.get("__snap_frozen"):
-                    ex = dict(ex)
-                    ex["branches"] = list(ex.get("branches") or ())
-                    ex["selects"] = list(ex.get("selects") or ())
-                    if "branch_origins" in ex:
-                        ex["branch_origins"] = list(ex["branch_origins"])
-                    if "__loop_jump_conds" in ex:
-                        ex["__loop_jump_conds"] = list(ex["__loop_jump_conds"])
-                    if "__seq_non_else" in ex:
-                        ex["__seq_non_else"] = list(ex["__seq_non_else"])
-                    ex.pop("__snap_frozen", None)
+                    if isinstance(ex, synth_ir.ArtificialMux):
+                        ex = ex.unfreeze_copy()
+                    else:
+                        ex = synth_ir.shallow_copy(ex)
+                        ex["branches"] = list(ex.get("branches") or ())
+                        ex["selects"] = list(ex.get("selects") or ())
+                        if "branch_origins" in ex:
+                            ex["branch_origins"] = list(ex["branch_origins"])
+                        if "__loop_jump_conds" in ex:
+                            ex["__loop_jump_conds"] = list(ex["__loop_jump_conds"])
+                        if "__seq_non_else" in ex:
+                            ex["__seq_non_else"] = list(ex["__seq_non_else"])
+                        ex.pop("__snap_frozen", None)
                     local_map[name] = ex
                 ex["branches"].append(node)
                 ex.setdefault("branch_origins", ["stmt"] * (len(ex["branches"]) - 1)).append(origin)
@@ -3538,34 +3595,34 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                 _trace_act = "append-branch"
                 _stamp_key = True
             else:
-                _new_pm = {
-                    "kind": "ArtificialMux",
-                    "branches": [ex, node],
-                    "selects": list(_eff_conds or ()),
+                _new_pm = synth_ir.ArtificialMux(
+                    provenance=synth_ir.Provenance.PROMOTE_MUX,
+                    branches=[ex, node],
+                    selects=list(_eff_conds or ()),
                     # First branch (the previously-stored value) had its own
                     # origin, which we don't track here -- mark it "stmt" so
                     # the for-loop-one-hot check sees only iteration-origin
                     # branches BEYOND the implicit init.
-                    "branch_origins": ["stmt", origin],
-                    "compound_op": compound_op,
-                }
+                    branch_origins=["stmt", origin],
+                    compound_op=compound_op,
+                )
                 if (origin == "stmt" and fo4_state._COND_ELSE_DEPTH[0] == 0
                         and not compound_op and ('[' in name or '.' in name)):
-                    _new_pm["__seq_non_else"] = [1]
+                    _new_pm.seq_non_else = [1]
                 local_map[name] = _new_pm
                 _trace_act = "promote-to-mux"
                 _stamp_key = True
         else:
             if _eff_conds:
-                _new_mux = {
-                    "kind": "ArtificialMux",
-                    "branches": [node],
-                    "selects": list(_eff_conds),
-                    "branch_origins": [origin],
-                    "compound_op": compound_op,
-                }
+                _new_mux = synth_ir.ArtificialMux(
+                    provenance=synth_ir.Provenance.COND_BRANCH,
+                    branches=[node],
+                    selects=list(_eff_conds),
+                    branch_origins=[origin],
+                    compound_op=compound_op,
+                )
                 if _is_range_slice_with_parent_in_map(name, local_map):
-                    _new_mux["__opt_implicit_hold"] = True
+                    _new_mux.opt_implicit_hold = True
                 local_map[name] = _new_mux
                 _trace_act = "new-conditional"
                 _stamp_key = True
@@ -3583,11 +3640,11 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
         # the emitter sees the full name.
         if _stamp_key:
             _c = local_map.get(name)
-            if isinstance(_c, dict) and _c.get("kind") == "ArtificialMux":
+            if isinstance(_c, synth_ir.AST_NODE_TYPES) and _c.get("kind") == "ArtificialMux":
                 _c["__key"] = name
         if _jump_guards or _obs_acc or _rdr_acc:
             _c = local_map.get(name)
-            if isinstance(_c, dict) and _c.get("kind") == "ArtificialMux":
+            if isinstance(_c, synth_ir.AST_NODE_TYPES) and _c.get("kind") == "ArtificialMux":
                 if _jump_guards:
                     _lj = _c.setdefault("__loop_jump_conds", [])
                     _seen_lj = {id(_j) for _j in _lj}
@@ -3612,7 +3669,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
         if fo4_state._MUX_TRACE:
             _pat = fo4_state._MUX_TRACE
             _cur = local_map.get(name)
-            if isinstance(_cur, dict) and _cur.get("kind") == "ArtificialMux":
+            if isinstance(_cur, synth_ir.AST_NODE_TYPES) and _cur.get("kind") == "ArtificialMux":
                 _cur["__trace_key"] = name
                 _cur["__trace_mod"] = fo4_state._TRACE_CUR_MODULE[0] or ""
                 _cur["__trace_psig"] = repr(fo4_state._PSIG_CTX[0])[:120]
@@ -3627,7 +3684,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                       % (_mod, name, _trace_act, origin,
                          len(conds or []), compound_op,
                          repr(fo4_state._PSIG_CTX[0])[:100],
-                         node.get("kind") if isinstance(node, dict) else "?",
+                         node.get("kind") if isinstance(node, synth_ir.AST_NODE_TYPES) else "?",
                          _idents), file=_ts.stderr)
 
     if not skip_base_strip and not lhs_name.endswith("_dpin") and lhs_name.endswith(']') and lhs_name.count('[') >= 2:
@@ -3649,7 +3706,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                     and fo4_state._lit_bracket_range_ext(_tail) is None
                     and (('+:' in _tail or '-:' in _tail)
                          or (':' not in _tail
-                             and isinstance(rhs_json, dict)
+                             and isinstance(rhs_json, synth_ir.AST_NODE_TYPES)
                              and rhs_json.get("kind") == "ArtificialDynWriteSel"))):
                 register_assignment(_parent_name, rhs_json, local_map, active_conds)
                 return
@@ -3723,7 +3780,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                     if _r is not None and _r[1] > _r[0]:
                         _is_cond_or_ps = (
                             bool(active_conds)
-                            or (isinstance(rhs_json, dict) and rhs_json.get("kind") == "ConditionalExpression")
+                            or (isinstance(rhs_json, synth_ir.AST_NODE_TYPES) and rhs_json.get("kind") == "ConditionalExpression")
                         )
                         _pm_key = (id(local_map), _parent_name)
                         _entry = fo4_state._PENDING_2D_RANGE_MERGES.get(_pm_key)
@@ -3736,18 +3793,21 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
 
                         def _bind_hold_parent(_sig_key):
                             _ex_k = local_map.get(_sig_key)
-                            if isinstance(_ex_k, dict) and _ex_k.get("__opt_implicit_hold"):
+                            if isinstance(_ex_k, synth_ir.AST_NODE_TYPES) and _ex_k.get("__opt_implicit_hold"):
                                 if _ex_k.get("__snap_frozen"):
-                                    _ex_k = dict(_ex_k)
-                                    _ex_k["branches"] = list(_ex_k.get("branches") or ())
-                                    _ex_k["selects"] = list(_ex_k.get("selects") or ())
-                                    if "branch_origins" in _ex_k:
-                                        _ex_k["branch_origins"] = list(_ex_k["branch_origins"])
-                                    if "__loop_jump_conds" in _ex_k:
-                                        _ex_k["__loop_jump_conds"] = list(_ex_k["__loop_jump_conds"])
-                                    if "__seq_non_else" in _ex_k:
-                                        _ex_k["__seq_non_else"] = list(_ex_k["__seq_non_else"])
-                                    _ex_k.pop("__snap_frozen", None)
+                                    if isinstance(_ex_k, synth_ir.ArtificialMux):
+                                        _ex_k = _ex_k.unfreeze_copy()
+                                    else:
+                                        _ex_k = synth_ir.shallow_copy(_ex_k)
+                                        _ex_k["branches"] = list(_ex_k.get("branches") or ())
+                                        _ex_k["selects"] = list(_ex_k.get("selects") or ())
+                                        if "branch_origins" in _ex_k:
+                                            _ex_k["branch_origins"] = list(_ex_k["branch_origins"])
+                                        if "__loop_jump_conds" in _ex_k:
+                                            _ex_k["__loop_jump_conds"] = list(_ex_k["__loop_jump_conds"])
+                                        if "__seq_non_else" in _ex_k:
+                                            _ex_k["__seq_non_else"] = list(_ex_k["__seq_non_else"])
+                                        _ex_k.pop("__snap_frozen", None)
                                     _mark_proc_dirty(_sig_key)
                                     local_map[_sig_key] = _ex_k
                                 _ex_k["__opt_hold_parent"] = _parent_name
@@ -3757,7 +3817,7 @@ def register_assignment(lhs_name, rhs_json, local_map, active_conds=None, skip_b
                             _keep_opt = (_opt_s is not None and (_mark_opt or _parent_name in _opt_s))
                             _add_to_map(_parent_name, _rhs_m, _conds_m)
                             _p_node = local_map.get(_parent_name)
-                            if isinstance(_p_node, dict) and _p_node.get("kind") == "ArtificialMux":
+                            if isinstance(_p_node, synth_ir.AST_NODE_TYPES) and _p_node.get("kind") == "ArtificialMux":
                                 _p_node["__opt_is_hold_parent"] = _parent_name
                             if _keep_opt and not _parent_name.endswith("_dpin"):
                                 _opt_s.add(_parent_name)
@@ -3797,7 +3857,7 @@ def _register_assignment_expand(lhs_name, rhs, local_map, active_conds=None, is_
     whole struct is also registered under `lhs` for whole-struct readers. For
     a non-struct rhs this is exactly register_assignment (with the `_dpin`
     suffix when is_ff)."""
-    if isinstance(rhs, dict) and rhs.get("kind") == "InlinedStructReturn":
+    if isinstance(rhs, synth_ir.AST_NODE_TYPES) and rhs.get("kind") == "InlinedStructReturn":
         for _suffix, _fnode in rhs.get("fields", {}).items():
             _base = lhs_name + ("" if _suffix.startswith("[") else ".") + _suffix
             _key = f"{_base}_dpin" if is_ff else _base

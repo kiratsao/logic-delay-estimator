@@ -3,6 +3,7 @@
 import logging
 import copy
 import fo4_state
+import synth_ir
 import ast_decl
 import ast_loops
 import ast_subst
@@ -19,19 +20,19 @@ def _call_may_mutate_arg_bases(inv_node, func_map=None):
         if sys_nm == "$cast":
             args = _extract_invocation_args(inv_node)
             if args:
-                a0 = args[0].get("expr") if isinstance(args[0], dict) and args[0].get("kind") == "NamedArgument" else args[0]
-                return ast_loops._collect_all_idents(a0) if isinstance(a0, dict) else set()
+                a0 = args[0].get("expr") if isinstance(args[0], synth_ir.AST_NODE_TYPES) and args[0].get("kind") == "NamedArgument" else args[0]
+                return ast_loops._collect_all_idents(a0) if isinstance(a0, synth_ir.AST_NODE_TYPES) else set()
         return set()
-    if func_map is not None and isinstance(left, dict) and left.get("kind") == "IdentifierName":
+    if func_map is not None and isinstance(left, synth_ir.AST_NODE_TYPES) and left.get("kind") == "IdentifierName":
         fname = _extract_call_fname(inv_node)
         frec = func_map.get(fname) if fname else None
         if frec is not None and not frec.get("has_mut_port", True):
             return set()
     out = set()
     for _arg in _extract_invocation_args(inv_node):
-        if isinstance(_arg, dict) and _arg.get("kind") == "NamedArgument":
+        if isinstance(_arg, synth_ir.AST_NODE_TYPES) and _arg.get("kind") == "NamedArgument":
             _arg = _arg.get("expr")
-        if isinstance(_arg, dict):
+        if isinstance(_arg, synth_ir.AST_NODE_TYPES):
             out.update(ast_loops._collect_all_idents(_arg))
     return out
 
@@ -44,7 +45,7 @@ def _poison_modified_scalars(node, scalar_env, func_map=None):
     stack = [node]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k in ast_subst._SUBST_LEAF_KINDS or "text" in cur:
                 continue
@@ -62,11 +63,11 @@ def _poison_modified_scalars(node, scalar_env, func_map=None):
                     if base_nm in scalar_env:
                         scalar_env[base_nm] = None
             for kk, v in cur.items():
-                if kk not in ast_subst._POISON_SKIP_KEYS and isinstance(v, (dict, list)):
+                if kk not in ast_subst._POISON_SKIP_KEYS and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
 
 
@@ -76,7 +77,7 @@ def _collect_proc_written_bases(node, func_map=None):
     stack = [node]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k in ast_subst._SUBST_LEAF_KINDS or "text" in cur:
                 continue
@@ -91,11 +92,11 @@ def _collect_proc_written_bases(node, func_map=None):
             elif k == "InvocationExpression":
                 out.update(_call_may_mutate_arg_bases(cur, func_map))
             for kk, v in cur.items():
-                if kk not in ast_subst._POISON_SKIP_KEYS and isinstance(v, (dict, list)):
+                if kk not in ast_subst._POISON_SKIP_KEYS and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return out
 
@@ -115,22 +116,22 @@ def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map,
     cands = set()
     if wlv:
         cands.add(wlv)
-    if isinstance(wcond, dict):
+    if isinstance(wcond, synth_ir.AST_NODE_TYPES):
         cands.update(ast_loops._collect_all_idents(wcond))
     for bc in (break_conds or ()):
-        if isinstance(bc, dict):
+        if isinstance(bc, synth_ir.AST_NODE_TYPES):
             cands.update(ast_loops._collect_all_idents(bc))
     for _sr in _scan_roots:
         cands.update(ast_loops._collect_selector_idents(_sr))
     def _seed_is_const_int(seed):
-        if not isinstance(seed, dict):
+        if not isinstance(seed, synth_ir.AST_NODE_TYPES):
             return False
         if _eval_const_int(seed, const_map) is not None:
             return True
         if seed.get("kind") == "ArtificialMux":
             brs = seed.get("branches") or ()
             return bool(brs) and all(
-                isinstance(b, dict) and _eval_const_int(b, const_map) is not None
+                isinstance(b, synth_ir.AST_NODE_TYPES) and _eval_const_int(b, const_map) is not None
                 for b in brs
             )
         return False
@@ -152,10 +153,10 @@ def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map,
             cur = stack.pop()
             if isinstance(cur, list):
                 for it in cur:
-                    if isinstance(it, (dict, list)):
+                    if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(it)
                 continue
-            if not isinstance(cur, dict):
+            if not isinstance(cur, synth_ir.AST_NODE_TYPES):
                 continue
             cid = id(cur)
             if cid in seen:
@@ -180,7 +181,7 @@ def _while_fb_counter_vars(lbody, wcond, break_conds, wlv, pre_snap, const_map,
                 step_hits += 1
                 continue
             for kk, vv in cur.items():
-                if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, (dict, list)):
+                if kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         if not bad_write and step_hits >= 1:
             counters.add(v)
@@ -371,23 +372,29 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
     seeded_scalars = set()
     _snap_memo = {}
     for _k, _v in local_map.items():
-        if not isinstance(_v, dict) or _k in _skip_names or _v.get("__uninit_decl"):
+        if not isinstance(_v, synth_ir.AST_NODE_TYPES) or _k in _skip_names or _v.get("__uninit_decl"):
             continue
         if _k.split("[", 1)[0].split(".", 1)[0] in _lhs_bases:
             _sv = ast_loops._snapshot_mux_for_ssa(_v, _snap_memo)
             if _sv.get("kind", "") not in _trivial_seed_kinds:
                 fo4_state._SSA_NEXT_ID[0] += 1
                 _sid = f"s{fo4_state._SSA_NEXT_ID[0]}"
-                _bind_rec = ast_subst._copy_dunders(_sv, {
-                    "kind": "ArtificialSsaBind",
-                    "slot_tag": {"kind": "ArtificialTag", "text": _sid},
-                    "expr": _sv,
-                })
+                _bind_rec = ast_subst._copy_dunders(_sv, synth_ir.ArtificialSsaBind(
+                    provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+                    slot_tag=synth_ir.ArtificialTag(
+                        provenance=synth_ir.Provenance.SYNTH_TAG,
+                        text=_sid,
+                    ),
+                    expr=_sv,
+                ))
                 _ssa_bindings.append(_bind_rec)
-                _slot = ast_subst._copy_dunders(_sv, {
-                    "kind": "ArtificialSsaSlot",
-                    "slot_tag": {"kind": "ArtificialTag", "text": _sid},
-                })
+                _slot = ast_subst._copy_dunders(_sv, synth_ir.ArtificialSsaSlot(
+                    provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+                    slot_tag=synth_ir.ArtificialTag(
+                        provenance=synth_ir.Provenance.SYNTH_TAG,
+                        text=_sid,
+                    ),
+                ))
                 _nonfold_ids[id(_slot)] = _slot
                 _no_inv_ids[id(_slot)] = _slot
                 _dag_budget[4][id(_slot)] = (_slot, 0, 0)
@@ -449,7 +456,7 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
             return False
     _changed = [
         (_k, _v) for _k, _v in ssa_vars.items()
-        if (isinstance(_v, dict)
+        if (isinstance(_v, synth_ir.AST_NODE_TYPES)
             and id(_v) != _before_ids.get(_k)
             and _k not in _skip_names
             and not _v.get("__uninit_decl"))
@@ -478,16 +485,16 @@ def _unroll_while_via_ssa(iter_stmts, local_map, active_conds, func_map, const_m
                     nonfold_ids=_nonfold_ids, no_inv_ids=_no_inv_ids,
                 )
         _wrapped = _wrap_ssa_graph(_res_v, _ssa_bindings, _slot_memo=_slot_memo)
-        if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
+        if isinstance(_wrapped, synth_ir.AST_NODE_TYPES) and _wrapped.get("kind") == "ArtificialSeqGraph":
             _wrapped["__snap_frozen"] = True
         _prev_v = local_map.get(_k)
         _mark_mw = (
             fo4_state._FOR_LOOP_DEPTH[0] > 0
-            or (isinstance(_prev_v, dict) and not _prev_v.get("__uninit_decl"))
+            or (isinstance(_prev_v, synth_ir.AST_NODE_TYPES) and not _prev_v.get("__uninit_decl"))
         )
         _store_v = (
-            {**_wrapped, "__multi_write": True}
-            if (_mark_mw and isinstance(_wrapped, dict))
+            synth_ir.with_fields(_wrapped, {"__multi_write": True})
+            if (_mark_mw and isinstance(_wrapped, synth_ir.AST_NODE_TYPES))
             else _wrapped
         )
         if (force_overwrite_scalars and fo4_state._COND_ELSE_DEPTH[0] == 0
@@ -556,7 +563,7 @@ def _is_cons_budget(dag_budget):
 
 
 def _dag_node_op(node):
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return ""
     ot = node.get("operatorToken")
     return (ot.get("text", "") if isinstance(ot, dict) else "") or (node.get("operator", "") or "")
@@ -564,9 +571,9 @@ def _dag_node_op(node):
 
 def _dag_depths(node, dag_budget):
     """Return `(non_flat_depth, raw_depth)` for `node` with identity-validated caching in `dag_budget[4]`."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return (0, 0)
-    if isinstance(node, dict) and node.get("kind") == "ArtificialSsaSlot":
+    if isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") == "ArtificialSsaSlot":
         return (0, 0)
     depth_memo = dag_budget[4] if dag_budget is not None else {}
     memo_ent = depth_memo.get(id(node))
@@ -581,10 +588,10 @@ def _dag_depths(node, dag_budget):
     while frames:
         st, cur = frames.pop()
         if st == 0:
-            if not isinstance(cur, (dict, list)):
+            if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
                 val_stack.append((0, 0))
                 continue
-            if isinstance(cur, dict) and cur.get("kind") == "ArtificialSsaSlot":
+            if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ArtificialSsaSlot":
                 val_stack.append((0, 0))
                 continue
             cid = id(cur)
@@ -597,11 +604,11 @@ def _dag_depths(node, dag_budget):
             if ent is not None and ent[0] is cur:
                 val_stack.append((ent[1], ent[2]))
                 continue
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 l = cur.get("left")
                 r = cur.get("right")
                 op = _dag_node_op(cur)
-                if isinstance(l, dict) and isinstance(r, dict) and op in _ADD_SUB:
+                if isinstance(l, synth_ir.AST_NODE_TYPES) and isinstance(r, synth_ir.AST_NODE_TYPES) and op in _ADD_SUB:
                     l_op = _dag_node_op(l)
                     r_op = _dag_node_op(r)
                     children = [l, r]
@@ -609,7 +616,7 @@ def _dag_depths(node, dag_budget):
                         0 if (l_op in _ADD_SUB and l.get("left") and l.get("right")) else 1,
                         0 if (r_op in _ADD_SUB and r.get("left") and r.get("right")) else 1,
                     ]
-                elif isinstance(l, dict) and isinstance(r, dict) and op in _SAME_FLAT:
+                elif isinstance(l, synth_ir.AST_NODE_TYPES) and isinstance(r, synth_ir.AST_NODE_TYPES) and op in _SAME_FLAT:
                     children = [l, r]
                     costs = [0 if _dag_node_op(l) == op else 1, 0 if _dag_node_op(r) == op else 1]
                 else:
@@ -618,7 +625,7 @@ def _dag_depths(node, dag_budget):
                     for kk, vv in cur.items():
                         if kk in _DAG_DEPTH_SKIP_KEYS:
                             continue
-                        if isinstance(vv, (dict, list)):
+                        if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                             children.append(vv)
                             costs.append(1)
                 if not children:
@@ -631,7 +638,7 @@ def _dag_depths(node, dag_budget):
                 for ch in reversed(children):
                     frames.append((0, ch))
             else:
-                children = [it for it in cur if isinstance(it, (dict, list))]
+                children = [it for it in cur if isinstance(it, synth_ir.AST_CONTAINER_TYPES)]
                 if not children:
                     depth_memo[cid] = (cur, 0, 0)
                     val_stack.append((0, 0))
@@ -668,7 +675,7 @@ def _dag_depths(node, dag_budget):
 
 def _maybe_checkpoint_ssa(node, dag_budget, ssa_bindings, nonfold_ids=None, no_inv_ids=None):
     """Bind deep AST chunks into `ssa_bindings` and return a shallow `ArtificialSsaSlot`."""
-    if ssa_bindings is None or not isinstance(node, dict):
+    if ssa_bindings is None or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return node
     if node.get("kind") == "ArtificialSsaSlot":
         return node
@@ -677,16 +684,22 @@ def _maybe_checkpoint_ssa(node, dag_budget, ssa_bindings, nonfold_ids=None, no_i
         return node
     fo4_state._SSA_NEXT_ID[0] += 1
     sid = f"s{fo4_state._SSA_NEXT_ID[0]}"
-    bind_rec = ast_subst._copy_dunders(node, {
-        "kind": "ArtificialSsaBind",
-        "slot_tag": {"kind": "ArtificialTag", "text": sid},
-        "expr": node,
-    })
+    bind_rec = ast_subst._copy_dunders(node, synth_ir.ArtificialSsaBind(
+        provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+        slot_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=sid,
+        ),
+        expr=node,
+    ))
     ssa_bindings.append(bind_rec)
-    slot = ast_subst._copy_dunders(node, {
-        "kind": "ArtificialSsaSlot",
-        "slot_tag": {"kind": "ArtificialTag", "text": sid},
-    })
+    slot = ast_subst._copy_dunders(node, synth_ir.ArtificialSsaSlot(
+        provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+        slot_tag=synth_ir.ArtificialTag(
+            provenance=synth_ir.Provenance.SYNTH_TAG,
+            text=sid,
+        ),
+    ))
     if nonfold_ids is not None:
         nonfold_ids[id(slot)] = slot
     if no_inv_ids is not None:
@@ -698,7 +711,7 @@ def _maybe_checkpoint_ssa(node, dag_budget, ssa_bindings, nonfold_ids=None, no_i
 
 def _collect_ssa_slot_ids(node, out_ids, seen):
     """Iterative DFS collecting all ArtificialSsaSlot tag strings reachable from `node`."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return
     stack = [node]
     while stack:
@@ -707,7 +720,7 @@ def _collect_ssa_slot_ids(node, out_ids, seen):
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind") == "ArtificialSsaSlot":
                 sid = (cur.get("slot_tag") or {}).get("text", "")
                 if sid:
@@ -716,17 +729,17 @@ def _collect_ssa_slot_ids(node, out_ids, seen):
             for kk, vv in cur.items():
                 if kk in _DAG_DEPTH_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
 
 
 def _wrap_ssa_graph(expr, ssa_bindings, _slot_memo=None):
     """Wrap `expr` with reachable bindings from `ssa_bindings` in an `ArtificialSeqGraph`."""
-    if not ssa_bindings or not isinstance(expr, dict):
+    if not ssa_bindings or not isinstance(expr, synth_ir.AST_NODE_TYPES):
         return expr
     by_id = {}
     for b in ssa_bindings:
@@ -743,7 +756,7 @@ def _wrap_ssa_graph(expr, ssa_bindings, _slot_memo=None):
     while work:
         sid = work.pop()
         b_expr = by_id[sid].get("expr")
-        if _slot_memo is not None and isinstance(b_expr, dict):
+        if _slot_memo is not None and isinstance(b_expr, synth_ir.AST_NODE_TYPES):
             bid = id(b_expr)
             ent = _slot_memo.get(bid)
             if ent is not None and ent[0] is b_expr:
@@ -763,16 +776,16 @@ def _wrap_ssa_graph(expr, ssa_bindings, _slot_memo=None):
     ordered = [b for b in ssa_bindings if (b.get("slot_tag") or {}).get("text", "") in keep]
     if not ordered:
         return expr
-    return ast_subst._copy_dunders(expr, {
-        "kind": "ArtificialSeqGraph",
-        "bindings": ordered,
-        "result": expr,
-    })
+    return ast_subst._copy_dunders(expr, synth_ir.ArtificialSeqGraph(
+        provenance=synth_ir.Provenance.SSA_GRAPH,
+        bindings=ordered,
+        result=expr,
+    ))
 
 
 def _cached_dag_depth(node, dag_budget):
     """Cached shared-DAG non-flat depth for `node`, returning 0 when unknown."""
-    if not isinstance(node, (dict, list)) or dag_budget is None:
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES) or dag_budget is None:
         return 0
     ent = dag_budget[4].get(id(node))
     if ent is not None and ent[0] is node:
@@ -782,7 +795,7 @@ def _cached_dag_depth(node, dag_budget):
 
 def _ensure_cached_depth(node, dag_budget):
     """Ensure dict `node` has an up-to-date depth entry in `dag_budget[4]`."""
-    if dag_budget is None or not isinstance(node, dict):
+    if dag_budget is None or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return 0
     return _dag_depths(node, dag_budget)[0]
 
@@ -814,16 +827,16 @@ def _eval_cond_expr_inline(raw_expr, local_vars, func_map, scope,
 
 def _dag_budget_account(node, dag_budget, depth_only=False):
     """Account unique dict/list nodes against `cap`. Returns True iff node cap is exceeded."""
-    if dag_budget is None or depth_only or not isinstance(node, (dict, list)):
+    if dag_budget is None or depth_only or not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return False
     seen_d, seen_l, _, cap, _, _, _, _, _, _ = dag_budget
     stack = [node]
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, (dict, list)):
+        if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
             continue
         cid = id(cur)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind") == "ArtificialSsaSlot":
                 continue
             if cid in seen_d:
@@ -835,14 +848,14 @@ def _dag_budget_account(node, dag_budget, depth_only=False):
             for kk, vv in cur.items():
                 if kk in _DAG_DEPTH_SKIP_KEYS:
                     continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         else:
             if cid in seen_l:
                 continue
             seen_l.add(cid)
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -850,9 +863,9 @@ def _dag_budget_account(node, dag_budget, depth_only=False):
 def _stamp_var_dict(local_vars, nm, site, nonfold_ids=None, no_inv_ids=None):
     """Non-mutatingly stamp `__capped=site` on `local_vars[nm]` preserving memo sets."""
     cur = local_vars.get(nm)
-    if isinstance(cur, dict):
+    if isinstance(cur, synth_ir.AST_NODE_TYPES):
         prev_id = id(cur)
-        stamped = {**cur, "__capped": site}
+        stamped = synth_ir.with_fields(cur, {"__capped": site})
         if nonfold_ids is not None and prev_id in nonfold_ids:
             nonfold_ids[id(stamped)] = stamped
         if no_inv_ids is not None and prev_id in no_inv_ids:
@@ -917,7 +930,7 @@ def _branch_var_val(branch_vars, nm, prior, zero):
         return branch_vars[nm]
     for p_nm in ast_decl._parent_prefixes(nm):
         p_val = branch_vars.get(p_nm)
-        if isinstance(p_val, dict) and not p_val.get("__uninit_decl"):
+        if isinstance(p_val, synth_ir.AST_NODE_TYPES) and not p_val.get("__uninit_decl"):
             suf = nm[len(p_nm):]
             if suf.startswith(".") and "[" not in suf[1:]:
                 return ast_subst._project_dotted_member(p_val, suf[1:], share_refs=True)
@@ -930,19 +943,19 @@ def _branch_var_val(branch_vars, nm, prior, zero):
 def _extract_for_header_exprs(stmt):
     """Extract initializer RHS and step expressions from a ForLoopStatement."""
     out = []
-    if not isinstance(stmt, dict):
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES):
         return out
     for init in (stmt.get("initializers") or ()):
         if not isinstance(init, dict) or init.get("kind") == "Comma":
             continue
         if init.get("kind") == "ForVariableDeclaration":
             decl = init.get("declarator") or init.get("declarators")
-            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, dict) else []
+            decls = decl if isinstance(decl, list) else [decl] if isinstance(decl, synth_ir.AST_NODE_TYPES) else []
             for d in decls:
-                if isinstance(d, dict):
+                if isinstance(d, synth_ir.AST_NODE_TYPES):
                     ev = d.get("initializer")
                     ex = ev.get("expr") if isinstance(ev, dict) and ev.get("kind") == "EqualsValueClause" else ev
-                    if isinstance(ex, dict) and ex.get("kind") != "EmptyExpression":
+                    if isinstance(ex, synth_ir.AST_NODE_TYPES) and ex.get("kind") != "EmptyExpression":
                         out.append(ex)
         elif init.get("kind") != "EmptyExpression":
             out.append(init)
@@ -956,13 +969,13 @@ def _extract_for_header_exprs(stmt):
 def _collect_inline_loop_conds(cond_expr, body_stmt, pre_vars, skip_lvars=(), nonfold_ids=None, extra_exprs=(), post_vars=None):
     """Collect and substitute loop control/break/header conditions for inline ArtificialCoverMax."""
     raw_conds = []
-    if isinstance(cond_expr, dict) and cond_expr and cond_expr.get("kind") != "EmptyExpression":
+    if isinstance(cond_expr, synth_ir.AST_NODE_TYPES) and cond_expr and cond_expr.get("kind") != "EmptyExpression":
         raw_conds.append(cond_expr)
     for _ex in (extra_exprs or ()):
-        if isinstance(_ex, dict) and _ex and _ex.get("kind") != "EmptyExpression":
+        if isinstance(_ex, synth_ir.AST_NODE_TYPES) and _ex and _ex.get("kind") != "EmptyExpression":
             raw_conds.append(_ex)
     for _bc in ast_loops._collect_while_break_conds(body_stmt):
-        if isinstance(_bc, dict) and _bc and _bc.get("kind") != "EmptyExpression":
+        if isinstance(_bc, synth_ir.AST_NODE_TYPES) and _bc and _bc.get("kind") != "EmptyExpression":
             raw_conds.append(_bc)
     if not raw_conds:
         return []
@@ -1013,9 +1026,12 @@ def _merge_fn_snapshots(local_vars, snapshots, skip_names=(), size_memo=None, de
         if len(vals) == 1:
             local_vars[nm] = vals[0]
         elif len(vals) > 1:
-            _cov = {"kind": "ArtificialCoverMax", "arms": vals}
+            _cov = synth_ir.ArtificialCoverMax(
+                provenance=synth_ir.Provenance.COVER_LOOP_MERGE,
+                arms=vals,
+            )
             if loop_conds:
-                _cov["loop_conds"] = list(loop_conds)
+                _cov.loop_conds = list(loop_conds)
             if decl_meta is not None and nm in decl_meta:
                 _cov = ast_subst._stamp_decl_meta_on_node(_cov, decl_meta[nm])
             local_vars[nm] = _cov
@@ -1095,7 +1111,7 @@ def _scope_update_param_decl(stmt, scope):
             init = init.get("expr")
         pt_info = ast_decl._param_decl_type_info(ptype_node, cur_cm)
         val = None
-        if isinstance(init, dict):
+        if isinstance(init, synth_ir.AST_NODE_TYPES):
             raw_v = ast_decl._eval_select_index(init, cur_cm, cur_pt)
             val = ast_decl._apply_param_decl_type(raw_v, ptype_node, cur_cm)
         if val is not None:
@@ -1116,7 +1132,7 @@ def _scope_update_param_decl(stmt, scope):
                     new_cands.append(None)
                     continue
                 nxt = ast_decl._strip_shadow(cm, (nm,)) or {}
-                if isinstance(init, dict):
+                if isinstance(init, synth_ir.AST_NODE_TYPES):
                     rv = ast_decl._eval_select_index(init, cm, None)
                     tv = ast_decl._apply_param_decl_type(rv, ptype_node, cm)
                     if tv is not None:
@@ -1132,7 +1148,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                          dag_budget=None, ssa_bindings=None, decl_meta=None,
                          jump_ctx=None):
     if depth > 32: return
-    if not isinstance(stmt, dict): return
+    if not isinstance(stmt, synth_ir.AST_NODE_TYPES): return
     if scope is None:
         scope = [dict(fn_const_map or {}), dict(fn_param_types or {}), fn_unroll_const_map]
     if size_memo is None:
@@ -1154,7 +1170,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
     if k == "DataDeclaration":
         _decl_type_node = stmt.get("type") or stmt.get("dataType")
         for d in stmt.get("declarators", []):
-            if isinstance(d, dict):
+            if isinstance(d, synth_ir.AST_NODE_TYPES):
                 name = get_text_safe(d.get("name"))
                 init = d.get("initializer")
                 if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
@@ -1170,7 +1186,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             continue
                         _sel = _spec.get("selector")
                         _dv = None
-                        if isinstance(_sel, dict):
+                        if isinstance(_sel, synth_ir.AST_NODE_TYPES):
                             _sk = _sel.get("kind", "")
                             if _sk == "BitSelect":
                                 _dv = ast_decl._eval_select_index(_sel.get("expr"), scope[0], scope[1])
@@ -1183,7 +1199,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     _dmeta = None
                     _is_decl_union = False
                     _decl_elem_type = None
-                    if isinstance(_decl_type_node, dict):
+                    if isinstance(_decl_type_node, synth_ir.AST_NODE_TYPES):
                         _dtk = _decl_type_node.get("kind", "")
                         if _dtk == "UnionType":
                             _is_decl_union = True
@@ -1216,7 +1232,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                             _is_decl_union = True
                     elif decl_meta is not None:
                         decl_meta.pop(name, None)
-                    if isinstance(init, dict):
+                    if isinstance(init, synth_ir.AST_NODE_TYPES):
                         _was_tripped_d = dag_budget[2] is not None
                         _new_d = inline_calls_in_tree(
                             ast_subst._substitute_idents(init, local_vars, share_refs=True, nonfold_ids=nonfold_ids), func_map,
@@ -1237,9 +1253,9 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                         _new_d = _maybe_checkpoint_ssa(
                             _new_d, dag_budget, ssa_bindings, nonfold_ids=nonfold_ids, no_inv_ids=no_inv_ids
                         )
-                        if (_decl_dims or _is_decl_union) and isinstance(_new_d, dict):
+                        if (_decl_dims or _is_decl_union) and isinstance(_new_d, synth_ir.AST_NODE_TYPES):
                             _old_d = _new_d
-                            _new_d = dict(_old_d)
+                            _new_d = synth_ir.shallow_copy(_old_d)
                             if _decl_dims:
                                 _new_d["__decl_dims"] = tuple(_decl_dims)
                             if _is_decl_union:
@@ -1288,7 +1304,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             scope[2] = ast_subst._strip_shadow_unroll(scope[2], _dn)
     elif k == "ExpressionStatement":
         expr = stmt.get("expr", {})
-        ek = expr.get("kind", "") if isinstance(expr, dict) else ""
+        ek = expr.get("kind", "") if isinstance(expr, synth_ir.AST_NODE_TYPES) else ""
         if ek == "AssignmentExpression":
             lhs = expr.get("left", {})
             rhs = expr.get("right", {})
@@ -1324,12 +1340,15 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     )
                     for _slot_idx, _tgt in enumerate(lhs_names):
                         _clear_sub_keys(local_vars, _tgt)
-                        _slot_n = {
-                            "kind": "ArtificialExprSelect",
-                            "expr": new_rhs,
-                            "selectors": [],
-                            "slot_tag": {"kind": "ArtificialTag", "text": str(_slot_idx)},
-                        }
+                        _slot_n = synth_ir.ArtificialExprSelect(
+                            provenance=synth_ir.Provenance.EXPR_SELECT,
+                            expr=new_rhs,
+                            selectors=[],
+                            slot_tag=synth_ir.ArtificialTag(
+                                provenance=synth_ir.Provenance.SYNTH_TAG,
+                                text=str(_slot_idx),
+                            ),
+                        )
                         if decl_meta is not None and _tgt in decl_meta:
                             _slot_n = ast_subst._stamp_decl_meta_on_node(
                                 _slot_n, decl_meta[_tgt],
@@ -1449,7 +1468,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 break
     elif k == "ElseClause":
         _inner = stmt.get("clause") or stmt.get("statement")
-        if isinstance(_inner, dict):
+        if isinstance(_inner, synth_ir.AST_NODE_TYPES):
             _process_stmt_inline(_inner, local_vars, func_map, depth,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                  fn_unroll_const_map=fn_unroll_const_map, scope=scope,
@@ -1805,13 +1824,13 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 )
                 return
             cnt_expr = stmt.get("expr")
-            cnt_val = ast_decl._eval_select_index(cnt_expr, scope[0], scope[1]) if isinstance(cnt_expr, dict) else None
+            cnt_val = ast_decl._eval_select_index(cnt_expr, scope[0], scope[1]) if isinstance(cnt_expr, synth_ir.AST_NODE_TYPES) else None
             ucm = scope[2]
             _has_none_ucm = isinstance(ucm, tuple) and any(cm is None for cm in ucm)
             _run_counts = None
             if cnt_val is not None and cnt_val >= 0:
                 _run_counts = (cnt_val,)
-            elif isinstance(ucm, tuple) and ucm and not _has_none_ucm and isinstance(cnt_expr, dict):
+            elif isinstance(ucm, tuple) and ucm and not _has_none_ucm and isinstance(cnt_expr, synth_ir.AST_NODE_TYPES):
                 _cands = []
                 _all_ok = True
                 for _cm in ucm:
@@ -2019,7 +2038,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         _fe_vars = [
             get_text_safe(lv.get("identifier"))
             for lv in ((stmt.get("loopList") or {}).get("loopVariables") or ())
-            if isinstance(lv, dict) and lv.get("kind") == "IdentifierName"
+            if isinstance(lv, synth_ir.AST_NODE_TYPES) and lv.get("kind") == "IdentifierName"
         ]
         _inline_single_walk_loop(
             stmt.get("statement", {}), local_vars, func_map, depth + 1, scope,
@@ -2071,7 +2090,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
             _pcv = _eval_const_int(pred_expr, scope[0])
             if _pcv is not None:
                 _taken = then_branch if _pcv != 0 else else_branch
-                if isinstance(_taken, dict):
+                if isinstance(_taken, synth_ir.AST_NODE_TYPES):
                     _tscope = [dict(scope[0]), dict(scope[1]), scope[2]]
                     _process_stmt_inline(_taken, local_vars, func_map, depth + 1,
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
@@ -2085,7 +2104,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         prior = dict(local_vars)
         then_vars = dict(local_vars)
         then_jctx = {"cont": [], "brk": [], "stopped": None} if jump_ctx is not None else None
-        if isinstance(then_branch, dict):
+        if isinstance(then_branch, synth_ir.AST_NODE_TYPES):
             then_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
             _process_stmt_inline(then_branch, then_vars, func_map, depth + 1,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
@@ -2099,7 +2118,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 return
         else_vars = dict(local_vars)
         else_jctx = {"cont": [], "brk": [], "stopped": None} if jump_ctx is not None else None
-        if isinstance(else_branch, dict):
+        if isinstance(else_branch, synth_ir.AST_NODE_TYPES):
             else_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
             _process_stmt_inline(else_branch, else_vars, func_map, depth + 1,
                                  fn_const_map=fn_const_map, fn_param_types=fn_param_types,
@@ -2206,7 +2225,7 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         # using sel==v_i as each predicate -- the walker treats nested
         # ternaries as a priority Mux which matches synthesis behaviour.
         sel_expr = stmt.get("expr") or stmt.get("expression")
-        if not isinstance(sel_expr, dict): return
+        if not isinstance(sel_expr, synth_ir.AST_NODE_TYPES): return
         sel_expr, _ = _eval_cond_expr_inline(
             sel_expr, local_vars, func_map, scope,
             fn_const_map, fn_param_types, fn_unroll_const_map,
@@ -2227,12 +2246,12 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
         for it in stmt.get("items", []) or []:
             if dag_budget[8] and dag_budget[2] is not None:
                 return
-            if not isinstance(it, dict): continue
+            if not isinstance(it, synth_ir.AST_NODE_TYPES): continue
             ik = it.get("kind", "")
             body = it.get("clause") or it.get("statement") or it.get("body")
             if ik == "DefaultCaseItem":
                 has_default = True
-                if isinstance(body, dict):
+                if isinstance(body, synth_ir.AST_NODE_TYPES):
                     def_scope = [dict(scope[0]), dict(scope[1]), scope[2]]
                     _process_stmt_inline(body, default_vars, func_map, depth + 1,
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types,
@@ -2248,13 +2267,13 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                 # the first selector (good enough for delay estimation; the
                 # walker treats it as a Mux either way).
                 sel_vals = it.get("expressions") or it.get("expressionList") or []
-                if isinstance(sel_vals, dict): sel_vals = [sel_vals]
+                if isinstance(sel_vals, synth_ir.AST_NODE_TYPES): sel_vals = [sel_vals]
                 first_sel = None
                 for v in sel_vals:
-                    if isinstance(v, dict):
+                    if isinstance(v, synth_ir.AST_NODE_TYPES):
                         first_sel = v
                         break
-                if first_sel is None or not isinstance(body, dict): continue
+                if first_sel is None or not isinstance(body, synth_ir.AST_NODE_TYPES): continue
                 first_sel, _ = _eval_cond_expr_inline(
                     first_sel, local_vars, func_map, scope,
                     fn_const_map, fn_param_types, fn_unroll_const_map,
@@ -2400,12 +2419,12 @@ def _extract_call_fname(invocation):
     so we always return the rightmost identifier text. Returns "" when
     no name can be extracted -- the caller logs a bounded diagnostic.
     """
-    if not isinstance(invocation, dict): return ""
+    if not isinstance(invocation, synth_ir.AST_NODE_TYPES): return ""
     left = invocation.get("left", {})
-    if not isinstance(left, dict): return ""
+    if not isinstance(left, synth_ir.AST_NODE_TYPES): return ""
 
     def _leaf(n, depth=0):
-        if not isinstance(n, dict) or depth > 6: return ""
+        if not isinstance(n, synth_ir.AST_NODE_TYPES) or depth > 6: return ""
         k = n.get("kind", "")
         if k == "IdentifierName":
             ident = n.get("identifier", {})
@@ -2418,7 +2437,7 @@ def _extract_call_fname(invocation):
             # obj.method() -- method name is in `name`/`member`.
             for key in ("name", "member"):
                 v = n.get(key)
-                if isinstance(v, dict):
+                if isinstance(v, synth_ir.AST_NODE_TYPES):
                     nm = _leaf(v, depth + 1)
                     if nm: return nm
                 if isinstance(v, str): return v
@@ -2434,7 +2453,7 @@ def _body_has_return_stmt(items):
     found = [False]
     def walk(n):
         if found[0]: return
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k == "ReturnStatement": found[0] = True; return
             if k == "FunctionDeclaration": return  # skip a nested function's return
@@ -2452,11 +2471,11 @@ def _body_assigns_func_name(items, fname):
     found = [False]
     def walk(n):
         if found[0]: return
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k == "FunctionDeclaration": return
             expr = n.get("expr") if k == "ExpressionStatement" else (n if k == "AssignmentExpression" else None)
-            if isinstance(expr, dict) and expr.get("kind") == "AssignmentExpression":
+            if isinstance(expr, synth_ir.AST_NODE_TYPES) and expr.get("kind") == "AssignmentExpression":
                 if extract_single_name(expr.get("left", {})) == fname:
                     found[0] = True; return
             for v in n.values(): walk(v)
@@ -2478,18 +2497,18 @@ def _func_has_loop(items):
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k == "FunctionDeclaration":
                 continue
             if k in ast_loops._LOOP_STMT_KINDS:
                 return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -2513,15 +2532,15 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                          size_memo=None, nonfold_ids=None, no_inv_ids=None,
                          nonconst_memo=None, dag_budget=None):
     if depth > 8: return None
-    if not isinstance(invocation, dict): return None
+    if not isinstance(invocation, synth_ir.AST_NODE_TYPES): return None
     fname = _extract_call_fname(invocation)
     if not fname:
         # SV system functions ($clog2, $bits, $signed, $cast, ...) appear
         # as SystemName / SystemSubroutineName. They aren't in the user
         # function map by design, so suppress them from the diag counter
         # -- otherwise they swamp it on any sizeable RTL.
-        left = invocation.get("left", {}) if isinstance(invocation, dict) else {}
-        left_kind = left.get("kind") if isinstance(left, dict) else None
+        left = invocation.get("left", {}) if isinstance(invocation, synth_ir.AST_NODE_TYPES) else {}
+        left_kind = left.get("kind") if isinstance(left, synth_ir.AST_NODE_TYPES) else None
         if left_kind in ("SystemName", "SystemSubroutineName"):
             return None
         # Bounded diagnostic: capture the first 5 misses so the operator
@@ -2529,13 +2548,13 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         # through. Cap is hard-coded -- 500+ calls on a real design would
         # otherwise blow the log size.
         if fo4_state._INLINE_DIAG["name_misses"] < 5:
-            left = invocation.get("left", {}) if isinstance(invocation, dict) else {}
-            left_kind = left.get("kind") if isinstance(left, dict) else None
+            left = invocation.get("left", {}) if isinstance(invocation, synth_ir.AST_NODE_TYPES) else {}
+            left_kind = left.get("kind") if isinstance(left, synth_ir.AST_NODE_TYPES) else None
             fo4_state._INLINE_DIAG["samples"].append({
                 "stage": "name_extract",
                 "call_kind": invocation.get("kind"),
                 "left_kind": left_kind,
-                "left_keys": list(left.keys())[:6] if isinstance(left, dict) else [],
+                "left_keys": list(left.keys())[:6] if isinstance(left, synth_ir.AST_NODE_TYPES) else [],
             })
         fo4_state._INLINE_DIAG["name_misses"] += 1
         return None
@@ -2590,11 +2609,11 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
     positional = []
     named = {}
     args_node = invocation.get("arguments", {})
-    if isinstance(args_node, dict):
+    if isinstance(args_node, synth_ir.AST_NODE_TYPES):
         for key in ("parameters", "arguments"):
             found_any = False
             for p in args_node.get(key, []) or []:
-                if not isinstance(p, dict): continue
+                if not isinstance(p, synth_ir.AST_NODE_TYPES): continue
                 pk = p.get("kind", "")
                 if pk in ("NamedArgument", "NamedPortConnection"):
                     _nm = p.get("name", {})
@@ -2611,7 +2630,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                 elif pk and pk not in ("Comma", "Token"):
                     # Unknown wrapper -- still try to extract an expression.
                     inner = p.get("expr")
-                    if isinstance(inner, dict):
+                    if isinstance(inner, synth_ir.AST_NODE_TYPES):
                         positional.append(ast_decl._unwrap_prop_seq(inner))
                         found_any = True
             if found_any: break
@@ -2687,7 +2706,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _callee_ucm = ast_subst._merge_unroll_dict(_callee_ucm, {f: _tv})
                     elif caller_ucm is not None and _same_act:
                         _c_list = (caller_ucm,) if isinstance(caller_ucm, dict) else tuple(caller_ucm)
-                        _ucm_keys = frozenset().union(*(cm.keys() for cm in _c_list if isinstance(cm, dict)))
+                        _ucm_keys = frozenset().union(*(cm.keys() for cm in _c_list if isinstance(cm, synth_ir.AST_NODE_TYPES)))
                         if len(_nonconst_memo) > 32 and _ucm_keys not in _nonconst_memo:
                             _nonconst_memo.clear()
                         _unc_set = _nonconst_memo.setdefault(_ucm_keys, {})
@@ -2751,12 +2770,15 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         else:
             _args_list = [
                 local_vars[f] for f in formals
-                if f in local_vars and isinstance(local_vars[f], dict)
+                if f in local_vars and isinstance(local_vars[f], synth_ir.AST_NODE_TYPES)
             ]
             if len(_args_list) == 1:
-                return dict(_args_list[0])
+                return synth_ir.shallow_copy(_args_list[0])
             elif _args_list:
-                return {"kind": "ArtificialCoverMax", "arms": _args_list}
+                return synth_ir.ArtificialCoverMax(
+                    provenance=synth_ir.Provenance.COVER_FALLBACK,
+                    arms=_args_list,
+                )
             return {"kind": "IntegerLiteralExpression", "literal": {"kind": "IntegerLiteral", "text": "0"}}
 
     # Call #2+ SSA template reuse for loop-bearing scalar-argument functions.
@@ -2771,14 +2793,14 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         _tpl_ok = True
         for _f in formals:
             _lv = local_vars.get(_f)
-            if not isinstance(_lv, dict):
+            if not isinstance(_lv, synth_ir.AST_NODE_TYPES):
                 _tpl_ok = False
                 break
             if _f in _callee_cm:
                 _tpl_ok = False
                 break
             _ft = _formal_types.get(_f)
-            if not isinstance(_ft, dict) or _ft.get("kind") not in _SCALAR_FORMAL_KINDS:
+            if not isinstance(_ft, synth_ir.AST_NODE_TYPES) or _ft.get("kind") not in _SCALAR_FORMAL_KINDS:
                 _tpl_ok = False
                 break
             _dm = _decl_meta.get(_f)
@@ -2822,14 +2844,14 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _tag = f"__fnarg_{_tpl_uid}_{_j}"
                         _wj = _decl_meta[_f][0]
                         _arg_spec.append((_f, _tag, _wj))
-                        _slot_d = {
-                            "kind": "ArtificialSsaSlot",
-                            "slot_tag": {"kind": "Identifier", "text": _tag},
-                            "__decl_width": _wj,
-                        }
+                        _slot_d = synth_ir.ArtificialSsaSlot(
+                            provenance=synth_ir.Provenance.SSA_ARG_BIND,
+                            slot_tag={"kind": "Identifier", "text": _tag},
+                            decl_width=_wj,
+                        )
                         _ft_info = ast_decl._param_decl_type_info(_formal_types.get(_f), _def_base_cm)
                         if _ft_info is not None:
-                            _slot_d["__decl_signed"] = bool(_ft_info[1])
+                            _slot_d.decl_signed = bool(_ft_info[1])
                         _tpl_local_vars[_f] = _slot_d
                     _tpl_budget = _make_dag_budget()
                     _tpl_ssa_bindings = []
@@ -2841,7 +2863,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                     _tcm = _def_base_cm
                     _tpt = _def_base_pt
                     for _fit in func["items"]:
-                        if isinstance(_fit, dict):
+                        if isinstance(_fit, synth_ir.AST_NODE_TYPES):
                             _dn = ast_decl._direct_block_decl_names(_fit)
                             if _dn:
                                 _tcm = ast_decl._strip_shadow(_tcm, _dn) or {}
@@ -2852,7 +2874,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _tpl_folded_ret = ast_subst._fold_const_selects(return_expr, _tcm, _tpt)
                     _tpl_scope = [dict(_def_base_cm), dict(_def_base_pt or {}), None]
                     for _it in _tpl_folded_items:
-                        if isinstance(_it, dict) and _it.get("kind") == "ReturnStatement":
+                        if isinstance(_it, synth_ir.AST_NODE_TYPES) and _it.get("kind") == "ReturnStatement":
                             break
                         _process_stmt_inline(
                             _it, _tpl_local_vars, func_map, depth + 1,
@@ -2873,7 +2895,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                             share_refs=True, nonfold_ids=_tpl_nonfold_ids,
                         )
                     _tpl_ret_base = ""
-                    if isinstance(return_expr, dict) and return_expr.get("kind") == "IdentifierName":
+                    if isinstance(return_expr, synth_ir.AST_NODE_TYPES) and return_expr.get("kind") == "IdentifierName":
                         _tri = return_expr.get("identifier", {})
                         _tpl_ret_base = _tri.get("text", "") if isinstance(_tri, dict) else ""
                     _tpl_is_struct_ret = bool(
@@ -2887,7 +2909,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                     _tpl_data = None
                     if (not _tpl_is_struct_ret
                             and _tpl_budget[2] is None
-                            and isinstance(_tpl_subst_ret, dict)
+                            and isinstance(_tpl_subst_ret, synth_ir.AST_NODE_TYPES)
                             and _tpl_subst_ret.get("kind") != "InlinedStructReturn"):
                         _tpl_inlined_ret = inline_calls_in_tree(
                             _tpl_subst_ret, func_map,
@@ -2909,14 +2931,14 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                                 dag_budget=_tpl_budget,
                             )
                             if _tbe_new is not _tbe:
-                                _tb = dict(_tb)
+                                _tb = synth_ir.shallow_copy(_tb)
                                 _tb["expr"] = _tbe_new
                             _tpl_inlined_bindings.append(_tb)
                         if (_tpl_budget[2] is None
-                                and isinstance(_tpl_inlined_ret, dict)
+                                and isinstance(_tpl_inlined_ret, synth_ir.AST_NODE_TYPES)
                                 and _tpl_inlined_ret.get("kind") != "InlinedStructReturn"):
                             _wrapped = _wrap_ssa_graph(_tpl_inlined_ret, _tpl_inlined_bindings)
-                            if isinstance(_wrapped, dict) and _wrapped.get("kind") == "ArtificialSeqGraph":
+                            if isinstance(_wrapped, synth_ir.AST_NODE_TYPES) and _wrapped.get("kind") == "ArtificialSeqGraph":
                                 _tpl_inner_bindings = tuple(_wrapped.get("bindings") or ())
                                 _tpl_result = _wrapped.get("result")
                             else:
@@ -2941,23 +2963,23 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                 if _tpl_data is not None:
                     _used_arg_spec, _tpl_inner_bindings, _tpl_result, _ret_dunders = _tpl_data
                     _arg_bindings = [
-                        {
-                            "kind": "ArtificialSsaBind",
-                            "slot_tag": {"kind": "Identifier", "text": _tag_j},
-                            "expr": local_vars[_fj],
-                            "__decl_width": _wj,
-                        }
+                        synth_ir.ArtificialSsaBind(
+                            provenance=synth_ir.Provenance.SSA_ARG_BIND,
+                            slot_tag={"kind": "Identifier", "text": _tag_j},
+                            expr=local_vars[_fj],
+                            decl_width=_wj,
+                        )
                         for _fj, _tag_j, _wj in _used_arg_spec
                     ]
                     _all_bindings = _arg_bindings + list(_tpl_inner_bindings)
                     if _all_bindings:
-                        _out_sg = {
-                            "kind": "ArtificialSeqGraph",
-                            "bindings": _all_bindings,
-                            "result": _tpl_result,
-                        }
+                        _out_sg = synth_ir.ArtificialSeqGraph(
+                            provenance=synth_ir.Provenance.SSA_GRAPH,
+                            bindings=_all_bindings,
+                            result=_tpl_result,
+                        )
                     else:
-                        _out_sg = dict(_tpl_result)
+                        _out_sg = synth_ir.shallow_copy(_tpl_result)
                     for _dk, _dv in _ret_dunders.items():
                         _out_sg[_dk] = _dv
                     if _dag_budget[2] is None and _dag_budget_account(_out_sg, _dag_budget):
@@ -2973,7 +2995,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
     _cur_cm = _callee_cm
     _cur_pt = _callee_pt
     for _fit in func["items"]:
-        if isinstance(_fit, dict):
+        if isinstance(_fit, synth_ir.AST_NODE_TYPES):
             _dn = ast_decl._direct_block_decl_names(_fit)
             if _dn:
                 _cur_cm = ast_decl._strip_shadow(_cur_cm, _dn) or {}
@@ -2986,7 +3008,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
     # Stage B: process statements and substitute formals/locals.
     _body_scope = [dict(_callee_cm), dict(_callee_pt), _callee_ucm]
     for it in _folded_items:
-        if isinstance(it, dict) and it.get("kind") == "ReturnStatement": break
+        if isinstance(it, synth_ir.AST_NODE_TYPES) and it.get("kind") == "ReturnStatement": break
         _process_stmt_inline(it, local_vars, func_map, depth + 1,
                              fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                              fn_unroll_const_map=fn_unroll_const_map, scope=_body_scope,
@@ -3000,11 +3022,11 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
         subst_return = local_vars[fname]
     else:
         subst_return = ast_subst._substitute_idents(_folded_ret, local_vars, share_refs=True, nonfold_ids=_nonfold_ids)
-    if isinstance(subst_return, dict):
+    if isinstance(subst_return, synth_ir.AST_NODE_TYPES):
         _orig_ret = subst_return
         _prev_ret_id = id(_orig_ret)
         _prev_dm = _dag_budget[4].get(_prev_ret_id)
-        subst_return = dict(_orig_ret)
+        subst_return = synth_ir.shallow_copy(_orig_ret)
         if _prev_dm is not None and _prev_dm[0] is _orig_ret:
             _dag_budget[4][id(subst_return)] = (subst_return, _prev_dm[1], _prev_dm[2])
         if _prev_ret_id in _nonfold_ids:
@@ -3024,7 +3046,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
     if (("check_queue" in fname or "check_lsq" in fname or "has_hazard" in fname)
             and fo4_state._INLINE_DIAG["fn_probe_hits"] < 3):
         fo4_state._INLINE_DIAG["fn_probe_hits"] += 1
-        _ret_kind = subst_return.get("kind") if isinstance(subst_return, dict) else None
+        _ret_kind = subst_return.get("kind") if isinstance(subst_return, synth_ir.AST_NODE_TYPES) else None
         _ret_is_const = _ret_kind in (
             "IntegerLiteral", "IntegerLiteralExpression",
             "UnbasedUnsizedLiteralExpression")
@@ -3046,7 +3068,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
     # implicit `funcname.field=expr` (no `return`) form is untouched -- it bails
     # earlier with return_expr=None and stays RETURN-MISS, as before.
     _ret_base = ""
-    if isinstance(return_expr, dict) and return_expr.get("kind") == "IdentifierName":
+    if isinstance(return_expr, synth_ir.AST_NODE_TYPES) and return_expr.get("kind") == "IdentifierName":
         _ri = return_expr.get("identifier", {})
         _ret_base = _ri.get("text", "") if isinstance(_ri, dict) else ""
     if _ret_base:
@@ -3075,9 +3097,13 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                         _slot_memo=_wrap_slot_memo,
                     )
         if _fields:
-            _isr = {"kind": "InlinedStructReturn", "base": _ret_base, "fields": _fields}
+            _isr = synth_ir.InlinedStructReturn(
+                provenance=synth_ir.Provenance.FN_STRUCT_RETURN,
+                base=_ret_base,
+                fields=_fields,
+            )
             _bv = local_vars.get(_ret_base)
-            if (isinstance(_bv, dict) and not _bv.get("__uninit_decl")
+            if (isinstance(_bv, synth_ir.AST_NODE_TYPES) and not _bv.get("__uninit_decl")
                     and _bv.get("kind") not in ("IntegerLiteralExpression", "UnbasedUnsizedLiteralExpression")):
                 _isr["base_expr"] = _wrap_ssa_graph(
                     inline_calls_in_tree(
@@ -3090,7 +3116,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
                     _ssa_bindings,
                     _slot_memo=_wrap_slot_memo,
                 )
-            if isinstance(_bv, dict):
+            if isinstance(_bv, synth_ir.AST_NODE_TYPES):
                 _isr = ast_subst._copy_dunders(_bv, _isr)
             return _isr
 
@@ -3108,7 +3134,7 @@ def inline_function_call(invocation, func_map, depth=0, caller_cm=None, caller_p
 
 def _tree_has_invocation(node, no_inv_ids=None, func_map=None):
     """Iterative cycle-safe check for any non-system InvocationExpression in `node`."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return False
     stack = [node]
     seen = set()
@@ -3119,23 +3145,23 @@ def _tree_has_invocation(node, no_inv_ids=None, func_map=None):
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if no_inv_ids is not None and cid in no_inv_ids:
                 continue
             if seen_dicts is not None:
                 seen_dicts[cid] = cur
             if cur.get("kind") == "InvocationExpression":
                 left = cur.get("left")
-                left_kind = left.get("kind") if isinstance(left, dict) else None
+                left_kind = left.get("kind") if isinstance(left, synth_ir.AST_NODE_TYPES) else None
                 if left_kind not in ("SystemName", "SystemSubroutineName"):
                     if func_map is None or _extract_call_fname(cur) in func_map:
                         return True
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     if seen_dicts:
         no_inv_ids.update(seen_dicts)
@@ -3148,7 +3174,7 @@ def inline_calls_in_tree(node, func_map, caller_cm=None, caller_pt=None,
                          size_memo=None, nonfold_ids=None, no_inv_ids=None,
                          nonconst_memo=None, dag_budget=None, _walk_memo=None):
     if not func_map: return node
-    if not isinstance(node, dict): return node
+    if not isinstance(node, synth_ir.AST_NODE_TYPES): return node
     nid = id(node)
     if no_inv_ids is not None and nid in no_inv_ids:
         return node
@@ -3186,7 +3212,7 @@ def inline_calls_in_tree(node, func_map, caller_cm=None, caller_pt=None,
     changed = False
     out = {}
     for k, v in node.items():
-        if isinstance(v, dict):
+        if isinstance(v, synth_ir.AST_NODE_TYPES):
             nv = inline_calls_in_tree(
                 v, func_map,
                 caller_cm=caller_cm, caller_pt=caller_pt,
@@ -3201,7 +3227,7 @@ def inline_calls_in_tree(node, func_map, caller_cm=None, caller_pt=None,
         elif isinstance(v, list):
             nlist = None
             for idx, i in enumerate(v):
-                if isinstance(i, dict):
+                if isinstance(i, synth_ir.AST_NODE_TYPES):
                     ni = inline_calls_in_tree(
                         i, func_map,
                         caller_cm=caller_cm, caller_pt=caller_pt,

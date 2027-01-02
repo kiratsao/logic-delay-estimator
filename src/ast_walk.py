@@ -4,6 +4,7 @@ import logging
 import copy
 import time
 import fo4_state
+import synth_ir
 import ast_decl
 import ast_inline
 import ast_loops
@@ -45,7 +46,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                  fn_unroll_const_map=fn_unroll_const_map,
                                  proc_const=proc_const, pc_saved=pc_saved)
         return
-    if not isinstance(item, dict):
+    if not isinstance(item, synth_ir.AST_NODE_TYPES):
         return
     k = item.get("kind", "")
     if k in ("NetDeclaration", "ParameterDeclarationStatement", "TypedefDeclaration", "PackageImportDeclaration"):
@@ -125,7 +126,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
             init = raw_init
             if isinstance(init, dict) and init.get("kind") == "EqualsValueClause":
                 init = init.get("expr")
-            if not isinstance(init, dict):
+            if not isinstance(init, synth_ir.AST_NODE_TYPES):
                 continue
             eff_cm = dict(ast_decl._strip_shadow(const_map, shadow_decls) or {})
             eff_pt = dict(ast_decl._strip_shadow(param_types, shadow_decls) or {})
@@ -178,7 +179,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 if isinstance(sub, dict) and sub.get("kind") == "TypedefDeclaration":
                     _tn = ((sub.get("name") or {}).get("text")) or ""
                     _ty = sub.get("type")
-                    if _tn and isinstance(_ty, dict):
+                    if _tn and isinstance(_ty, synth_ir.AST_NODE_TYPES):
                         _blk_tds.append((_tn, _ty, len(sub.get("dimensions") or [])))
                     _td_dn = ast_decl._direct_block_decl_names(sub)
                     if _td_dn:
@@ -254,7 +255,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                          fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                          unroll_const_map=cur_ucm,
                                          proc_const=proc_const, pc_saved=blk_pc_saved)
-                if isinstance(sub, dict) and sub.get("kind") == "ParameterDeclarationStatement":
+                if isinstance(sub, synth_ir.AST_NODE_TYPES) and sub.get("kind") == "ParameterDeclarationStatement":
                     _lp_eval_cm = ast_decl._strip_shadow(cur_cm, blk_shadow) or {}
                     _lp_eval_pt = ast_decl._strip_shadow(cur_pt, blk_shadow)
                     _lp_pt = {}
@@ -273,7 +274,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             cur_pt = dict(cur_pt or {})
                             cur_pt.update(_lp_pt)
                         blk_shadow.difference_update(_lp_v.keys())
-                if (fo4_state._LOOP_JUMP_STACK and isinstance(sub, dict)
+                if (fo4_state._LOOP_JUMP_STACK and isinstance(sub, synth_ir.AST_NODE_TYPES)
                         and sub.get("kind") in ("ConditionalStatement", "CaseStatement")):
                     _eff_cm = dict(ast_decl._strip_shadow(cur_cm, blk_shadow) or {})
                     _eff_pt = dict(ast_decl._strip_shadow(cur_pt, blk_shadow) or {})
@@ -298,7 +299,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
         return
     if k == "ExpressionStatement":
         expr = item.get("expr")
-        if isinstance(expr, dict):
+        if isinstance(expr, synth_ir.AST_NODE_TYPES):
             _walk_const_for_item(expr, local_map, active_conds, func_map, const_map, scalar_env, scalar_decls,
                                  param_types=param_types, scalar_ptypes=scalar_ptypes,
                                  shadow_decls=shadow_decls, block_saved=block_saved,
@@ -582,7 +583,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                 for _init_n in (item.get("initializers") or ()):
                     if isinstance(_init_n, dict) and _init_n.get("kind") == "ForVariableDeclaration":
                         _decl = _init_n.get("declarator") or _init_n.get("declarators")
-                        _decls = _decl if isinstance(_decl, list) else [_decl] if isinstance(_decl, dict) else []
+                        _decls = _decl if isinstance(_decl, list) else [_decl] if isinstance(_decl, synth_ir.AST_NODE_TYPES) else []
                         _found = False
                         for _d in _decls:
                             if isinstance(_d, dict) and _d.get("kind") != "Comma" and get_text_safe(_d.get("name")) == loop_var:
@@ -623,7 +624,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         if len(_run_vals) > 1 else None
                     )
                     _body_has_jump = False
-                    if isinstance(body, (dict, list)):
+                    if isinstance(body, synth_ir.AST_CONTAINER_TYPES):
                         _j_stk = [body]
                         _j_seen = set()
                         while _j_stk:
@@ -632,7 +633,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             if _jid in _j_seen:
                                 continue
                             _j_seen.add(_jid)
-                            if isinstance(_jn, dict):
+                            if isinstance(_jn, synth_ir.AST_NODE_TYPES):
                                 if "text" in _jn:
                                     continue
                                 _jk = _jn.get("kind", "")
@@ -642,11 +643,11 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 if _jk in ast_subst._SUBST_LEAF_KINDS:
                                     continue
                                 for _jkk, _jvv in _jn.items():
-                                    if _jkk not in ast_subst._SUBST_SKIP_KEYS and isinstance(_jvv, (dict, list)):
+                                    if _jkk not in ast_subst._SUBST_SKIP_KEYS and isinstance(_jvv, synth_ir.AST_CONTAINER_TYPES):
                                         _j_stk.append(_jvv)
                             else:
                                 for _jit in _jn:
-                                    if isinstance(_jit, (dict, list)):
+                                    if isinstance(_jit, synth_ir.AST_CONTAINER_TYPES):
                                         _j_stk.append(_jit)
                     _hoist_cm = None
                     _hoist_pt = None
@@ -662,21 +663,21 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                     _fast_if = None
                     if (not scalar_env and proc_const is None and not _body_has_jump
                             and not _opt_iters and _hoist_cm is not None
-                            and isinstance(body, dict)
+                            and isinstance(body, synth_ir.AST_NODE_TYPES)
                             and body.get("kind") == "ConditionalStatement"
                             and body.get("elseClause") is None):
                         _fp_pnode = body.get("predicate")
-                        _fp_conds = _fp_pnode.get("conditions") if isinstance(_fp_pnode, dict) and _fp_pnode.get("kind") == "ConditionalPredicate" else None
+                        _fp_conds = _fp_pnode.get("conditions") if isinstance(_fp_pnode, synth_ir.AST_NODE_TYPES) and _fp_pnode.get("kind") == "ConditionalPredicate" else None
                         if (isinstance(_fp_conds, list) and len(_fp_conds) == 1
-                                and isinstance(_fp_conds[0], dict)
+                                and isinstance(_fp_conds[0], synth_ir.AST_NODE_TYPES)
                                 and _fp_conds[0].get("kind") in ("", "ConditionalPattern")
                                 and _fp_conds[0].get("matchesClause") is None
                                 and set(_fp_conds[0].keys()) <= {"kind", "expr"}
-                                and isinstance(_fp_conds[0].get("expr"), dict)):
+                                and isinstance(_fp_conds[0].get("expr"), synth_ir.AST_NODE_TYPES)):
                             _fp_stmt = body.get("statement")
-                            if isinstance(_fp_stmt, dict) and _fp_stmt.get("kind") == "ExpressionStatement":
+                            if isinstance(_fp_stmt, synth_ir.AST_NODE_TYPES) and _fp_stmt.get("kind") == "ExpressionStatement":
                                 _fp_stmt = _fp_stmt.get("expr")
-                            if isinstance(_fp_stmt, dict) and _fp_stmt.get("kind") == "AssignmentExpression":
+                            if isinstance(_fp_stmt, synth_ir.AST_NODE_TYPES) and _fp_stmt.get("kind") == "AssignmentExpression":
                                 _fp_op = _fp_stmt.get("operator", "")
                                 _fp_ot = _fp_stmt.get("operatorToken")
                                 if isinstance(_fp_ot, dict) and _fp_ot.get("text"):
@@ -685,9 +686,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 _fp_rhs = _fp_stmt.get("right")
                                 _fp_pexpr = _fp_conds[0]["expr"]
                                 if (_fp_op != "<=" and "Nonblocking" not in _fp_op
-                                        and isinstance(_fp_lhs, dict)
+                                        and isinstance(_fp_lhs, synth_ir.AST_NODE_TYPES)
                                         and _fp_lhs.get("kind") not in ("ConcatenationExpression", "ParenthesizedExpression")
-                                        and isinstance(_fp_rhs, dict)
+                                        and isinstance(_fp_rhs, synth_ir.AST_NODE_TYPES)
                                         and not ast_loops._has_side_effect_expr(_fp_pexpr)
                                         and not ast_loops._has_side_effect_expr(_fp_lhs)
                                         and not ast_loops._has_side_effect_expr(_fp_rhs)):
@@ -696,10 +697,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         _fp_pred, _fp_lhs, _fp_rhs = _fast_if
 
                         def _is_const_bit_sel_of_lv(_n):
-                            if not isinstance(_n, dict) or _n.get("kind") != "ArtificialExprSelect":
+                            if not isinstance(_n, synth_ir.AST_NODE_TYPES) or _n.get("kind") != "ArtificialExprSelect":
                                 return None
                             _be = _n.get("expr")
-                            if (not isinstance(_be, dict)
+                            if (not isinstance(_be, synth_ir.AST_NODE_TYPES)
                                     or "__orig_src" in _be
                                     or "__folded_sym" in _be):
                                 return None
@@ -708,14 +709,14 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 return None
                             _sels = _n.get("selectors")
                             if not (isinstance(_sels, list) and len(_sels) == 1
-                                    and isinstance(_sels[0], dict)
+                                    and isinstance(_sels[0], synth_ir.AST_NODE_TYPES)
                                     and _sels[0].get("kind") == "ElementSelect"):
                                 return None
                             _sel = _sels[0].get("selector")
                             if not (isinstance(_sel, dict) and _sel.get("kind") == "BitSelect"):
                                 return None
                             _se = _sel.get("expr")
-                            if (isinstance(_se, dict) and _se.get("kind") == "IdentifierName"
+                            if (isinstance(_se, synth_ir.AST_NODE_TYPES) and _se.get("kind") == "IdentifierName"
                                     and isinstance(_se.get("identifier"), dict)
                                     and _se["identifier"].get("text") == loop_var):
                                 _bval, _bw, _ = _bi
@@ -725,7 +726,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                             return None
 
                         def _extract_mask_bit_info(_node):
-                            if not isinstance(_node, dict):
+                            if not isinstance(_node, synth_ir.AST_NODE_TYPES):
                                 return None
                             _nk = _node.get("kind", "")
                             _neg = 0
@@ -748,10 +749,10 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 _cur = _stk.pop()
                                 if isinstance(_cur, list):
                                     for _it in _cur:
-                                        if isinstance(_it, (dict, list)):
+                                        if isinstance(_it, synth_ir.AST_CONTAINER_TYPES):
                                             _stk.append(_it)
                                     continue
-                                if not isinstance(_cur, dict):
+                                if not isinstance(_cur, synth_ir.AST_NODE_TYPES):
                                     continue
                                 _ck = _cur.get("kind", "")
                                 if _ck in ast_decl._RANGE_SELECT_KINDS:
@@ -760,12 +761,12 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                     if ast_decl._fast_plain_lit_info(_cur.get("expr")) is not None:
                                         _asels = _cur.get("selectors")
                                         if (isinstance(_asels, list) and len(_asels) == 1
-                                                and isinstance(_asels[0], dict)
+                                                and isinstance(_asels[0], synth_ir.AST_NODE_TYPES)
                                                 and _asels[0].get("kind") == "ElementSelect"):
                                             _asel = _asels[0].get("selector")
                                             if isinstance(_asel, dict) and _asel.get("kind") == "BitSelect":
                                                 _abe = _asel.get("expr")
-                                                if isinstance(_abe, dict) and (
+                                                if isinstance(_abe, synth_ir.AST_NODE_TYPES) and (
                                                     ast_decl._is_canon_int_lit(_abe)
                                                     or (_abe.get("kind") == "IdentifierName"
                                                         and isinstance(_abe.get("identifier"), dict)
@@ -775,7 +776,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                     return True
                                 if _ck == "BitSelect":
                                     _be = _cur.get("expr")
-                                    if isinstance(_be, dict):
+                                    if isinstance(_be, synth_ir.AST_NODE_TYPES):
                                         if ast_decl._is_canon_int_lit(_be):
                                             continue
                                         if (_be.get("kind") == "IdentifierName"
@@ -788,23 +789,23 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                     if isinstance(_id_d, dict) and _id_d.get("text") == loop_var:
                                         return True
                                 for _kk, _vv in _cur.items():
-                                    if _kk not in ast_subst._FOLD_SKIP_KEYS and isinstance(_vv, (dict, list)):
+                                    if _kk not in ast_subst._FOLD_SKIP_KEYS and isinstance(_vv, synth_ir.AST_CONTAINER_TYPES):
                                         _stk.append(_vv)
                             return False
 
                         _mask_info = None
                         if (_fp_pred.get("kind") in ("LogicalAndExpression", "BinaryExpression")
-                                and isinstance(_fp_pred.get("operatorToken"), dict)
+                                and isinstance(_fp_pred.get("operatorToken"), synth_ir.AST_NODE_TYPES)
                                 and _fp_pred["operatorToken"].get("text") == "&&"):
                             _ml = _fp_pred.get("left")
                             _mr = _fp_pred.get("right")
                             _mi_r = _extract_mask_bit_info(_mr)
-                            if (_mi_r is not None and isinstance(_ml, dict)
+                            if (_mi_r is not None and isinstance(_ml, synth_ir.AST_NODE_TYPES)
                                     and _ml.get("kind") in ast_decl._ONE_BIT_LOGICAL_KINDS):
                                 _mask_info = (_mi_r[0], _mi_r[1], _mi_r[2], _ml)
                             else:
                                 _mi_l = _extract_mask_bit_info(_ml)
-                                if (_mi_l is not None and isinstance(_mr, dict)
+                                if (_mi_l is not None and isinstance(_mr, synth_ir.AST_NODE_TYPES)
                                         and _mr.get("kind") in ast_decl._ONE_BIT_LOGICAL_KINDS):
                                     _mask_info = (_mi_l[0], _mi_l[1], _mi_l[2], _mr)
                         _eff_fp_pred = _mask_info[3] if _mask_info is not None else _fp_pred
@@ -846,7 +847,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                 if ((isinstance(_sl, dict) and _sl.get("kind") == "IntegerLiteralExpression" and isinstance(_sl.get("literal"), dict) and _sl["literal"].get("text") in ("0", "1'd0"))
                                         or (isinstance(_sr, dict) and _sr.get("kind") == "IntegerLiteralExpression" and isinstance(_sr.get("literal"), dict) and _sr["literal"].get("text") in ("0", "1'd0"))):
                                     cv = 0
-                                elif (isinstance(_sl, dict) and isinstance(_sr, dict)
+                                elif (isinstance(_sl, synth_ir.AST_NODE_TYPES) and isinstance(_sr, synth_ir.AST_NODE_TYPES)
                                       and ((_sl.get("kind") == "IdentifierName" and _sr.get("kind") == "IdentifierSelectName")
                                            or (_sr.get("kind") == "IdentifierName" and _sl.get("kind") == "IdentifierSelectName"))
                                       and isinstance(_sl.get("identifier"), dict) and isinstance(_sr.get("identifier"), dict)
@@ -940,7 +941,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                          fn_unroll_const_map=fn_unroll_const_map,
                                                          proc_const=proc_const, pc_saved=iter_pc_saved)
                                     if (_body_has_jump
-                                            and isinstance(subst_body, dict)
+                                            and isinstance(subst_body, synth_ir.AST_NODE_TYPES)
                                             and subst_body.get("kind") in ("ConditionalStatement", "CaseStatement")):
                                         _, _bp = ast_loops._extract_jump_preds(subst_body, iter_cm, iter_pt)
                                         if _bp:
@@ -960,14 +961,14 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                         proc_const[loop_var] = None
                     if _run_capped:
                         _lhs_names = ast_loops._loop_body_lhs_names(body)
-                        _stop_r = item.get("stopExpr", {}).get("right") if isinstance(item.get("stopExpr"), dict) else None
+                        _stop_r = item.get("stopExpr", {}).get("right") if isinstance(item.get("stopExpr"), synth_ir.AST_NODE_TYPES) else None
                         _site = ast_loops._report_unroll_cap("for-loop", loop_var, init_val,
                                                    _stop_r, bound, cmp_op, step, n, _lhs_names)
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split('[', 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
             ast_inline._poison_modified_scalars(item, scalar_env, func_map=func_map)
             walk_json_for_assignments(item, local_map, active_conds, func_map, hdr_cm, param_types=hdr_pt,
@@ -1027,9 +1028,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                        item.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
-                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                     ast_subst._mark_proc_dirty(_mk)
-                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                    local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 with fo4_state.CompositeScope(
                     fo4_state.DepthScope(fo4_state._FOR_LOOP_DEPTH),
@@ -1061,9 +1062,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                    item.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
         else:
             def _cf_wl_init(lv):
@@ -1078,7 +1079,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                     _pv = proc_const[lv]
                     return _pv if isinstance(_pv, int) and not isinstance(_pv, bool) else None
                 _lv_v = local_map.get(lv)
-                if not isinstance(_lv_v, dict) or _lv_v.get("__uninit_decl"):
+                if not isinstance(_lv_v, synth_ir.AST_NODE_TYPES) or _lv_v.get("__uninit_decl"):
                     return None
                 if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
                     return None
@@ -1132,9 +1133,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                            item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                 _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                 for _mk, _mv in local_map.items():
-                                    if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                         ast_subst._mark_proc_dirty(_mk)
-                                        local_map[_mk] = {**_mv, "__capped": _site}
+                                        local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 _saw_brk = False
                 with fo4_state.CompositeScope(
@@ -1188,9 +1189,9 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
                                                    item.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
         ast_inline._poison_modified_scalars(item, scalar_env, func_map=func_map)
         walk_json_for_assignments(item, local_map, active_conds, func_map, _eff_cm, param_types=_eff_pt,
@@ -1247,7 +1248,7 @@ def _walk_const_for_item(item, local_map, active_conds, func_map, const_map, sca
 
 def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
     """Return (dyn_base_exprs, target_base) for dynamic +:/-: or 2-D bit-write LHS selects."""
-    if not isinstance(lhs_node, dict) or not lhs_name:
+    if not isinstance(lhs_node, synth_ir.AST_NODE_TYPES) or not lhs_name:
         return ([], "")
     if '[' not in lhs_name:
         return ([], "")
@@ -1262,10 +1263,10 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
         cur = stack.pop()
         if isinstance(cur, list):
             for it in reversed(cur):
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
-        if not isinstance(cur, dict):
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1274,11 +1275,11 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
         ck = cur.get("kind", "")
         if ck in ("AscendingRangeSelect", "DescendingRangeSelect"):
             lp = cur.get("left")
-            if isinstance(lp, dict) and _eval_const_int(lp, const_map) is None:
+            if isinstance(lp, synth_ir.AST_NODE_TYPES) and _eval_const_int(lp, const_map) is None:
                 dyn_sels.append(lp)
         elif ck in ("ElementSelect", "BitSelect"):
             inner = cur.get("selector") or cur.get("expr")
-            if isinstance(inner, dict) and inner.get("kind") in (
+            if isinstance(inner, synth_ir.AST_NODE_TYPES) and inner.get("kind") in (
                 "AscendingRangeSelect", "DescendingRangeSelect",
             ):
                 stack.append(inner)
@@ -1288,21 +1289,21 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
                 stack.append(sels)
         elif ck == "ElementSelectExpression":
             sel = cur.get("selector")
-            if isinstance(sel, dict) and sel.get("kind") in (
+            if isinstance(sel, synth_ir.AST_NODE_TYPES) and sel.get("kind") in (
                 "ElementSelect", "BitSelect", "AscendingRangeSelect", "DescendingRangeSelect",
             ):
                 stack.append(sel)
             base_n = cur.get("left") or cur.get("value") or cur.get("expr")
-            if isinstance(base_n, dict):
+            if isinstance(base_n, synth_ir.AST_NODE_TYPES):
                 stack.append(base_n)
         elif ck in ("ScopedName", "ClassScopedName"):
             for sk in ("right", "left"):
                 sn = cur.get(sk)
-                if isinstance(sn, dict):
+                if isinstance(sn, synth_ir.AST_NODE_TYPES):
                     stack.append(sn)
         elif ck == "MemberAccessExpression":
             bn = cur.get("value") or cur.get("expression") or cur.get("expr") or cur.get("left")
-            if isinstance(bn, dict):
+            if isinstance(bn, synth_ir.AST_NODE_TYPES):
                 stack.append(bn)
     if not dyn_sels:
         if lhs_name.endswith(']') and '[' in lhs_name:
@@ -1343,7 +1344,7 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
                         )
                     if not _is_unpacked_idx:
                         _unw = lhs_node
-                        while isinstance(_unw, dict) and _unw.get("kind") in (
+                        while isinstance(_unw, synth_ir.AST_NODE_TYPES) and _unw.get("kind") in (
                             "MemberAccessExpression", "ScopedName", "ClassScopedName",
                         ):
                             _uk = _unw.get("kind")
@@ -1352,10 +1353,10 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
                             else:
                                 _unw = _unw.get("right") or _unw.get("left")
                         _raw_sel = None
-                        if isinstance(_unw, dict):
+                        if isinstance(_unw, synth_ir.AST_NODE_TYPES):
                             _uk = _unw.get("kind", "")
                             if _uk == "IdentifierSelectName":
-                                _slist = [s for s in (_unw.get("selectors") or ()) if isinstance(s, dict)]
+                                _slist = [s for s in (_unw.get("selectors") or ()) if isinstance(s, synth_ir.AST_NODE_TYPES)]
                                 if _slist:
                                     _raw_sel = _slist[-1]
                             elif _uk == "ElementSelectExpression":
@@ -1365,7 +1366,7 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
                             _sel_expr = _sel_expr.get("selector")
                         if isinstance(_sel_expr, dict) and _sel_expr.get("kind") == "BitSelect":
                             _sel_expr = _sel_expr.get("expr")
-                        if (isinstance(_sel_expr, dict)
+                        if (isinstance(_sel_expr, synth_ir.AST_NODE_TYPES)
                                 and _sel_expr.get("kind") not in (
                                     "AscendingRangeSelect", "DescendingRangeSelect",
                                     "SimpleRangeSelect", "RangeSelect",
@@ -1395,7 +1396,7 @@ def _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map):
 
 def _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map):
     """Return (dyn_elem_exprs, parent_base) for fixed-bit/slice writes into dynamically indexed elements."""
-    if (not isinstance(lhs_node, dict) or not lhs_name
+    if (not isinstance(lhs_node, synth_ir.AST_NODE_TYPES) or not lhs_name
             or not lhs_name.endswith(']') or lhs_name.count('[') < 2):
         return ([], "")
     bdepth = 0
@@ -1418,7 +1419,7 @@ def _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map):
     all_sels = []
 
     def _collect_lhs_sels(n):
-        if not isinstance(n, dict):
+        if not isinstance(n, synth_ir.AST_NODE_TYPES):
             return
         nk = n.get("kind", "")
         if nk == "ParenthesizedExpression":
@@ -1432,11 +1433,11 @@ def _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map):
         elif nk == "ElementSelectExpression":
             _collect_lhs_sels(n.get("left") or n.get("value") or n.get("expr"))
             sel = n.get("selector")
-            if isinstance(sel, dict):
+            if isinstance(sel, synth_ir.AST_NODE_TYPES):
                 all_sels.append(sel)
         elif nk == "IdentifierSelectName":
             for s in (n.get("selectors") or ()):
-                if isinstance(s, dict):
+                if isinstance(s, synth_ir.AST_NODE_TYPES):
                     all_sels.append(s)
 
     _collect_lhs_sels(lhs_node)
@@ -1449,7 +1450,7 @@ def _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map):
             cur = cur.get("selector")
         if isinstance(cur, dict) and cur.get("kind") == "BitSelect":
             cur = cur.get("expr")
-        if (isinstance(cur, dict)
+        if (isinstance(cur, synth_ir.AST_NODE_TYPES)
                 and cur.get("kind") not in (
                     "SimpleRangeSelect", "RangeSelect",
                     "AscendingRangeSelect", "DescendingRangeSelect",
@@ -1460,26 +1461,26 @@ def _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map):
 
 
 def _wrap_dyn_write_rhs(rhs_node, lhs_node, lhs_name, const_map):
-    if not isinstance(rhs_node, dict):
+    if not isinstance(rhs_node, synth_ir.AST_NODE_TYPES):
         return rhs_node
     dyn_sels, target_base = _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map)
     if dyn_sels:
-        return {
-            "kind": "ArtificialDynWriteSel",
-            "expr": rhs_node,
-            "selectors": dyn_sels,
-            "target_base": target_base,
-        }
+        return synth_ir.ArtificialDynWriteSel(
+            provenance=synth_ir.Provenance.DYN_PART_WRITE,
+            expr=rhs_node,
+            selectors=dyn_sels,
+            target_base=target_base,
+        )
     elem_sels, parent_base = _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map)
     if elem_sels:
-        return {
-            "kind": "ArtificialDynWriteSel",
-            "expr": rhs_node,
-            "selectors": elem_sels,
-            "target_base": parent_base,
-            "__mux_width": 2,
-            "__dyn_elem_decode": True,
-        }
+        return synth_ir.ArtificialDynWriteSel(
+            provenance=synth_ir.Provenance.DYN_ELEM_WRITE,
+            expr=rhs_node,
+            selectors=elem_sels,
+            target_base=parent_base,
+            mux_width=2,
+            dyn_elem_decode=True,
+        )
     return rhs_node
 
 
@@ -1501,7 +1502,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     if func_map is None: func_map = {}
     if const_map is None: const_map = {}
 
-    if not isinstance(json_node, dict):
+    if not isinstance(json_node, synth_ir.AST_NODE_TYPES):
         if isinstance(json_node, list):
             for item in json_node:
                 walk_json_for_assignments(item, local_map, active_conds, func_map, const_map, param_types=param_types,
@@ -1547,7 +1548,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _seq_pc_saved = {} if proc_const is not None else None
         try:
             for _sub in _blk_items:
-                if isinstance(_sub, dict):
+                if isinstance(_sub, synth_ir.AST_NODE_TYPES):
                     if _sub.get("kind") == "PackageImportDeclaration":
                         cur_cm, cur_pt, cur_ucm, _, _ = ast_subst._apply_seq_pkg_import(
                             _sub, _blk_imp_v, _blk_non_imp, _blk_lp_vals, _blk_lp_types,
@@ -1568,7 +1569,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     if _sub.get("kind") == "TypedefDeclaration":
                         _tn = ((_sub.get("name") or {}).get("text")) or ""
                         _ty = _sub.get("type")
-                        if _tn and isinstance(_ty, dict):
+                        if _tn and isinstance(_ty, synth_ir.AST_NODE_TYPES):
                             _blk_tds.append((_tn, _ty, len(_sub.get("dimensions") or [])))
                         _td_bits = ast_decl._block_typedef_bits_map(_blk_tds, cur_cm)
                         if _td_bits:
@@ -1601,7 +1602,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     walk_json_for_assignments(_sub, local_map, active_conds, func_map, cur_cm, param_types=cur_pt,
                                               fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                               unroll_const_map=cur_ucm, proc_const=proc_const)
-                if (fo4_state._LOOP_JUMP_STACK and isinstance(_sub, dict)
+                if (fo4_state._LOOP_JUMP_STACK and isinstance(_sub, synth_ir.AST_NODE_TYPES)
                         and _sub.get("kind") in ("ConditionalStatement", "CaseStatement")):
                     _cp, _bp = ast_loops._extract_jump_preds(_sub, cur_cm, cur_pt)
                     if _cp:
@@ -1626,7 +1627,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
 
     if kind == "ExpressionStatement":
         _es_expr = json_node.get("expr")
-        if isinstance(_es_expr, dict):
+        if isinstance(_es_expr, synth_ir.AST_NODE_TYPES):
             walk_json_for_assignments(_es_expr, local_map, active_conds, func_map, const_map, param_types=param_types,
                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types, fn_unroll_const_map=fn_unroll_const_map,
                                       unroll_const_map=unroll_const_map, proc_const=proc_const)
@@ -1634,7 +1635,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
 
     if kind in ("ProceduralBlock", "AlwaysCombBlock", "AlwaysBlock", "AlwaysFFBlock", "AlwaysLatchBlock"):
         _p_stmt = json_node.get("statement")
-        if not isinstance(_p_stmt, dict):
+        if not isinstance(_p_stmt, synth_ir.AST_NODE_TYPES):
             return
         _reassigned, _has_task_call, _needs_pc = ast_loops._collect_proc_block_info(_p_stmt)
         _proc_pc = {} if _needs_pc else None
@@ -1669,11 +1670,11 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 for _kk, _vv in _cur.items():
                     if _kk in ast_subst._SUBST_SKIP_KEYS:
                         continue
-                    if isinstance(_vv, dict):
+                    if isinstance(_vv, synth_ir.AST_NODE_TYPES):
                         _pc_stk.append(_vv)
                     elif isinstance(_vv, list):
                         for _it in _vv:
-                            if isinstance(_it, dict):
+                            if isinstance(_it, synth_ir.AST_NODE_TYPES):
                                 _pc_stk.append(_it)
         else:
             _has_re_cond = False
@@ -1694,7 +1695,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _sel_hit_cache = {}
         for _ak in _dirty:
             _av = local_map.get(_ak)
-            if not isinstance(_av, dict):
+            if not isinstance(_av, synth_ir.AST_NODE_TYPES):
                 continue
             _stack = [_av]
             _seen = set()
@@ -1719,20 +1720,20 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _cur["__reassigned_select"] = True
                                 break
                     for _br in _cur.get("branches") or ():
-                        if isinstance(_br, dict):
+                        if isinstance(_br, synth_ir.AST_NODE_TYPES):
                             _stack.append(_br)
                     for _sel in _sels:
-                        if isinstance(_sel, dict):
+                        if isinstance(_sel, synth_ir.AST_NODE_TYPES):
                             _stack.append(_sel)
                 else:
                     for _kk, _vv in _cur.items():
                         if _kk in ast_subst._SUBST_SKIP_KEYS:
                             continue
-                        if isinstance(_vv, dict):
+                        if isinstance(_vv, synth_ir.AST_NODE_TYPES):
                             _stack.append(_vv)
                         elif isinstance(_vv, list):
                             for _it in _vv:
-                                if isinstance(_it, dict):
+                                if isinstance(_it, synth_ir.AST_NODE_TYPES):
                                     _stack.append(_it)
         return
 
@@ -1746,7 +1747,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     # levels -- case branches are mutually exclusive in synthesis.
     if kind == "CaseStatement":
         case_expr = json_node.get("expr") or json_node.get("expression") or {}
-        if isinstance(case_expr, dict):
+        if isinstance(case_expr, synth_ir.AST_NODE_TYPES):
             case_expr = ast_subst._fold_const_selects(case_expr, const_map, param_types)
             ast_subst._record_param_sym_reads(case_expr, const_map, unroll_const_map)
         items = json_node.get("items", []) or []
@@ -1765,7 +1766,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         _case_arm_pcs = []
 
         def _update_case_pc(expr_node, cur_cm, arm_pc, in_cond):
-            if arm_pc is None or not isinstance(expr_node, dict):
+            if arm_pc is None or not isinstance(expr_node, synth_ir.AST_NODE_TYPES):
                 return
             ek = expr_node.get("kind", "")
             if in_cond or ek == "NonblockingAssignmentExpression" or ek in ast_subst._COMPOUND_ASSIGN_OPS:
@@ -1774,7 +1775,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             if ek == "AssignmentExpression":
                 lhs_n = extract_single_name(expr_node.get("left"))
                 rhs_n = expr_node.get("right")
-                if lhs_n and "[" not in lhs_n and "." not in lhs_n and isinstance(rhs_n, dict):
+                if lhs_n and "[" not in lhs_n and "." not in lhs_n and isinstance(rhs_n, synth_ir.AST_NODE_TYPES):
                     ast_inline._poison_proc_const(rhs_n, arm_pc, func_map=func_map)
                     _pc_cm = dict(cur_cm or {})
                     for _pk, _pv in arm_pc.items():
@@ -1794,7 +1795,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _collect_case_assigns(it, cur_cm, cur_pt, cur_ucm, arm_uncond=arm_uncond,
                                           in_cond=in_cond, arm_pc=arm_pc, arm_state=arm_state)
                 return
-            if not isinstance(clause, dict): return
+            if not isinstance(clause, synth_ir.AST_NODE_TYPES): return
             ck = clause.get("kind", "")
             if ck == "SequentialBlockStatement":
                 _blk_items = clause.get("items") or ()
@@ -1808,7 +1809,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _c_pc_saved = {} if arm_pc is not None else None
                 try:
                     for _sit in _blk_items:
-                        if isinstance(_sit, dict):
+                        if isinstance(_sit, synth_ir.AST_NODE_TYPES):
                             if _sit.get("kind") == "PackageImportDeclaration":
                                 seq_cm, seq_pt, seq_ucm, _, _ = ast_subst._apply_seq_pkg_import(
                                     _sit, _blk_imp_v, _blk_non_imp, _blk_lp_vals, _blk_lp_types,
@@ -1829,7 +1830,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             if _sit.get("kind") == "TypedefDeclaration":
                                 _tn = ((_sit.get("name") or {}).get("text")) or ""
                                 _ty = _sit.get("type")
-                                if _tn and isinstance(_ty, dict):
+                                if _tn and isinstance(_ty, synth_ir.AST_NODE_TYPES):
                                     _blk_tds.append((_tn, _ty, len(_sit.get("dimensions") or [])))
                                 _td_bits = ast_decl._block_typedef_bits_map(_blk_tds, seq_cm)
                                 if _td_bits:
@@ -1874,14 +1875,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _arm_loc = {
                         _sk: ast_loops._snapshot_mux_for_ssa(_sv, _cs_memo)
                         for _sk, _sv in local_map.items()
-                        if isinstance(_sv, dict) and not _sv.get("__uninit_decl")
+                        if isinstance(_sv, synth_ir.AST_NODE_TYPES) and not _sv.get("__uninit_decl")
                     }
                     for _ak, _av in arm_state[1]:
                         _arm_loc[_ak] = _av
                     arm_state[0] = _arm_loc
                 _arm_loc = arm_state[0] if arm_state is not None else {}
                 _before_arm = {
-                    _bk: (id(_bv), len(_bv.get("branches") or ()) if isinstance(_bv, dict) and _bv.get("kind") == "ArtificialMux" else -1)
+                    _bk: (id(_bv), len(_bv.get("branches") or ()) if isinstance(_bv, synth_ir.AST_NODE_TYPES) and _bv.get("kind") == "ArtificialMux" else -1)
                     for _bk, _bv in _arm_loc.items()
                 }
                 with fo4_state.SlotValueScope(fo4_state._OPT_WRITE_OUT, None):
@@ -1892,7 +1893,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         proc_const=arm_pc,
                     )
                 for _lk, _lv_node in _arm_loc.items():
-                    _l_len = len(_lv_node.get("branches") or ()) if isinstance(_lv_node, dict) and _lv_node.get("kind") == "ArtificialMux" else -1
+                    _l_len = len(_lv_node.get("branches") or ()) if isinstance(_lv_node, synth_ir.AST_NODE_TYPES) and _lv_node.get("kind") == "ArtificialMux" else -1
                     if _before_arm.get(_lk) != (id(_lv_node), _l_len):
                         lvalue_branches.setdefault(_lk, []).append(_lv_node)
                 return
@@ -1904,17 +1905,17 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _l_ucm = ast_subst._strip_shadow_unroll(cur_ucm, _sh)
                 for kk, vv in clause.items():
                     if kk in ("kind", "operator", "operatorToken", "type", "attributes"): continue
-                    if isinstance(vv, (dict, list)):
+                    if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                         _collect_case_assigns(vv, _l_cm, _l_pt, _l_ucm, arm_uncond=arm_uncond,
                                               in_cond=True, arm_pc=arm_pc, arm_state=arm_state)
                 return
             if ck == "ConditionalStatement":
                 pred = clause.get("predicate", {})
-                if isinstance(pred, dict):
+                if isinstance(pred, synth_ir.AST_NODE_TYPES):
                     ast_inline._poison_proc_const(pred, arm_pc, func_map=func_map)
                     for c in pred.get("conditions", []) or []:
-                        e = c.get("expr") if isinstance(c, dict) else None
-                        if isinstance(e, dict):
+                        e = c.get("expr") if isinstance(c, synth_ir.AST_NODE_TYPES) else None
+                        if isinstance(e, synth_ir.AST_NODE_TYPES):
                             _fe = ast_subst._fold_const_selects(e, cur_cm, cur_pt)
                             ast_subst._record_param_sym_reads(_fe, cur_cm, cur_ucm)
                             extra_select_signals.append(_fe)
@@ -1932,7 +1933,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 return
             if ck == "ExpressionStatement":
                 expr = clause.get("expr", {})
-                if isinstance(expr, dict) and expr.get("kind") in ("AssignmentExpression", "NonblockingAssignmentExpression"):
+                if isinstance(expr, synth_ir.AST_NODE_TYPES) and expr.get("kind") in ("AssignmentExpression", "NonblockingAssignmentExpression"):
                     lhs_f = ast_subst._fold_const_selects(expr.get("left", {}), cur_cm, cur_pt)
                     rhs_f = ast_subst._fold_const_selects(expr.get("right", {}), cur_cm, cur_pt)
                     _update_case_pc(expr, cur_cm, arm_pc, in_cond)
@@ -1944,11 +1945,11 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _is_ff = expr.get("kind") == "NonblockingAssignmentExpression"
                     _lhs_sigs = extract_signals(lhs_f)
                     _lhs_u = ast_decl._unwrap_prop_seq(lhs_f)
-                    while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
+                    while isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ParenthesizedExpression":
                         _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
-                    _rhs_reg = ({**rhs, "__concat_lhs": True}
-                                if (isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                                    and len(_lhs_sigs) > 1 and isinstance(rhs, dict))
+                    _rhs_reg = (synth_ir.with_fields(rhs, {"__concat_lhs": True})
+                                if (isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ConcatenationExpression"
+                                    and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES))
                                 else rhs)
                     for lhs_name in _lhs_sigs:
                         ast_subst._record_param_sym_lhs(lhs_name, _rhs_reg, cur_cm, cur_ucm, is_ff=_is_ff, lhs_node=lhs_f)
@@ -1961,9 +1962,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                     arm_state[0][lhs_name] = _rhs_reg
                                 else:
                                     arm_state[1].append((lhs_name, _rhs_reg))
-                elif isinstance(expr, dict) and expr.get("kind") in ast_subst._CONST_FOR_INC_DEC_KINDS and arm_pc is not None:
+                elif isinstance(expr, synth_ir.AST_NODE_TYPES) and expr.get("kind") in ast_subst._CONST_FOR_INC_DEC_KINDS and arm_pc is not None:
                     ast_inline._poison_proc_const(expr.get("operand"), arm_pc, func_map=func_map)
-                elif isinstance(expr, dict) and expr.get("kind") in ast_subst._COMPOUND_ASSIGN_OPS:
+                elif isinstance(expr, synth_ir.AST_NODE_TYPES) and expr.get("kind") in ast_subst._COMPOUND_ASSIGN_OPS:
                     ast_inline._poison_proc_const(expr, arm_pc, func_map=func_map)
                 return
             if ck in ("AssignmentExpression", "NonblockingAssignmentExpression"):
@@ -1978,11 +1979,11 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _is_ff = ck == "NonblockingAssignmentExpression"
                 _lhs_sigs = extract_signals(lhs_f)
                 _lhs_u = ast_decl._unwrap_prop_seq(lhs_f)
-                while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
+                while isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ParenthesizedExpression":
                     _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
-                _rhs_reg = ({**rhs, "__concat_lhs": True}
-                            if (isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                                and len(_lhs_sigs) > 1 and isinstance(rhs, dict))
+                _rhs_reg = (synth_ir.with_fields(rhs, {"__concat_lhs": True})
+                            if (isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ConcatenationExpression"
+                                and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES))
                             else rhs)
                 for lhs_name in _lhs_sigs:
                     ast_subst._record_param_sym_lhs(lhs_name, _rhs_reg, cur_cm, cur_ucm, is_ff=_is_ff, lhs_node=lhs_f)
@@ -2007,17 +2008,17 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 return
             for kk, vv in clause.items():
                 if kk in ("kind", "operator", "operatorToken", "type", "attributes"): continue
-                if isinstance(vv, (dict, list)):
+                if isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     _collect_case_assigns(vv, cur_cm, cur_pt, cur_ucm, arm_uncond=arm_uncond,
                                           in_cond=True, arm_pc=arm_pc, arm_state=arm_state)
 
         for item in items:
-            if not isinstance(item, dict): continue
+            if not isinstance(item, synth_ir.AST_NODE_TYPES): continue
             arm_uncond = set()
             arm_pc = dict(_case_base_pc) if _case_base_pc is not None else None
             arm_state = [None, []]
             clause = item.get("clause") or item.get("statement") or item.get("body")
-            if isinstance(clause, dict):
+            if isinstance(clause, synth_ir.AST_NODE_TYPES):
                 _collect_case_assigns(clause, const_map, param_types, unroll_const_map,
                                       arm_uncond=arm_uncond, in_cond=False, arm_pc=arm_pc, arm_state=arm_state)
             arm_records.append((item.get("kind") == "DefaultCaseItem", arm_uncond))
@@ -2031,11 +2032,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             ast_loops._merge_proc_const(proc_const, _case_arm_pcs)
         for lv, rhses in lvalue_branches.items():
             selects = []
-            if isinstance(case_expr, dict): selects.append(case_expr)
+            if isinstance(case_expr, synth_ir.AST_NODE_TYPES): selects.append(case_expr)
             selects.extend(extra_select_signals)
-            case_mux = {"kind": "ArtificialMux", "branches": rhses,
-                        "selects": selects, "is_case": True,
-                        "case_qualifier": case_qualifier}
+            case_mux = synth_ir.ArtificialMux(
+                provenance=synth_ir.Provenance.CASE_STMT,
+                branches=rhses,
+                selects=selects,
+                is_case=True,
+                case_qualifier=case_qualifier,
+            )
             provably_all_arms = has_default and bool(arm_records) and all(lv in au for _, au in arm_records)
             if not provably_all_arms and ('[' in lv or '.' in lv):
                 with fo4_state.DepthScope(fo4_state._OPTIONAL_WRITE_DEPTH):
@@ -2098,14 +2103,14 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                         "beyond the cap DROPPED (under-count)"
                                         % fo4_state._UNROLL_CAP)
                     if terms:
-                        synth = {
-                            "kind": "ArtificialPopcount",
-                            "lhs_ref": {"kind": "IdentifierName",
-                                        "identifier": {"text": acc}},
-                            "operands": terms,
-                        }
+                        synth = synth_ir.ArtificialPopcount(
+                            provenance=synth_ir.Provenance.LOOP_POPCOUNT,
+                            lhs_ref={"kind": "IdentifierName",
+                                     "identifier": {"text": acc}},
+                            operands=terms,
+                        )
                         if _pop_site:
-                            synth["__capped"] = _pop_site
+                            synth.capped = _pop_site
                         ast_subst._mark_proc_dirty(acc)
                         local_map[acc] = synth
                         return
@@ -2188,16 +2193,16 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         if _dbg.isEnabledFor(logging.DEBUG):
                             sample_lhs = []
                             def _collect_lhs(n_):
-                                if not isinstance(n_, dict): return
+                                if not isinstance(n_, synth_ir.AST_NODE_TYPES): return
                                 if n_.get("kind") in ("AssignmentExpression", "NonblockingAssignmentExpression",
                                                       "ContinuousAssign"):
                                     for nm in extract_signals(n_.get("left", {})):
                                         sample_lhs.append(nm)
                                 for v in n_.values():
-                                    if isinstance(v, dict): _collect_lhs(v)
+                                    if isinstance(v, synth_ir.AST_NODE_TYPES): _collect_lhs(v)
                                     elif isinstance(v, list):
                                         for it in v:
-                                            if isinstance(it, dict): _collect_lhs(it)
+                                            if isinstance(it, synth_ir.AST_NODE_TYPES): _collect_lhs(it)
                             _collect_lhs(substituted)
                             _dbg.debug("BEHAVIORAL FOR: %s=%d, lhs after subst: %s",
                                        loop_var, i, sample_lhs[:4])
@@ -2218,7 +2223,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                           unroll_const_map=for_ucm,
                                                           fn_unroll_const_map=fn_unroll_const_map,
                                                           proc_const=proc_const)
-                                if (isinstance(substituted, dict)
+                                if (isinstance(substituted, synth_ir.AST_NODE_TYPES)
                                         and substituted.get("kind") in ("ConditionalStatement", "CaseStatement")):
                                     _, _bp = ast_loops._extract_jump_preds(substituted, for_cm, for_pt)
                                     if _bp:
@@ -2236,9 +2241,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                    bound, cmp_op, step, n, _lhs_names)
                         _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split('[', 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         _psig_warn_once(("unroll-cap", "behavioral-for", loop_var),
                                         "behavioral for-loop unroll hit the %d cap "
                                         "-- iterations beyond the cap DROPPED (under-count)"
@@ -2252,25 +2257,25 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             )
             _for_stop = json_node.get("stopExpr")
             _for_steps = json_node.get("steps") or ()
-            _for_stop_c = _eval_const_int(_for_stop, _for_wl_cm) if isinstance(_for_stop, dict) else None
+            _for_stop_c = _eval_const_int(_for_stop, _for_wl_cm) if isinstance(_for_stop, synth_ir.AST_NODE_TYPES) else None
             _for_is_inf = (
                 not _for_steps
                 and (
                     _for_stop is None
                     or _for_stop == {}
-                    or (isinstance(_for_stop, dict) and _for_stop.get("kind") == "EmptyExpression")
+                    or (isinstance(_for_stop, synth_ir.AST_NODE_TYPES) and _for_stop.get("kind") == "EmptyExpression")
                     or (_for_stop_c is not None and _for_stop_c != 0)
                 )
             )
             _for_init_overrides = {}
             _for_init_names = set()
             for _fini in (json_node.get("initializers") or ()):
-                if not isinstance(_fini, dict):
+                if not isinstance(_fini, synth_ir.AST_NODE_TYPES):
                     continue
                 _fik = _fini.get("kind", "")
                 if _fik == "ForVariableDeclaration":
                     _fd = _fini.get("declarator") or _fini.get("declarators")
-                    _fds = _fd if isinstance(_fd, list) else ([_fd] if isinstance(_fd, dict) else [])
+                    _fds = _fd if isinstance(_fd, list) else ([_fd] if isinstance(_fd, synth_ir.AST_NODE_TYPES) else [])
                     for _d in _fds:
                         if isinstance(_d, dict) and _d.get("kind") != "Comma":
                             _fnm = get_text_safe(_d.get("name"))
@@ -2279,7 +2284,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                 _iv = _d.get("initializer")
                                 if isinstance(_iv, dict) and _iv.get("kind") == "EqualsValueClause":
                                     _iv = _iv.get("expr", {})
-                                _ivc = _eval_const_int(_iv, _for_wl_cm) if isinstance(_iv, dict) else None
+                                _ivc = _eval_const_int(_iv, _for_wl_cm) if isinstance(_iv, synth_ir.AST_NODE_TYPES) else None
                                 if _ivc is not None:
                                     _for_init_overrides[_fnm] = _ivc
                 elif _fik == "AssignmentExpression":
@@ -2289,7 +2294,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _ivc = _eval_const_int(_fini.get("right"), _for_wl_cm)
                         if _ivc is not None:
                             _for_init_overrides[_fnm] = _ivc
-            if _for_is_inf and isinstance(_for_body, dict):
+            if _for_is_inf and isinstance(_for_body, synth_ir.AST_NODE_TYPES):
                 def _for_init_lookup(lv):
                     if lv in _for_init_overrides:
                         return _for_init_overrides[lv]
@@ -2299,7 +2304,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _pv = proc_const[lv]
                         return _pv if isinstance(_pv, int) and not isinstance(_pv, bool) else None
                     _lv_v = local_map.get(lv)
-                    if not isinstance(_lv_v, dict) or _lv_v.get("__uninit_decl"):
+                    if not isinstance(_lv_v, synth_ir.AST_NODE_TYPES) or _lv_v.get("__uninit_decl"):
                         return None
                     if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
                         return None
@@ -2346,9 +2351,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                                    _inv_cond, _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                         for _mk, _mv in local_map.items():
-                                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                                 ast_subst._mark_proc_dirty(_mk)
-                                                local_map[_mk] = {**_mv, "__capped": _site}
+                                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                                     return
                             _saw_brk = False
                             with fo4_state.CompositeScope(
@@ -2386,9 +2391,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                                _inv_cond, _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                     _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                     for _mk, _mv in local_map.items():
-                                        if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                        if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                             ast_subst._mark_proc_dirty(_mk)
-                                            local_map[_mk] = {**_mv, "__capped": _site}
+                                            local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                             return
             _can_for_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
@@ -2397,7 +2402,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             if _can_for_fb:
                 _for_step_stmts = [
                     {"kind": "ExpressionStatement", "expr": _st}
-                    for _st in _for_steps if isinstance(_st, dict)
+                    for _st in _for_steps if isinstance(_st, synth_ir.AST_NODE_TYPES)
                 ]
                 _run_unresolved_loop_fallback(
                     json_node, _for_body, _for_stop, loop_var, _for_wl_cm,
@@ -2459,9 +2464,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                        json_node.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                             _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                             for _mk, _mv in local_map.items():
-                                if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                     ast_subst._mark_proc_dirty(_mk)
-                                    local_map[_mk] = {**_mv, "__capped": _site}
+                                    local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 with fo4_state.CompositeScope(
                     fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls),
@@ -2485,9 +2490,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                    json_node.get("expr"), _cnt_v, "<", 1, _limit, _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
             _can_fb = (
                 fo4_state._WHILE_FB_DEPTH[0] < 2
@@ -2505,7 +2510,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     _pv = proc_const[lv]
                     return _pv if isinstance(_pv, int) and not isinstance(_pv, bool) else None
                 _lv_v = local_map.get(lv)
-                if not isinstance(_lv_v, dict) or _lv_v.get("__uninit_decl"):
+                if not isinstance(_lv_v, synth_ir.AST_NODE_TYPES) or _lv_v.get("__uninit_decl"):
                     return None
                 if _lv_v.get("kind") in ("ArtificialMux", "ArtificialCoverMax", "LoopBreak"):
                     return None
@@ -2558,9 +2563,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                            _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                                 _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                                 for _mk, _mv in local_map.items():
-                                    if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                                    if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                         ast_subst._mark_proc_dirty(_mk)
-                                        local_map[_mk] = {**_mv, "__capped": _site}
+                                        local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                         return
                 _saw_brk = False
                 with fo4_state.CompositeScope(
@@ -2597,9 +2602,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                                                    _eff_while_node.get("expr"), _wbnd, _wcmp, _wstep, len(_wvals), _lhs_names)
                         _base_names = {_nm.split("[", 1)[0] for _nm in _lhs_names}
                         for _mk, _mv in local_map.items():
-                            if isinstance(_mv, dict) and _mk.split("[", 1)[0] in _base_names:
+                            if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split("[", 1)[0] in _base_names:
                                 ast_subst._mark_proc_dirty(_mk)
-                                local_map[_mk] = {**_mv, "__capped": _site}
+                                local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                 return
             if _wrsn == "unrecognised-step":
                 _ms = ast_loops._extract_while_bounded_multistep(_eff_while_node, _wl_init, _wl_cm, is_do_while=_is_dw)
@@ -2661,7 +2666,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
     # walk (fo4_state._PSIG_CTX set); the plain per-def walk falls through to the
     # generic descent below -- byte-identical to the pre-L1 behavior.
     def _walk_gen_arm(arm, force_scope=False):
-        if not isinstance(arm, dict):
+        if not isinstance(arm, synth_ir.AST_NODE_TYPES):
             return
         if arm.get("kind") == "ElseClause":
             _walk_gen_arm(arm.get("clause"), force_scope=force_scope)
@@ -2709,7 +2714,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 _cg_has_neg = (_cg_sel < 0)
                 _cg_item_exprs = []
                 for _cit in _cg_items:
-                    if not isinstance(_cit, dict):
+                    if not isinstance(_cit, synth_ir.AST_NODE_TYPES):
                         continue
                     _ck = _cit.get("kind", "")
                     _arm = _cit.get("clause") or _cit.get("block") or _cit.get("statement")
@@ -2718,7 +2723,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         continue
                     _exprs = [
                         _e for _e in (_cit.get("expressions") or [])
-                        if isinstance(_e, dict) and _e.get("kind") not in ("Comma", "Token")
+                        if isinstance(_e, synth_ir.AST_NODE_TYPES) and _e.get("kind") not in ("Comma", "Token")
                     ]
                     if not _exprs:
                         _cg_all_const = False
@@ -2755,7 +2760,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                         _walk_gen_arm(_cg_target, force_scope=True)
                     return
         for _cit in _cg_items:
-            if isinstance(_cit, dict):
+            if isinstance(_cit, synth_ir.AST_NODE_TYPES):
                 _walk_gen_arm(
                     _cit.get("clause") or _cit.get("block") or _cit.get("statement"),
                     force_scope=True,
@@ -2912,7 +2917,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 try:
                     if _gb_local_sigs:
                         for m in _gb_mems:
-                            if not isinstance(m, dict):
+                            if not isinstance(m, synth_ir.AST_NODE_TYPES):
                                 continue
                             if m.get("kind") in ("DataDeclaration", "NetDeclaration"):
                                 continue
@@ -2949,9 +2954,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         )
         _opt_iters = _opt_info[0] if _opt_info is not None else frozenset()
         block = json_node.get("block", {})
-        if isinstance(block, dict) and "members" in block:
+        if isinstance(block, synth_ir.AST_NODE_TYPES) and "members" in block:
             members = block.get("members", [])
-        elif isinstance(block, dict) and block.get("kind") in _SINGLE_GEN_KINDS:
+        elif isinstance(block, synth_ir.AST_NODE_TYPES) and block.get("kind") in _SINGLE_GEN_KINDS:
             members = [block]
         else:
             members = []
@@ -2970,7 +2975,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         unrollable = (gv is not None and init_val is not None and bound is not None
                       and cmp_op is not None and step is not None
                       and (not has_local_decl or can_mangle))
-        if (unrollable and isinstance(block, dict)
+        if (unrollable and isinstance(block, synth_ir.AST_NODE_TYPES)
                 and block.get("kind") not in ("GenerateBlock", "HierarchyInstantiation") + _SINGLE_GEN_KINDS):
             # P-2 (ledger 50.36): a body that is a single statement without
             # begin/end has no `members`, so the unroll below walks nothing.
@@ -3158,7 +3163,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                             with (fo4_state.StackFrameScope(fo4_state._ENCL_TYPEDEF_STACK, (_lg_tds, _m_cm)) if _lg_tds else fo4_state.NOOP_SCOPE):
                                 try:
                                     for m in (members if isinstance(members, list) else []):
-                                        if not isinstance(m, dict): continue
+                                        if not isinstance(m, synth_ir.AST_NODE_TYPES): continue
                                         # Instances stay symbolic for the existing elaborator path;
                                         # don't unroll them (avoids double-registering instance signals).
                                         if m.get("kind") == "HierarchyInstantiation":
@@ -3197,9 +3202,9 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                     # lookup restricted to ArtificialMux.
                     _base_names = {_nm.split('[', 1)[0] for _nm in _lhs_names}
                     for _mk, _mv in local_map.items():
-                        if isinstance(_mv, dict) and _mk.split('[', 1)[0] in _base_names:
+                        if isinstance(_mv, synth_ir.AST_NODE_TYPES) and _mk.split('[', 1)[0] in _base_names:
                             ast_subst._mark_proc_dirty(_mk)
-                            local_map[_mk] = {**_mv, "__capped": _site}
+                            local_map[_mk] = synth_ir.with_fields(_mv, {"__capped": _site})
                     _psig_warn_once(("unroll-cap", "loop-generate", gv),
                                     "generate-for unroll hit the %d cap -- "
                                     "slots beyond the cap DROPPED (under-count)"
@@ -3223,7 +3228,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         if (_W31_B_ON and not has_local_decl and gv is not None
                 and (init_val is None or bound is None)):
             ast_loops._w31_bound_unresolved(json_node, gv)
-        _w31sb = id(block) if (_W31_B_ON and isinstance(block, dict)) else None
+        _w31sb = id(block) if (_W31_B_ON and isinstance(block, synth_ir.AST_NODE_TYPES)) else None
         with fo4_state.CompositeScope(
             lambda: fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, ast_decl._loop_body_decl_names(block)),
             fo4_state.DepthScope(fo4_state._PSIG_IN_LOOP),  # L1/C3: see the unrolled branch above
@@ -3257,7 +3262,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
 
     if kind == "ConditionalStatement":
         def _cond_uncond_targets(stmt_n):
-            if not isinstance(stmt_n, dict):
+            if not isinstance(stmt_n, synth_ir.AST_NODE_TYPES):
                 return set()
             sk = stmt_n.get("kind", "")
             if sk == "SequentialBlockStatement":
@@ -3279,15 +3284,15 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
 
         pred_conds = list(active_conds)
         pred = json_node.get("predicate", {})
-        if isinstance(pred, dict):
+        if isinstance(pred, synth_ir.AST_NODE_TYPES):
             for cond in pred.get("conditions", []):
-                if isinstance(cond, dict):
+                if isinstance(cond, synth_ir.AST_NODE_TYPES):
                     expr = cond.get("expr", {})
                     if expr:
                         _fe = ast_subst._fold_const_selects(expr, const_map, param_types)
                         ast_subst._record_param_sym_reads(_fe, const_map, unroll_const_map)
                         pred_conds.append(_fe)
-        if isinstance(pred, dict):
+        if isinstance(pred, synth_ir.AST_NODE_TYPES):
             if proc_const is not None:
                 ast_inline._poison_proc_const(pred, proc_const, func_map=func_map)
             if ast_loops._has_side_effect_expr(pred):
@@ -3320,7 +3325,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
 
     if kind == "ContinuousAssign":
         for assign in json_node.get("assignments", []):
-            if isinstance(assign, dict):
+            if isinstance(assign, synth_ir.AST_NODE_TYPES):
                 lhs_f = ast_subst._fold_const_selects(assign.get("left", {}), const_map, param_types)
                 rhs_f = ast_subst._fold_const_selects(assign.get("right", {}), const_map, param_types)
                 rhs = ast_inline.inline_calls_in_tree(
@@ -3330,13 +3335,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
                 )
                 _lhs_sigs = extract_signals(lhs_f)
                 _lhs_u = ast_decl._unwrap_prop_seq(lhs_f)
-                while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
+                while isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ParenthesizedExpression":
                     _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
                 _is_concat_lhs = (
-                    isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-                    and len(_lhs_sigs) > 1 and isinstance(rhs, dict)
+                    isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ConcatenationExpression"
+                    and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES)
                 )
-                _rhs_reg = {**rhs, "__concat_lhs": True} if _is_concat_lhs else rhs
+                _rhs_reg = synth_ir.with_fields(rhs, {"__concat_lhs": True}) if _is_concat_lhs else rhs
                 for lhs_name in _lhs_sigs:
                     _rhs_eff = _rhs_reg if _is_concat_lhs else _wrap_dyn_write_rhs(_rhs_reg, lhs_f, lhs_name, const_map)
                     ast_subst._record_param_sym_lhs(lhs_name, _rhs_eff, const_map, unroll_const_map, is_ff=False, lhs_node=lhs_f)
@@ -3412,13 +3417,13 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
 
         _lhs_sigs = extract_signals(lhs_f)
         _lhs_u = ast_decl._unwrap_prop_seq(lhs_f)
-        while isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ParenthesizedExpression":
+        while isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ParenthesizedExpression":
             _lhs_u = ast_decl._unwrap_prop_seq(_lhs_u.get("expression") or _lhs_u.get("expr"))
         _is_concat_lhs = (
-            isinstance(_lhs_u, dict) and _lhs_u.get("kind") == "ConcatenationExpression"
-            and len(_lhs_sigs) > 1 and isinstance(rhs, dict)
+            isinstance(_lhs_u, synth_ir.AST_NODE_TYPES) and _lhs_u.get("kind") == "ConcatenationExpression"
+            and len(_lhs_sigs) > 1 and isinstance(rhs, synth_ir.AST_NODE_TYPES)
         )
-        _rhs_reg = {**rhs, "__concat_lhs": True} if _is_concat_lhs else rhs
+        _rhs_reg = synth_ir.with_fields(rhs, {"__concat_lhs": True}) if _is_concat_lhs else rhs
         for lhs_name in _lhs_sigs:
             _rhs_eff = (_rhs_reg if (is_ff or _is_concat_lhs)
                         else _wrap_dyn_write_rhs(_rhs_reg, lhs_f, lhs_name, const_map))
@@ -3430,10 +3435,10 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
         name_node = json_node.get("name", {})
         lhs_name = get_text_safe(name_node)
         init = json_node.get("initializer")
-        if init and isinstance(init, dict):
+        if init and isinstance(init, synth_ir.AST_NODE_TYPES):
             if init.get("kind") == "EqualsValueClause":
                 init = init.get("expr", {})
-            if lhs_name and isinstance(init, dict):
+            if lhs_name and isinstance(init, synth_ir.AST_NODE_TYPES):
                 init_f = ast_subst._fold_const_selects(init, const_map, param_types)
                 if proc_const is not None:
                     ast_inline._poison_proc_const(init_f, proc_const, func_map=func_map)
@@ -3468,7 +3473,7 @@ def walk_json_for_assignments(json_node, local_map, active_conds=None, func_map=
             ast_inline._poison_proc_const(json_node.get("operand"), proc_const, func_map=func_map)
 
     for k, v in json_node.items():
-        if k not in ("kind", "operator", "attributes", "type") and k not in ast_subst._SUBST_SKIP_KEYS and isinstance(v, (dict, list)):
+        if k not in ("kind", "operator", "attributes", "type") and k not in ast_subst._SUBST_SKIP_KEYS and isinstance(v, synth_ir.AST_CONTAINER_TYPES):
             walk_json_for_assignments(v, local_map, active_conds, func_map, const_map, param_types=param_types,
                                       fn_const_map=fn_const_map, fn_param_types=fn_param_types,
                                       unroll_const_map=unroll_const_map,
@@ -3501,7 +3506,7 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
     _all_subst_simple = (
         raw_lhs_has_nonsimple is not None
         and all(
-            isinstance(_sv, dict) and (
+            isinstance(_sv, synth_ir.AST_NODE_TYPES) and (
                 (_sv.get("kind") == "IntegerLiteralExpression"
                  and isinstance(_sv.get("literal"), dict)
                  and str(_sv["literal"].get("text", "")).isdigit())
@@ -3515,7 +3520,7 @@ def _w31_lp_walk(members, lps_vals, subst, local_map, active_conds, func_map,
     merged = set()
     with fo4_state.StackFrameScope(ast_loops._W31_INJECTED, lpn):
         for m in members if isinstance(members, list) else ():
-            if not isinstance(m, dict):
+            if not isinstance(m, synth_ir.AST_NODE_TYPES):
                 continue
             if m.get("kind") == "HierarchyInstantiation":
                 ast_subst._record_param_sym_inst(m, icm, iucm)
@@ -3560,16 +3565,16 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
     _b_decls = ast_decl._loop_body_decl_names(lbody) | set(hdr_decls or ())
     _fb_iters = ast_loops._unresolved_loop_fb_iters(wcond, lbody, wl_cm, is_repeat=is_repeat)
     _fb_conds = list(active_conds)
-    if (isinstance(wcond, dict) and wcond
+    if (isinstance(wcond, synth_ir.AST_NODE_TYPES) and wcond
             and wcond.get("kind") != "EmptyExpression"
             and _eval_const_int(wcond, wl_cm) is None):
         _fb_conds.append(wcond)
     for _bc in _brk_conds:
-        if isinstance(_bc, dict) and _eval_const_int(_bc, wl_cm) is None:
+        if isinstance(_bc, synth_ir.AST_NODE_TYPES) and _eval_const_int(_bc, wl_cm) is None:
             _fb_conds.append(_bc)
 
     _did_for_init = False
-    if isinstance(full_node, dict) and full_node.get("kind") == "ForLoopStatement":
+    if isinstance(full_node, synth_ir.AST_NODE_TYPES) and full_node.get("kind") == "ForLoopStatement":
         _for_inits = full_node.get("initializers")
         if _for_inits:
             with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls):
@@ -3612,7 +3617,7 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
     _pre_snap = {
         _sk: ast_loops._snapshot_mux_for_ssa(_sv, _fb_snap_memo)
         for _sk, _sv in local_map.items()
-        if isinstance(_sv, dict) and not _sv.get("__uninit_decl")
+        if isinstance(_sv, synth_ir.AST_NODE_TYPES) and not _sv.get("__uninit_decl")
     }
     with fo4_state.StackFrameScope(fo4_state._LOOP_LOCAL_FRAMES, _b_decls):
         for k, v in full_node.items():
@@ -3638,7 +3643,7 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
     _tmp_before = {
         _tk: (
             id(_tv),
-            len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
+            len(_tv.get("branches") or ()) if isinstance(_tv, synth_ir.AST_NODE_TYPES) and _tv.get("kind") == "ArtificialMux" else -1,
         )
         for _tk, _tv in _tmp_map.items()
     }
@@ -3692,10 +3697,10 @@ def _run_unresolved_loop_fallback(full_node, lbody, wcond, wlv, wl_cm,
             _base_k = _tk.split("[", 1)[0].split(".", 1)[0]
             _cur_sig = (
                 id(_tv),
-                len(_tv.get("branches") or ()) if isinstance(_tv, dict) and _tv.get("kind") == "ArtificialMux" else -1,
+                len(_tv.get("branches") or ()) if isinstance(_tv, synth_ir.AST_NODE_TYPES) and _tv.get("kind") == "ArtificialMux" else -1,
             )
             if (_base_k not in _counter_vars and _base_k not in _b_decls
-                    and isinstance(_tv, dict) and _cur_sig != _tmp_before.get(_tk)):
+                    and isinstance(_tv, synth_ir.AST_NODE_TYPES) and _cur_sig != _tmp_before.get(_tk)):
                 ast_subst.register_assignment(_tk, _tv, local_map, _fb_conds)
     return _fb_ok
 
@@ -3845,7 +3850,7 @@ def _ifgen_cond_loop_invariant(ifgen, psig):
     type params) fails the subset test and keeps the conservative decline."""
     names = {n for n, _ in psig}
     node = ifgen
-    while isinstance(node, dict):
+    while isinstance(node, synth_ir.AST_NODE_TYPES):
         txt = fo4_state._SV_LITERAL_RE.sub(" ", _syntax_text(node.get("condition")))
         txt = ast_subst._DOL_IDENT_RE.sub(" ", txt)
         for ident in fo4_state._IDENT_RE.findall(txt):
@@ -3853,9 +3858,9 @@ def _ifgen_cond_loop_invariant(ifgen, psig):
                 return False
         ec = node.get("elseClause")
         inner = None
-        if isinstance(ec, dict):
+        if isinstance(ec, synth_ir.AST_NODE_TYPES):
             inner = ec.get("clause") if ec.get("kind") == "ElseClause" else ec
-        node = inner if (isinstance(inner, dict)
+        node = inner if (isinstance(inner, synth_ir.AST_NODE_TYPES)
                          and inner.get("kind") == "IfGenerate") else None
     return True
 
@@ -3865,18 +3870,18 @@ def _ifgen_chain(ifgen):
     nested IfGenerate nodes through ElseClause (if / else-if / ... / else)."""
     out = []
     blk = ifgen.get("block")
-    if isinstance(blk, dict):
+    if isinstance(blk, synth_ir.AST_NODE_TYPES):
         out.append((ast_decl._genblock_label(blk), blk))
     ec = ifgen.get("elseClause")
-    if isinstance(ec, dict):
+    if isinstance(ec, synth_ir.AST_NODE_TYPES):
         inner = ec.get("clause") if ec.get("kind") == "ElseClause" else ec
-        if isinstance(inner, dict):
+        if isinstance(inner, synth_ir.AST_NODE_TYPES):
             if inner.get("kind") == "IfGenerate":
                 out.extend(_ifgen_chain(inner))
             else:
                 if inner.get("kind") != "GenerateBlock":
                     inner = inner.get("block", inner)
-                if isinstance(inner, dict):
+                if isinstance(inner, synth_ir.AST_NODE_TYPES):
                     out.append((ast_decl._genblock_label(inner), inner))
     return out
 
@@ -3892,7 +3897,7 @@ def _scan_bare_ifgen(mod_json, mod_name, quick=False):
     _cond_text = _syntax_text
 
     def walk(n, in_loop):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k == "LoopGenerate":
                 in_loop = True
@@ -3910,7 +3915,7 @@ def _scan_bare_ifgen(mod_json, mod_name, quick=False):
             if found[0] and quick:
                 return
             for v in n.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     walk(v, in_loop)
                     if found[0] and quick:
                         return
@@ -4159,7 +4164,7 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
     _ucm_list = []
     for _ps_b in _sorted_psigs:
         _pair_b = fo4_state._PSIG_CONST_MAPS.get((ast_mod_type, _ps_b))
-        if _pair_b is not None and isinstance(_pair_b[0], dict):
+        if _pair_b is not None and isinstance(_pair_b[0], synth_ir.AST_NODE_TYPES):
             _ucm_list.append(_pair_b[0])
         else:
             _lrec = _lazy_by_psig.get(_ps_b) if _lazy_by_psig is not None else None
@@ -4175,7 +4180,7 @@ def _resolve_module_for_bodies(ast_mod_type, module_map, elaborator_body,
     _ucm_tuple = tuple(_ucm_list) if _ucm_list else None
     _walk_cm = {**_scope_ext, **_cm} if _scope_ext else _cm
     _walk_ucm = (
-        tuple({**_scope_ext, **u} if isinstance(u, dict) else u for u in _ucm_tuple)
+        tuple({**_scope_ext, **u} if isinstance(u, synth_ir.AST_NODE_TYPES) else u for u in _ucm_tuple)
         if (_ucm_tuple and _scope_ext) else _ucm_tuple
     )
     _pm = {}

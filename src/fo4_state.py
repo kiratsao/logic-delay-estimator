@@ -13,6 +13,7 @@ containers, and exception classes.
 from dataclasses import dataclass
 from types import MappingProxyType
 from knobs import env_present, env_raw
+import synth_ir
 import bisect
 import re
 import sys
@@ -872,7 +873,7 @@ def _census_ids_for_ref(node):
     _census_ref_scope's further bare-name resolution -- item 4b)."""
     out = []
     def walk(n, scoped):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             k = n.get("kind", "")
             if k == "IdentifierName":
                 ident = n.get("identifier", {})
@@ -908,7 +909,7 @@ def _census_record_ref_node(bucket, site, module, node, failed):
     also appended to _PARAM_REF_NODE_KEEPALIVE, so its id cannot be
     reused for the lifetime of the run (both cleared together in
     reset_global_state)."""
-    if not module or not isinstance(node, dict):
+    if not module or not isinstance(node, synth_ir.AST_NODE_TYPES):
         return
     key = (site, module, id(node))
     if key in _PARAM_REF_SEEN:
@@ -2584,6 +2585,8 @@ def _shard_enc(v, _budget=None):
         _budget[0] += 1
         if _budget[0] > 150000:
             raise _ShardTooBigError("node-budget")
+    if isinstance(v, synth_ir.SynthNode):
+        return synth_ir.to_shard_tag(v, lambda _x: _shard_enc(_x, _budget))
     if isinstance(v, dict):
         if all(isinstance(_k, str) for _k in v):
             return {_k: _shard_enc(_x, _budget) for _k, _x in v.items()}
@@ -2605,6 +2608,8 @@ def _shard_enc(v, _budget=None):
 
 def _shard_dec(v):
     if isinstance(v, dict):
+        if "__synth__" in v and len(v) == 1:
+            return synth_ir.from_shard_tag(v["__synth__"], _shard_dec)
         if "__tk__" in v and len(v) == 1:
             return {_shard_dec(_k): _shard_dec(_x) for _k, _x in v["__tk__"]}
         if "__t__" in v and len(v) == 1:
@@ -2670,9 +2675,43 @@ def _shard_delta(before, after):
     return delta, bad
 
 
+def _shard_values_equal(a, b):
+    """Structural equality for shard capture/merge (handles slotted SynthNode)."""
+    if a is b:
+        return True
+    if isinstance(a, synth_ir.SynthNode) or isinstance(b, synth_ir.SynthNode):
+        if type(a) is not type(b):
+            return False
+        if a.provenance is not b.provenance or a._present != b._present:
+            return False
+        bits = a._present
+        br = a._BIT_RAW
+        while bits:
+            lb = bits & -bits
+            raw = br[lb]
+            if not _shard_values_equal(getattr(a, raw), getattr(b, raw)):
+                return False
+            bits ^= lb
+        return True
+    if type(a) is not type(b):
+        if (isinstance(a, (int, float)) and isinstance(b, (int, float))
+                and not isinstance(a, bool) and not isinstance(b, bool)):
+            return a == b
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(_shard_values_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if len(a) != len(b) or a.keys() != b.keys():
+            return False
+        return all(_shard_values_equal(v, b[k]) for k, v in a.items())
+    return a == b
+
+
 def _shard_diff_value(a, b):
     """(delta, reason_unmergeable). delta None = nothing changed."""
-    if a == b:
+    if _shard_values_equal(a, b):
         return None, None
     if isinstance(a, (int, float)) and isinstance(b, (int, float)) and \
             not isinstance(a, bool) and not isinstance(b, bool):
@@ -2687,10 +2726,10 @@ def _shard_diff_value(a, b):
         # handled by the element branches below.
         if len(a) == len(b):
             if len(a) == 1:
-                return _shard_diff_value(a[0], b[0]) if not isinstance(a[0], (dict, list)) \
+                return _shard_diff_value(a[0], b[0]) if not isinstance(a[0], (dict, list, synth_ir.SynthNode)) \
                     else (None, "list-inplace-rewrite")
             return None, "list-same-length-changed"
-        if a[:len(b)] == b:
+        if len(a) >= len(b) and _shard_values_equal(a[:len(b)], b):
             return {"__append__": a[len(b):]}, None
         return None, "list-not-append-only"
     if isinstance(a, dict) and isinstance(b, dict):
@@ -2746,7 +2785,7 @@ def _shard_apply_value(live, d):
     if isinstance(d, dict) and "__new__" in d and len(d) == 1:
         return "new-key-at-container-root"
     if isinstance(live, list) and isinstance(d, (int, float)):
-        if len(live) != 1 or isinstance(live[0], (dict, list, str)):
+        if len(live) != 1 or isinstance(live[0], (dict, list, str, synth_ir.SynthNode)):
             return "scalar-delta-into-nonslot-list"
         live[0] += d
         return None
@@ -2794,7 +2833,7 @@ def _shard_apply_value_scalar(live, k, val):
     # values agree. That is not a collision and must not be reported as an
     # unmergeable census -- before this branch existed it was, on every
     # multi-shard run of any design with a shared instance.
-    if _cur == val:
+    if _shard_values_equal(_cur, val):
         return None
     if isinstance(_cur, dict) and isinstance(val, dict):
         for _k2, _v2 in val.items():

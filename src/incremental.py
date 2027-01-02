@@ -12,6 +12,7 @@ import os
 import cache_contract
 import cache_store
 import fo4_state
+import synth_ir
 import utils
 
 _MISSING = object()
@@ -65,7 +66,7 @@ def _canon_hash_update(h, obj):
             h.update(f"S{len(enc)}:".encode("ascii"))
             h.update(enc)
             h.update(b";")
-        elif isinstance(cur, dict):
+        elif isinstance(cur, synth_ir.AST_NODE_TYPES):
             h.update(f"D{len(cur)}:".encode("ascii"))
             for k in sorted(cur.keys(), key=lambda x: (type(x).__name__, repr(x))):
                 stack.append(cur[k])
@@ -118,7 +119,7 @@ def digest_ast_node(node):
                 enc = cur.encode("utf-8", errors="surrogateescape")
                 val_stack.append(f"S{len(enc)}:{cur}")
                 continue
-            if isinstance(cur, (dict, list, tuple)):
+            if isinstance(cur, synth_ir.AST_SEQ_TYPES):
                 oid = id(cur)
                 cached = memo.get(oid)
                 if cached is not None:
@@ -131,7 +132,7 @@ def digest_ast_node(node):
                     continue
                 in_progress.add(oid)
                 cycle_flags.append(False)
-                if isinstance(cur, dict):
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
                     keys = sorted(cur.keys(), key=lambda x: (type(x).__name__, repr(x)))
                     frames.append((1, (oid, True, keys, len(keys))))
                     for k in reversed(keys):
@@ -214,7 +215,7 @@ def _expand_ref_deps(ref, scope_pfx, out):
 def extract_rhs_deps(dst_sig, rhs_node):
     """Iteratively extract reverse-dependency source keys from an RHS AST node."""
     deps = set()
-    if not isinstance(rhs_node, (dict, list)):
+    if not isinstance(rhs_node, synth_ir.AST_CONTAINER_TYPES):
         return deps
     dst_head = dst_sig.split("[", 1)[0]
     scope_pfx = dst_head.rsplit(".", 1)[0] if "." in dst_head else ""
@@ -222,7 +223,7 @@ def extract_rhs_deps(dst_sig, rhs_node):
     stack = [rhs_node]
     while stack:
         cur = stack.pop()
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             oid = id(cur)
             if oid in visited:
                 continue
@@ -235,7 +236,7 @@ def extract_rhs_deps(dst_sig, rhs_node):
             for k, v in cur.items():
                 if k in _SKIP_DEP_KEYS:
                     continue
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         elif isinstance(cur, list):
             oid = id(cur)
@@ -243,7 +244,7 @@ def extract_rhs_deps(dst_sig, rhs_node):
                 continue
             visited.add(oid)
             for item in cur:
-                if isinstance(item, (dict, list)):
+                if isinstance(item, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(item)
     return deps
 
@@ -351,7 +352,7 @@ def build_reverse_csr(global_signal_map, root_dyn_edges=None, elab_inst_map=None
                     edges.append((_pfx, ok))
                     _tn = global_signal_map[_pfx]
                     _bn = ""
-                    if isinstance(_tn, dict):
+                    if isinstance(_tn, synth_ir.AST_NODE_TYPES):
                         if _tn.get("kind") == "PortCrossing":
                             _bn = utils.extract_single_name(_tn.get("expr", {}))
                         elif _tn.get("kind") in (

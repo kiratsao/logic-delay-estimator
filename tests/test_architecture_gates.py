@@ -21,6 +21,7 @@ LAYER_MAP = {
     "knobs": (0, 0),
     "compare_outputs": (0, 0),
     "sta_parser": (0, 0),
+    "synth_ir": (0, 0),
     "sta_align": (0, 1),
     "fo4_state": (0, 1),
     "utils": (0, 2),
@@ -180,7 +181,7 @@ class ArchitectureGatesTest(unittest.TestCase):
             self.assertNotIn(forbidden, capturable, f"{forbidden} must not be shard-captured")
 
         # Verify 100% of mutable containers in other modules are registered
-        for modname in ("ast_decl", "ast_subst", "ast_loops", "ast_inline", "ast_walk", "ast_extract", "bool_opt", "cache_contract", "cache_store", "cli_elab", "cli_support", "cli", "comb_models", "delay_memo", "delay_width", "delay_w31", "delay_scc_prep", "delay_walk", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "utils", "ux_cli", "compare_outputs"):
+        for modname in ("ast_decl", "ast_subst", "ast_loops", "ast_inline", "ast_walk", "ast_extract", "bool_opt", "cache_contract", "cache_store", "cli_elab", "cli_support", "cli", "comb_models", "delay_memo", "delay_width", "delay_w31", "delay_scc_prep", "delay_walk", "delay_calc", "hierarchy", "incremental", "parallel_fork", "sta_align", "sta_parser", "synth_ir", "utils", "ux_cli", "compare_outputs"):
             m = importlib.import_module(modname)
             mut = {
                 n
@@ -294,7 +295,7 @@ class ArchitectureGatesTest(unittest.TestCase):
         import cli
 
         py_files = sorted(f for f in os.listdir(SRC) if f.endswith(".py"))
-        self.assertEqual(len(py_files), 33)
+        self.assertEqual(len(py_files), 34)
         for fn in py_files:
             with open(os.path.join(SRC, fn), "rb") as fh:
                 raw = fh.read()
@@ -308,7 +309,7 @@ class ArchitectureGatesTest(unittest.TestCase):
 
         marker, rows = cli._report_sources_summary()
         self.assertEqual(marker, "", f"docs/HASHES.txt mismatch marker: {marker!r}")
-        self.assertEqual(len(rows), 33)
+        self.assertEqual(len(rows), 34)
 
     def test_06_pyslang_api_probes(self):
         import pyslang

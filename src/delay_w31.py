@@ -3,6 +3,7 @@
 import re
 import time
 import fo4_state
+import synth_ir
 import delay_memo
 import delay_width
 from const_eval import _eval_const_int, _w31_ceval
@@ -138,7 +139,7 @@ def _w31_reset(gmap, em=None, services=None):
     _W31_UM_KEYS.clear()
     if _W31_B_ON and fo4_state._DIAG_W31["looplp_sites"]:
         _W31_LP_KEYS.update(k for k, v in gmap.items()
-                            if type(v) is dict and v.get("__w31lp"))
+                            if isinstance(v, synth_ir.AST_NODE_TYPES) and v.get("__w31lp"))
         # every key of a bucket (b) un-merged: today read it through the
         # merged base driver
         for k in _W31_LP_KEYS:
@@ -248,14 +249,14 @@ def _w31_dsm_text(node):
         n += 1
         if n > 4096:
             return None
-        if isinstance(x, dict):
+        if isinstance(x, synth_ir.AST_NODE_TYPES):
             out.append("%s{" % x.get("kind", ""))
             t = x.get("text")
             if isinstance(t, str):
                 out.append("text:%r," % t)
             todo.append("}")
             for k in sorted((k for k, v in x.items() if k != "trivia"
-                             and isinstance(v, (dict, list))), reverse=True):
+                             and isinstance(v, synth_ir.AST_CONTAINER_TYPES)), reverse=True):
                 todo.append(x[k])
                 todo.append("%s:" % k)
         elif isinstance(x, list):
@@ -515,12 +516,12 @@ def _w31_parked_scan(gmap, em):
     sorted_keys = sorted(gmap)
     for key in sorted_keys:
         node = gmap[key]
-        if not isinstance(node, dict):
+        if not isinstance(node, synth_ir.AST_NODE_TYPES):
             continue
         m = _W31_IDENT_ONLY.search(key)
         src = (extract_single_name(node.get("expr") or {})
                if m and node.get("kind") == "PortCrossing" else None)
-        if (src and src in gmap and isinstance(gmap[src], dict)
+        if (src and src in gmap and isinstance(gmap[src], synth_ir.AST_NODE_TYPES)
                 and gmap[src].get("kind") != "PortCrossing"
                 and key.count('[') == 1 and '.' in key
                 and genvar_index(key[:key.find('[')].rsplit('.', 1)[0],
@@ -529,7 +530,7 @@ def _w31_parked_scan(gmap, em):
     dead_ids = set()
     for key in sorted_keys:
         node = gmap[key]
-        if not isinstance(node, dict):
+        if not isinstance(node, synth_ir.AST_NODE_TYPES):
             continue
         kbase = key.split('[')[0]
         local_hit = {}
@@ -556,9 +557,9 @@ def _w31_parked_scan(gmap, em):
                 ch = []
                 if isinstance(n, list):
                     for it in n:
-                        if isinstance(it, (dict, list)):
+                        if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                             ch.append(it)
-                elif isinstance(n, dict):
+                elif isinstance(n, synth_ir.AST_NODE_TYPES):
                     k = n.get("kind")
                     if not k or k in _W31_PARKED_LEAF_KINDS or "text" in n:
                         ch = []
@@ -567,19 +568,19 @@ def _w31_parked_scan(gmap, em):
                             _raw_sels = n.get("selectors")
                             if (not sym2 and isinstance(_raw_sels, list)
                                     and len(_raw_sels) == 1
-                                    and isinstance(_raw_sels[0], dict)
+                                    and isinstance(_raw_sels[0], synth_ir.AST_NODE_TYPES)
                                     and _raw_sels[0].get("kind") == "ElementSelect"):
                                 _es_sel = _raw_sels[0].get("selector")
-                                if (isinstance(_es_sel, dict)
+                                if (isinstance(_es_sel, synth_ir.AST_NODE_TYPES)
                                         and _es_sel.get("kind") == "BitSelect"
-                                        and isinstance(_es_sel.get("expr"), dict)
+                                        and isinstance(_es_sel.get("expr"), synth_ir.AST_NODE_TYPES)
                                         and _es_sel["expr"].get("kind") == "IntegerLiteralExpression"):
                                     local_hit[nid] = False
                                     dead_ids.add(nid)
                                     val_stack.append(False)
                                     continue
                             sels = [x for x in (_raw_sels or ())
-                                    if isinstance(x, dict)]
+                                    if isinstance(x, synth_ir.AST_NODE_TYPES)]
                             nm = extract_single_name(n) or ""
                             if nm and nm not in gmap:
                                 base = nm.split('[')[0]
@@ -613,7 +614,7 @@ def _w31_parked_scan(gmap, em):
                                 continue
                             if isinstance(v, list):
                                 ch.append(v)
-                            elif isinstance(v, dict):
+                            elif isinstance(v, synth_ir.AST_NODE_TYPES):
                                 _vk = v.get("kind")
                                 if _vk and _vk not in _W31_PARKED_LEAF_KINDS and "text" not in v:
                                     ch.append(v)
@@ -700,7 +701,7 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
     name -- an expression node with no expression or name below it (a
     constant), at its e -- or of a name node with no name (at e + 1, its
     identifier route); -1 when there is none."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return [], -1
 
     sel_cache = _sel_cache if _sel_cache is not None else {}
@@ -748,7 +749,7 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                     continue
                 in_progress.add(cid)
                 cycle_flags.append(False)
-                if isinstance(cur, dict):
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
                     k = cur.get("kind")
                     if not k or "text" in cur:
                         nm_flag = False
@@ -772,14 +773,14 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                             local_deep = 1
                         for key in ("selectors", "select"):
                             v = cur.get(key)
-                            if isinstance(v, (dict, list)):
+                            if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                                 if (isinstance(v, list) and len(v) == 1
-                                        and isinstance(v[0], dict)
+                                        and isinstance(v[0], synth_ir.AST_NODE_TYPES)
                                         and v[0].get("kind") == "ElementSelect"):
                                     _es_s = v[0].get("selector")
-                                    if (isinstance(_es_s, dict)
+                                    if (isinstance(_es_s, synth_ir.AST_NODE_TYPES)
                                             and _es_s.get("kind") == "BitSelect"
-                                            and isinstance(_es_s.get("expr"), dict)
+                                            and isinstance(_es_s.get("expr"), synth_ir.AST_NODE_TYPES)
                                             and _es_s["expr"].get("kind") == "IntegerLiteralExpression"):
                                         if 1 > local_deep:
                                             local_deep = 1
@@ -820,13 +821,13 @@ def _w31_sg_refs(node, _sel_cache=None, _dag_cache=None):
                             if key not in _W31_PURE_TOKEN_KEYS
                             and (
                                 isinstance(v, list)
-                                or (isinstance(v, dict) and v.get("kind") and "text" not in v)
+                                or (isinstance(v, synth_ir.AST_NODE_TYPES) and v.get("kind") and "text" not in v)
                             )
                         ]
                 else:
                     nm_flag = False
                     s_flag = 0
-                    ch = [x for x in cur if isinstance(x, (dict, list))]
+                    ch = [x for x in cur if isinstance(x, synth_ir.AST_CONTAINER_TYPES)]
                 is_name[cid] = nm_flag
                 step_of[cid] = s_flag
                 if not ch:
@@ -972,7 +973,7 @@ def _w31_refs(sig, gmap, _sel_cache=None, _dag_cache=None):
         node = gmap.get(sig)
         r = []
         deep = -1
-        if isinstance(node, dict):
+        if isinstance(node, synth_ir.AST_NODE_TYPES):
             names, deep = _w31_sg_refs(node, _sel_cache=_sel_cache, _dag_cache=_dag_cache)
             for nm, e in names:
                 res = _w31_sg_resolve(nm, gmap)
@@ -1854,8 +1855,8 @@ def _w30_bail(reason):
 def _w30_unparen(n):
     """Pure parentheses off (the W-4b RHS-root identity precedent)."""
     for _ in range(8):
-        if (isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression"
-                and isinstance(n.get("expression"), dict)):
+        if (isinstance(n, synth_ir.AST_NODE_TYPES) and n.get("kind") == "ParenthesizedExpression"
+                and isinstance(n.get("expression"), synth_ir.AST_NODE_TYPES)):
             n = n["expression"]
         else:
             break
@@ -1869,11 +1870,11 @@ def _w30_unparen_n(n):
     stamp the result)."""
     p, tags = 0, []
     for _ in range(9):
-        if isinstance(n, dict):
+        if isinstance(n, synth_ir.AST_NODE_TYPES):
             if n.get("__capped"):
                 tags.append(n["__capped"])
             if (p < 8 and n.get("kind") == "ParenthesizedExpression"
-                    and isinstance(n.get("expression"), dict)):
+                    and isinstance(n.get("expression"), synth_ir.AST_NODE_TYPES)):
                 n = n["expression"]
                 p += 1
                 continue
@@ -1884,7 +1885,7 @@ def _w30_unparen_n(n):
 
 def _w30_opof(n):
     """The binary operator token of `n` ('' if `n` is not binary)."""
-    if not isinstance(n, dict) or not n.get("left") or not n.get("right"):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES) or not n.get("left") or not n.get("right"):
         return ""
     return get_text_safe(n.get("operatorToken", {})) or n.get("operator", "")
 
@@ -1892,7 +1893,7 @@ def _w30_opof(n):
 def _w30_is_self(o, base, kp):
     """`o` is literally base[kp]: one bit-select by a decimal literal (plain
     dict reads -- no hotspot-wrapped helper)."""
-    if not isinstance(o, dict) or o.get("kind") != "IdentifierSelectName":
+    if not isinstance(o, synth_ir.AST_NODE_TYPES) or o.get("kind") != "IdentifierSelectName":
         return False
     idt = o.get("identifier")
     if not isinstance(idt, dict) or idt.get("text") != base:
@@ -1920,7 +1921,7 @@ def _w30_mentions(n, leaf):
     seen = set()
     while stack:
         x = stack.pop()
-        if isinstance(x, dict):
+        if isinstance(x, synth_ir.AST_NODE_TYPES):
             xid = id(x)
             if xid in seen:
                 continue
@@ -1930,13 +1931,13 @@ def _w30_mentions(n, leaf):
                 t = idt.get("text", "")
                 if isinstance(t, str) and t.rsplit(".", 1)[-1] == leaf:
                     return True
-            stack.extend(v for v in x.values() if isinstance(v, (dict, list)))
+            stack.extend(v for v in x.values() if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
         elif isinstance(x, list):
             xid = id(x)
             if xid in seen:
                 continue
             seen.add(xid)
-            stack.extend(v for v in x if isinstance(v, (dict, list)))
+            stack.extend(v for v in x if isinstance(v, synth_ir.AST_CONTAINER_TYPES))
     return False
 
 
@@ -1956,7 +1957,7 @@ def _w30_link(node, op, base, k):
     if ls == rs:
         return "shape" if ls else None
     sn, lf = (l, r) if ls else (r, l)
-    if op != "^" and isinstance(lf, dict) and (
+    if op != "^" and isinstance(lf, synth_ir.AST_NODE_TYPES) and (
             get_text_safe(lf.get("operatorToken", {}))
             or lf.get("operator", "")) == op:
         return "shape"
@@ -2141,12 +2142,12 @@ def _w30_width_diag(op, width, l_w, r_w, node, sig):
     """The generic binary path's [WIDTH-DIAG] capture (first 5 binary-op
     widths > 64), as today's walk runs it for one element."""
     def _probe_shape(n):
-        if not isinstance(n, dict): return None
+        if not isinstance(n, synth_ir.AST_NODE_TYPES): return None
         names = extract_signals(n) if 'extract_signals' in globals() else []
         return {
             "kind": n.get("kind"),
-            "left_kind": (n.get("left") or {}).get("kind") if isinstance(n.get("left"), dict) else None,
-            "right_kind": (n.get("right") or {}).get("kind") if isinstance(n.get("right"), dict) else None,
+            "left_kind": (n.get("left") or {}).get("kind") if isinstance(n.get("left"), synth_ir.AST_NODE_TYPES) else None,
+            "right_kind": (n.get("right") or {}).get("kind") if isinstance(n.get("right"), synth_ir.AST_NODE_TYPES) else None,
             "names": names[:2],
         }
     fo4_state._WIDTH_DIAG["samples"].append({

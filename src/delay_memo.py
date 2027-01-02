@@ -5,6 +5,7 @@ import time
 import logging
 import hashlib
 import fo4_state
+import synth_ir
 from typing import Any, Protocol
 from knobs import env_flag01 as _env_flag01, env_int_cap as _env_int_cap
 from utils import _log2_ceil
@@ -48,9 +49,8 @@ class ElabServices:
         self.inst_all_params = inst_all_params
 
 
-# Legacy compatibility bundle for unit tests calling delay_calc.set_elab_services()
-# or assigning delay_calc.{_is_parameter_name, get_bit_width_from_elaborator, ...}.
-# Production runs in cli.py construct a fresh ElabServices and pass it via RunCtx.
+# Shared default ElabServices bundle populated by cli.py via delay_calc.set_elab_services()
+# (and by unit tests). Per-walk overrides are supported via RunCtx(..., services=) and _ServicesScope.
 _COMPAT_ELAB_SERVICES = ElabServices()
 _ACTIVE_SERVICES = fo4_state.external_state_var("delay_memo", "_ACTIVE_SERVICES", lambda: [_COMPAT_ELAB_SERVICES], "reset_per_run", "transient_scaffold", "delay_walk", reset_fn=lambda v: v.__setitem__(0, _COMPAT_ELAB_SERVICES))
 
@@ -80,7 +80,7 @@ class _ServicesScope:
 
 
 def set_elab_services(is_parameter_name, get_bit_width, lazy_splice_for, inst_params=None, inst_all_params=None):
-    """Legacy test-compatibility adapter mutating fields on _COMPAT_ELAB_SERVICES."""
+    """Populate fields on the shared _COMPAT_ELAB_SERVICES bundle and return it."""
     _COMPAT_ELAB_SERVICES.is_parameter_name = is_parameter_name
     _COMPAT_ELAB_SERVICES.get_bit_width_from_elaborator = get_bit_width
     _COMPAT_ELAB_SERVICES.lazy_splice_for = lazy_splice_for
@@ -860,7 +860,7 @@ def _m23_open(node):
     and the M2 frame of an identifier-kind node (returned, else None)."""
     if _M3_ON:
         _m3_push()
-    if _M2_ON and isinstance(node, dict) and node.get("kind") in _M2_ID_KINDS:
+    if _M2_ON and isinstance(node, synth_ir.AST_NODE_TYPES) and node.get("kind") in _M2_ID_KINDS:
         return _m2_open()
     return None
 

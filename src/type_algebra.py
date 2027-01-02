@@ -7,6 +7,7 @@ Pure stateless evaluators built on const_eval (Layer 1, rank 0) and utils
 from dataclasses import dataclass
 from enum import Enum
 
+import synth_ir
 from const_eval import (
     _eval_const_int,
     _extract_invocation_args,
@@ -60,7 +61,7 @@ def _literal_signedness(node):
 def _cast_name_text(cast_node):
     """Extract the leading cast type/size name from a CastExpression node."""
     left = cast_node.get("left") or cast_node.get("type") or {}
-    if not isinstance(left, dict):
+    if not isinstance(left, synth_ir.AST_NODE_TYPES):
         return ""
     k = left.get("kind", "")
     if k == "IdentifierName":
@@ -89,10 +90,10 @@ def _combine_operand_signedness(*items):
 
 def _is_range_selector(sel):
     """True if an ElementSelect/RangeSelect AST node denotes a bit-range or slice."""
-    if not isinstance(sel, dict):
+    if not isinstance(sel, synth_ir.AST_NODE_TYPES):
         return False
     inner = sel.get("selector") if sel.get("kind") == "ElementSelect" else sel
-    if not isinstance(inner, dict):
+    if not isinstance(inner, synth_ir.AST_NODE_TYPES):
         return False
     sk = inner.get("kind", "")
     return "RangeSelect" in sk or "Slice" in sk
@@ -116,7 +117,7 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
     if _memo is None:
         _memo = {}
     orig_node = node
-    orig_id = id(orig_node) if isinstance(orig_node, dict) else None
+    orig_id = id(orig_node) if isinstance(orig_node, synth_ir.AST_NODE_TYPES) else None
     if orig_id is not None:
         cached = _memo.get(orig_id)
         if cached is not None and cached[0] is orig_node:
@@ -124,13 +125,13 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
     n = orig_node
     for _ in range(8):
         n = _unwrap_prop_seq_expr(n)
-        if isinstance(n, dict) and n.get("kind") == "ParenthesizedExpression":
+        if isinstance(n, synth_ir.AST_NODE_TYPES) and n.get("kind") == "ParenthesizedExpression":
             inner = n.get("expression") or n.get("expr")
-            if isinstance(inner, dict):
+            if isinstance(inner, synth_ir.AST_NODE_TYPES):
                 n = inner
                 continue
         break
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         if orig_id is not None:
             _memo[orig_id] = (orig_node, Signedness.UNKNOWN)
         return Signedness.UNKNOWN
@@ -250,7 +251,7 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
         return _finish(_combine_operand_signedness(ls, rs))
 
     operand = n.get("operand")
-    if isinstance(operand, dict) and n.get("left") is None and n.get("right") is None:
+    if isinstance(operand, synth_ir.AST_NODE_TYPES) and n.get("left") is None and n.get("right") is None:
         op_tok = n.get("operatorToken", {})
         op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if op in _REDUCTION_UNOPS:
@@ -261,7 +262,7 @@ def infer_signedness(node, type_lookup=None, signed_lookup=None, _memo=None):
 
     left = n.get("left")
     right = n.get("right")
-    if isinstance(left, dict) and isinstance(right, dict):
+    if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         op_tok = n.get("operatorToken", {})
         op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
         if k == "PowerExpression" or op == "**":
@@ -293,9 +294,9 @@ def _unwrap_eval_parens(node, limit=8):
     cur = node
     for _ in range(limit):
         cur = _unwrap_prop_seq_expr(cur)
-        if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+        if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ParenthesizedExpression":
             nxt = cur.get("expression") or cur.get("expr")
-            if isinstance(nxt, dict):
+            if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                 cur = nxt
                 continue
         break
@@ -307,7 +308,7 @@ def _is_strict_zero_prefix(node, const_map, depth=0):
     if depth > 16:
         return False
     n = _unwrap_eval_parens(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return False
     k = n.get("kind", "")
     if k == "UnbasedUnsizedLiteralExpression":
@@ -335,7 +336,7 @@ def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
     if depth > 16:
         return None
     n = _unwrap_eval_parens(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     k = n.get("kind", "")
     if k == "IntegerLiteralExpression":
@@ -365,7 +366,7 @@ def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
         return None
     left = n.get("left")
     right = n.get("right")
-    if isinstance(left, dict) and isinstance(right, dict):
+    if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
         op_tok = n.get("operatorToken")
         op = (get_text_safe(op_tok) if isinstance(op_tok, dict) else "").strip()
         if op in ("+", "-", "*"):
@@ -384,7 +385,7 @@ def _eval_strict_cast_width(node, const_map, type_lookup=None, depth=0):
 def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, memo=None, type_lookup=None):
     """Conservative 2-state interval propagation; returns None (fail-closed) if unknown."""
     n = _unwrap_prop_seq_expr(node)
-    if not isinstance(n, dict):
+    if not isinstance(n, synth_ir.AST_NODE_TYPES):
         return None
     if memo is None:
         memo = {}
@@ -409,7 +410,7 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
     elif k == "ConcatenationExpression":
         exprs = [
             e for e in (n.get("expressions") or [])
-            if isinstance(e, dict) and e.get("kind") not in ("Comma", "CommaToken")
+            if isinstance(e, synth_ir.AST_NODE_TYPES) and e.get("kind") not in ("Comma", "CommaToken")
         ]
         # Safe leading zero-extension pattern: {Z1'd0, ..., x}
         if len(exprs) >= 2 and all(_is_strict_zero_prefix(e, const_map) for e in exprs[:-1]):
@@ -464,7 +465,7 @@ def eval_interval(node, width_lookup=None, signed_lookup=None, const_map=None, m
     else:
         left = n.get("left")
         right = n.get("right")
-        if isinstance(left, dict) and isinstance(right, dict):
+        if isinstance(left, synth_ir.AST_NODE_TYPES) and isinstance(right, synth_ir.AST_NODE_TYPES):
             op_tok = n.get("operatorToken", {})
             op = get_text_safe(op_tok) if isinstance(op_tok, dict) else ""
             liv = eval_interval(left, width_lookup, signed_lookup, const_map, memo, type_lookup)

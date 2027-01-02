@@ -3,6 +3,7 @@
 import re
 import logging
 import fo4_state
+import synth_ir
 import delay_memo
 import delay_w31
 import delay_width
@@ -214,7 +215,7 @@ def _subtree_contains_obj(root, target):
     """Iterative identity check: True iff exact dict `target` appears anywhere inside `root`."""
     if root is target:
         return True
-    if not isinstance(root, (dict, list)) or not isinstance(target, dict):
+    if not isinstance(root, synth_ir.AST_CONTAINER_TYPES) or not isinstance(target, synth_ir.AST_NODE_TYPES):
         return False
     stack = [root]
     seen = set()
@@ -224,17 +225,17 @@ def _subtree_contains_obj(root, target):
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur is target:
                 return True
             if cur.get("kind") in ("ArtificialSsaSlot", "IdentifierName"):
                 continue
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -259,13 +260,13 @@ def _subtrees_use_ssa_slot(roots, target_sid):
     seen_sids = set()
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, (dict, list)):
+        if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
             continue
         cid = id(cur)
         if cid in seen_ids:
             continue
         seen_ids.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             kind = cur.get("kind")
             if kind == "IdentifierName":
                 continue
@@ -276,24 +277,24 @@ def _subtrees_use_ssa_slot(roots, target_sid):
                 if sid and sid not in seen_sids:
                     seen_sids.add(sid)
                     bexpr = _lookup_ssa_expr(sid)
-                    if isinstance(bexpr, dict):
+                    if isinstance(bexpr, synth_ir.AST_NODE_TYPES):
                         stack.append(bexpr)
                 continue
             for v in cur.values():
-                if isinstance(v, (dict, list)):
+                if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(v)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
 
 def _ast_has_seq_graph(node, memo=None):
     """Iterative check: True iff `node` contains an ArtificialSeqGraph before crossing identifiers."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return False
-    if memo is not None and isinstance(node, dict):
+    if memo is not None and isinstance(node, synth_ir.AST_NODE_TYPES):
         ent = memo.get(id(node))
         if ent is not None and ent[0] is node:
             return ent[1]
@@ -306,7 +307,7 @@ def _ast_has_seq_graph(node, memo=None):
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             k = cur.get("kind", "")
             if k == "ArtificialSeqGraph":
                 res = True
@@ -314,13 +315,13 @@ def _ast_has_seq_graph(node, memo=None):
             if k in ("ArtificialSsaSlot", "IdentifierName", "IdentifierSelectName"):
                 continue
             for kk, vv in cur.items():
-                if kk not in delay_w31._W31_PURE_TOKEN_KEYS and isinstance(vv, (dict, list)):
+                if kk not in delay_w31._W31_PURE_TOKEN_KEYS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
-    if memo is not None and isinstance(node, dict) and len(memo) < 16384:
+    if memo is not None and isinstance(node, synth_ir.AST_NODE_TYPES) and len(memo) < 16384:
         memo[id(node)] = (node, res)
     return res
 
@@ -330,10 +331,10 @@ def _collect_seq_graph_targets(bindings, gmap, sg_memo=None, has_sg_memo=None):
     out = []
     seen_targets = set()
     for b in bindings:
-        if not isinstance(b, dict):
+        if not isinstance(b, synth_ir.AST_NODE_TYPES):
             continue
         bexpr = b.get("expr")
-        if not isinstance(bexpr, dict):
+        if not isinstance(bexpr, synth_ir.AST_NODE_TYPES):
             continue
         bid = id(bexpr)
         b_targets = None
@@ -352,7 +353,7 @@ def _collect_seq_graph_targets(bindings, gmap, sg_memo=None, has_sg_memo=None):
                 if cid in seen_nodes:
                     continue
                 seen_nodes.add(cid)
-                if isinstance(cur, dict):
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
                     k = cur.get("kind", "")
                     if k == "ArtificialSsaSlot":
                         continue
@@ -370,11 +371,11 @@ def _collect_seq_graph_targets(bindings, gmap, sg_memo=None, has_sg_memo=None):
                                     found.append(cand)
                         continue
                     for kk, vv in cur.items():
-                        if kk not in delay_w31._W31_PURE_TOKEN_KEYS and isinstance(vv, (dict, list)):
+                        if kk not in delay_w31._W31_PURE_TOKEN_KEYS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                             stack.append(vv)
                 else:
                     for it in cur:
-                        if isinstance(it, (dict, list)):
+                        if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                             stack.append(it)
             b_targets = tuple(found)
             if sg_memo is not None and len(sg_memo) < 16384:
@@ -396,65 +397,65 @@ def _flatten_priority_ternary(node, is_self_q_fn):
     datas = []
     seen_sids = set()
     cur = node
-    while isinstance(cur, dict):
+    while isinstance(cur, synth_ir.AST_NODE_TYPES):
         for _ in range(6):
             cur = _unwrap_prop_seq_expr(cur)
-            if isinstance(cur, dict) and cur.get("kind") == "ParenthesizedExpression":
+            if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ParenthesizedExpression":
                 nxt = cur.get("expression") or cur.get("expr")
-                if isinstance(nxt, dict):
+                if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                     cur = nxt
                     continue
             break
-        if isinstance(cur, dict) and cur.get("kind") == "ArtificialSsaSlot":
+        if isinstance(cur, synth_ir.AST_NODE_TYPES) and cur.get("kind") == "ArtificialSsaSlot":
             sid = (cur.get("slot_tag") or {}).get("text", "")
             if not sid or sid in seen_sids:
                 break
             s_expr = _lookup_ssa_expr(sid)
-            if not isinstance(s_expr, dict):
+            if not isinstance(s_expr, synth_ir.AST_NODE_TYPES):
                 break
             for _ in range(6):
                 s_expr = _unwrap_prop_seq_expr(s_expr)
-                if isinstance(s_expr, dict) and s_expr.get("kind") == "ParenthesizedExpression":
+                if isinstance(s_expr, synth_ir.AST_NODE_TYPES) and s_expr.get("kind") == "ParenthesizedExpression":
                     nxt = s_expr.get("expression") or s_expr.get("expr")
-                    if isinstance(nxt, dict):
+                    if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                         s_expr = nxt
                         continue
                 break
-            if not isinstance(s_expr, dict) or s_expr.get("kind") != "ConditionalExpression":
+            if not isinstance(s_expr, synth_ir.AST_NODE_TYPES) or s_expr.get("kind") != "ConditionalExpression":
                 break
             if _subtrees_use_ssa_slot(sels + datas, sid):
                 return None
             seen_sids.add(sid)
             cur = s_expr
-        if not isinstance(cur, dict) or cur.get("kind") != "ConditionalExpression":
+        if not isinstance(cur, synth_ir.AST_NODE_TYPES) or cur.get("kind") != "ConditionalExpression":
             break
         pred = cur.get("predicate")
         left = cur.get("left")
         right = cur.get("right")
-        if pred is None or not isinstance(left, dict) or not isinstance(right, dict):
+        if pred is None or not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
             return None
         if is_self_q_fn(left) or is_self_q_fn(right):
             return None
         r_unw = right
         for _ in range(6):
             r_unw = _unwrap_prop_seq_expr(r_unw)
-            if isinstance(r_unw, dict) and r_unw.get("kind") == "ParenthesizedExpression":
+            if isinstance(r_unw, synth_ir.AST_NODE_TYPES) and r_unw.get("kind") == "ParenthesizedExpression":
                 nxt = r_unw.get("expression") or r_unw.get("expr")
-                if isinstance(nxt, dict):
+                if isinstance(nxt, synth_ir.AST_NODE_TYPES):
                     r_unw = nxt
                     continue
             break
-        if isinstance(r_unw, dict) and r_unw.get("kind") == "ConditionalExpression":
+        if isinstance(r_unw, synth_ir.AST_NODE_TYPES) and r_unw.get("kind") == "ConditionalExpression":
             if _subtree_contains_obj(left, r_unw):
                 return None
-        elif isinstance(r_unw, dict) and r_unw.get("kind") == "ArtificialSsaSlot":
+        elif isinstance(r_unw, synth_ir.AST_NODE_TYPES) and r_unw.get("kind") == "ArtificialSsaSlot":
             rsid = (r_unw.get("slot_tag") or {}).get("text", "")
             if rsid and _subtrees_use_ssa_slot([pred, left], rsid):
                 return None
         sels.append(pred)
         datas.append(left)
         cur = right
-    if len(sels) < 2 or not isinstance(cur, dict):
+    if len(sels) < 2 or not isinstance(cur, synth_ir.AST_NODE_TYPES):
         return None
     if is_self_q_fn(cur):
         return None
@@ -480,13 +481,13 @@ _EMPTY_FS = frozenset()
 
 def _is_runtime_selector_expr(expr, elaborator_inst_map):
     """Conservative runtime-selector check shared by IdentifierSelectName and ArtificialExprSelect."""
-    if not isinstance(expr, dict):
+    if not isinstance(expr, synth_ir.AST_NODE_TYPES):
         return False
     if expr.get("__uninit_decl"):
         return True
     if expr.get("kind") == "IntegerLiteralExpression":
         _lt = expr.get("literal")
-        if isinstance(_lt, dict):
+        if isinstance(_lt, synth_ir.AST_NODE_TYPES):
             _txt = _lt.get("text", "")
             if _txt and _txt.isascii() and _txt.isdigit():
                 return False
@@ -500,15 +501,15 @@ def _is_runtime_selector_expr(expr, elaborator_inst_map):
         if _cid in _seen:
             continue
         _seen.add(_cid)
-        if isinstance(_cur, dict):
+        if isinstance(_cur, synth_ir.AST_NODE_TYPES):
             if _cur.get("kind") == "ArtificialSsaSlot" or _cur.get("__uninit_decl"):
                 return True
             for _kk, _vv in _cur.items():
-                if _kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(_vv, (dict, list)):
+                if _kk not in ("trivia", "operatorToken", "identifier", "literal") and isinstance(_vv, synth_ir.AST_CONTAINER_TYPES):
                     _stk.append(_vv)
         elif isinstance(_cur, list):
             for _it in _cur:
-                if isinstance(_it, (dict, list)):
+                if isinstance(_it, synth_ir.AST_CONTAINER_TYPES):
                     _stk.append(_it)
     nm0 = extract_single_name(expr)
     _is_param = delay_memo._ACTIVE_SERVICES[0].is_parameter_name
@@ -565,7 +566,7 @@ def _swap_w4_lhs_tok(ctx, name, node=None):
 
 def _ast_mentions_signal(node, target, norm_target, cache):
     """Return True iff AST `node` contains a direct reference matching `target` or `norm_target`."""
-    if not target or not isinstance(node, (dict, list)):
+    if not target or not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return False
     ck = (id(node), target)
     hit = cache.get(ck)
@@ -576,13 +577,13 @@ def _ast_mentions_signal(node, target, norm_target, cache):
     seen = set()
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, (dict, list)):
+        if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind", "") in _OPT_REF_KS:
                 nm = get_node_name(cur)
                 if nm:
@@ -595,11 +596,11 @@ def _ast_mentions_signal(node, target, norm_target, cache):
                             found = True
                             break
             for kk, vv in cur.items():
-                if kk not in _OPT_SKIP_KS and isinstance(vv, (dict, list)):
+                if kk not in _OPT_SKIP_KS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     if len(cache) >= 32768:
         cache.clear()
@@ -633,7 +634,7 @@ def _selfref_accumulate_op(branches, own_key=""):
             break
         own_bare = own_bare[:_lb] + own_bare[_rb + 1:]
     for b in branches[1:]:
-        if not isinstance(b, dict):
+        if not isinstance(b, synth_ir.AST_NODE_TYPES):
             return None
         op = delay_width._node_binop_text(b)
         if op not in ("|", "&", "^"):
@@ -643,14 +644,14 @@ def _selfref_accumulate_op(branches, own_key=""):
         elif op != op_seen:
             return None
         root_l = b.get("left")
-        while isinstance(root_l, dict):
+        while isinstance(root_l, synth_ir.AST_NODE_TYPES):
             u_l = delay_width._unwrap_parens_shallow(root_l)
-            if isinstance(u_l, dict) and delay_width._node_binop_text(u_l) == op:
+            if isinstance(u_l, synth_ir.AST_NODE_TYPES) and delay_width._node_binop_text(u_l) == op:
                 root_l = u_l.get("left")
             else:
                 root_l = u_l
                 break
-        if not isinstance(root_l, dict):
+        if not isinstance(root_l, synth_ir.AST_NODE_TYPES):
             return None
         rk = root_l.get("kind", "")
         if own_key:
@@ -708,10 +709,10 @@ def _is_decoded_select_chain(selects):
     def _sel_key(sel):
         # Stable identity (const value or signal name) of one selector's index,
         # used to verify the LEADING indices are loop-invariant.
-        if not isinstance(sel, dict): return None
+        if not isinstance(sel, synth_ir.AST_NODE_TYPES): return None
         inner = sel.get("selector", sel) if sel.get("kind") == "ElementSelect" else sel
         for _ in range(4):
-            if not isinstance(inner, dict): break
+            if not isinstance(inner, synth_ir.AST_NODE_TYPES): break
             if inner.get("kind") in ("BitSelect", "ElementSelect"):
                 nxt = inner.get("expr") or inner.get("selector")
                 if nxt is None: break
@@ -727,7 +728,7 @@ def _is_decoded_select_chain(selects):
     indices = set()           # trailing one-hot const indices (must be distinct)
     shape_a_ok = True
     for s in selects:
-        if not isinstance(s, dict) or s.get("kind") != "IdentifierSelectName":
+        if not isinstance(s, synth_ir.AST_NODE_TYPES) or s.get("kind") != "IdentifierSelectName":
             shape_a_ok = False; break
         sels = s.get("selectors", []) or []
         if len(sels) < 1:
@@ -738,7 +739,7 @@ def _is_decoded_select_chain(selects):
             shape_a_ok = False; break
         e = sel.get("selector") if sel.get("kind") == "ElementSelect" else sel
         for _ in range(4):
-            if not isinstance(e, dict): break
+            if not isinstance(e, synth_ir.AST_NODE_TYPES): break
             ek = e.get("kind", "")
             if ek in ("BitSelect", "ElementSelect"):
                 inner = e.get("expr") or e.get("selector")
@@ -774,10 +775,10 @@ def _is_decoded_select_chain(selects):
     addr_seen = None
     rhs_consts: set = set()
     for s in selects:
-        if not isinstance(s, dict): return False
+        if not isinstance(s, synth_ir.AST_NODE_TYPES): return False
         if s.get("kind") not in _EQ_KINDS: return False
         left = s.get("left"); right = s.get("right")
-        if not isinstance(left, dict) or not isinstance(right, dict):
+        if not isinstance(left, synth_ir.AST_NODE_TYPES) or not isinstance(right, synth_ir.AST_NODE_TYPES):
             return False
         # Identify which side is the runtime signal (the "address") and
         # which is the const. Try LHS=signal first; swap on failure
@@ -823,7 +824,7 @@ def _is_const_init_entry(node):
     folds to. Used (with the deeper-entries gate) to decide whether to override
     the init with the per-element max-delay aggregation. A scalar const-init
     signal has no deeper entries, so the aggregation gate rejects it anyway."""
-    if not isinstance(node, dict):
+    if not isinstance(node, synth_ir.AST_NODE_TYPES):
         return False
     k = node.get("kind", "")
     if k == "UnbasedUnsizedLiteralExpression":      # '0
@@ -837,7 +838,7 @@ def _is_const_init_entry(node):
 
 def _is_multi_write_entry(v):
     """True iff signal-map entry `v` represents a multi-write procedural variable."""
-    return isinstance(v, dict) and (
+    return isinstance(v, synth_ir.AST_NODE_TYPES) and (
         (v.get("kind") == "ArtificialMux" and len(v.get("branches") or ()) > 1)
         or bool(v.get("__multi_write"))
     )
@@ -845,7 +846,7 @@ def _is_multi_write_entry(v):
 
 def _leaf_mentions_multi_write(leaf, global_signal_map):
     """Bounded cycle-safe check for whether XOR leaf references a multi-write variable."""
-    if not isinstance(leaf, (dict, list)) or not global_signal_map:
+    if not isinstance(leaf, synth_ir.AST_CONTAINER_TYPES) or not global_signal_map:
         return False
     _REF_KS = (
         "IdentifierName", "IdentifierSelectName", "ScopedName",
@@ -857,7 +858,7 @@ def _leaf_mentions_multi_write(leaf, global_signal_map):
     visited_cnt = 0
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, (dict, list)):
+        if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -866,7 +867,7 @@ def _leaf_mentions_multi_write(leaf, global_signal_map):
         visited_cnt += 1
         if visited_cnt > 256:
             return False
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             if cur.get("kind") in _REF_KS:
                 nm = get_node_name(cur)
                 if nm:
@@ -887,11 +888,11 @@ def _leaf_mentions_multi_write(leaf, global_signal_map):
                         if any(k.startswith(p_dot) and _is_multi_write_entry(global_signal_map[k]) for k in global_signal_map):
                             return True
             for kk, vv in cur.items():
-                if kk not in _SKIP_KS and isinstance(vv, (dict, list)):
+                if kk not in _SKIP_KS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return False
 
@@ -992,7 +993,7 @@ def _mux_branches_selfref(branches, mux_own):
         rseen = set()
         while rstack:
             bc, allow_non_ref = rstack.pop()
-            if not isinstance(bc, dict):
+            if not isinstance(bc, synth_ir.AST_NODE_TYPES):
                 continue
             rkey = (id(bc), allow_non_ref)
             if rkey in rseen:
@@ -1003,12 +1004,12 @@ def _mux_branches_selfref(branches, mux_own):
                 continue
             if bk == "IdentifierSelectName":
                 sels = bc.get("selectors")
-                if isinstance(sels, (dict, list)):
+                if isinstance(sels, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(sels)
             elif bk == "ElementSelectExpression":
                 for sk in ("select", "selector"):
                     sv = bc.get(sk)
-                    if isinstance(sv, (dict, list)):
+                    if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(sv)
                 rstack.append((bc.get("left") or bc.get("value") or bc.get("expr"), allow_non_ref))
             elif bk == "ScopedName":
@@ -1024,7 +1025,7 @@ def _mux_branches_selfref(branches, mux_own):
 
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, (dict, list)):
+        if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
@@ -1032,7 +1033,7 @@ def _mux_branches_selfref(branches, mux_own):
         seen.add(cid)
         if isinstance(cur, list):
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
             continue
         ck = cur.get("kind", "")
@@ -1043,7 +1044,7 @@ def _mux_branches_selfref(branches, mux_own):
             _push_ref_subexprs(cur)
             continue
         for kk, vv in cur.items():
-            if kk not in _SKIP_KS and isinstance(vv, (dict, list)):
+            if kk not in _SKIP_KS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                 stack.append(vv)
     return False
 
@@ -1170,20 +1171,20 @@ def _has_nonlit_opt_bracket(k):
 
 def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache=None):
     """Collect deterministic referenced signal/optional-slice keys inside `node`."""
-    if not isinstance(node, (dict, list)):
+    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
         return ()
     out = set()
     stack = [node]
     seen = set()
     while stack:
         cur = stack.pop()
-        if not isinstance(cur, (dict, list)):
+        if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
             continue
         cid = id(cur)
         if cid in seen:
             continue
         seen.add(cid)
-        if isinstance(cur, dict):
+        if isinstance(cur, synth_ir.AST_NODE_TYPES):
             ck = cur.get("kind")
             if ck in _OPT_REF_KS:
                 nm = get_node_name(cur)
@@ -1194,7 +1195,7 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                         _resolved_in_gmap = True
                         out.add(nm)
                         if '[' not in nm and (
-                            not (isinstance(gmap[nm], dict) and gmap[nm].get("kind") == "ArtificialMux")
+                            not (isinstance(gmap[nm], synth_ir.AST_NODE_TYPES) and gmap[nm].get("kind") == "ArtificialMux")
                             or nm in fo4_state._OPTIONAL_WRITE_KEYS
                         ):
                             pool = (
@@ -1262,22 +1263,22 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                         chain_stk = [cur]
                         while chain_stk:
                             chain = chain_stk.pop()
-                            if not isinstance(chain, dict):
+                            if not isinstance(chain, synth_ir.AST_NODE_TYPES):
                                 continue
                             chk = chain.get("kind", "")
                             if chk == "DynSel":
                                 for sk in ("index", "selectors", "selector"):
                                     sv = chain.get(sk)
-                                    if isinstance(sv, (dict, list)):
+                                    if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                                         stack.append(sv)
                             elif chk == "ElementSelectExpression":
                                 sv = chain.get("selector")
-                                if isinstance(sv, (dict, list)):
+                                if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                                     stack.append(sv)
                                 chain_stk.append(chain.get("left") or chain.get("value") or chain.get("expr"))
                             elif chk == "IdentifierSelectName":
                                 sv = chain.get("selectors")
-                                if isinstance(sv, (dict, list)):
+                                if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                                     stack.append(sv)
                             elif chk == "MemberAccessExpression":
                                 chain_stk.append(
@@ -1289,11 +1290,11 @@ def _collect_opt_refs(node, ctx, gmap, opt_set, opt_by_pfx=None, sym_alias_cache
                                 chain_stk.append(chain.get("right"))
                         continue
             for kk, vv in cur.items():
-                if kk not in _OPT_SKIP_KS and isinstance(vv, (dict, list)):
+                if kk not in _OPT_SKIP_KS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(vv)
         else:
             for it in cur:
-                if isinstance(it, (dict, list)):
+                if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                     stack.append(it)
     return tuple(sorted(out))
 
@@ -1415,18 +1416,18 @@ def _opt_dense_scc_info(ctx):
             if k in cand_sibs or k.endswith("_dpin") or k not in gmap:
                 continue
             node_k = gmap[k]
-            if (isinstance(node_k, dict) and node_k.get("kind") == "ArtificialMux"
-                    and any(isinstance(b, dict) and b.get("kind") == "ArtificialDynWriteSel"
+            if (isinstance(node_k, synth_ir.AST_NODE_TYPES) and node_k.get("kind") == "ArtificialMux"
+                    and any(isinstance(b, synth_ir.AST_NODE_TYPES) and b.get("kind") == "ArtificialDynWriteSel"
                             for b in (node_k.get("branches") or ()))):
                 dyn_keys.append(k)
-            elif ':' in k and isinstance(node_k, dict) and node_k.get("kind") == "ArtificialMux":
+            elif ':' in k and isinstance(node_k, synth_ir.AST_NODE_TYPES) and node_k.get("kind") == "ArtificialMux":
                 sibs = [
                     s for s in _opt_overlapping_siblings_cached(ctx, k, idx)
                     if s in gmap and ':' in s
                 ]
                 if sibs:
                     ov_keys.append((k, sibs))
-            elif ':' in k and k.count('[') == 1 and isinstance(node_k, dict):
+            elif ':' in k and k.count('[') == 1 and isinstance(node_k, synth_ir.AST_NODE_TYPES):
                 uncond_slice_keys.append(k)
         if len(dyn_keys) >= 4:
             for k in dyn_keys:
@@ -1438,7 +1439,7 @@ def _opt_dense_scc_info(ctx):
                 for s in sibs:
                     if (s not in cand_sibs and not s.endswith("_dpin")
                             and '[' in s and ':' in s and s in gmap
-                            and isinstance(gmap[s], dict)
+                            and isinstance(gmap[s], synth_ir.AST_NODE_TYPES)
                             and gmap[s].get("kind") == "ArtificialMux"):
                         cand_sibs[s] = [
                             s2 for s2 in _opt_overlapping_siblings_cached(ctx, s, idx)
@@ -1464,7 +1465,7 @@ def _opt_dense_scc_info(ctx):
                     _nonlit_rd_cnt = 0
                     for _ak in _act_k:
                         _an = gmap[_ak]
-                        if isinstance(_an, dict) and any(
+                        if isinstance(_an, synth_ir.AST_NODE_TYPES) and any(
                             _has_nonlit_opt_bracket(r) for r in extract_signals(_an) if r.startswith(pfx)
                         ):
                             _nonlit_rd_cnt += 1
@@ -1494,7 +1495,7 @@ def _opt_dense_scc_info(ctx):
                 break
             cand = nxt
             if (cand in gmap and cand not in cand_sibs and not cand.endswith("_dpin")
-                    and '[' in cand and isinstance(gmap[cand], dict)
+                    and '[' in cand and isinstance(gmap[cand], synth_ir.AST_NODE_TYPES)
                     and gmap[cand].get("kind") == "ArtificialMux"):
                 cand_sibs[cand] = ()
     if len(cand_sibs) <= 3:
@@ -1897,7 +1898,7 @@ def _safe_anc_default_node(ctx, anc, tag, comp_by_tag, safe_cache, wire_ctx=None
     gmap = ctx.signal_map
     node = gmap.get(anc)
     comp_entry = comp_by_tag.get(tag)
-    if not isinstance(node, dict) or not comp_entry:
+    if not isinstance(node, synth_ir.AST_NODE_TYPES) or not comp_entry:
         safe_cache[ck] = None
         return None
     comp, comp_mask = comp_entry
@@ -1959,7 +1960,7 @@ def _safe_anc_default_node(ctx, anc, tag, comp_by_tag, safe_cache, wire_ctx=None
         elif len(safe_brs) == 1 and not safe_sels and not safe_ljc:
             safe_cache[ck] = ("synth", safe_brs[0])
         else:
-            synth = dict(node)
+            synth = synth_ir.shallow_copy(node)
             synth[bkey] = safe_brs
             orig_bo = node.get("branch_origins")
             if isinstance(orig_bo, (list, tuple)) and len(orig_bo) == len(brs):
@@ -2083,7 +2084,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
 
     def _collect_direct_refs(node, allow_ext_anc=True):
         nonlocal has_dynsel
-        if not isinstance(node, (dict, list)):
+        if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
             return ((), (), ())
         comp_refs = set()
         wire_refs = set()
@@ -2092,19 +2093,19 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
         seen = set()
         while stack:
             cur = stack.pop()
-            if not isinstance(cur, (dict, list)):
+            if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
                 continue
             cid = id(cur)
             if cid in seen:
                 continue
             seen.add(cid)
-            if isinstance(cur, dict):
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
                 ck = cur.get("kind", "")
                 if ck == "DynSel":
                     has_dynsel = True
                     for sk in ("index", "selectors", "selector"):
                         sv = cur.get(sk)
-                        if isinstance(sv, (dict, list)):
+                        if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                             stack.append(sv)
                     continue
                 if ck in _OPT_REF_KS:
@@ -2185,7 +2186,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
                                     if _arr_base_hits and (
                                         _direct_hit is None
                                         or _is_const_init_entry(gmap[_direct_hit])
-                                        or (isinstance(gmap[_direct_hit], dict)
+                                        or (isinstance(gmap[_direct_hit], synth_ir.AST_NODE_TYPES)
                                             and gmap[_direct_hit].get("kind") != "ArtificialMux")
                                     ):
                                         for s in _arr_base_hits:
@@ -2222,7 +2223,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
                             chain_seen = set()
                             while chain_stk:
                                 chain = chain_stk.pop()
-                                if not isinstance(chain, dict):
+                                if not isinstance(chain, synth_ir.AST_NODE_TYPES):
                                     continue
                                 _chid = id(chain)
                                 if _chid in chain_seen:
@@ -2233,16 +2234,16 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
                                     has_dynsel = True
                                     for sk in ("index", "selectors", "selector"):
                                         sv = chain.get(sk)
-                                        if isinstance(sv, (dict, list)):
+                                        if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                                             stack.append(sv)
                                 elif chk == "ElementSelectExpression":
                                     sv = chain.get("selector")
-                                    if isinstance(sv, (dict, list)):
+                                    if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                                         stack.append(sv)
                                     chain_stk.append(chain.get("left") or chain.get("value") or chain.get("expr"))
                                 elif chk == "IdentifierSelectName":
                                     sv = chain.get("selectors")
-                                    if isinstance(sv, (dict, list)):
+                                    if isinstance(sv, synth_ir.AST_CONTAINER_TYPES):
                                         stack.append(sv)
                                 elif chk == "MemberAccessExpression":
                                     chain_stk.append(
@@ -2254,11 +2255,11 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
                                     chain_stk.append(chain.get("right"))
                             continue
                 for kk, vv in cur.items():
-                    if kk not in _OPT_SKIP_KS and isinstance(vv, (dict, list)):
+                    if kk not in _OPT_SKIP_KS and isinstance(vv, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(vv)
             else:
                 for it in cur:
-                    if isinstance(it, (dict, list)):
+                    if isinstance(it, synth_ir.AST_CONTAINER_TYPES):
                         stack.append(it)
         return (comp_refs, wire_refs, ext_refs)
 
@@ -2401,7 +2402,7 @@ def _scc_direct_dep_graph(ctx, comp, comp_ordered, ext_ancs_set, gmap,
                 ext_cands_out.add(v)
         if ext_cands_out is not None:
             nv = gmap.get(v)
-            if isinstance(nv, dict) and nv.get("kind") == "ArtificialMux" and len(nv.get("branches") or ()) >= 2:
+            if isinstance(nv, synth_ir.AST_NODE_TYPES) and nv.get("kind") == "ArtificialMux" and len(nv.get("branches") or ()) >= 2:
                 ext_cands_out.add(v)
         rm &= ~(1 << comp_idx[v])
         preds = set()
@@ -2510,7 +2511,7 @@ def _in_comp_or_field_alias(k, comp, gmap, ctx=None):
             elif '[' in k[len(pref) + 1:]:
                 return False
             tn = gmap[pref]
-            if isinstance(tn, dict):
+            if isinstance(tn, synth_ir.AST_NODE_TYPES):
                 tk = tn.get("kind", "")
                 if tk == "PortCrossing" and extract_single_name(tn.get("expr", {})):
                     return False
