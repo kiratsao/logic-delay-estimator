@@ -12,6 +12,8 @@ import fo4_state
 import synth_ir
 
 _EMPTY_BRACKETS_RE = re.compile(r'\[\]')
+_AST_NODE_TYPES = synth_ir.AST_NODE_TYPES
+_AST_CONTAINER_TYPES = synth_ir.AST_CONTAINER_TYPES
 
 __all__ = ['_log2_ceil', 'setup_logger', 'get_safe', 'get_text_safe', 'get_base_name', '_selector_idx_text', 'get_node_name', 'extract_signals', 'extract_single_name', 'prefix_identifiers', '_psig_warn_once', '_psig_warn_summary', '_syntax_text', '_normalize_brackets', 'strip_top_level_brackets', '_sanitize_signal', '_stages_with_endpoint', '_build_path_records', '_format_op_label', '_print_path_block', 'export_report', '_canonical_ast', '_make_stage', '_strip_bracket_prefixes', 'LazySignal', 'LazySignalError', '_materialize_stages', 'ChunkedDepSet']
 
@@ -54,8 +56,10 @@ def get_safe(obj, attr_name, default=None):
 
 
 def get_text_safe(obj):
-    if isinstance(obj, synth_ir.AST_NODE_TYPES): return str(obj.get("text", "")).strip()
-    if obj is not None and not isinstance(obj, list): return str(obj).strip()
+    if type(obj) is dict or isinstance(obj, _AST_NODE_TYPES):
+        return str(obj.get("text", "")).strip()
+    if obj is not None and not isinstance(obj, list):
+        return str(obj).strip()
     return ""
 
 
@@ -1020,7 +1024,9 @@ def _canonical_ast(node, _memo=None):
     Determinism: sorted keys + trivia skipped + text-only scalars => the same
     AST serializes byte-identically on every call and across re-parses. NOT for
     display."""
-    if not isinstance(node, synth_ir.AST_CONTAINER_TYPES):
+    node_types = _AST_NODE_TYPES
+    cont_types = _AST_CONTAINER_TYPES
+    if not (type(node) is dict or type(node) is list or isinstance(node, cont_types)):
         return ""
     memo = _memo if _memo is not None else {}
     in_progress = set()
@@ -1030,7 +1036,7 @@ def _canonical_ast(node, _memo=None):
     while frames:
         state, cur = frames.pop()
         if state == 0:
-            if not isinstance(cur, synth_ir.AST_CONTAINER_TYPES):
+            if not (type(cur) is dict or type(cur) is list or isinstance(cur, cont_types)):
                 val_stack.append("")
                 continue
             oid = id(cur)
@@ -1045,7 +1051,7 @@ def _canonical_ast(node, _memo=None):
                 continue
             in_progress.add(oid)
             cycle_flags.append(False)
-            if isinstance(cur, synth_ir.AST_NODE_TYPES):
+            if type(cur) is dict or isinstance(cur, node_types):
                 kind = cur.get("kind", "")
                 plan = []
                 children = []
@@ -1053,7 +1059,7 @@ def _canonical_ast(node, _memo=None):
                     if key == "trivia":
                         continue
                     v = cur[key]
-                    if isinstance(v, synth_ir.AST_CONTAINER_TYPES):
+                    if type(v) is dict or type(v) is list or isinstance(v, cont_types):
                         plan.append((True, key))
                         children.append(v)
                     elif key == "text":

@@ -6,6 +6,8 @@ import fo4_state
 import synth_ir
 from utils import get_text_safe
 
+_AST_NODE_TYPES = synth_ir.AST_NODE_TYPES
+
 # W31 constant evaluator (item (b)'s generate-scope localparams, ast_extract;
 # item (a)'s read bounds, _w31_int): $clog2, **, SV truncating / and %,
 # shifts, comparisons, ternary -- never a guess.
@@ -41,18 +43,18 @@ def _trunc_mod(a, b):
 def _unwrap_prop_seq_expr(node):
     """Unwrap argument/property/sequence/parenthesis AST wrappers (Blueprint 2.8 #4)."""
     for _ in range(12):
-        if not isinstance(node, synth_ir.AST_NODE_TYPES):
+        if type(node) is not dict and not isinstance(node, dict):
             return node
         k = node.get("kind", "")
         if k in ("OrderedArgument", "SimplePropertyExpr", "SimpleSequenceExpr"):
             inner = node.get("expr")
-            if isinstance(inner, synth_ir.AST_NODE_TYPES):
+            if type(inner) is dict or isinstance(inner, _AST_NODE_TYPES):
                 node = inner
                 continue
             break
         if k == "ParenthesizedExpression":
             inner = node.get("expression") or node.get("expr")
-            if isinstance(inner, synth_ir.AST_NODE_TYPES):
+            if type(inner) is dict or isinstance(inner, _AST_NODE_TYPES):
                 node = inner
                 continue
             break

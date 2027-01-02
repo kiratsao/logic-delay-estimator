@@ -21,6 +21,8 @@ from const_eval import (
 from type_algebra import Signedness
 from utils import _canonical_ast, get_text_safe
 
+_AST_NODE_TYPES = synth_ir.AST_NODE_TYPES
+
 _DUAL_OP = MappingProxyType({
     "&": "|",
     "|": "&",
@@ -34,11 +36,11 @@ def _unparen(node, limit=8):
     cur = node
     for _ in range(limit):
         cur = _unwrap_prop_seq_expr(cur)
-        if not isinstance(cur, synth_ir.AST_NODE_TYPES):
+        if type(cur) is not dict and not isinstance(cur, dict):
             return cur
         if cur.get("kind") == "ParenthesizedExpression":
             inner = cur.get("expression") or cur.get("expr")
-            if isinstance(inner, synth_ir.AST_NODE_TYPES):
+            if type(inner) is dict or isinstance(inner, _AST_NODE_TYPES):
                 cur = inner
                 continue
         break
@@ -47,7 +49,7 @@ def _unparen(node, limit=8):
 
 def _bin_op_text(node):
     """Return normalized binary operator text for a pyslang expression node."""
-    if not isinstance(node, synth_ir.AST_NODE_TYPES):
+    if type(node) is not dict and not isinstance(node, dict):
         return ""
     k = node.get("kind", "")
     tok = node.get("operatorToken")
@@ -109,10 +111,14 @@ def flatten_gf2_xor(node, const_map=None, max_nodes=256, _canon_memo=None, nocan
             aborted[0] = True
             return
         n = _unparen(cur)
-        if isinstance(n, synth_ir.AST_NODE_TYPES) and _bin_op_text(n) == "^" and isinstance(n.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(n.get("right"), synth_ir.AST_NODE_TYPES):
-            _walk(n.get("left"))
-            _walk(n.get("right"))
-            return
+        if (type(n) is dict or isinstance(n, dict)) and _bin_op_text(n) == "^":
+            left = n.get("left")
+            right = n.get("right")
+            if ((type(left) is dict or isinstance(left, _AST_NODE_TYPES))
+                    and (type(right) is dict or isinstance(right, _AST_NODE_TYPES))):
+                _walk(left)
+                _walk(right)
+                return
         raw_leaves.append(n)
 
     _walk(node)
@@ -137,10 +143,14 @@ def flatten_gf2_xor_terms(terms, const_map=None, max_nodes=256, _canon_memo=None
             aborted[0] = True
             return
         n = _unparen(cur)
-        if isinstance(n, synth_ir.AST_NODE_TYPES) and _bin_op_text(n) == "^" and isinstance(n.get("left"), synth_ir.AST_NODE_TYPES) and isinstance(n.get("right"), synth_ir.AST_NODE_TYPES):
-            _walk(n.get("left"))
-            _walk(n.get("right"))
-            return
+        if (type(n) is dict or isinstance(n, dict)) and _bin_op_text(n) == "^":
+            left = n.get("left")
+            right = n.get("right")
+            if ((type(left) is dict or isinstance(left, _AST_NODE_TYPES))
+                    and (type(right) is dict or isinstance(right, _AST_NODE_TYPES))):
+                _walk(left)
+                _walk(right)
+                return
         raw_leaves.append(n)
 
     for term in terms:
