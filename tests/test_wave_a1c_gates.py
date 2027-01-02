@@ -744,6 +744,203 @@ class WaveA1cGatesTest(unittest.TestCase):
                     sn.kind,
                 )
 
+    def test_05_family4_artificial_mux_and_global_zero_legacy_census(self):
+        # Mutation caught: reintroducing ANY legacy dict literal for any of the 12
+        # synthetic IR kinds in src/, breaking ArtificialMux C2 hash/canonical/shard/
+        # deepcopy/prefix invariance (including __opt_hold_parent / __opt_is_hold_parent
+        # prefixing), mutating frozen snapshot lists on unfreeze_copy/register_assignment,
+        # dropping provenance on if/else or case lowering, or breaking C4 legacy-dict
+        # boundary parity in calculate_tree_delay / delay_width._node_width.
+        import pyslang
+        import ast_extract
+        import ast_loops
+        import ast_subst
+        import delay_calc
+        import delay_memo
+        import delay_walk
+        import delay_width
+        import fo4_state
+        import hierarchy
+        import incremental
+        import synth_ir
+        import utils
+
+        # 1. Global static AST census across ALL src/*.py for ALL 12 synthetic IR kinds.
+        all_synth_kinds = set(synth_ir.SYNTH_CLASS_BY_KIND.keys())
+        self.assertEqual(len(all_synth_kinds), 12)
+        bad_sites = []
+        src_dir = os.path.join(ROOT, "src")
+        for fn in sorted(os.listdir(src_dir)):
+            if not fn.endswith(".py"):
+                continue
+            path = os.path.join(src_dir, fn)
+            with open(path, "r", encoding="ascii") as f:
+                tree = ast.parse(f.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict):
+                    for k, v in zip(node.keys, node.values):
+                        if (isinstance(k, ast.Constant) and k.value == "kind"
+                                and isinstance(v, ast.Constant) and v.value in all_synth_kinds):
+                            bad_sites.append(f"{fn}:{node.lineno}: {v.value}")
+        self.assertEqual(bad_sites, [], f"Legacy synthetic dict constructors remain: {bad_sites}")
+
+        # 2. C2 invariance across PROMOTE_MUX, COND_BRANCH, CASE_STMT.
+        mux_samples = [
+            synth_ir.ArtificialMux(
+                provenance=synth_ir.Provenance.PROMOTE_MUX,
+                branches=[_ident("a"), _ident("b")],
+                selects=[_ident("sel")],
+                branch_origins=["stmt", "stmt"],
+                compound_op=None,
+                seq_non_else=[1],
+                key="y",
+                opt_hold_parent="arr[0]",
+                opt_is_hold_parent="arr[0]",
+                loop_jump_conds=[_ident("brk")],
+            ),
+            synth_ir.ArtificialMux(
+                provenance=synth_ir.Provenance.COND_BRANCH,
+                branches=[_ident("a")],
+                selects=[_ident("sel")],
+                branch_origins=["stmt"],
+                compound_op=None,
+                opt_implicit_hold=True,
+                key="arr[1:0]",
+            ),
+            synth_ir.ArtificialMux(
+                provenance=synth_ir.Provenance.CASE_STMT,
+                branches=[_ident("a"), _ident("b")],
+                selects=[_ident("sel")],
+                is_case=True,
+                case_qualifier="",
+            ),
+        ]
+        for sn in mux_samples:
+            plain = sn.to_dict(recursive=True)
+            self.assertEqual(incremental.digest_ast_node(sn), incremental.digest_ast_node(plain), sn.provenance)
+            self.assertEqual(utils._canonical_ast(sn), utils._canonical_ast(plain), sn.provenance)
+            self.assertTrue(delay_walk._ast_equal(sn, plain), sn.provenance)
+            self.assertTrue(delay_walk._ast_equal(plain, sn), sn.provenance)
+            enc = fo4_state._shard_enc(sn)
+            dec = fo4_state._shard_dec(json.loads(json.dumps(enc)))
+            self.assertIs(type(dec), synth_ir.ArtificialMux)
+            self.assertIs(dec.provenance, sn.provenance)
+            self.assertEqual(incremental.digest_ast_node(dec), incremental.digest_ast_node(plain), sn.provenance)
+            dc = copy.deepcopy(sn)
+            self.assertIs(type(dc), synth_ir.ArtificialMux)
+            self.assertIs(dc.provenance, sn.provenance)
+            self.assertEqual(set(dc.keys()), set(sn.keys()))
+            pref = utils.prefix_identifiers(sn, "u0")
+            self.assertIs(type(pref), synth_ir.ArtificialMux)
+            self.assertIs(pref.provenance, sn.provenance)
+            if "__opt_hold_parent" in sn:
+                self.assertEqual(pref["__opt_hold_parent"], "u0.arr[0]")
+                self.assertEqual(pref["__opt_is_hold_parent"], "u0.arr[0]")
+
+        # unfreeze_copy() clears __snap_frozen and detaches list slots.
+        frozen_src = mux_samples[0].copy(deep_lists=True)
+        frozen_src.snap_frozen = True
+        unfrozen = frozen_src.unfreeze_copy()
+        self.assertIs(type(unfrozen), synth_ir.ArtificialMux)
+        self.assertIs(unfrozen.provenance, synth_ir.Provenance.PROMOTE_MUX)
+        self.assertNotIn("__snap_frozen", unfrozen)
+        self.assertIsNot(unfrozen["branches"], frozen_src["branches"])
+        self.assertIsNot(unfrozen["selects"], frozen_src["selects"])
+        self.assertIsNot(unfrozen["branch_origins"], frozen_src["branch_origins"])
+        self.assertIsNot(unfrozen["__loop_jump_conds"], frozen_src["__loop_jump_conds"])
+        self.assertIsNot(unfrozen["__seq_non_else"], frozen_src["__seq_non_else"])
+
+        # 3. Runtime census on real SV snippets (if/else, case, and freeze/unfreeze).
+        fo4_state.reset_global_state()
+        sv_if = (
+            "module top(input logic sel, input logic [7:0] a, input logic [7:0] b, output logic [7:0] y);\n"
+            "  always_comb begin\n"
+            "    if (sel) y = a;\n"
+            "    else y = b;\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        doc_if = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_if).root.to_json())
+        lm_if = {}
+        ast_extract.walk_json_for_assignments(doc_if, lm_if, [], {}, {})
+        if_mux = lm_if.get("y")
+        self.assertIsInstance(if_mux, synth_ir.ArtificialMux, if_mux)
+        self.assertIn(if_mux.provenance, (synth_ir.Provenance.COND_BRANCH, synth_ir.Provenance.PROMOTE_MUX))
+
+        snap = ast_loops._snapshot_mux_for_ssa(if_mux)
+        self.assertIsInstance(snap, synth_ir.ArtificialMux)
+        self.assertTrue(snap.get("__snap_frozen"))
+        orig_br_len = len(snap["branches"])
+        orig_sel_len = len(snap["selects"])
+        lm_uf = {"y": snap}
+        ast_subst.register_assignment("y", _ident("c"), lm_uf, [_ident("sel2")])
+        self.assertIsInstance(lm_uf["y"], synth_ir.ArtificialMux)
+        self.assertNotIn("__snap_frozen", lm_uf["y"])
+        self.assertEqual(len(snap["branches"]), orig_br_len)
+        self.assertEqual(len(snap["selects"]), orig_sel_len)
+        self.assertEqual(len(lm_uf["y"]["branches"]), orig_br_len + 1)
+
+        fo4_state.reset_global_state()
+        sv_case = (
+            "module top(input logic [1:0] sel, input logic [7:0] a, input logic [7:0] b, output logic [7:0] y);\n"
+            "  always_comb begin\n"
+            "    y = 8'd0;\n"
+            "    case (sel)\n"
+            "      2'd0: y = a;\n"
+            "      default: y = b;\n"
+            "    endcase\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        doc_case = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_case).root.to_json())
+        lm_case = {}
+        ast_extract.walk_json_for_assignments(doc_case, lm_case, [], {}, {})
+        case_hits = []
+        stack = [lm_case.get("y")]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, synth_ir.AST_NODE_TYPES):
+                if cur.get("kind") == "ArtificialMux":
+                    case_hits.append(cur)
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        self.assertTrue(
+            any(isinstance(n, synth_ir.ArtificialMux) and n.provenance is synth_ir.Provenance.CASE_STMT for n in case_hits),
+            case_hits,
+        )
+
+        # 4. C4 boundary compatibility: hand-constructed legacy ArtificialMux dict matches typed node.
+        fo4_state.reset_global_state()
+        svcs = delay_calc.ElabServices(
+            hierarchy._is_parameter_name,
+            hierarchy.get_bit_width_from_elaborator,
+            hierarchy._lazy_splice_for,
+            hierarchy._inst_params,
+            hierarchy._inst_all_params,
+        )
+        gmap = {
+            "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
+            "b": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd4"}},
+            "sel": {"kind": "IdentifierName", "identifier": {"text": "top.s_in"}},
+        }
+        for sn in (mux_samples[0], mux_samples[2]):
+            plain = sn.to_dict(recursive=True)
+            ctx_t = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs)
+            ctx_d = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs)
+            dt, st_t = delay_calc.calculate_tree_delay(sn, ctx_t)
+            dd, st_d = delay_calc.calculate_tree_delay(plain, ctx_d)
+            utils._materialize_stages(st_t)
+            utils._materialize_stages(st_d)
+            self.assertEqual(dt, dd, sn.provenance)
+            self.assertEqual(st_t, st_d, sn.provenance)
+            with delay_memo._ServicesScope(svcs):
+                self.assertEqual(
+                    delay_width._node_width(sn, gmap, {}),
+                    delay_width._node_width(plain, gmap, {}),
+                    sn.provenance,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
