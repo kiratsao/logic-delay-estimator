@@ -552,6 +552,198 @@ class WaveA1cGatesTest(unittest.TestCase):
                     sn.kind,
                 )
 
+    def test_04_family3_census_and_representation_invariance(self):
+        # Mutation caught: reintroducing a legacy dict literal for ArtificialTag,
+        # ArtificialSsaBind, ArtificialSsaSlot, ArtificialSeqGraph, or ArtificialCoverMax
+        # in src/, breaking C2 hash/canonical/shard/deepcopy/prefix invariance (including
+        # NOT prefixing ArtificialTag.text), dropping provenance on runtime construction,
+        # or breaking C4 legacy-dict boundary parity in calculate_tree_delay / _node_width.
+        import pyslang
+        import ast_extract
+        import delay_calc
+        import delay_memo
+        import delay_walk
+        import delay_width
+        import fo4_state
+        import hierarchy
+        import incremental
+        import synth_ir
+        import utils
+
+        family3_kinds = {
+            "ArtificialTag",
+            "ArtificialSsaBind",
+            "ArtificialSsaSlot",
+            "ArtificialSeqGraph",
+            "ArtificialCoverMax",
+        }
+
+        # 1. Static AST census: zero legacy Family 3 dict constructors anywhere in src/.
+        bad_sites = []
+        src_dir = os.path.join(ROOT, "src")
+        for fn in sorted(os.listdir(src_dir)):
+            if not fn.endswith(".py"):
+                continue
+            path = os.path.join(src_dir, fn)
+            with open(path, "r", encoding="ascii") as f:
+                tree = ast.parse(f.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict):
+                    for k, v in zip(node.keys, node.values):
+                        if (isinstance(k, ast.Constant) and k.value == "kind"
+                                and isinstance(v, ast.Constant) and v.value in family3_kinds):
+                            bad_sites.append(f"{fn}:{node.lineno}: {v.value}")
+        self.assertEqual(bad_sites, [], f"Legacy Family 3 dict constructors remain: {bad_sites}")
+
+        # 2. C2 invariance across all 5 Family 3 node classes.
+        tag = synth_ir.ArtificialTag(provenance=synth_ir.Provenance.SYNTH_TAG, text="s1")
+        bind = synth_ir.ArtificialSsaBind(
+            provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+            slot_tag=tag,
+            expr=_ident("a"),
+        )
+        slot = synth_ir.ArtificialSsaSlot(
+            provenance=synth_ir.Provenance.SSA_CHECKPOINT,
+            slot_tag=tag,
+        )
+        seqg = synth_ir.ArtificialSeqGraph(
+            provenance=synth_ir.Provenance.SSA_GRAPH,
+            bindings=[bind],
+            result={"kind": "BinaryExpression", "operatorToken": {"text": "+"},
+                    "left": slot, "right": _ident("b")},
+        )
+        cov = synth_ir.ArtificialCoverMax(
+            provenance=synth_ir.Provenance.COVER_LOOP_MERGE,
+            arms=[_ident("a"), _ident("b")],
+            slot_tag=synth_ir.ArtificialTag(provenance=synth_ir.Provenance.SYNTH_TAG, text="cov0"),
+        )
+        for sn in (tag, bind, slot, seqg, cov):
+            plain = sn.to_dict(recursive=True)
+            self.assertEqual(incremental.digest_ast_node(sn), incremental.digest_ast_node(plain), sn.kind)
+            self.assertEqual(utils._canonical_ast(sn), utils._canonical_ast(plain), sn.kind)
+            self.assertTrue(delay_walk._ast_equal(sn, plain), sn.kind)
+            self.assertTrue(delay_walk._ast_equal(plain, sn), sn.kind)
+            enc = fo4_state._shard_enc(sn)
+            dec = fo4_state._shard_dec(json.loads(json.dumps(enc)))
+            self.assertIs(type(dec), type(sn), sn.kind)
+            self.assertIs(dec.provenance, sn.provenance, sn.kind)
+            self.assertEqual(incremental.digest_ast_node(dec), incremental.digest_ast_node(plain), sn.kind)
+            dc = copy.deepcopy(sn)
+            self.assertIs(type(dc), type(sn), sn.kind)
+            self.assertIs(dc.provenance, sn.provenance, sn.kind)
+            self.assertEqual(set(dc.keys()), set(sn.keys()), sn.kind)
+            pref = utils.prefix_identifiers(sn, "u0")
+            self.assertIs(type(pref), type(sn), sn.kind)
+            self.assertIs(pref.provenance, sn.provenance, sn.kind)
+            if isinstance(sn, synth_ir.ArtificialTag):
+                self.assertEqual(pref["text"], "s1")
+            elif isinstance(sn, (synth_ir.ArtificialSsaBind, synth_ir.ArtificialSsaSlot)):
+                self.assertEqual(pref["slot_tag"]["text"], "s1")
+            elif isinstance(sn, synth_ir.ArtificialCoverMax):
+                self.assertEqual(pref["slot_tag"]["text"], "cov0")
+
+        # 3. Runtime census on real SV snippets.
+        def _collect_nodes(root, kinds):
+            hits = []
+            stack = [root]
+            seen = set()
+            while stack:
+                cur = stack.pop()
+                if id(cur) in seen:
+                    continue
+                seen.add(id(cur))
+                if isinstance(cur, synth_ir.AST_NODE_TYPES):
+                    if cur.get("kind") in kinds:
+                        hits.append(cur)
+                    stack.extend(cur.values())
+                elif isinstance(cur, list):
+                    stack.extend(cur)
+            return hits
+
+        # Deep-chain inlined function triggers SSA checkpointing (SeqGraph/Bind/Slot/Tag).
+        fo4_state.reset_global_state()
+        sv_ssa = (
+            "module top(input logic [7:0] x, output logic [7:0] y);\n"
+            "  function automatic logic [7:0] f(input logic [7:0] v);\n"
+            "    logic [7:0] acc;\n"
+            "    acc = v;\n"
+            "    for (int i = 0; i < 200; i++) acc = (acc + v) ^ {7'd0, i[0]};\n"
+            "    return acc;\n"
+            "  endfunction\n"
+            "  assign y = f(x);\n"
+            "endmodule\n"
+        )
+        doc_ssa = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_ssa).root.to_json())
+        fmap_ssa = ast_extract.extract_function_decls(doc_ssa)
+        lm_ssa = {}
+        ast_extract.walk_json_for_assignments(doc_ssa, lm_ssa, [], fmap_ssa, {})
+        ssa_hits = _collect_nodes(lm_ssa.get("y"), {"ArtificialSeqGraph", "ArtificialSsaBind", "ArtificialSsaSlot", "ArtificialTag"})
+        by_cls = {type(n) for n in ssa_hits}
+        self.assertIn(synth_ir.ArtificialSeqGraph, by_cls, by_cls)
+        self.assertIn(synth_ir.ArtificialSsaBind, by_cls, by_cls)
+        self.assertIn(synth_ir.ArtificialSsaSlot, by_cls, by_cls)
+        self.assertIn(synth_ir.ArtificialTag, by_cls, by_cls)
+
+        # Conditional merge / unresolved loop in function constructs typed ArtificialCoverMax.
+        fo4_state.reset_global_state()
+        sv_cov = (
+            "module top(input logic sel, input logic [7:0] a, input logic [7:0] b, output logic [7:0] y);\n"
+            "  function automatic logic [7:0] f(input logic [7:0] x, input logic [7:0] z);\n"
+            "    logic [7:0] r;\n"
+            "    r = x;\n"
+            "    for (int i = 0; i < 4; i++) begin\n"
+            "      if (sel) r = r + z;\n"
+            "    end\n"
+            "    return r;\n"
+            "  endfunction\n"
+            "  assign y = f(a, b);\n"
+            "endmodule\n"
+        )
+        doc_cov = json.loads(pyslang.syntax.SyntaxTree.fromText(sv_cov).root.to_json())
+        fmap_cov = ast_extract.extract_function_decls(doc_cov)
+        lm_cov = {}
+        ast_extract.walk_json_for_assignments(doc_cov, lm_cov, [], fmap_cov, {})
+        # Exercise ArtificialCoverMax runtime path directly via ast_inline._merge_fn_snapshots
+        # (guaranteed across all SV loop shapes) if snippet folded into ternary.
+        import ast_inline
+        cov_hits = _collect_nodes(lm_cov.get("y"), {"ArtificialCoverMax"})
+        if not cov_hits:
+            lv_m = {}
+            ast_inline._merge_fn_snapshots(lv_m, [{"r": _ident("a")}, {"r": _ident("b")}], loop_conds=[_ident("sel")])
+            cov_hits = _collect_nodes(lv_m.get("r"), {"ArtificialCoverMax"})
+        self.assertTrue(cov_hits, cov_hits)
+        self.assertTrue(all(isinstance(n, synth_ir.ArtificialCoverMax) for n in cov_hits), cov_hits)
+
+        # 4. C4 boundary compatibility: hand-constructed legacy dicts match typed nodes.
+        fo4_state.reset_global_state()
+        svcs = delay_calc.ElabServices(
+            hierarchy._is_parameter_name,
+            hierarchy.get_bit_width_from_elaborator,
+            hierarchy._lazy_splice_for,
+            hierarchy._inst_params,
+            hierarchy._inst_all_params,
+        )
+        gmap = {
+            "a": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd3"}},
+            "b": {"kind": "IntegerLiteralExpression", "literal": {"text": "8'd4"}},
+        }
+        for sn in (cov, seqg):
+            plain = sn.to_dict(recursive=True)
+            ctx_t = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs)
+            ctx_d = delay_calc.RunCtx(gmap, {}, delay_calc.DepSet(), set(), {}, services=svcs)
+            dt, st_t = delay_calc.calculate_tree_delay(sn, ctx_t)
+            dd, st_d = delay_calc.calculate_tree_delay(plain, ctx_d)
+            utils._materialize_stages(st_t)
+            utils._materialize_stages(st_d)
+            self.assertEqual(dt, dd, sn.kind)
+            self.assertEqual(st_t, st_d, sn.kind)
+            with delay_memo._ServicesScope(svcs):
+                self.assertEqual(
+                    delay_width._node_width(sn, gmap, {}),
+                    delay_width._node_width(plain, gmap, {}),
+                    sn.kind,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
