@@ -3017,7 +3017,10 @@ def _node_width(node, global_signal_map, elaborator_inst_map):
             if not sels:
                 return probe(n.get("expr"))
             if arr_dims > 0 and len(sels) > arr_dims:
-                tail = {"kind": "ArtificialExprSelect", "selectors": sels[arr_dims:]}
+                tail = synth_ir.ArtificialExprSelect(
+                    provenance=synth_ir.Provenance.WIDTH_TAIL_SELECT,
+                    selectors=sels[arr_dims:],
+                )
                 ps_w = _part_select_width(tail)
                 if ps_w > 0:
                     return ps_w

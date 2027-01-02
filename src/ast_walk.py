@@ -1465,22 +1465,22 @@ def _wrap_dyn_write_rhs(rhs_node, lhs_node, lhs_name, const_map):
         return rhs_node
     dyn_sels, target_base = _extract_dyn_write_part_sels(lhs_node, lhs_name, const_map)
     if dyn_sels:
-        return {
-            "kind": "ArtificialDynWriteSel",
-            "expr": rhs_node,
-            "selectors": dyn_sels,
-            "target_base": target_base,
-        }
+        return synth_ir.ArtificialDynWriteSel(
+            provenance=synth_ir.Provenance.DYN_PART_WRITE,
+            expr=rhs_node,
+            selectors=dyn_sels,
+            target_base=target_base,
+        )
     elem_sels, parent_base = _extract_dyn_elem_fixed_bit_sels(lhs_node, lhs_name, const_map)
     if elem_sels:
-        return {
-            "kind": "ArtificialDynWriteSel",
-            "expr": rhs_node,
-            "selectors": elem_sels,
-            "target_base": parent_base,
-            "__mux_width": 2,
-            "__dyn_elem_decode": True,
-        }
+        return synth_ir.ArtificialDynWriteSel(
+            provenance=synth_ir.Provenance.DYN_ELEM_WRITE,
+            expr=rhs_node,
+            selectors=elem_sels,
+            target_base=parent_base,
+            mux_width=2,
+            dyn_elem_decode=True,
+        )
     return rhs_node
 
 

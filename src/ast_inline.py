@@ -1325,12 +1325,12 @@ def _process_stmt_inline(stmt, local_vars, func_map, depth=0, fn_const_map=None,
                     )
                     for _slot_idx, _tgt in enumerate(lhs_names):
                         _clear_sub_keys(local_vars, _tgt)
-                        _slot_n = {
-                            "kind": "ArtificialExprSelect",
-                            "expr": new_rhs,
-                            "selectors": [],
-                            "slot_tag": {"kind": "ArtificialTag", "text": str(_slot_idx)},
-                        }
+                        _slot_n = synth_ir.ArtificialExprSelect(
+                            provenance=synth_ir.Provenance.EXPR_SELECT,
+                            expr=new_rhs,
+                            selectors=[],
+                            slot_tag={"kind": "ArtificialTag", "text": str(_slot_idx)},
+                        )
                         if decl_meta is not None and _tgt in decl_meta:
                             _slot_n = ast_subst._stamp_decl_meta_on_node(
                                 _slot_n, decl_meta[_tgt],

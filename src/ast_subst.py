@@ -1659,11 +1659,11 @@ def _apply_select_to_expr(actual, subst_sels, template_node, share_refs):
             _res["loop_conds"] = actual["loop_conds"]
         return _copy_dunders(actual, _res)
     base_val = actual if share_refs else copy.deepcopy(actual)
-    return _copy_dunders(actual, {
-        "kind": "ArtificialExprSelect",
-        "expr": base_val,
-        "selectors": subst_sels,
-    })
+    return _copy_dunders(actual, synth_ir.ArtificialExprSelect(
+        provenance=synth_ir.Provenance.EXPR_SELECT,
+        expr=base_val,
+        selectors=subst_sels,
+    ))
 
 
 def _extract_member_tag_and_sels(right_node):
@@ -1806,22 +1806,22 @@ def _apply_member_to_expr(new_left, new_right, template_node, share_refs, is_mem
         prev_tag = (new_left.get("member_tag") or {}).get("text", "")
         combined_tag = f"{prev_tag}.{m_tag}" if (prev_tag and m_tag) else (prev_tag or m_tag)
         inner_e = new_left.get("expr")
-        res = {
-            "kind": "ArtificialExprMember",
-            "expr": inner_e if share_refs else copy.deepcopy(inner_e),
-            "member_tag": {"kind": "ArtificialTag", "text": combined_tag},
-        }
+        res = synth_ir.ArtificialExprMember(
+            provenance=synth_ir.Provenance.EXPR_MEMBER,
+            expr=inner_e if share_refs else copy.deepcopy(inner_e),
+            member_tag={"kind": "ArtificialTag", "text": combined_tag},
+        )
         if m_sels:
-            res["selectors"] = m_sels
+            res.selectors = m_sels
         return _copy_dunders(new_left, res)
     base_val = new_left if share_refs else copy.deepcopy(new_left)
-    res = {
-        "kind": "ArtificialExprMember",
-        "expr": base_val,
-        "member_tag": {"kind": "ArtificialTag", "text": m_tag},
-    }
+    res = synth_ir.ArtificialExprMember(
+        provenance=synth_ir.Provenance.EXPR_MEMBER,
+        expr=base_val,
+        member_tag={"kind": "ArtificialTag", "text": m_tag},
+    )
     if m_sels:
-        res["selectors"] = m_sels
+        res.selectors = m_sels
     return _copy_dunders(new_left, res)
 
 
@@ -2689,11 +2689,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                             arms.append(var_map[k] if share_refs else copy.deepcopy(var_map[k]))
                     if arms:
                         cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
-                        res = _copy_dunders(b_val, {
-                            "kind": "ArtificialExprSelect",
-                            "expr": cover,
-                            "selectors": b_sels,
-                        })
+                        res = _copy_dunders(b_val, synth_ir.ArtificialExprSelect(
+                            provenance=synth_ir.Provenance.EXPR_SELECT,
+                            expr=cover,
+                            selectors=b_sels,
+                        ))
                         mux_w, arr_dims = _array_select_mux_info(all_arr_keys, b_sels, b_val.get("__decl_dims") or ())
                         if mux_w > 1:
                             res["__mux_width"] = mux_w
@@ -2707,14 +2707,14 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 if _elem_t is None:
                                     break
                         if full_r_tag and _elem_t is not None and (r_sels or _is_union_node(b_val)):
-                            _mnode = {
-                                "kind": "ArtificialExprMember",
-                                "expr": res,
-                                "member_tag": {"kind": "Identifier", "text": full_r_tag},
-                                "__decl_type": _elem_t,
-                            }
+                            _mnode = synth_ir.ArtificialExprMember(
+                                provenance=synth_ir.Provenance.EXPR_MEMBER,
+                                expr=res,
+                                member_tag={"kind": "Identifier", "text": full_r_tag},
+                                decl_type=_elem_t,
+                            )
                             if r_sels:
-                                _mnode["selectors"] = list(r_sels)
+                                _mnode.selectors = list(r_sels)
                             return _mnode
                         if r_sels:
                             return _apply_select_to_expr(res, r_sels, sub_right, share_refs)
@@ -2742,11 +2742,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                                 if mem_brks:
                                     arms = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in mem_brks]
                                     cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
-                                    res = _copy_dunders(p_val, {
-                                        "kind": "ArtificialExprSelect",
-                                        "expr": cover,
-                                        "selectors": r_sels,
-                                    })
+                                    res = _copy_dunders(p_val, synth_ir.ArtificialExprSelect(
+                                        provenance=synth_ir.Provenance.EXPR_SELECT,
+                                        expr=cover,
+                                        selectors=r_sels,
+                                    ))
                                     if _extract_nonconst_sel_exprs(r_sels):
                                         mux_w, arr_dims = _array_select_mux_info(mem_brks, r_sels, ())
                                         if mux_w > 1:
@@ -3026,11 +3026,11 @@ def _substitute_idents(node, var_map, share_refs=False, nonfold_ids=None, _has_b
                     all_u_keys = sorted(set(sub_keys) | set(dot_keys))
                     arms = [var_map[sk] if share_refs else copy.deepcopy(var_map[sk]) for sk in all_u_keys]
                     cover = arms[0] if len(arms) == 1 else {"kind": "ArtificialCoverMax", "arms": arms}
-                    res = _copy_dunders(val, {
-                        "kind": "ArtificialExprSelect",
-                        "expr": cover,
-                        "selectors": subst_sels,
-                    })
+                    res = _copy_dunders(val, synth_ir.ArtificialExprSelect(
+                        provenance=synth_ir.Provenance.EXPR_SELECT,
+                        expr=cover,
+                        selectors=subst_sels,
+                    ))
                     if sub_keys and _extract_nonconst_sel_exprs(subst_sels):
                         mux_w, arr_dims = _array_select_mux_info(sub_keys, subst_sels, val.get("__decl_dims") or ())
                         if mux_w > 1:
